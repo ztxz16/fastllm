@@ -16,6 +16,7 @@
 #include "devices/cuda/fastllm-nvfp4-prefill.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "devices/cuda/fastllm-cuda-moe-activation.h"
+#include "devices/cuda/qwen4-sm70-fusion.h"
 #endif
 #include <algorithm>
 #include <chrono>
@@ -803,11 +804,19 @@ namespace fastllm {
                 tp.ranks[0]->dflash = std::move(this->dflash);
             }
             const size_t draftRows = size_t(std::max(1, maxBatch)) * tp.dflashLookahead;
-            tp2DraftHead = devices.size() == 2 && FastllmInitTP2DraftHead(
-                devices[0], devices[1], draftRows, embed_dim, tp.ranks[0]->dflash->SelectorTopK());
-            tp.ranks[0]->dflash->BindForTpRank0(*this, devices[0], tp2DraftHead);
-            std::printf("[Qwen4 TP] DFlash2 bound on rank 0 (cuda:%d, lookahead=%d, tp2_head=%d).\n",
-                        devices[0], tp.dflashLookahead, tp2DraftHead ? 1 : 0);
+#ifndef USE_ROCM
+            if ((devices.size() == 2 || devices.size() == 4) && FastllmCudaRuntimeArch() == 70) {
+                tp2DraftHead = qwen4::FastllmInitSm70Tp4DraftHead(
+                    devices, draftRows, embed_dim, tp.ranks[0]->dflash->SelectorTopK());
+            }
+#endif
+            if (!tp2DraftHead && devices.size() == 2) {
+                tp2DraftHead = FastllmInitTP2DraftHead(
+                    devices[0], devices[1], draftRows, embed_dim, tp.ranks[0]->dflash->SelectorTopK());
+            }
+            tp.ranks[0]->dflash->BindForTpRank0(*this, devices[0], tp2DraftHead, devices);
+            std::printf("[Qwen4 TP] DFlash2 bound on rank 0 (cuda:%d, lookahead=%d, tp_head=%d, world=%zu).\n",
+                        devices[0], tp.dflashLookahead, tp2DraftHead ? 1 : 0, devices.size());
             std::fflush(stdout);
         }
         std::map<int, int> compactLayerCounts;
@@ -985,8 +994,12 @@ namespace fastllm {
         } else if (tp.hasDFlash && tp.ranks[0]->dflash) {
             tp.ranks[0]->dflash->BindEmbedding(*tp.ranks[0], devices[0]);
             if (tp2DraftHead) {
-                tp.ranks[0]->dflash->BindTp2DraftHeads(
-                    devices, {&tp.ranks[0]->weight["lm_head.weight"], &tp.ranks[1]->weight["lm_head.weight"]});
+                std::vector<Data*> headShards;
+                headShards.reserve(devices.size());
+                for (size_t r = 0; r < devices.size(); ++r) {
+                    headShards.push_back(&tp.ranks[r]->weight["lm_head.weight"]);
+                }
+                tp.ranks[0]->dflash->BindTp2DraftHeads(devices, headShards);
             }
         }
         for (auto &rank : tp.ranks) {

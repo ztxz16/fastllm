@@ -6,7 +6,23 @@ struct Qwen4ExpModel::BatchGraph {
     // Per-rank target batches execute serially. Verification records have
     // additional asynchronous readers; DFlash features remain graph-owned.
     struct Records { Data conv, alpha, beta, rawKeys; };
-    struct SamplerWorkspace { Data scratch, candidates; };
+    struct SamplerWorkspace {
+        Data scratch, candidates;
+        void *pinnedHost = nullptr;
+        size_t pinnedBytes = 0;
+        ~SamplerWorkspace() {
+            if (pinnedHost) { FastllmCudaHostFree(pinnedHost); pinnedHost = nullptr; }
+        }
+        void *EnsurePinnedHost(size_t bytes) {
+            if (bytes > pinnedBytes) {
+                if (FastllmCudaGraphIsCapturingFast()) return nullptr;
+                if (pinnedHost) { FastllmCudaHostFree(pinnedHost); pinnedHost = nullptr; pinnedBytes = 0; }
+                pinnedHost = FastllmCudaTryHostMalloc(bytes);
+                if (pinnedHost) pinnedBytes = bytes;
+            }
+            return pinnedHost;
+        }
+    };
     struct TargetWorkspace {
         Data logits, hidden, afterAttention, residual, input, injection, readInjection;
         Data readInput, finalRead;
@@ -101,6 +117,12 @@ struct Qwen4ExpModel::BatchGraph {
     std::vector<uint64_t> indirectGdnCacheKey, indirectGdnTmpKey;
     std::vector<int> indirectSpecQsaCaps;
     bool indirectSpecValid = false;
+    bool inGraphTopKValid = false;
+    bool inGraphTopKEventValid = false;
+    void *inGraphTopKReadyEvent = nullptr;
+    float inGraphTopKInv = 0.0f;
+    int inGraphTopKRows = 0;
+    int inGraphTopKWidth = 0;
     const void *ConvSpecDevice(int layer) const {
         if (!indirectVerify || layer < 0 || layer >= int(convSpecOffsets.size()) ||
             convSpecOffsets[layer] == SIZE_MAX || !indirectSpecUpload.storage.cudaData) return nullptr;
@@ -259,6 +281,13 @@ struct Qwen4ExpModel::BatchGraph {
         for (void *h : handles) FastllmCudaReleaseNativeMoeFullGraph(h);
         handles.clear(); children.clear();
         recorder.Reset(device);
+        inGraphTopKValid = false;
+        inGraphTopKEventValid = false;
+        if (inGraphTopKReadyEvent) {
+            Qwen4CudaDeviceGuard g({device});
+            FastllmCudaEventDestroy(inGraphTopKReadyEvent);
+            inGraphTopKReadyEvent = nullptr;
+        }
     }
     void Begin(int warmups = 1) { children.clear(); ready = true; minWarmups = std::max(1, warmups); }
     template<class F> void Dense(int key, F &&body) {

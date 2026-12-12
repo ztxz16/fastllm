@@ -76,7 +76,8 @@ namespace fastllm {
         }
         void Capture(QwenDFlashSession &session, int layer, const Data &input, bool borrow = false) const;
         void EnsureBound(basellm &target, int device);
-        void BindForTpRank0(basellm &parent, int device, bool deferHeadForTp2 = false);
+        void BindForTpRank0(basellm &parent, int device, bool deferHeadForTp2 = false,
+                            const std::vector<int> &tpDevices = {});
         void BindTp2DraftHeads(const std::vector<int> &devices, const std::vector<Data*> &lmHeadShards) {
             PrepareDFlashTp2DraftHeads(devices, lmHeadShards);
         }
@@ -89,10 +90,15 @@ namespace fastllm {
             return GetFastllmEnv().cudaGraph && std::all_of(configs.begin(), configs.end(),
                 [](const GenerationConfig *c) { return c && !c->IsSimpleGreedy(); });
         }
+        bool UsesGraphTpBackbone() const { return dflashTpPairedMlpPrepared && boundTpDevices.size() > 1; }
         void SetTp2PeerHeadActive(bool active) { dflashTpPeerHeadActive = active; }
         void LaunchTp2PeerDraftHead(int peerDevice, int rows) {
             LaunchDFlashTp2PeerDraftHead(peerDevice, rows);
         }
+        bool HasSplitPeerDraftReady() const { return HasDFlashSplitPeerDraftReady(); }
+        void LaunchSplitPeerDraftRank(int peerDevice) { LaunchDFlashSplitPeerDraftRank(peerDevice); }
+        void *GetSplitPeerL0DoneEvent(int peerDevice) const { return GetDFlashSplitPeerL0DoneEvent(peerDevice); }
+        void SetSplitPeersLaunched(bool launched) { dflashSplitPeersLaunched = launched; }
         void BindEmbedding(basellm &target, int device);
         bool PreparePrecomputeScratch(int device, int rows,
                                       Data &scComb, Data &scProj, Data &scProjBf16,
@@ -101,12 +107,17 @@ namespace fastllm {
             return PrepareDFlashPrecomputeScratch(device, rows, scComb, scProj, scProjBf16,
                 scCtx, scHalf, scAllKvFp16, outAllKv);
         }
+        const void *sm70FcPeerShards[8] = {};
+        bool PrepareSm70Tp4Fc(int device) {
+            return PrepareDFlashSm70Tp4Fc(device, sm70FcPeerShards);
+        }
         bool PrecomputeAllKv(int device, int rows, std::vector<Data> &features,
                              Data &scComb, Data &scProj, Data &scProjBf16,
                              Data &scCtx, Data &scHalf, Data &scAllKvFp16,
-                             Data &outAllKv) {
+                             Data &outAllKv,
+                             bool tp4FcSharded = false) {
             return PrecomputeDFlashTargetAllKv(device, rows, features, scComb, scProj, scProjBf16,
-                scCtx, scHalf, scAllKvFp16, outAllKv);
+                scCtx, scHalf, scAllKvFp16, outAllKv, tp4FcSharded);
         }
         void SetPrecomputedAllKv(QwenDFlashSession &session, const Data &allKv, int rows) const;
         void ClearPrecomputedAllKv(QwenDFlashSession &session) const;
@@ -143,6 +154,7 @@ namespace fastllm {
 #endif
     private:
         bool bound = false;
+        std::vector<int> boundTpDevices;
     };
 
     struct QwenDFlashSession {
@@ -220,12 +232,26 @@ namespace fastllm {
 #endif
     }
 
-    inline void QwenDFlashRuntime::BindForTpRank0(basellm &parent, int device, bool deferHeadForTp2) {
+    inline void QwenDFlashRuntime::BindForTpRank0(basellm &parent, int device, bool deferHeadForTp2,
+                                                  const std::vector<int> &tpDevices) {
 #ifdef USE_CUDA
         if (bound) return;
         FastllmCudaSetDevice(device);
-        this->deviceMap = {{"cuda:" + std::to_string(device), 1}};
-        this->dflashTpBackboneDecisionMade = true;
+        const bool enableSm70Tp4Mlp =
+            deferHeadForTp2 && tpDevices.size() >= 2 && FastllmCudaRuntimeArch() == 70 &&
+            tpDevices.front() == device;
+        if (enableSm70Tp4Mlp) {
+            this->deviceMap.clear();
+            for (int d : tpDevices) {
+                this->deviceMap["cuda:" + std::to_string(d)] = 1;
+            }
+            this->dflashTpBackboneDecisionMade = false;
+            this->boundTpDevices = tpDevices;
+        } else {
+            this->deviceMap = {{"cuda:" + std::to_string(device), 1}};
+            this->dflashTpBackboneDecisionMade = true;
+            this->boundTpDevices.clear();
+        }
         auto &source = parent.weight.weight;
         for (auto it = source.begin(); it != source.end();) {
             auto current = it++;
@@ -378,7 +404,9 @@ namespace fastllm {
         const int device = sessions[0]->features.front().dataDeviceIds.empty() ? FastllmCudaGetDevice() :
             sessions[0]->features.front().dataDeviceIds.front();
         EnsureBound(target, device);
-        PrepareDFlashWeightsForDevice(device);
+        if (!(dflashWeightsPrepared && dflashWeightsPreparedDevice == device && dflashTpBackboneDecisionMade)) {
+            PrepareDFlashWeightsForDevice(device);
+        }
         const size_t batch = sessions.size();
         const size_t numFeat = dflashTargetLayerIds.size();
         bool packed = false;
@@ -491,7 +519,9 @@ namespace fastllm {
         EnsureBound(target, device);
         std::vector<DFlashContext*> contexts(sessions.size());
         for (size_t b = 0; b < sessions.size(); ++b) contexts[b] = &sessions[b]->proposal;
-        return RunDFlashDraftBatch(device, {device}, anchors, configs, contexts, asyncOut);
+        const std::vector<int> draftDevs =
+            (dflashTpPairedMlpPrepared && boundTpDevices.size() > 1) ? boundTpDevices : std::vector<int>{device};
+        return RunDFlashDraftBatch(device, draftDevs, anchors, configs, contexts, asyncOut);
 #else
         (void)target; (void)device; (void)sessions; (void)anchors; (void)configs; (void)asyncOut;
         ErrorInFastLLM("DFlash requires CUDA.");

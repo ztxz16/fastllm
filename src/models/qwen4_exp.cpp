@@ -5446,6 +5446,13 @@ namespace fastllm {
             FastllmCudaEventRecordCurrentThread(entry->verifyReady);
             entry->verifyReadyValid = true;
         }
+        void AddStreamWaitEvent(int device, void *event) {
+            if (!event) return;
+            Qwen4CudaDeviceGuard guard({device});
+            auto &entry = devices[device];
+            if (!entry) entry.reset(new Device());
+            FastllmCudaStreamWaitEvent(entry->stream, event);
+        }
         void QueueLinearUpdates(int device, std::vector<FastllmCudaQwen4LinearUpdate> updates, int inputs, int mode = 0) {
             Qwen4CudaDeviceGuard guard({device});
             auto &entry = devices[device];
@@ -6136,9 +6143,10 @@ namespace fastllm {
         // different scheduler worker can consume the request. Callers without
         // that boundary retain the explicit completion guarantee.
 #ifdef USE_CUDA
+        const bool hasDFlashOrTp = (dflash != nullptr) || (threadTpOwner != nullptr && threadTpOwner->hasDFlash);
         synchronize = synchronize ||
-            (state.servingSlot == nullptr && !dflash && copies.devices.size() > 1);
-        if (!synchronize && (state.servingSlot != nullptr || dflash != nullptr) && !copies.devices.empty()) {
+            (state.servingSlot == nullptr && !hasDFlashOrTp && copies.devices.size() > 1);
+        if (!synchronize && (state.servingSlot != nullptr || hasDFlashOrTp) && !copies.devices.empty()) {
             if (!checkpoint.transfer)
                 checkpoint.transfer.reset(new Qwen4RuntimeTensorTransfer());
             checkpoint.transfer->Submit(copies);
@@ -6304,7 +6312,8 @@ namespace fastllm {
 #endif
         if (!allAccepted) {
 #ifdef USE_CUDA
-            if (!synchronizeRollback && (state.servingSlot != nullptr || dflash != nullptr) &&
+            const bool hasDFlashOrTp = (dflash != nullptr) || (threadTpOwner != nullptr && threadTpOwner->hasDFlash);
+            if (!synchronizeRollback && (state.servingSlot != nullptr || hasDFlashOrTp) &&
                 !mtp.targetCheckpoint.transfer) {
                 mtp.targetCheckpoint.transfer.reset(new Qwen4RuntimeTensorTransfer());
             }
@@ -6486,8 +6495,10 @@ namespace fastllm {
                 const auto &group = entry.second;
                 if (group.updates.empty()) continue;
                 Qwen4CudaDeviceGuard guard({entry.first});
-                const bool defer = !synchronize && (state.servingSlot || dflash) && checkpoint.transfer;
-                const bool deferRecurrent = defer && canDeferRecurrentCommit &&
+                const bool hasDFlashOrTp = (dflash != nullptr) || (threadTpOwner != nullptr && threadTpOwner->hasDFlash);
+                const bool defer = !synchronize && (state.servingSlot || hasDFlashOrTp) && checkpoint.transfer;
+                const bool deferRecurrent = !synchronize && (state.servingSlot || dflash) && checkpoint.transfer &&
+                    canDeferRecurrentCommit &&
                     plan->groups.size() == 1 && int(group.layers.size()) == totalLinearLayers;
                 if (defer) {
                     checkpoint.transfer->QueueLinearUpdates(entry.first, group.updates, committedInputs,
@@ -6572,7 +6583,8 @@ namespace fastllm {
             Qwen4CudaDeviceGuard guard({group.first});
             std::vector<FastllmCudaQwen4LinearUpdate> prepared;
             if (FastllmCudaQwen4PrepareLinearUpdates(group.second, committedInputs, prepared)) {
-                bool defer = !synchronize && (state.servingSlot != nullptr || dflash != nullptr) && checkpoint.transfer;
+                const bool hasDFlashOrTp = (dflash != nullptr) || (threadTpOwner != nullptr && threadTpOwner->hasDFlash);
+                bool defer = !synchronize && (state.servingSlot != nullptr || hasDFlashOrTp) && checkpoint.transfer;
                 for (const auto &item : group.second) {
                     // The immediately following checkpoint capture must reuse
                     // this allocation, so it queues a copy after the update

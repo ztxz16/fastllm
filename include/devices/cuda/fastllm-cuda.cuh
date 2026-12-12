@@ -193,6 +193,7 @@ void *FastllmCudaEventCreateTiming();
 void FastllmCudaEventDestroy(void *event);
 void FastllmCudaEventRecord(void *event, void *stream = nullptr);
 void FastllmCudaEventRecordCurrentThread(void *event);
+bool FastllmCudaEventRecordExternalCurrentThread(void *event);
 void FastllmCudaEventSynchronize(void *event);
 bool FastllmCudaEventComplete(void *event);
 float FastllmCudaEventElapsedTime(void *start, void *end);

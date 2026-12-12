@@ -36,6 +36,19 @@ namespace fastllm {
         std::vector<std::vector<int>> sharedVerifiedTokens;
         std::vector<std::vector<unsigned char>> sharedAcceptedFlags;
         std::vector<std::vector<int>> sharedBatchProposals;
+        struct SharedAsyncProposal {
+            bool pending = false;
+            int slots = 0;
+            const void *tokensCuda = nullptr;
+            void *readyEvent = nullptr;
+        };
+        std::vector<SharedAsyncProposal> sharedAsyncProposals;
+        std::vector<std::vector<int>> sharedMaterializedProposals;
+        bool sharedAsyncActive = false;
+        bool sharedProposalsSynced = false;
+        bool sharedSplitPeerDraftReady = false;
+        std::atomic<uint64_t> draftLaunchEpoch{0};
+        uint64_t rankDraftEpoch[16] = {};
 #ifdef USE_CUDA
         std::vector<const FastllmCudaTopKCandidate *> verifyTopKHostPtrs;
         std::vector<int> verifyTopKBaseOffsets;

@@ -19,11 +19,22 @@ bool FastllmCudaDFlashReducePeer(const fastllm::Data &local, const fastllm::Data
                                 fastllm::Data &output);
 
 bool FastllmCudaDFlashSumPeers(const std::vector<const fastllm::Data *> &partials, fastllm::Data &output);
+bool FastllmCudaDFlashCopyFromPeer(void *dst, const void *src, size_t bytes);
+bool FastllmCudaDFlashConvAddRmsNorm(const fastllm::Data &source, const fastllm::Data &dynamicProjection,
+                                     const fastllm::Data &baseKernel, fastllm::Data &residualInOut,
+                                     const fastllm::Data &normWeight, fastllm::Data &normOut,
+                                     int blockSize, int groupSize, float eps);
 
 bool FastllmCudaDFlashPackSm70(const fastllm::Data &weight, fastllm::Data &packed);
 bool FastllmCudaDFlashProjectSm70(const fastllm::Data &input, const fastllm::Data &packed,
                                  const fastllm::Data &weight, fastllm::Data &output,
                                  bool outputHalf = false);
+bool FastllmCudaDFlashProjectSwigluSm70(const fastllm::Data &input, const fastllm::Data &packed,
+                                       const fastllm::Data &weight, fastllm::Data &output);
+bool FastllmCudaDFlashProjectDenseFp16Sm70(const fastllm::Data &input, const fastllm::Data &weight,
+                                           fastllm::Data &output, bool outputHalf = false);
+bool FastllmCudaDFlashProjectSwigluDenseFp16Sm70(const fastllm::Data &input, const fastllm::Data &weight,
+                                                 fastllm::Data &output);
 
 // Refreshed before replay: a request can grow or compact either KV allocation.
 struct FastllmDFlashKvView {
@@ -31,10 +42,23 @@ struct FastllmDFlashKvView {
     int keyStride, valueStride, tokens;
 };
 
+bool FastllmCudaDFlashPrepareQKVFused(
+        const fastllm::Data &qkv,
+        const fastllm::Data &qNormWeight,
+        const fastllm::Data &kNormWeight,
+        const fastllm::Data &positionIds,
+        const fastllm::Data &ropeInvFreq,
+        fastllm::Data &query,
+        fastllm::Data &key,
+        fastllm::Data &value,
+        int tokens, int queryHeads, int kvHeads, int headDim, float eps,
+        const FastllmDFlashKvView *kvCacheView);
+
 bool FastllmCudaDFlashGraphAttentionSupported(int heads, int kvHeads, int rows, int window);
 void FastllmCudaDFlashGraphAttention(const fastllm::Data &q, const fastllm::Data &k,
         const fastllm::Data &v, const FastllmDFlashKvView *cache, fastllm::Data &scratch,
-        fastllm::Data &output, int activeRows, int window, float scale, int batch = 1);
+        fastllm::Data &output, int activeRows, int window, float scale, int batch = 1,
+        bool skipWriteKv = false);
 
 // Device-resident outputs and per-round draws, refreshed before graph replay.
 struct FastllmDFlashSelection {
@@ -59,6 +83,10 @@ void FastllmCudaDFlashGatherAccepted(const FastllmDFlashAcceptedRow *rows, void 
 void FastllmCudaDFlashWriteAcceptedKV(const fastllm::Data &projected, const fastllm::Data &norm,
         const fastllm::Data &invFreq, const FastllmDFlashAcceptedRow *rows,
         const FastllmDFlashKvView *caches, int layers, int tokens, int heads, int dim, float eps,
+        bool useSourceRow = false);
+bool FastllmCudaDFlashWriteAcceptedKVInline(const fastllm::Data &projected, const fastllm::Data &norm,
+        const fastllm::Data &invFreq, const FastllmDFlashAcceptedRow *rows, int tokens,
+        const FastllmDFlashKvView *caches, int cacheCount, int layers, int heads, int dim, float eps,
         bool useSourceRow = false);
 
 // Per-layer, per-rank proof of placement and non-aliasing for owned GDN states.

@@ -1,5 +1,15 @@
 // Single-device decode I/O owned by BatchGraph. The caller retains its
 // request state and the ordinary embedding/sampler remain valid fallbacks.
+static thread_local void *qwen4DeferredAsyncProposalEvent = nullptr;
+static inline void Qwen4WaitDeferredAsyncProposalEvent() {
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+    if (qwen4DeferredAsyncProposalEvent) {
+        FastllmCudaCurrentThreadStreamWaitEvent(qwen4DeferredAsyncProposalEvent);
+        qwen4DeferredAsyncProposalEvent = nullptr;
+    }
+#endif
+}
+
 struct Qwen4ExpModel::BatchGraph::DecodeEmbedding {
     struct DeviceProposalRow {
         const void *tokensCuda = nullptr;
@@ -70,20 +80,38 @@ struct Qwen4ExpModel::BatchGraph::DecodeEmbedding {
         return true;
     }
 
-    void Stage(BatchGraph *graph, Data &hidden, int groups) {
+    void Stage(BatchGraph *graph, Data &hidden, int groups, int tpRank = -1, bool allowSm70PeerBcast = false) {
         if (!weight) return;
         if (graph) {
             if (!deviceProposalRows.empty()) {
                 if (deviceProposalRows.size() == 1 && deviceProposalRows[0].startRow == 0 &&
                     int(tokens.size()) == deviceProposalRows[0].slots + 1) {
                     const auto &row = deviceProposalRows[0];
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+                    if (allowSm70PeerBcast && row.slots >= 1 && row.slots <= 7) {
+                        void *savedEv = qwen4DeferredAsyncProposalEvent;
+                        if (tpRank == 0) {
+                            Qwen4WaitDeferredAsyncProposalEvent();
+                        } else {
+                            qwen4DeferredAsyncProposalEvent = nullptr;
+                        }
+                        if (qwen4::TrySm70PeerProposalTokensSync(
+                                graph->device, tpRank, row.anchor, row.tokensCuda,
+                                graph->tokenUpload.storage.cudaData, row.slots)) {
+                            return;
+                        }
+                        if (tpRank != 0) qwen4DeferredAsyncProposalEvent = savedEv;
+                    }
+#endif
                     graph->tokenUpload.Upload(graph->tokenUpload.storage, &row.anchor, sizeof(int32_t));
+                    Qwen4WaitDeferredAsyncProposalEvent();
                     AssertInFastLLM(FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(
                         static_cast<int32_t *>(graph->tokenUpload.storage.cudaData) + 1,
                         row.tokensCuda, size_t(row.slots) * sizeof(int32_t)),
                         "Qwen async proposal token upload failed");
                 } else {
                     graph->tokenUpload.Upload(graph->tokenUpload.storage, tokens.data(), tokens.size() * sizeof(int32_t));
+                    Qwen4WaitDeferredAsyncProposalEvent();
                     auto *dstBase = static_cast<int32_t *>(graph->tokenUpload.storage.cudaData);
                     std::vector<void *> dsts;
                     std::vector<const void *> srcs;
@@ -106,6 +134,7 @@ struct Qwen4ExpModel::BatchGraph::DecodeEmbedding {
             return;
         }
         if (!deviceProposalRows.empty()) {
+            Qwen4WaitDeferredAsyncProposalEvent();
             FastllmCudaSyncCurrentThreadStream();
             for (const auto &row : deviceProposalRows) {
                 if (row.startRow + row.slots + 1 <= int(tokens.size())) {

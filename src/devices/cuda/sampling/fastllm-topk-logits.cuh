@@ -50,19 +50,474 @@ __device__ __forceinline__ float DescOrderToFloat(uint32_t desc) {
     return __uint_as_float(bits);
 }
 
+__device__ __forceinline__ void BitonicSort256U32(uint32_t *s, int tid) {
+    for (int k = 2; k <= 256; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const int ixj = tid ^ j;
+            if (ixj > tid) {
+                const uint32_t a = s[tid], b = s[ixj];
+                const bool asc = ((tid & k) == 0);
+                if (asc ? (a > b) : (a < b)) { s[tid] = b; s[ixj] = a; }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+__device__ __forceinline__ void BitonicSort256U64(uint64_t *s, int tid) {
+    for (int k = 2; k <= 256; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const int ixj = tid ^ j;
+            if (ixj > tid) {
+                const uint64_t a = s[tid], b = s[ixj];
+                const bool asc = ((tid & k) == 0);
+                if (asc ? (a > b) : (a < b)) { s[tid] = b; s[ixj] = a; }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+__device__ __forceinline__ uint32_t WarpSort32AscU32(uint32_t v, int lane) {
+#pragma unroll
+    for (int k = 2; k <= 32; k <<= 1) {
+        const bool dir = ((lane & k) == 0);
+#pragma unroll
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const uint32_t o = __shfl_xor_sync(0xffffffffu, v, j);
+            const bool takeMax = (((lane & j) != 0) == dir);
+            v = takeMax ? max(v, o) : min(v, o);
+        }
+    }
+    return v;
+}
+
+__device__ __forceinline__ uint64_t WarpSort32AscU64(uint64_t v, int lane) {
+#pragma unroll
+    for (int k = 2; k <= 32; k <<= 1) {
+        const bool dir = ((lane & k) == 0);
+#pragma unroll
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const uint64_t o = __shfl_xor_sync(0xffffffffu, v, j);
+            const bool takeMax = (((lane & j) != 0) == dir);
+            v = takeMax ? (v > o ? v : o) : (v < o ? v : o);
+        }
+    }
+    return v;
+}
+
+__device__ __forceinline__ void BitonicMerge64InPlaceU64(uint64_t *a, int lane, int warp) {
+    if (warp == 0) {
+        const uint64_t x = a[lane], y = a[lane + 32];
+        a[lane] = (x < y) ? x : y;
+        a[lane + 32] = (x < y) ? y : x;
+    }
+    __syncthreads();
+    if (warp < 2) {
+        uint64_t v = a[warp * 32 + lane];
+#pragma unroll
+        for (int j = 16; j > 0; j >>= 1) {
+            const uint64_t o = __shfl_xor_sync(0xffffffffu, v, j);
+            v = ((lane & j) != 0) ? (v > o ? v : o) : (v < o ? v : o);
+        }
+        a[warp * 32 + lane] = v;
+    }
+}
+
+__device__ __forceinline__ void Top64Of256FastU64(uint64_t *s, int tid) {
+    const int lane = tid & 31, warp = tid >> 5;
+    uint64_t v = WarpSort32AscU64(s[tid], lane);
+    const int base64 = (warp & ~1) * 32;
+    s[base64 + ((warp & 1) ? (63 - lane) : lane)] = v;
+    __syncthreads();
+    if ((warp & 1) == 0) {
+        const uint64_t x = s[base64 + lane], y = s[base64 + 32 + lane];
+        s[base64 + lane] = (x < y) ? x : y;
+        s[base64 + 32 + lane] = (x < y) ? y : x;
+    }
+    __syncthreads();
+    v = s[tid];
+#pragma unroll
+    for (int j = 16; j > 0; j >>= 1) {
+        const uint64_t o = __shfl_xor_sync(0xffffffffu, v, j);
+        v = ((lane & j) != 0) ? (v > o ? v : o) : (v < o ? v : o);
+    }
+    s[tid] = v;
+    __syncthreads();
+    if (warp < 2) {
+        const int i = warp * 32 + lane;
+        const uint64_t x = s[i], y = s[64 + 63 - i];
+        s[i] = (x < y) ? x : y;
+    } else if (warp < 4) {
+        const int i = (warp - 2) * 32 + lane;
+        const uint64_t x = s[128 + i], y = s[192 + 63 - i];
+        s[128 + i] = (x < y) ? x : y;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const uint64_t x = s[lane], y = s[32 + lane];
+        s[lane] = (x < y) ? x : y; s[32 + lane] = (x < y) ? y : x;
+    } else if (warp == 2) {
+        const uint64_t x = s[128 + lane], y = s[160 + lane];
+        s[128 + lane] = (x < y) ? x : y; s[160 + lane] = (x < y) ? y : x;
+    }
+    __syncthreads();
+    if (warp < 2 || (warp >= 4 && warp < 6)) {
+        const int idx = (warp < 2) ? (warp * 32 + lane) : (128 + (warp - 4) * 32 + lane);
+        uint64_t wv = s[idx];
+#pragma unroll
+        for (int j = 16; j > 0; j >>= 1) {
+            const uint64_t o = __shfl_xor_sync(0xffffffffu, wv, j);
+            wv = ((lane & j) != 0) ? (wv > o ? wv : o) : (wv < o ? wv : o);
+        }
+        s[idx] = wv;
+    }
+    __syncthreads();
+    if (warp < 2) {
+        const int i = warp * 32 + lane;
+        const uint64_t x = s[i], y = s[128 + 63 - i];
+        s[i] = (x < y) ? x : y;
+    }
+    __syncthreads();
+    BitonicMerge64InPlaceU64(s, lane, warp);
+    __syncthreads();
+}
+
+__device__ __forceinline__ uint32_t Kth64Of256FastU32(uint32_t *s, uint32_t myVal, int tid) {
+    const int lane = tid & 31, warp = tid >> 5;
+    uint32_t v = WarpSort32AscU32(myVal, lane);
+    const int base64 = (warp & ~1) * 32;
+    s[base64 + ((warp & 1) ? (63 - lane) : lane)] = v;
+    __syncthreads();
+    if ((warp & 1) == 0) {
+        const uint32_t x = s[base64 + lane], y = s[base64 + 32 + lane];
+        s[base64 + lane] = min(x, y); s[base64 + 32 + lane] = max(x, y);
+    }
+    __syncthreads();
+    v = s[tid];
+#pragma unroll
+    for (int j = 16; j > 0; j >>= 1) {
+        const uint32_t o = __shfl_xor_sync(0xffffffffu, v, j);
+        v = ((lane & j) != 0) ? max(v, o) : min(v, o);
+    }
+    s[tid] = v;
+    __syncthreads();
+    if (warp < 2) {
+        const int i = warp * 32 + lane;
+        s[i] = min(s[i], s[64 + 63 - i]);
+    } else if (warp < 4) {
+        const int i = (warp - 2) * 32 + lane;
+        s[128 + i] = min(s[128 + i], s[192 + 63 - i]);
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const uint32_t x = s[lane], y = s[32 + lane];
+        s[lane] = min(x, y); s[32 + lane] = max(x, y);
+    } else if (warp == 2) {
+        const uint32_t x = s[128 + lane], y = s[160 + lane];
+        s[128 + lane] = min(x, y); s[160 + lane] = max(x, y);
+    }
+    __syncthreads();
+    if (warp < 2 || (warp >= 4 && warp < 6)) {
+        const int idx = (warp < 2) ? (warp * 32 + lane) : (128 + (warp - 4) * 32 + lane);
+        uint32_t wv = s[idx];
+#pragma unroll
+        for (int j = 16; j > 0; j >>= 1) {
+            const uint32_t o = __shfl_xor_sync(0xffffffffu, wv, j);
+            wv = ((lane & j) != 0) ? max(wv, o) : min(wv, o);
+        }
+        s[idx] = wv;
+    }
+    __syncthreads();
+    uint32_t mx = 0u;
+    if (warp < 2) {
+        const int i = warp * 32 + lane;
+        mx = min(s[i], s[128 + 63 - i]);
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) mx = max(mx, __shfl_xor_sync(0xffffffffu, mx, d));
+        if (lane == 0) s[warp] = mx;
+    }
+    __syncthreads();
+    return max(s[0], s[1]);
+}
+
+// Single-kernel SM70 warp-shuffle TopK-64 + tournament merge (replaces SelectInputFast16 + MergeCandidates!).
+template<int Chunks>
+__global__ __launch_bounds__(256, 4)
+void Sm70VerifyTopK64Single(
+        Rows rows, int vocab, uint64_t * __restrict__ wsKeys, int * __restrict__ nanCounts,
+        int * __restrict__ rowCounters, Candidate * __restrict__ output) {
+    static_assert(Chunks == 8 || Chunks == 16, "Chunks must be 8 or 16");
+    using ScanInt = cub::BlockScan<int, Threads>;
+    __shared__ union {
+        typename ScanInt::TempStorage scan;
+        uint32_t maxKeys[256];
+    } storage;
+    __shared__ uint64_t sSurv[1024];
+    __shared__ uint64_t sWork[256];
+    __shared__ int sWarpNan[8];
+    __shared__ int sCount;
+    __shared__ int sIsLast;
+
+    const int chunk = blockIdx.x, row = blockIdx.y;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const auto request = rows.row[row];
+    const int blockBase = chunk * (Threads * 16);
+    const bool aligned = ((uintptr_t(request.logits + blockBase) & 15) == 0);
+
+    float scores[16];
+    float tMax = -INFINITY;
+    int nanCount = 0;
+#pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        const int base = blockBase + it * (Threads * 4) + tid * 4;
+        if (aligned && base + 4 <= vocab) {
+            const float4 f = __ldg(reinterpret_cast<const float4 *>(request.logits + base));
+            const float raw[4] = {f.x, f.y, f.z, f.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float val = __fmul_rn(raw[j], request.inverseTemperature);
+                nanCount += isnan(val);
+                const float sc = isnan(val) ? -INFINITY : (val == 0.f ? 0.f : val);
+                scores[it * 4 + j] = sc;
+                tMax = fmaxf(tMax, sc);
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int tok = base + j;
+                const float val = tok < vocab ? __fmul_rn(request.logits[tok], request.inverseTemperature) : -INFINITY;
+                nanCount += isnan(val);
+                const float sc = isnan(val) ? -INFINITY : (val == 0.f ? 0.f : val);
+                scores[it * 4 + j] = sc;
+                tMax = fmaxf(tMax, sc);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) nanCount += __shfl_xor_sync(0xffffffffu, nanCount, d);
+    if (lane == 0) sWarpNan[warp] = nanCount;
+    if (tid == 0) sCount = 0;
+    __syncthreads();
+    if (tid == 0) {
+        nanCounts[row * Chunks + chunk] =
+            (sWarpNan[0] + sWarpNan[1]) + (sWarpNan[2] + sWarpNan[3]) +
+            (sWarpNan[4] + sWarpNan[5]) + (sWarpNan[6] + sWarpNan[7]);
+    }
+
+    const uint32_t tauOrd = Kth64Of256FastU32(storage.maxKeys, FloatToDescOrder(tMax), tid);
+    const float tau = DescOrderToFloat(tauOrd);
+
+    auto packKey = [vocab](float sc, int tok) -> uint64_t {
+        const uint32_t id18 = (tok < vocab) ? uint32_t(tok) : ((1u << 18) - 1u);
+        return (uint64_t(FloatToDescOrder(sc)) << 18) | id18;
+    };
+
+    if (tMax >= tau) {
+#pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int base = blockBase + it * (Threads * 4) + tid * 4;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float sc = scores[it * 4 + j];
+                if (sc >= tau) {
+                    const int pos = atomicAdd(&sCount, 1);
+                    if (pos < 1024) sSurv[pos] = packKey(sc, base + j);
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    int total = sCount;
+    if (total > 1024) {
+        if (tid == 0) sCount = 0;
+        __syncthreads();
+        if (tMax > tau) {
+#pragma unroll
+            for (int it = 0; it < 4; ++it) {
+                const int base = blockBase + it * (Threads * 4) + tid * 4;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float sc = scores[it * 4 + j];
+                    if (sc > tau) {
+                        const int pos = atomicAdd(&sCount, 1);
+                        if (pos < 1024) sSurv[pos] = packKey(sc, base + j);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        const int cur = sCount;
+        const int need = Capacity - cur;
+        if (need > 0) {
+            int filled = 0;
+            for (int it = 0; it < 4 && filled < need; ++it) {
+                const int base = blockBase + it * (Threads * 4) + tid * 4;
+                int localEq = 0;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) localEq += (scores[it * 4 + j] == tau);
+                int off = 0, totEq = 0;
+                ScanInt(storage.scan).ExclusiveSum(localEq, off, totEq);
+                __syncthreads();
+                if (localEq > 0 && filled + off < need) {
+                    int w = filled + off;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        if (scores[it * 4 + j] == tau && w < need) {
+                            sSurv[cur + w] = packKey(tau, base + j);
+                            ++w;
+                        }
+                    }
+                }
+                filled += totEq;
+            }
+            total = cur + min(filled, need);
+        } else {
+            total = cur;
+        }
+        __syncthreads();
+    }
+
+    if (total <= 256) {
+        if (tid >= total) sSurv[tid] = ~0ULL;
+        __syncthreads();
+        Top64Of256FastU64(sSurv, tid);
+    } else {
+        const int nCh = (total + 255) >> 8;
+        for (int ch = 0; ch < nCh; ++ch) {
+            const int idx = ch * 256 + tid;
+            sWork[tid] = idx < total ? sSurv[idx] : ~0ULL;
+            __syncthreads();
+            Top64Of256FastU64(sWork, tid);
+            if (tid < Capacity) sSurv[ch * Capacity + tid] = sWork[tid];
+            __syncthreads();
+        }
+        if (tid >= nCh * Capacity) sSurv[tid] = ~0ULL;
+        __syncthreads();
+        Top64Of256FastU64(sSurv, tid);
+    }
+
+    if (tid < Capacity) wsKeys[(size_t(row) * Chunks + chunk) * Capacity + tid] = sSurv[tid];
+
+    __threadfence();
+    __syncthreads();
+
+    if (tid == 0) {
+        const int arr = atomicAdd(&rowCounters[row], 1) + 1;
+        sIsLast = (arr == Chunks) ? 1 : 0;
+        if (sIsLast) atomicExch(&rowCounters[row], 0);
+    }
+    __syncthreads();
+    if (!sIsLast) return;
+
+    const uint64_t *rowWs = wsKeys + size_t(row) * Chunks * Capacity;
+    constexpr int Total = Chunks * Capacity;
+#pragma unroll
+    for (int i = tid; i < Total; i += 256) {
+        uint64_t kv;
+        asm volatile("ld.global.cg.u64 %0, [%1];\n" : "=l"(kv) : "l"(rowWs + i));
+        sSurv[i] = kv;
+    }
+    int totalNan = 0;
+    if (tid == 0) {
+        for (int ch = 0; ch < Chunks; ++ch) totalNan += nanCounts[row * Chunks + ch];
+    }
+    __syncthreads();
+
+    for (int stride = Chunks >> 1; stride >= 1; stride >>= 1) {
+        for (int pBase = 0; pBase < stride; pBase += 4) {
+            const int p = pBase + (warp >> 1);
+            if (p < stride) {
+                uint64_t *a = sSurv + p * 64;
+                uint64_t *b = sSurv + (p + stride) * 64;
+                const int i = (warp & 1) * 32 + lane;
+                const uint64_t x = a[i], y = b[63 - i];
+                a[i] = (x < y) ? x : y;
+            }
+            __syncthreads();
+            if (p < stride && (warp & 1) == 0) {
+                uint64_t *a = sSurv + p * 64;
+                const uint64_t x = a[lane], y = a[32 + lane];
+                a[lane] = (x < y) ? x : y;
+                a[32 + lane] = (x < y) ? y : x;
+            }
+            __syncthreads();
+            if (p < stride) {
+                uint64_t *a = sSurv + p * 64;
+                const int i = (warp & 1) * 32 + lane;
+                uint64_t wv = a[i];
+#pragma unroll
+                for (int j = 16; j > 0; j >>= 1) {
+                    const uint64_t o = __shfl_xor_sync(0xffffffffu, wv, j);
+                    wv = ((lane & j) != 0) ? (wv > o ? wv : o) : (wv < o ? wv : o);
+                }
+                a[i] = wv;
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid < Capacity) {
+        const uint64_t kv = sSurv[tid];
+        Candidate outC;
+        if (kv == ~0ULL) {
+            outC.score = -INFINITY;
+            outC.token = -1;
+        } else {
+            const uint32_t id18 = uint32_t(kv & ((1u << 18) - 1u));
+            outC.score = DescOrderToFloat(uint32_t(kv >> 18));
+            outC.token = (id18 == ((1u << 18) - 1u)) ? -1 : int(id18);
+        }
+        if (tid == 0 && (totalNan || !isfinite(outC.score))) outC.token = -1;
+        output[size_t(row) * Capacity + tid] = outC;
+    }
+}
+
+static int *GetSm70TopKRowCounters() {
+    static std::mutex mtx;
+    static std::unordered_map<int, int *> byDev;
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return nullptr;
+    thread_local int cachedDev = -1;
+    thread_local int *cachedPtr = nullptr;
+    if (cachedDev == dev && cachedPtr) return cachedPtr;
+    std::lock_guard<std::mutex> lock(mtx);
+    auto it = byDev.find(dev);
+    if (it != byDev.end()) {
+        cachedDev = dev;
+        cachedPtr = it->second;
+        return cachedPtr;
+    }
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(cudaStreamPerThread, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone) {
+        return nullptr;
+    }
+    int *ptr = nullptr;
+    if (cudaMalloc(&ptr, RowTile * sizeof(int)) != cudaSuccess ||
+        cudaMemset(ptr, 0, RowTile * sizeof(int)) != cudaSuccess ||
+        cudaDeviceSynchronize() != cudaSuccess) {
+        if (ptr) cudaFree(ptr);
+        return nullptr;
+    }
+    byDev[dev] = ptr;
+    cachedDev = dev;
+    cachedPtr = ptr;
+    return ptr;
+}
+
 __global__ __launch_bounds__(256, 4)
 void SelectInputFast16(Rows rows, int vocab, int blocks, Candidate *output, int *nanCounts, FastllmCudaTopKShard *sharded) {
-    using SortMax = cub::BlockRadixSort<float, Threads, 1>;
-    using Sort1 = cub::BlockRadixSort<uint64_t, Threads, 1>;
     using ReduceInt = cub::BlockReduce<int, Threads>;
     using ScanInt = cub::BlockScan<int, Threads>;
     __shared__ union {
-        typename SortMax::TempStorage sortMax;
-        typename Sort1::TempStorage sort1;
         typename ReduceInt::TempStorage reduce;
         typename ScanInt::TempStorage scan;
+        uint32_t maxKeys[256];
     } storage;
     __shared__ uint64_t sSurv[1024];
+    __shared__ uint64_t sWork[256];
     __shared__ float sTau;
     __shared__ int sCount;
     __shared__ int sNanTotal;
@@ -112,9 +567,10 @@ void SelectInputFast16(Rows rows, int vocab, int blocks, Candidate *output, int 
 
     // Theorem: the 64th largest of 256 per-thread maxima is <= the true 64th largest element,
     // and at most 63*16 = 1008 elements can be strictly > tau.
-    float tMaxArr[1] = {threadMax};
-    SortMax(storage.sortMax).SortDescending(tMaxArr);
-    if (threadIdx.x == Capacity - 1) sTau = tMaxArr[0];
+    storage.maxKeys[threadIdx.x] = FloatToDescOrder(threadMax);
+    __syncthreads();
+    BitonicSort256U32(storage.maxKeys, threadIdx.x);
+    if (threadIdx.x == Capacity - 1) sTau = DescOrderToFloat(storage.maxKeys[Capacity - 1]);
     __syncthreads();
     const float tau = sTau;
 
@@ -197,34 +653,28 @@ void SelectInputFast16(Rows rows, int vocab, int blocks, Candidate *output, int 
     }
 
     const int finalNan = sNanTotal;
-    auto sort256 = [&](uint64_t (&k1)[1]) {
-        if (compactKey) Sort1(storage.sort1).Sort(k1, 0, 50);
-        else Sort1(storage.sort1).Sort(k1);
-    };
-    uint64_t k1[1];
     if (total <= Threads) {
-        k1[0] = threadIdx.x < total ? sSurv[threadIdx.x] : ~0ULL;
-        sort256(k1);
+        if (threadIdx.x >= total) sSurv[threadIdx.x] = ~0ULL;
+        __syncthreads();
+        BitonicSort256U64(sSurv, threadIdx.x);
     } else {
-        // Reduce up to 4 chunks of 256 survivors down to 4*64=256 using Sort1 only (eliminates Sort4 smem/regs!).
         const int nChunks = (total + Threads - 1) >> 8;
-        uint64_t topBuf[1] = {~0ULL};
         for (int ch = 0; ch < nChunks; ++ch) {
             const int idx = ch * Threads + threadIdx.x;
-            k1[0] = idx < total ? sSurv[idx] : ~0ULL;
-            sort256(k1);
+            sWork[threadIdx.x] = idx < total ? sSurv[idx] : ~0ULL;
             __syncthreads();
+            BitonicSort256U64(sWork, threadIdx.x);
             if (threadIdx.x < Capacity) {
-                sSurv[ch * Capacity + threadIdx.x] = k1[0];
+                sSurv[ch * Capacity + threadIdx.x] = sWork[threadIdx.x];
             }
             __syncthreads();
         }
-        k1[0] = threadIdx.x < (nChunks * Capacity) ? sSurv[threadIdx.x] : ~0ULL;
-        sort256(k1);
-        (void)topBuf;
+        if (threadIdx.x >= nChunks * Capacity) sSurv[threadIdx.x] = ~0ULL;
+        __syncthreads();
+        BitonicSort256U64(sSurv, threadIdx.x);
     }
     if (threadIdx.x < Capacity) {
-        const uint64_t kv = k1[0];
+        const uint64_t kv = sSurv[threadIdx.x];
         float sc;
         int tok;
         if (kv == ~0ULL) {
@@ -319,6 +769,21 @@ bool Run(const Operation &c) {
         Candidate *out = c.output ? c.output + size_t(begin) * Capacity : nullptr;
         auto *sharded = c.sharded ? c.sharded + begin : nullptr;
         if constexpr (Items == 16) {
+            int *sm70Counters = (!sharded && FastllmCudaRuntimeArch() == 70 &&
+                                 (vocabBlocks == 8 || vocabBlocks == 16) &&
+                                 c.vocab < (1 << 18) && out != nullptr)
+                                    ? GetSm70TopKRowCounters() : nullptr;
+            if (sm70Counters) {
+                if (vocabBlocks == 16) {
+                    Sm70VerifyTopK64Single<16><<<dim3(16, count), Threads, 0, c.stream>>>(
+                        rows, c.vocab, reinterpret_cast<uint64_t *>(a), c.workspace.nanCounts, sm70Counters, out);
+                } else {
+                    Sm70VerifyTopK64Single<8><<<dim3(8, count), Threads, 0, c.stream>>>(
+                        rows, c.vocab, reinterpret_cast<uint64_t *>(a), c.workspace.nanCounts, sm70Counters, out);
+                }
+                begin += count;
+                continue;
+            }
             {
                 SelectInputFast16<<<dim3(vocabBlocks,count),Threads,0,c.stream>>>(
                     rows, c.vocab, vocabBlocks, vocabBlocks == 1 ? out : a, c.workspace.nanCounts, sharded);
@@ -329,10 +794,21 @@ bool Run(const Operation &c) {
         }
         int blocks = vocabBlocks;
         while (blocks > 1) {
-            const int next = (int64_t(blocks) * Capacity + Tile - 1) / Tile;
-            MergeCandidates<Items><<<dim3(next,count),Threads,0,c.stream>>>(
-                a, blocks * Capacity, next, vocabBlocks, c.workspace.nanCounts, next == 1 ? out : b, sharded);
-            blocks = next; std::swap(a,b);
+            const int inCount = blocks * Capacity;
+            if (inCount <= Threads * 2) {
+                MergeCandidates<2><<<dim3(1,count),Threads,0,c.stream>>>(
+                    a, inCount, 1, vocabBlocks, c.workspace.nanCounts, out, sharded);
+                blocks = 1;
+            } else if (inCount <= Threads * 4) {
+                MergeCandidates<4><<<dim3(1,count),Threads,0,c.stream>>>(
+                    a, inCount, 1, vocabBlocks, c.workspace.nanCounts, out, sharded);
+                blocks = 1;
+            } else {
+                const int next = (int64_t(inCount) + Tile - 1) / Tile;
+                MergeCandidates<Items><<<dim3(next,count),Threads,0,c.stream>>>(
+                    a, inCount, next, vocabBlocks, c.workspace.nanCounts, next == 1 ? out : b, sharded);
+                blocks = next; std::swap(a,b);
+            }
         }
         begin += count;
     }
