@@ -18,6 +18,8 @@
 | [LOAD-23](INITIALIZATION_AND_TEST_CASES.md#paged-gpu-capacity) | `--paged-experts-num-resident` 对齐 SGLang | 默认 `auto` 先安排 KV 再确定专家槽位数，手动 K 先固定每层 GPU 专家槽位 |
 | [LOAD-24](INITIALIZATION_AND_TEST_CASES.md#paged-gpu-initial-experts) | 分页专家的 GPU 初始权重对齐 SGLang | 每层按专家编号装入前 K 个 |
 | [LOAD-25](INITIALIZATION_AND_TEST_CASES.md#paged-host-budget) | 分页专家的 CPU 总预算 `--paged-experts-host-memory-gb` 对齐 SGLang | 支持显式预算和磁盘模式下自动估算，按层预算计算可驻留的完整专家数 |
+| [LOAD-26](#budget-copy-oom) | 普通卸载的 GPU 权重副本分配失败 | `copy` 将显存不足错误返回给本次前向调用 |
+| [LOAD-27](#budget-uva-capacity) | 显存放不下整块权重时通过 UVA 计算 | 已映射的 CPU 权重可供算子直接读取，激活、输出和工作区仍需显存 |
 
 <a id="load-01"></a>
 
@@ -114,3 +116,12 @@
 开启总开关后，`--cpu-offload-gb G` 可搭配 `--offload-backend copy`，并可用 `--cpu-offload-params` 筛选权重。进入当前模块时，先将该模块所需的已卸载权重从 CPU 复制到 GPU。GPU 在复制完成后使用显存副本计算，CPU 原件保留供后续调用。
 
 例如设置 `--enable-cpu-weight-offload --cpu-offload-gb 20 --offload-backend copy`，且第 7 层的权重 A 被选中卸载。验收时记录第 7 层的调用、A 的复制及算子实际读取的位置：复制在进入第 7 层时发起，算子从显存读取与 CPU 原件内容一致的 A。20 GiB 是常驻预算，每次复制量由当前模块实际需要的已卸载权重决定。
+
+### 普通卸载在显存不足时的行为
+
+以下两项对齐 vLLM 的推理行为。测试从正式入口运行，确认选定后端和 CPU 权重放置。使用同一个模块，其中权重 A 占 6 GiB，计算所需的激活、输出和工作区合计可放入 4 GiB。先在显存充足时取得对照输出，再将该模块进入前实际还能分配的显存控制在 4 GiB。
+
+| 验收对象 | 预期行为与判据 |
+| --- | --- |
+| <a id="budget-copy-oom"></a>LOAD-26　`copy` 副本分配失败 | 进入模块时申请 A 的显存副本。分配器最终报告 OOM 时，本次前向返回显存不足错误，当前模块不能继续计算。核对 CPU 原件与其他常驻权重的位置和内容。若卸载器换出其他权重、把 A 拆小重试或改走 UVA，则判失败。显存充足的对照须能复制并算出正确结果。[vLLM 按模块复制，uva.py:137](https://github.com/vllm-project/vllm/blob/c6a0f5563f33f071335ab1956f5b27dbfa4b9102/vllm/model_executor/offloader/uva.py#L137) |
+| <a id="budget-uva-capacity"></a>LOAD-27　UVA 直读 | 映射成功且算子启动资源充足时，GPU 通过映射地址读取 A，每个线程块只访问本次计算所需的数据。核对计算结果，并从地址和分配记录确认没有为 A 创建 6 GiB 的显存副本。将显存进一步限制到工作区分配失败时，须报告显存 OOM。若 CUDA 因单个线程块所需资源超出设备上限而拒绝内核启动，则报告对应的启动错误。显式 UVA 的初始化失败规则见 [LOAD-21](#budget-uva)。[vLLM 权重映射，uva.py:128](https://github.com/vllm-project/vllm/blob/c6a0f5563f33f071335ab1956f5b27dbfa4b9102/vllm/model_executor/offloader/uva.py#L128) |

@@ -354,6 +354,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [LOAD-23](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-gpu-capacity) | 单卡专家分页通过 `--paged-experts-num-resident` 自动或手动确定每层 GPU 槽位数 | 设计已确认，待实现 | 待验证 | 未验收 | 核对默认与显式 auto、手动 K 的槽位数、KV 预算顺序、非法值和磁盘层容量边界 |
 | [LOAD-24](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-gpu-initial-experts) | 单卡专家分页按编号填充 GPU 初始槽位 | 设计已确认，待实现 | 待验证 | 未验收 | 首次路由前核对 K=2、K=4 的专家编号和内容，覆盖打乱 checkpoint 顺序 |
 | [LOAD-25](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-host-budget) | 单卡专家分页按 CPU 总预算确定每层缓存容量 | 设计已确认，待实现 | 待验证 | 未验收 | 核对显式 `--paged-experts-host-memory-gb` 和缺省自动估算、容器限额、逐层驻留数及磁盘开关对应的容量边界 |
+| [LOAD-26](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-copy-oom) | 普通卸载 copy 权重副本分配失败时上报 OOM | 设计已确认，待实现 | 待验证 | 未验收 | 对照 6 GiB 权重和 4 GiB 可分配显存，核对失败阶段、CPU 原件和其他权重的位置 |
+| [LOAD-27](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-uva-capacity) | 显存容不下整块权重时通过 UVA 直读计算 | 设计已确认，待实现 | 待验证 | 未验收 | 核对设备映射、显存分配记录、计算输出及工作区不足时的错误 |
 
 ### 通用 KV 与实例路由
 
