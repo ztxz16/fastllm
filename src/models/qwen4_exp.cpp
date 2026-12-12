@@ -958,11 +958,16 @@ namespace fastllm {
     }
 
 #ifdef USE_CUDA
+    static bool Qwen4CompactTpPrefill(int sequence) {
+        return sequence >= qwen4::HyperPrefillTileRows && qwen4ThreadTpExecution && qwen4::PreferCompactTpMemory();
+    }
+
     bool Qwen4ReusePrefillWorkspace(int sequence) {
         if (sequence < 32 || FastllmCudaGraphIsCapturingFast()) return false;
         const char *value = std::getenv("FASTLLM_QWEN38_PREFILL_REUSE");
         if (value) return std::strcmp(value, "1") == 0;
-        return sequence >= 32768 && qwen4ThreadTpExecution && qwen4::PreferLongPrefillReuse();
+        if (sequence >= 32768) return qwen4ThreadTpExecution && qwen4::PreferLongPrefillReuse();
+        return Qwen4CompactTpPrefill(sequence);
     }
 
 #endif
@@ -3927,7 +3932,10 @@ namespace fastllm {
                                 normalizedCapture, stableHistory, overrideHistoryIn, overrideHistoryOut);
         };
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-        const int tile = qwen4::HyperPrefillTileRows;
+        // Limit PLE scratch without shrinking the main attention and MoE
+        // GEMMs. Each FP32 [512, 8192] projection or norm uses 16 MiB.
+        const int tile = hyperInput.dims.size() == 3 && Qwen4CompactTpPrefill(hyperInput.dims[1]) ?
+                         qwen4::CompactPleTileRows : qwen4::HyperPrefillTileRows;
         auto packedRows = [](const Data &x) {
             return x.dataDevice == CUDA && x.cudaData && !x.multiDeviceData &&
                 x.dims.size() == 3 && x.dims[0] == 1 && x.strides.size() == 3 &&
@@ -12230,15 +12238,20 @@ namespace fastllm {
             // At a device boundary, carry only the residual and compute
             // the norm/projection on the receiving device; carrying both
             // intermediates would transfer the large activation again.
+#ifdef USE_CUDA
+            // Neither the MLP input nor the old residual is needed by PLE.
+            const int rows = f.inputIds.dims[1];
+            const bool compact = !f.targetMultiHidden && !f.prefill && Qwen4CompactTpPrefill(rows);
+            const bool recycle = !f.verificationCapture && (compact || rows >= 32768) && Qwen4ReusePrefillWorkspace(rows);
+            if (compact && recycle) ReleasePrefillTemporary(f.layerData->mlpInput);
+#endif
             HyperCombine(*hiddenStates, mlpOutput, mlpInjection,
                          *nextHiddenStates);
             std::swap(hiddenStates, nextHiddenStates);
 #ifdef USE_CUDA
-            // The old HC residual is dead at this boundary. At 32K it is a
-            // 1 GiB block that the next layer's MoE can reuse as scratch.
-            if (f.inputIds.dims[1] >= 32768 && !f.verificationCapture &&
+            if (recycle &&
                 (nextHiddenStates == &f.hiddenBuffers[0] || nextHiddenStates == &f.hiddenBuffers[1]) &&
-                !nextHiddenStates->cudaDataBorrowed && Qwen4ReusePrefillWorkspace(f.inputIds.dims[1]))
+                !nextHiddenStates->cudaDataBorrowed)
                 ReleasePrefillTemporary(*nextHiddenStates);
 #endif
             hasCarriedAttentionNorm = false;

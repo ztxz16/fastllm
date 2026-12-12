@@ -56,7 +56,6 @@ bool TryPackedHyperRead(const Data &input, const Data *block, const Data *previo
 // The result borrows the weight or caller-owned scratch for the duration of this HC block.
 DataType HyperPrefillMixType(const Data &weight, DataType preferred);
 Data *HyperPrefillWeight(Data &weight, Data &scratch, int device);
-constexpr int HyperPrefillTileRows = 2048;
 void PrepareLargePeerReduction(const std::vector<int> &devices);
 bool TryLargePeerReduction(void *data, void *dest, int count, int dtype, int device);
 struct PrefillL2Policy {
@@ -143,6 +142,16 @@ GdnPrefill SelectGdnPrefill(const Data &qkv, int keyDim, int valueDim, int chunk
 
 bool SupportsBFloat16Reduction();
 bool PreferLongPrefillReuse();
+constexpr int HyperPrefillTileRows = 2048;
+constexpr int CompactPleTileRows = 512;
+// Graphs can enable CUDA embedding implicitly, but TP placement follows
+// the explicit request. Use the same decision when budgeting scratch.
+inline bool TpUsesHostEmbedding() {
+    return GetLowMemMode() || !GetCudaEmbeddingRequested();
+}
+inline bool PreferCompactTpMemory() {
+    return TpUsesHostEmbedding() && PreferLongPrefillReuse();
+}
 bool KeepPackedQsaGate();
 bool SupportsGdnConvPrefill();
 bool CanFuseHyperPrefill(const Data &input, int groups);

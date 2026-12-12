@@ -846,8 +846,7 @@ namespace fastllm {
             // Respect the embedding policy before allocating any GPU copies:
             // moving them back during the first forward is too late to avoid
             // exhausting memory while preparing large resident checkpoints.
-            const bool hostEmbedding = name == languagePrefix + "embed_tokens.weight" &&
-                                       (GetLowMemMode() || !GetCudaEmbeddingRequested());
+            const bool hostEmbedding = name == languagePrefix + "embed_tokens.weight" && qwen4::TpUsesHostEmbedding();
             if (hostEmbedding)
                 source.ToDevice(DataDevice::CPU);
             if (hostEmbedding ||

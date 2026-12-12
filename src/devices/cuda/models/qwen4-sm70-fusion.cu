@@ -5151,6 +5151,10 @@ static const uint4 *GetOrPackSm70HyperMixUp(int dev, int rank, int worldSize, co
     }));
 }
 
+static bool UseDirectTp2OutputProjection(int worldSize, int k) {
+    return worldSize == 2 && k >= 128 && k % 128 == 0 && PreferCompactTpMemory();
+}
+
 static const uint4 *GetOrPackSm70HyperMixOutProj(int dev, const Data &weight, int K) {
     if (K < 128 || (K % 128) != 0) return nullptr;
     const auto *orig = static_cast<const half *>(weight.cudaData);
@@ -5771,12 +5775,13 @@ __device__ __forceinline__ void OrderedHyperMixFold(
     __syncthreads();
 }
 
-template <bool HasBlock, bool HasOutProj, bool HasInject, bool ArPrepushed, typename MixedOutT, bool Ordered>
+template <bool HasBlock, bool HasOutProj, bool HasInject, bool ArPrepushed, typename MixedOutT, bool Ordered,
+          bool DirectOutput>
 __global__ __launch_bounds__(512, 1)
 void Qwen4Sm70FusedHyperMixTp2Kernel(
         const float * __restrict__ hyperInput,
         const half * __restrict__ blockInput,
-        const uint4 * __restrict__ opPacked,
+        const uint4 * __restrict__ opWeight,
         const float * __restrict__ prevInjection,
         const float * __restrict__ normWeight,
         const uint4 * __restrict__ wdPacked,
@@ -5848,18 +5853,21 @@ void Qwen4Sm70FusedHyperMixTp2Kernel(
         } p3;                                 // 21760 B
     } smem;
 
-    // Phase 0: Optional 16-warp coalesced FP16 o_proj
+    // Phase 0: FP16 o_proj. Low-memory TP2 reads the original matrix with
+    // exactly the same (output channel, K) mapping as the packer.
     if constexpr (HasBlock && HasOutProj) {
         const int stepsPerWarp = outProjK >> 7;
-        const uint4 * __restrict__ wWarp = opPacked + (size_t(bid) * 16 + warp) * stepsPerWarp * 32 + lane;
+        const uint4 * __restrict__ wWarp = DirectOutput ?
+            opWeight + size_t(cBase + qp * 8 + rLane) * (outProjK / 8) + warp * stepsPerWarp :
+            opWeight + (size_t(bid) * 16 + warp) * stepsPerWarp * 32 + lane;
         const half * __restrict__ xRow = validRow ? (blockInput + size_t(rLane) * outProjK + warp * stepsPerWarp * 8) : nullptr;
         float acc[8] = {};
         if (stepsPerWarp > 0) {
-            uint4 w0 = LoadGlobalCsU4(wWarp);
+            uint4 w0 = DirectOutput ? __ldg(wWarp) : LoadGlobalCsU4(wWarp);
             uint4 a0 = validRow ? __ldg(reinterpret_cast<const uint4 *>(xRow)) : make_uint4(0, 0, 0, 0);
 #pragma unroll 4
             for (int s = 0; s + 1 < stepsPerWarp; ++s) {
-                const uint4 wN = LoadGlobalCsU4(wWarp + (s + 1) * 32);
+                const uint4 wN = DirectOutput ? __ldg(wWarp + s + 1) : LoadGlobalCsU4(wWarp + (s + 1) * 32);
                 const uint4 aN = validRow ? __ldg(reinterpret_cast<const uint4 *>(xRow + (s + 1) * 8)) : make_uint4(0, 0, 0, 0);
                 fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
                 fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
@@ -7247,7 +7255,9 @@ bool TryFusedDecodeHyperMix(
         const uint4 *wdP = GetOrPackSm70HyperMixDown(deviceId, sentPeers.rank, sentPeers.worldSize, downWeight);
         const uint4 *wuP = GetOrPackSm70HyperMixUp(deviceId, sentPeers.rank, sentPeers.worldSize, upWeight);
         const half *injP = iW ? GetOrPackSm70HyperMixInject(deviceId, sentPeers.rank, sentPeers.worldSize, *injectWeight) : nullptr;
-        const uint4 *opP = opW ? GetOrPackSm70HyperMixOutProj(deviceId, *outProjWeight, outProjK) : nullptr;
+        const bool directOutput = opW && UseDirectTp2OutputProjection(sentPeers.worldSize, outProjK);
+        const uint4 *opP = directOutput ? reinterpret_cast<const uint4 *>(opW) :
+                           opW ? GetOrPackSm70HyperMixOutProj(deviceId, *outProjWeight, outProjK) : nullptr;
         if (wdP && wuP && (!iW || injP) && (!opW || opP)) {
             auto launchPeerHyperMix = [&](auto hbTag, auto hoTag, auto hiTag, auto apTag) {
                 constexpr bool HB = decltype(hbTag)::value;
@@ -7257,15 +7267,20 @@ bool TryFusedDecodeHyperMix(
                 if (sentPeers.worldSize == 2) {
                     DispatchSm70Reduction([&](auto policy) {
                         constexpr bool Ordered = decltype(policy)::value;
-                        if (mixedType == FLOAT16) {
-                            Qwen4Sm70FusedHyperMixTp2Kernel<HB, HO, HI, AP, half, Ordered><<<64, 512, 0, stream>>>(
-                                hIn, bIn, opP, pInj, nW, wdP, wuP, injP, rOut,
-                                static_cast<half *>(mixedOut.cudaData), iOut, sentPeers, rows, outProjK, eps);
-                        } else {
-                            Qwen4Sm70FusedHyperMixTp2Kernel<HB, HO, HI, AP, float, Ordered><<<64, 512, 0, stream>>>(
-                                hIn, bIn, opP, pInj, nW, wdP, wuP, injP, rOut,
-                                static_cast<float *>(mixedOut.cudaData), iOut, sentPeers, rows, outProjK, eps);
-                        }
+                        auto run = [&](auto *out, auto rowMajor) {
+                            using T = std::remove_pointer_t<decltype(out)>;
+                            Qwen4Sm70FusedHyperMixTp2Kernel<HB, HO, HI, AP, T, Ordered, decltype(rowMajor)::value>
+                                <<<64, 512, 0, stream>>>(hIn, bIn, opP, pInj, nW, wdP, wuP, injP, rOut,
+                                                         out, iOut, sentPeers, rows, outProjK, eps);
+                        };
+                        auto dispatch = [&](auto *out) {
+                            if constexpr (HO) {
+                                if (directOutput) return run(out, std::true_type{});
+                            }
+                            run(out, std::false_type{});
+                        };
+                        if (mixedType == FLOAT16) dispatch(static_cast<half *>(mixedOut.cudaData));
+                        else dispatch(static_cast<float *>(mixedOut.cudaData));
                     });
                 } else {
                     if (mixedType == FLOAT16) {
@@ -13134,8 +13149,9 @@ void PreparePeerHyperMixWeights(
     }
     if (outProjWeight && outProjWeight->dataDevice == CUDA && outProjWeight->dataType == FLOAT16 &&
         outProjWeight->cudaData && outProjWeight->dims.size() == 2 && outProjWeight->dims[0] == 2048) {
-        GetOrPackSm70HyperMixOutProj(deviceId, *outProjWeight,
-                                outProjWeight->dims[1]);
+        const int k = outProjWeight->dims[1];
+        if (!UseDirectTp2OutputProjection(worldSize, k))
+            GetOrPackSm70HyperMixOutProj(deviceId, *outProjWeight, k);
     }
 }
 
