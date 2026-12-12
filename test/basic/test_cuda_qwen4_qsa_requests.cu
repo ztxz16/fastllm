@@ -346,6 +346,9 @@ int main(int argc,char**argv){try{
         ? R"({"mode":"quick","families":["attention.qsa.requests.fp16"],"force":{"attention.qsa.requests.fp16":"cuda.qsa.requests.reference64"}})"
         : R"({"mode":"quick","families":["attention.qsa.requests.fp16"],"force":{"attention.qsa.requests.fp16":"cuda.qsa.requests.chunk128"}})";
     Check(fastllm_kernel_configure(policy) == 1, "policy");
+    // Eight FP16 query heads per KV head. Exercise the verification tile
+    // with both contiguous and paged storage as replay crosses the budget.
+    for (bool paged : {false, true}) Case(1,8,8,1,256,4,128,4,2048,paged,2032);
     Case(1,1,24,2,256,4,128,4,2048);Case(4,1,24,2,256,4,128,4,2048);
     for(int count:{1,2,3,4,8,17})Case(count,count%2?7:2,6,2,128,2,128,4,128);
     Case(2,17,2,1,128,1,64,3,96);Case(3,4,40,2,256,4,256,8,128);

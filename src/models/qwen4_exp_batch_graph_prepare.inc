@@ -629,6 +629,9 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
                             break;
                         }
                         key.push_back(uint64_t(a.rows));
+                        // The same KV pages can cross the dense/sparse boundary.
+                        // Cache the layout class, never the changing token position.
+                        key.push_back(qwen4::QsaFitsIndexBudget(kv.first.dims[1], a.rows, indexerBudget));
                         key.push_back(uint64_t(reqStarts[i]));
                         key.push_back(uint64_t(uintptr_t(kv.first.cudaData)));
                         key.push_back(uint64_t(uintptr_t(kv.second.cudaData)));

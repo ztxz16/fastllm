@@ -1880,15 +1880,63 @@ __device__ __forceinline__ void FoldCell(float (&acc)[H], const float *weights, 
         acc[4*i+2]=fmaf(p.z,value,acc[4*i+2]);acc[4*i+3]=fmaf(p.w,value,acc[4*i+3]);
     }
 }
-template<int D,int H,int Chunk, class Batch = Requests, typename T = half>
-__global__ __launch_bounds__(256) void Attention(Batch batch,Geometry g,
+// Eight query heads per KV head on Turing. Two warps share each 16-key
+// tile. The FP32 accumulators cover disjoint 128-channel halves.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750 && !defined(CUDA_NO_TENSOR_CORE)
+__device__ __forceinline__ void Sm75Qk8(const Request &r, const half *qbase0,
+        const int *ids, const uint64_t *ko, float (*scores)[64]) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    __shared__ float qk[2][8][64];
+    const int pair = lane & 3, gid = lane >> 2;
+    const int cell = (warp >> 1) * 16 + gid;
+    const int halfD = warp & 1;
+    const int offset = halfD * 128 + pair * 8;
+    const auto *kbase = reinterpret_cast<const half *>(r.key);
+    const auto *qbase = qbase0 + gid * 256;
+    float dot[4]{};
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const int j = offset + t * 32;
+        auto load = [&](const half *src) {
+            if (!(reinterpret_cast<uintptr_t>(src) & 15)) return *reinterpret_cast<const uint4 *>(src);
+            uint4 dst;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) reinterpret_cast<half *>(&dst)[i] = src[i];
+            return dst;
+        };
+        const uint4 a = ids[cell] < 0 ? uint4{} : load(kbase + ko[cell] + j);
+        const uint4 b = ids[cell + 8] < 0 ? uint4{} : load(kbase + ko[cell + 8] + j);
+        const uint4 qv = load(qbase + j);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                         "{%0,%1,%2,%3},{%4,%5},{%6},{%0,%1,%2,%3};"
+                         : "+f"(dot[0]), "+f"(dot[1]), "+f"(dot[2]), "+f"(dot[3])
+                         : "r"(reinterpret_cast<const unsigned *>(&a)[i]),
+                           "r"(reinterpret_cast<const unsigned *>(&b)[i]),
+                           "r"(reinterpret_cast<const unsigned *>(&qv)[i]));
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) qk[halfD][pair * 2 + i % 2][cell + (i / 2) * 8] = dot[i];
+    __syncthreads();
+#pragma unroll
+    for (int c = lane; c < 64; c += 32)
+        scores[warp][c] = ids[c] < 0 ? -FLT_MAX : (qk[0][warp][c] + qk[1][warp][c]) * 0.0625f;
+    __syncwarp();
+}
+#endif
+
+template<int D,int H,int Chunk, class Batch = Requests, typename T = half, bool Dense = false>
+__device__ __forceinline__ void AttentionTile(Batch batch,Geometry g,
         const T *query,const int32_t *indices,float *partials,int firstRow) {
     using E = QsaElem<T>;
     const int row=firstRow+blockIdx.y;
     const Request &r=batch.Find(row);
     const int groups=g.heads/g.keyHeads,tiles=(groups+H-1)/H;
     const int kvh=blockIdx.z/tiles,firstHead=(blockIdx.z%tiles)*H,heads=min(H,groups-firstHead);
-    const int width=g.budget+g.ratio-1,splits=(width+Chunk-1)/Chunk,chunk=blockIdx.x;
+    const int width = Dense ? g.budget : g.budget + g.ratio - 1;
+    const int splits = (width + Chunk - 1) / Chunk, chunk = blockIdx.x;
     const int tid=threadIdx.x,lane=tid&31,warp=tid/32,token=row-r.start,length=r.meta[0]+token+1;
     const bool valid=!r.valid || token<*r.valid;
     __shared__ __align__(16) float q[H][D];
@@ -1905,50 +1953,64 @@ __global__ __launch_bounds__(256) void Attention(Batch batch,Geometry g,
     // Query storage is dead before the cell-major probabilities are written.
     float (*prob)[H]=reinterpret_cast<float (*)[H]>(&q[0][0]);
     static_assert(Chunk<=D && H<=16 && H%4==0,"QSA tile storage");
-    for(int i=tid;i<H*D;i+=256)
-        q[i/D][i%D]=valid&&i/D<heads ? E::ToFloat(query[(uint64_t(row)*g.heads+kvh*groups+firstHead+i/D)*D+i%D]):0;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750 && !defined(CUDA_NO_TENSOR_CORE)
+    constexpr bool tcQk = D == 256 && H == 8 && Chunk == 64 && std::is_same_v<T, half>;
+#else
+    constexpr bool tcQk = false;
+#endif
+    if constexpr (!tcQk) {
+        for(int i=tid;i<H*D;i+=256)
+            q[i/D][i%D]=valid&&i/D<heads ? E::ToFloat(query[(uint64_t(row)*g.heads+kvh*groups+firstHead+i/D)*D+i%D]):0;
+    }
     for(int i=tid;i<Chunk;i+=256) {
-        const int id=valid&&chunk*Chunk+i<width?indices[uint64_t(row)*width+chunk*Chunk+i]:-1;
+        const int id = Dense ? chunk * Chunk + i :
+            (valid && chunk * Chunk + i < width ? indices[uint64_t(row)*width + chunk*Chunk + i] : -1);
         ids[i]=id>=0&&id<length?id:-1;
         if(ids[i]>=0){ko[i]=r.address.Offset(false,kvh,id,r.keyStride);vo[i]=r.address.Offset(true,kvh,id,r.valueStride);}
     }
     __syncthreads();
-    // Two cells share each query read. Masked tails use zero keys, with the
-    // exact same reduction and explicit invalid-score mask.
-    for(int first=warp;first<Chunk;first+=16) {
-        float keys[2][D/32],parts[2][16];
+    if constexpr (tcQk) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750 && !defined(CUDA_NO_TENSOR_CORE)
+        Sm75Qk8(r, query + (uint64_t(row) * g.heads + kvh * groups + firstHead) * D, ids, ko, scores);
+#endif
+    } else {
+        // Two cells share each query read. Masked tails use zero keys, with the
+        // exact same reduction and explicit invalid-score mask.
+        for(int first=warp;first<Chunk;first+=16) {
+            float keys[2][D/32],parts[2][16];
 #pragma unroll
-        for(int j=0;j<2;++j) {
-            const int c=first+j*8;
-            if(c<Chunk&&ids[c]>=0)LoadKey<D, T>(reinterpret_cast<const T*>(r.key)+ko[c]+lane*(D/32),keys[j]);
-            else {
+            for(int j=0;j<2;++j) {
+                const int c=first+j*8;
+                if(c<Chunk&&ids[c]>=0)LoadKey<D, T>(reinterpret_cast<const T*>(r.key)+ko[c]+lane*(D/32),keys[j]);
+                else {
 #pragma unroll
-                for(int d=0;d<D/32;++d)keys[j][d]=0;
-            }
-        }
-#pragma unroll
-        for(int h=0;h<16;++h) {
-            float sum[2]={};
-            if(h<H) {
-#pragma unroll
-                for(int v=0;v<D/128;++v) {
-                    const float4 a=*reinterpret_cast<const float4*>(&q[h][lane*(D/32)+v*4]);
-#pragma unroll
-                    for(int j=0;j<2;++j) {
-                        sum[j]+=keys[j][v*4]*a.x+keys[j][v*4+1]*a.y+keys[j][v*4+2]*a.z+keys[j][v*4+3]*a.w;
-                    }
+                    for(int d=0;d<D/32;++d)keys[j][d]=0;
                 }
             }
-            parts[0][h]=sum[0];parts[1][h]=sum[1];
-        }
 #pragma unroll
-        for(int j=0;j<2;++j) {
-            const int c=first+j*8,h=lane/2;
-            const float score=ReduceHeads(parts[j],lane);
-            if(!(lane&1)&&h<H&&c<Chunk)scores[h][c]=ids[c]<0?-FLT_MAX:score*rsqrtf(float(D));
+            for(int h=0;h<16;++h) {
+                float sum[2]={};
+                if(h<H) {
+#pragma unroll
+                    for(int v=0;v<D/128;++v) {
+                        const float4 a=*reinterpret_cast<const float4*>(&q[h][lane*(D/32)+v*4]);
+#pragma unroll
+                        for(int j=0;j<2;++j) {
+                            sum[j]+=keys[j][v*4]*a.x+keys[j][v*4+1]*a.y+keys[j][v*4+2]*a.z+keys[j][v*4+3]*a.w;
+                        }
+                    }
+                }
+                parts[0][h]=sum[0];parts[1][h]=sum[1];
+            }
+#pragma unroll
+            for(int j=0;j<2;++j) {
+                const int c=first+j*8,h=lane/2;
+                const float score=ReduceHeads(parts[j],lane);
+                if(!(lane&1)&&h<H&&c<Chunk)scores[h][c]=ids[c]<0?-FLT_MAX:score*rsqrtf(float(D));
+            }
         }
+        __syncthreads();
     }
-    __syncthreads();
     for(int h=warp;h<H;h+=8) {
         float maximum=-FLT_MAX;
 #pragma unroll
@@ -1969,15 +2031,30 @@ __global__ __launch_bounds__(256) void Attention(Batch batch,Geometry g,
     __syncthreads();
     if(tid<D) {
         float acc[H]={};
-        for(int first=0;first<Chunk;first+=4) {
-            float values[4];
+        constexpr int cells = tcQk ? 8 : 4;
+        for(int first=0;first<Chunk;first+=cells) {
+            float values[cells];
 #pragma unroll
-            for(int j=0;j<4;++j)values[j]=ids[first+j]<0?0:E::ToFloat(reinterpret_cast<const T*>(r.value)[vo[first+j]+tid]);
+            for(int j=0;j<cells;++j)values[j]=ids[first+j]<0?0:E::ToFloat(reinterpret_cast<const T*>(r.value)[vo[first+j]+tid]);
 #pragma unroll
-            for(int j=0;j<4;++j)FoldCell<H>(acc,prob[first+j],values[j]);
+            for(int j=0;j<cells;++j)FoldCell<H>(acc,prob[first+j],values[j]);
         }
         for(int h=0;h<heads;++h)partials[((uint64_t(row)*splits+chunk)*g.heads+kvh*groups+firstHead+h)*(D+2)+tid]=acc[h];
     }
+}
+
+template<int D,int H,int Chunk,class Batch,typename T>
+__global__ __launch_bounds__(256) void Attention(Batch batch,Geometry g,
+        const T *query,const int32_t *indices,float *partials,int firstRow) {
+    AttentionTile<D,H,Chunk>(batch,g,query,indices,partials,firstRow);
+}
+
+// The eight-head Turing tile has enough registers for its QK and PV
+// accumulators. Leave the compiler free to overlap the two cell loads.
+template<class Batch>
+__global__ __launch_bounds__(256, 1) void AttentionSm75x8(Batch batch, Geometry g,
+        const half *query, const int32_t *indices, float *partials, int firstRow) {
+    AttentionTile<256,8,64>(batch,g,query,indices,partials,firstRow);
 }
 
 template<int D, int Chunk, typename T = half>
@@ -2015,6 +2092,63 @@ __global__ void GatePaged(T *context, const T *queryGate, int dim) {
     const size_t head = blockIdx.x, col = threadIdx.x;
     const size_t i = head * dim + col;
     context[i] = Qwen4AttentionGate(context[i], queryGate[(2 * head + 1) * dim + col]);
+}
+
+// A short dense row has at most 32 active splits. The last CTA for
+// each row merges its eight heads without a second pass over inactive splits.
+__global__ __launch_bounds__(256) void Sm75QsaDenseMerge8(
+        IndirectRequests batch, Geometry g, const half *query, const half *gate,
+        float *partials, int *counters, half *out) {
+    const int row = blockIdx.y, tid = threadIdx.x;
+    const auto &r = batch.items[0];
+    if (r.valid && row >= *r.valid) {
+        if (blockIdx.x == 0) {
+            for (int h = 0; h < 8; ++h) out[(row * 8 + h) * 256 + tid] = __float2half(0.f);
+        }
+        return;
+    }
+    const int active = (r.meta[0] + row + 64) / 64;
+    if (blockIdx.x >= active) return;
+    AttentionTile<256, 8, 64, IndirectRequests, half, true>(batch, g, query, nullptr, partials, 0);
+    __syncthreads();
+    __shared__ int last;
+    if (!tid) {
+        __threadfence();
+        last = atomicInc(reinterpret_cast<unsigned *>(counters + row), active - 1) == active - 1;
+        __threadfence();
+    }
+    __syncthreads();
+    if (!last) return;
+
+    constexpr int stride = 8 * 258;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int splits = (g.budget + 63) / 64;
+    const int h = row * 8 + warp;
+    const float *base = partials + (row * splits * 8 + warp) * 258;
+    const float mx = lane < active ? base[lane * stride + 256] : -FLT_MAX;
+    const float mass = lane < active ? base[lane * stride + 257] : 0.f;
+    const float w = __expf(mx - Max(mx));
+    float den = 0.f;
+    float2 acc[4] = {};
+#pragma unroll 4
+    for (int i = 0; i < active; ++i) {
+        const float weight = __shfl_sync(0xffffffffu, w, i);
+        den = fmaf(__shfl_sync(0xffffffffu, mass, i), weight, den);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 v = reinterpret_cast<const float2 *>(base + i * stride)[j * 32 + lane];
+            acc[j].x = fmaf(v.x, weight, acc[j].x);
+            acc[j].y = fmaf(v.y, weight, acc[j].y);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int d = 2 * (j * 32 + lane);
+        const half x = __float2half_rn(den > 0.f ? acc[j].x / den : 0.f);
+        const half y = __float2half_rn(den > 0.f ? acc[j].y / den : 0.f);
+        out[h * 256 + d] = Qwen4AttentionGate(x, gate[h * 512 + 256 + d]);
+        out[h * 256 + d + 1] = Qwen4AttentionGate(y, gate[h * 512 + 257 + d]);
+    }
 }
 
 // SM70 fused Compress (blockIdx.x == 0) + Prepare256Fast (blockIdx.x >= 1) for single-request
@@ -2063,7 +2197,10 @@ void Sm70QsaPrepCompress256(
             for (int j = 0; j < 3; ++j) {
                 preTail[j] = (j < preSlots) ? r.tail[uint64_t(j) * 128 + tid] : 0.0f;
             }
-            const float prePos0 = (preSlots > 0) ? r.tailPositions[0] : (nValid > 0 ? r.positions[0] : 0.0f);
+            // The same CTA replaces the tail below. Read the old position
+            // on its writer thread and publish it at the norm barrier.
+            __shared__ float prePos0;
+            if (tid == 0) prePos0 = preSlots > 0 ? r.tailPositions[0] : (nValid > 0 ? r.positions[0] : 0.f);
 
             // All lanes must read slot zero's old position before it is
             // overwritten. The MMA path mirrors the four-slot ring writes
@@ -2476,8 +2613,13 @@ void LaunchAttention(const AttentionCase &c) {
                 const int count = std::min(65535, pack.first + pack.rows - first);
                 const dim3 grid(splits, count, c.g.keyHeads * tiles);
                 if constexpr (kernel == SimtKernel::Chunked) {
-                    Attention<D,H,Chunk,PackT,T><<<grid,256,0,cudaStreamPerThread>>>(
-                        pack,c.g,qPtr,c.indices,c.scratch,first);
+                    if constexpr (D == 256 && H == 8 && Chunk == 64 && std::is_same_v<T, half>) {
+                        AttentionSm75x8<<<grid,256,0,cudaStreamPerThread>>>(
+                            pack,c.g,qPtr,c.indices,c.scratch,first);
+                    } else {
+                        Attention<D,H,Chunk,PackT,T><<<grid,256,0,cudaStreamPerThread>>>(
+                            pack,c.g,qPtr,c.indices,c.scratch,first);
+                    }
                 } else if constexpr (std::is_same_v<T, half>) {
                     AttentionReference<D,H,Chunk,PackT,kernel == SimtKernel::Fp8Lookup || kernel == SimtKernel::Fp4Lookup ||
                                        kernel == SimtKernel::TieredFp8Lookup,
@@ -2571,6 +2713,13 @@ void LaunchAttentionTC(const AttentionCase &c) {
 bool RunAttention(void *opaque, int impl) {
     const auto &c = *static_cast<AttentionCase*>(opaque);
     const int groups = c.g.heads / c.g.keyHeads;
+    // TP2 has eight query heads per KV head. Avoid computing eight padded
+    // QK/PV heads while retaining the same 64-token splits and FP32 softmax.
+    if (impl == 0 && groups == 8 && c.g.dim == 256 && c.kvType == fastllm::FLOAT16 &&
+        c.actType == fastllm::FLOAT16 && FastllmCudaRuntimeArch() == 75) {
+        LaunchAttention<256, 8, 64>(c);
+        return cudaPeekAtLastError() == cudaSuccess;
+    }
     if (impl == 2 && c.kvType == fastllm::FP4_E2M1 && c.g.dim == 256 && groups <= 8) {
         LaunchAttention<256, 8, 64, SimtKernel::Fp4Lookup>(c);
         return cudaPeekAtLastError() == cudaSuccess;
@@ -3039,10 +3188,11 @@ int BatchQsaPackCapacity() {
 static bool CanFuseShortQsa(const std::vector<FastllmCudaQwen4QSARequest> &requests, int budget) {
     using namespace fastllm;
     const int arch = FastllmCudaRuntimeArch();
-    if (arch != 120 && !(arch == 70 && requests.size() == 1)) return false;
+    if (arch != 120 && (requests.size() != 1 || (arch != 70 && arch != 75))) return false;
+    if (arch == 75 && (requests.front().rows != 8 || budget > 2048)) return false;
     for (const auto &r : requests) {
         if (r.rows <= 0 || r.rows > 8 || r.key->dataType != FLOAT16 ||
-            int64_t(r.key->dims[1]) + r.rows > budget) return false;
+            !QsaFitsIndexBudget(r.key->dims[1], r.rows, budget)) return false;
         const auto addr = Qwen4GetCacheAddress(*r.key, *r.value);
         if (addr.fp8 || addr.fp4Blocks || addr.residentSlots ||
             ((uintptr_t(Qwen4CachePayload(*r.key)) | uintptr_t(Qwen4CachePayload(*r.value))) & 15u)) return false;
@@ -3126,12 +3276,12 @@ bool FillBatchQsaPack(void *hostOut, const std::vector<FastllmCudaQwen4QSAReques
     constexpr int alignedDecodeLayout = 1 << 2;
     if (rows == int(requests.size()) && FastllmCudaRuntimeArch() == 75 && AlignedFp16QsaDecodeRequests(requests))
         cacheLayouts |= alignedDecodeLayout;
-    // Encode SM70 short-context dense QSA fast-path eligibility so graphs automatically
+    // Encode SM7x short-context dense QSA fast-path eligibility so graphs automatically
     // re-capture with sparse selection the first step a request crosses indexerBudget.
-    constexpr int sm70DenseShortLayout = 1 << 6;
+    constexpr int denseShortLayout = 1 << 6;
     if (CanFuseShortQsa(requests, budget) &&
         headDim == 256 && indexDim == 128 && ratio == 4) {
-        cacheLayouts |= sm70DenseShortLayout;
+        cacheLayouts |= denseShortLayout;
     }
     return true;
 }
@@ -3207,6 +3357,7 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
     // Dense eligibility is part of the graph key. Preserve the index cache
     // and rollback capture even when scoring and selection can be skipped.
     const bool shortQsa = actType == FLOAT16 && kvType == FLOAT16 &&
+        (FastllmCudaRuntimeArch() != 75 || (heads == 8 && keyHeads == 1)) &&
         (heads == 4 || heads == 8 || heads == 16) && (keyHeads == 1 || keyHeads == 2) &&
         headDim == 256 && indexDim == 128 && ratio == 4 &&
         rotaryDim <= 128 && (rotaryDim & 1) == 0 && CanFuseShortQsa(requests, budget);
@@ -3245,22 +3396,27 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
             }
         }
         if (rowCounters) {
-            const int sm70Splits = (heads == 4) ? 10 : 5;
-            Data sm70Scratch(FLOAT32, {rows, sm70Splits, heads, headDim + 2});
-            sm70Scratch.ToDevice(CUDA, std::vector<int>{device}, false);
-            sm70Scratch.Allocate(false);
+            const bool sm75 = FastllmCudaRuntimeArch() == 75;
+            const int denseSplits = sm75 ? ((budget + 63) / 64) : ((heads == 4) ? 10 : 5);
+            Data denseScratch(FLOAT32, {rows, denseSplits, heads, headDim + 2});
+            denseScratch.ToDevice(CUDA, std::vector<int>{device}, false);
+            denseScratch.Allocate(false);
             prepareDense(std::false_type{});
             const auto &pack = indirectPacks.front();
-            if (heads == 4) {
+            if (sm75) {
+                Sm75QsaDenseMerge8<<<dim3(denseSplits, rows), 256, 0, cudaStreamPerThread>>>(
+                    pack, g, (const half *)query.cudaData, (const half *)queryGate.cudaData,
+                    (float *)denseScratch.cudaData, rowCounters, (half *)output.cudaData);
+            } else if (heads == 4) {
                 Sm70QsaDenseAttnMerge256<IndirectRequests, 10><<<dim3(10, 4, rows), 256, 0, cudaStreamPerThread>>>(
                     pack, g, (const half *)query.cudaData, (const half *)queryGate.cudaData,
-                    (float *)sm70Scratch.cudaData, rowCounters, (half *)output.cudaData);
+                    (float *)denseScratch.cudaData, rowCounters, (half *)output.cudaData);
             } else {
                 Sm70QsaDenseAttnMerge256<IndirectRequests, 5><<<dim3(5, heads, rows), 256, 0, cudaStreamPerThread>>>(
                     pack, g, (const half *)query.cudaData, (const half *)queryGate.cudaData,
-                    (float *)sm70Scratch.cudaData, rowCounters, (half *)output.cudaData);
+                    (float *)denseScratch.cudaData, rowCounters, (half *)output.cudaData);
             }
-            AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen SM70 dense QSA launch failed");
+            AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen SM7x dense QSA launch failed");
             DeviceSync();
             return true;
         }

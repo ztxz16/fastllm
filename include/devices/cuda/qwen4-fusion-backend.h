@@ -15,6 +15,10 @@ bool TryFusedPlePrefillInplace(
     int hcCount, int convKernel, int dilation, float eps);
 // Choose the graph input representation before allocating stable metadata.
 bool PreferIndexedQsaDecode(size_t requests, int headDim, int64_t selectedWidth);
+// Graph identity and kernel selection must agree for the whole verification tile.
+inline bool QsaFitsIndexBudget(int previous, int rows, int budget) {
+    return int64_t(previous) + rows <= budget;
+}
 inline bool SupportsSingleProjectedMix(const Data &up, int groups) {
     return groups == 4 && up.dims.size() == 2 && up.dims[0] > 0 && up.dims[0] % groups == 0 &&
            up.dims[1] > 0 && up.dims[1] % 8 == 0;
