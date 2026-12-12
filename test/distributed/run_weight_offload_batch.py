@@ -13,7 +13,7 @@ import shlex
 import sys
 import uuid
 
-from generation_alignment import compare_generation_all
+from generation_alignment import compare_generation_all, validate_output
 from run_process_tp import ROOT, capture, case_process, save_report, wait_case
 from fastllm_pytools.util import make_normal_llm_model, make_normal_parser
 
@@ -148,6 +148,7 @@ def main():
             command = [sys.executable, str(Path(__file__).resolve()), '--model', str(args.model.resolve()),
                        '--mode', mode, '--shape', shape, '--result', str(folder / 'outputs.json')]
             row['command'] = shlex.join(command)
+            errors = []
             try:
                 env = dict(os.environ, FASTLLM_WEIGHT_OFFLOAD_TRACE='1', FASTLLM_CUDA_GRAPH='0')
                 with (folder / 'stdout').open('wb') as stdout, (folder / 'stderr').open('wb') as stderr:
@@ -155,19 +156,34 @@ def main():
                         code = wait_case(child, 1800)
                 if code:
                     raise RuntimeError(f'worker exited {code}, see {folder / "stderr"}')
+
+                # 搬运与生成独立取证，任一失败都不能放行。
+                if mode != 'baseline':
+                    try:
+                        row['consumed_h2d_bytes'] = check_transfers((folder / 'stderr').read_text(), shape)
+                    except Exception as error:
+                        errors.append(f'transfer: {type(error).__name__}: {error}')
+
                 reports = json.loads((folder / 'outputs.json').read_text())
-                if mode == 'baseline':
-                    baseline = reports
-                if not baseline or len(reports) != len(baseline):
-                    raise AssertionError('missing reference or request')
-                row['requests'] = [compare_generation_all(actual, ref) for actual, ref in zip(reports, baseline)]
+                expected = 8 if shape.startswith('decode') else 1
+                if len(reports) != expected:
+                    raise AssertionError(f'expected {expected} requests, got {len(reports)}')
+                reference = reports if mode == 'baseline' else baseline
+                if reference is None:
+                    for report in reports:
+                        validate_output(report, 5)
+                    raise AssertionError(f'cannot compare against failed {shape}_baseline')
+
+                row['requests'] = [compare_generation_all(actual, ref) for actual, ref in zip(reports, reference)]
                 if any(r['status'] != 'PASS' for r in row['requests']):
                     raise AssertionError('generation mismatch')
-                if mode != 'baseline':
-                    row['consumed_h2d_bytes'] = check_transfers((folder / 'stderr').read_text(), shape)
-                row['status'] = 'PASS'
+                if mode == 'baseline':
+                    baseline = reports
             except Exception as error:
-                row['reason'] = f'{type(error).__name__}: {error}'
+                errors.append(f'{type(error).__name__}: {error}')
+            row['reason'] = ' | '.join(errors)
+            if not errors:
+                row['status'] = 'PASS'
             save_report(root, rows, metadata)
     return int(any(row['status'] != 'PASS' for row in rows))
 

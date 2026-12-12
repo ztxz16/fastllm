@@ -4,13 +4,13 @@
 
 ## 模型准备
 
-首轮只需自行准备一份 **Qwen/Qwen3-0.6B 原版未量化 HF checkpoint**，包含配置、tokenizer 和 safetensors。初始化、TP/DP/EP 和 PD 用例会在各自结果目录生成所需模型。进程加载器支持未量化的稠密 `qwen3` 与 `qwen2_moe`，源张量允许 F16、BF16、F32。V100 用 FP16 执行，官方 Qwen3 的 BF16 源权重可以保留。参见[加载器支持的类型 qwen3_shard_loader.cpp:49](../../src/distributed/qwen3_shard_loader.cpp#L49)、[模型与量化校验 qwen3_shard_loader.cpp:230](../../src/distributed/qwen3_shard_loader.cpp#L230)和[实现范围 IMPLEMENTATION_CHECKLIST.md:17](IMPLEMENTATION_CHECKLIST.md#L17)。
+91 个用例中，23 个只检查命令行参数，56 个由脚本生成小模型，12 个批内复用用例读取真实权重。首轮只需自行准备一份 **Qwen/Qwen3-0.6B 原版未量化 HF checkpoint**，包含配置、tokenizer 和 safetensors。初始化、TP/DP/EP 和 PD 用例会在各自结果目录生成所需模型。进程加载器支持未量化的稠密 `qwen3` 与 `qwen2_moe`，源张量允许 F16、BF16、F32。V100 用 FP16 执行，官方 Qwen3 的 BF16 源权重可以保留。参见[加载器支持的类型 qwen3_shard_loader.cpp:49](../../src/distributed/qwen3_shard_loader.cpp#L49)、[模型与量化校验 qwen3_shard_loader.cpp:230](../../src/distributed/qwen3_shard_loader.cpp#L230)和[实现范围 IMPLEMENTATION_CHECKLIST.md:17](IMPLEMENTATION_CHECKLIST.md#L17)。
 
 | 模型 | 获取方式 | 对应测试及选择理由 |
 | --- | --- | --- |
 | 小型稠密 Qwen3，8 层，权重内容可区分 | 脚本生成。放置和主推理用例使用带索引的 safetensors 分片 | 检查并发读分片、预算和名称筛选、TP 分片内容及 DP 副本归属。按 4 层一组选最后 1 层时，实际选中 3、7 层，可跨前向核对预取槽地址。[run_weight_offload_placement.py:43](../../test/distributed/run_weight_offload_placement.py#L43) · [run_weight_offload.py:181](../../test/distributed/run_weight_offload.py#L181) |
 | 小型 Qwen2 MoE，2 层，每层 6 个路由专家，top-k=1，另有共享专家 | 脚本生成，首层可用固定 token ID 触发指定专家。PD 脚本扩展到 6 层 | 可在一张卡上先取得相同模型的全显存基线，再用两个 GPU 槽测命中、换入、分轮和磁盘补读。EP4 检查各 rank 的专家归属；PD 可区分第 0 层专家和第 3 层 Attention。[qwen_moe_reference.py:13](../../test/distributed/qwen_moe_reference.py#L13) · [run_weight_offload.py:29](../../test/distributed/run_weight_offload.py#L29) · [run_weight_offload_pd.py:115](../../test/distributed/run_weight_offload_pd.py#L115) |
-| 真实稠密 Qwen3-0.6B，28 层 | 准备完整本地模型目录，记录模型 revision。原始权重约 1.2 GB，另留 KV、工作区及加载余量 | 用于 LOAD-35。脚本要求至少 8 层、词表至少 17 项，使用单卡线程后端和 FP16，跟踪第 3 层融合 Gate/Up 权重。按该模型配置估算，此张量为 12 MiB，验收以 trace 的实际字节数为准。[run_weight_offload_batch.py:20](../../test/distributed/run_weight_offload_batch.py#L20) · [Qwen 官方配置](https://huggingface.co/Qwen/Qwen3-0.6B/raw/main/config.json) · [模型文件](https://huggingface.co/Qwen/Qwen3-0.6B/tree/main) |
+| 真实稠密 Qwen3-0.6B，28 层 | 固定 [模型版本 c1899de](https://huggingface.co/Qwen/Qwen3-0.6B/tree/c1899de289a04d12100db370d81485cdf75e47ca)。权重文件约 1.50 GB，含配置和 tokenizer 共需下载约 1.52 GB。aria2c 下载时逐项指定 `out=` 保留原始文件名，按该版本校验权重和 tokenizer 的 SHA-256 以及其余文件的 Git blob ID。显存另留 KV、工作区及加载余量 | 用于 LOAD-35。脚本要求至少 8 层、词表至少 17 项，使用单卡线程后端和 FP16，跟踪第 3 层融合 Gate/Up 权重。按该模型配置估算，此张量为 12 MiB，验收以 trace 的实际字节数为准。[run_weight_offload_batch.py:20](../../test/distributed/run_weight_offload_batch.py#L20) · [Qwen 官方配置](https://huggingface.co/Qwen/Qwen3-0.6B/raw/c1899de289a04d12100db370d81485cdf75e47ca/config.json) · [模型文件](https://huggingface.co/Qwen/Qwen3-0.6B/blob/c1899de289a04d12100db370d81485cdf75e47ca/model.safetensors) |
 | 可选真实 MoE，Qwen/Qwen1.5-MoE-A2.7B-Chat，`model_type=qwen2_moe` | 首轮之后，若要验证真实专家规模，再准备原版 safetensors | 适合四卡 Attention DP4/EP4，先测该拓扑的全显存基线。14.3B 总参数、每 token 激活 2.7B，完整 FP16 权重估算约 28.6 GB，单张 16 GB V100 装不下该基线。单卡分页验收保留小 MoE。[Qwen 官方模型卡](https://huggingface.co/Qwen/Qwen1.5-MoE-A2.7B-Chat) · [官方配置](https://huggingface.co/Qwen/Qwen1.5-MoE-A2.7B-Chat/blob/main/config.json) |
 
 ## 上机检查
@@ -57,6 +57,8 @@ echo "$!" > "$run_dir/pid"
 
 ## 判定与报告
 
+- 单卡线程用例请求完整 logits。[全显存路径 qwen3.cpp:3081](../../src/models/qwen3.cpp#L3081) 调用 [C++ 全词表采样 fastllm.cpp:3612](../../src/fastllm.cpp#L3612)，温度为 0 时直接选取允许范围内的最大值，同分取较小 token ID。[卸载路径 qwen3.cpp:3254](../../src/models/qwen3.cpp#L3254) 走 [C++ 采样块 llmsamplingblock.cpp:935](../../src/blocks/llmsamplingblock.cpp#L935) 的 Top-1 分支。两条路径均用实际返回的 token 参加比较。
+- [Python 检查器 run_weight_offload_batch.py:160](../../test/distributed/run_weight_offload_batch.py#L160) 分别记录目标权重搬运量和生成结果。只有通过自身校验的全显存输出才能用作同形状对照。基线无效时仍核对卸载输出和搬运证据，依赖该基线的用例判 FAIL。修复后重跑原 12 项，保留旧报告。
 - 正向生成按同模型、同拓扑、同后端的全显存 Eager 对照。固定输入 token、输出长度、EOS、采样、KV 类型、前缀缓存和 Graph 关闭状态。逐请求按 `exact → top5 → top5_near_tie` 比较，保留已失败等级的 WARNING，首次通过后的等级记 SKIP。[IMPLEMENTATION_CHECKLIST.md:111](IMPLEMENTATION_CHECKLIST.md#L111)
 - 打开 `FASTLLM_WEIGHT_OFFLOAD_TRACE=1`，保存各 rank 的权重名、字节数、地址、读取/搬运或专家换入事件。所有请求通过、每个预期 rank 证据完整且路径正确，正向 case 才通过。负向 case 须在指定阶段按预期原因拒绝并正常收尾。崩溃、超时、错路由、证据缺失和非预期 OOM 均计 FAIL。
 - 每次记录 GPU/驱动、CUDA、编译架构、Git 提交、模型版本或夹具参数、完整命令、预热/迭代/重复次数、原始输出。保留 Markdown、CSV、JSON、XLSX 汇总及退出码。将证据关联到已覆盖的 LOAD 条目；性能比较另立实验。[IMPLEMENTATION_PLAN.md:45](IMPLEMENTATION_PLAN.md#L45) · [run_process_tp.py:36](../../test/distributed/run_process_tp.py#L36)
