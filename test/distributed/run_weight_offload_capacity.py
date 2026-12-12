@@ -30,6 +30,8 @@ MIB = 1 << 20
 TARGET = 'model.layers.0.mlp.gateup_proj.weight'
 REQUEST = dict(token_ids=[1, 2, 3], max_new_tokens=3, eos_token_ids=[], temperature=0, top_p=1, top_k=0, seed=0)
 SEED = 20261212
+# 预取先建池，随后还需加载常驻权重、初始化分页缓存和前向工作区。
+TARGET_FREE = {'module': 512 * MIB, 'pool': 608 * MIB}
 # 两种形状各自使用同拓扑基线。每个受限用例只依赖同配置的空闲卡实测值。
 CASES = {'module': [('baseline', 0), ('copy', 0), ('uva', 0)],
          'pool': [('baseline', 0), ('prefetch', 2), ('prefetch', 1)]}
@@ -119,7 +121,7 @@ def pressure(cuda, row, overhead):
     ptr = ct.c_void_p()
     held = 0
     if overhead is not None:
-        held = (before - overhead - 512 * MIB) // (2 * MIB) * (2 * MIB)
+        held = (before - overhead - row['target_free_bytes']) // (2 * MIB) * (2 * MIB)
         require(0 <= overhead and 0 < held < before, f'invalid calibration {before=} {overhead=}')
         cuda_call(cuda.cudaMalloc, ct.byref(ptr), ct.c_size_t(held))
     try:
@@ -349,7 +351,8 @@ def validate(row, report, log, sizes, baseline):
             if rank == 0:
                 row['free_bytes'] = free
                 if tight:
-                    require(abs(free - 512 * MIB) <= 64 * MIB, f'missed pressure target {free=}')
+                    tolerance = (32 if step else 64) * MIB
+                    require(abs(free - row['target_free_bytes']) <= tolerance, f'missed pressure target {free=}')
                     require(max(samples) < (2 * row['slot_bytes'] if step else sizes[TARGET]), 'no memory pressure')
         except Exception as error:
             raise AssertionError(f'rank={rank} {error}') from error
@@ -375,7 +378,8 @@ def run_family(cuda, build, output, devices, family, rows, metadata):
             folder.mkdir()
             row = dict(case=name, backend='CUDA Eager ' + mode, model=model.name, dtype='F16', tp=tp,
                        step=step, mode=mode, constrained=tight, status='FAIL', reason='',
-                       weight_bytes=sizes[TARGET], slot_bytes=slot if step else None)
+                       weight_bytes=sizes[TARGET], slot_bytes=slot if step else None,
+                       target_free_bytes=TARGET_FREE[family] if tight else None)
             rows.append(row)
             print(name, 'START', flush=True)
             try:
@@ -401,19 +405,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build', required=True, type=Path)
     parser.add_argument('--devices', choices=['0', '0,1,2,3'], default='0')
+    parser.add_argument('--family', choices=['all', *CASES], default='all', help='可单独复测模块或预取池，保留同形状基线')
     parser.add_argument('--output', type=Path, default=ROOT / 'test/distributed/results')
     args = parser.parse_args()
     devices = [int(v) for v in args.devices.split(',')]
     groups = [[0], devices] if len(devices) > 1 else [[0]]
+    families = list(CASES) if args.family == 'all' else [args.family]
     build = args.build.resolve()
     output = args.output.resolve() / (datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') +
                                       '_offload_capacity_' + uuid.uuid4().hex[:8])
     output.mkdir(parents=True)
     print(output, flush=True)
-    metadata = dict(expected_case_count=10 * len(groups), command=shlex.join([sys.executable, *sys.argv]),
+    metadata = dict(expected_case_count=5 * len(groups) * len(families), command=shlex.join([sys.executable, *sys.argv]),
                     git=capture(['git', 'rev-parse', 'HEAD']), warmup=0, iterations=1, repeats=1,
                     report_title='CPU 权重卸载显存边界', report_description='仅约束逻辑卡 0，负例须在指定阶段报 OOM 并回收。',
-                    seed=SEED, numpy=np.__version__, request=REQUEST, models={}, target_free_bytes=512 * MIB,
+                    seed=SEED, numpy=np.__version__, request=REQUEST, models={}, target_free_bytes=TARGET_FREE,
                     gpu=capture(['nvidia-smi', '--query-gpu=index,name,driver_version,memory.total', '--format=csv']),
                     cuda=capture(['nvcc', '--version']), execution_complete=False)
     rows = []
@@ -424,7 +430,7 @@ def main():
         cuda_call(cuda.cudaSetDevice, 0)
         cuda_call(cuda.cudaFree, None)
         for group in groups:
-            for family in CASES:
+            for family in families:
                 run_family(cuda, build, output, group, family, rows, metadata)
         metadata['execution_complete'] = True
     except Exception:
