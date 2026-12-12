@@ -262,6 +262,10 @@ bool FastllmTryTP2DirectP2PCombineReduceScatter(void *src, void *dst, int totalC
 bool FastllmTryTP2DirectP2PAllGather(const void *localSrc, void *fullDst, int localCount,
                                      int dataType, int deviceId);
 bool FastllmTryTP2DirectP2PAllReduce(void *data, int count, int dataType, int deviceId);
+bool FastllmTryTP4DirectP2PReduceScatter(const void *src, void *dst, int totalCount,
+                                         int dataType, int deviceId);
+bool FastllmTryTP4DirectP2PAllGather(const void *localSrc, void *fullDst, int localCount,
+                                     int dataType, int deviceId);
 void FastllmNcclReduce(void* data, void* dest, int count, int dataType, int root, int deviceId);
 void FastllmCudaPackMoeEpPacket(void *packet, const void *hidden, size_t hiddenBytes,
                                const int32_t *indices, const float *scores, int topk);
