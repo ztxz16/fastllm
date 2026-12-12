@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from run_qwen3_prefix_cache import make_tasks
 from run_qwen3_decode import expected_cache
 from fastllm_pytools.process_dp import ProcessDPModel
+from fastllm_pytools.qwen3_process_session import Qwen3ProcessSession
 from fastllm_pytools.tp_graph import validate_prefix, validate_prefix_directory
 
 
@@ -21,7 +22,39 @@ def paged_states():
     return [dict(prefix_cache=copy.deepcopy(prefix)) for _ in range(2)]
 
 
+def empty_pool(enabled):
+    """/** 构造已分配容量但未占用任何页面的单 rank 启动状态。 */"""
+    prefix = paged_states()[0]['prefix_cache']
+    prefix.update(enabled=enabled, entries=0, device_bytes=0, lookups=0, hits=0, reused_tokens=0,
+                  last_reused_tokens=0, last_computed_tokens=0, active_pages=0, cached_pages=0,
+                  attention_backend='', snapshots=[])
+    return prefix
+
+
 class PagedCacheTests(unittest.TestCase):
+    """检查进程会话的分页证据和页边界。每项单独构造状态，不启动原生 worker。"""
+
+    def test_preallocated_empty_pool_at_startup_only(self):
+        session = Qwen3ProcessSession('unused', 'unused', '.', '0', '.')
+        prefix = empty_pool(False)
+        state = dict(enabled=False, active=False, captures=0, warmups=0, replays=0,
+                     eager_decodes=0, workspace_bytes=0, prefix_cache=prefix)
+        session._check_graph(dict(execution='eager', graph=[state]))
+
+        shutdown = dict(execution='eager', graph_after_unload=[state])
+        with self.assertRaisesRegex(RuntimeError, 'paged prefix'):
+            session._check_graph(shutdown, reset=True)
+        prefix['pool_bytes'] = 0
+        session._check_graph(shutdown, reset=True)
+
+    def test_startup_rejects_occupied_pages_and_history(self):
+        prefix = empty_pool(True)
+        for change in (dict(active_pages=1), dict(cached_pages=1), dict(device_bytes=512),
+                       dict(lookups=1, last_computed_tokens=1, attention_backend='native_paged'),
+                       dict(entries=1, snapshots=[dict(position_begin=0, token_ids=[1]*128)])):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                validate_prefix([dict(prefix_cache=dict(prefix, **change))], 1, True, startup=True)
+
     def test_paged_capacity_and_local_resources(self):
         states = paged_states()
         states[1]['prefix_cache'].update(device_bytes=80*1024*1024, pool_bytes=160*1024*1024, evictions=3)

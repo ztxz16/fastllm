@@ -150,7 +150,7 @@ class Qwen3ProcessSession:
         states = validate_graph(report.get(key), len(self.devices), self.cuda_graph)
         if self.prefix_cache or any('prefix_cache' in state for state in states):
             validate_prefix(states, len(self.devices), self.prefix_cache, previous=self._graph_state,
-                            reset=reset or self._graph_state is None, cleared=cleared,
+                            startup=not reset and self._graph_state is None, reset=reset, cleared=cleared,
                             prompt_tokens=len(report['request']['token_ids']) if decodes is not None else None)
         if self.custom_allreduce or any('allreduce' in state for state in states):
             ar = validate_allreduce(states, len(self.devices), self.custom_allreduce, previous=self._graph_state,

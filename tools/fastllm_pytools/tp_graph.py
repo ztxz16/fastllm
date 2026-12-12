@@ -86,8 +86,19 @@ def validate_prefix_directory(prefix, *, required=False):
     return snapshots
 
 
-def validate_prefix(states, world, enabled, *, previous=None, reset=False, cleared=False, prompt_tokens=None):
-    """检查 worker 实际复用长度、资源上限和跨 rank 一致性；卸载必须清零。"""
+def validate_prefix(states, world, enabled, *, previous=None, startup=False, reset=False, cleared=False, prompt_tokens=None):
+    """/**
+     * 校验各 rank 的前缀目录、页池占用和复用计数，异常时抛出 RuntimeError。
+     * @param states 各 worker 在同一执行阶段返回的状态列表。
+     * @param world 预期的 rank 数量。
+     * @param enabled 是否启用了前缀缓存。
+     * @param previous 上次执行状态，用于核对计数增量。
+     * @param startup 首次就绪时允许为专家分页预留空 KV 页池，禁止已有页引用或历史记录。
+     * @param reset 模型卸载后还必须释放页池容量。
+     * @param cleared 仅清空前缀目录，允许已有请求继续持有活动页。
+     * @param prompt_tokens 本次请求的输入 token 数量，未执行请求时为 None。
+     * @return 各 rank 通过校验的前缀缓存状态。
+     */"""
     counters = ('lookups', 'hits', 'reused_tokens', 'evictions', 'clears')
     integers = ('entries', 'device_bytes', 'last_reused_tokens', 'last_computed_tokens', *counters)
     if not isinstance(states, list) or len(states) != world:
@@ -106,7 +117,8 @@ def validate_prefix(states, world, enabled, *, previous=None, reset=False, clear
             if (p.get('cache_layout') != 'paged' or any(type(p.get(k)) is not int or p[k] < 0 for k in resources) or
                     not p['page_len'] or not p['max_pages'] or p['device_bytes'] > p['pool_bytes'] or
                     p['last_reused_tokens'] % p['page_len'] or
-                    (reset and any(p[k] for k in ('pool_bytes', 'active_pages', 'cached_pages'))) or
+                    (reset and p['pool_bytes']) or
+                    ((startup or reset) and (p['active_pages'] or p['cached_pages'])) or
                     (cleared and p['cached_pages']) or
                     (p['lookups'] and p.get('attention_backend') not in ('native_paged', 'flashinfer_paged'))):
                 raise RuntimeError('invalid FT paged prefix cache resources/backend')
@@ -115,7 +127,7 @@ def validate_prefix(states, world, enabled, *, previous=None, reset=False, clear
                 p['reused_tokens'] < p['hits'] or p['last_reused_tokens'] >= MAX_PROMPT_TOKENS or
                 p['last_computed_tokens'] > MAX_PROMPT_TOKENS or p['last_reused_tokens'] + p['last_computed_tokens'] > MAX_PROMPT_TOKENS or
                 (p['lookups'] and not p['last_computed_tokens']) or
-                ((reset or not enabled) and any(p[k] for k in integers)) or
+                ((startup or reset or not enabled) and any(p[k] for k in integers)) or
                 (cleared and (p['entries'] or p['device_bytes']))):
             raise RuntimeError('prefix cache fallback, invalid counters or leaked snapshots')
         if observed and any(p[k] != observed[0][k] for k in integers if k not in (('device_bytes', 'evictions', 'clears') if paged else ('device_bytes',))):
