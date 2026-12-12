@@ -4,6 +4,7 @@
 import argparse
 import json
 from datetime import datetime, timezone
+from itertools import zip_longest
 import math
 from pathlib import Path
 import re
@@ -114,30 +115,51 @@ def check_dense_ranks(log, mode, config, weights, tp, filtered=False):
         if host != expected or not expected or reads != expected or copied != (set() if mode == 'uva' else expected):
             raise AssertionError(f'rank={rank} wrong placement or transfer set')
 
-def check_prefetch(log, rank, step):
+
+def check_prefetch(log, rank, step, forwards):
     """只跟踪每个卸载层的同名权重，逐次对照首次预取、消费和下一次复制。"""
+    # 多个 worker 共用 stderr。同一行可能有多条记录，rank 和事件必须来自同一条。
+    record = re.compile(rf'\[weight-(layer|offload)\] rank={rank} ([^[]*)')
+    boundary = re.compile(r'(begin|end)=(3|7) slot=(\d+)')
+    transfer = re.compile(r'mode=prefetch event=h2d name=model\.layers\.(3|7)\.input_layernorm\.weight '
+                          r'bytes=\d+ ptr=(0x[0-9a-fA-F]+)')
     events = []
+    line_numbers = []
     addresses = {}
-    for line in log.splitlines():
-        if f'rank={rank} ' not in line:
-            continue
-        copy = re.search(r'event=h2d name=model.layers.(3|7).input_layernorm.weight bytes=\d+ ptr=(\S+)', line)
-        bound = re.search(r'\[weight-layer\].* (begin|end)=(3|7) slot=(\d+)', line)
-        if copy:
-            layer = int(copy[1])
-            addresses.setdefault(layer, set()).add(copy[2])
-            events.append(('copy', layer))
-        elif bound:
-            layer = int(bound[2])
-            if int(bound[3]) != (layer // 4) % step:
-                raise AssertionError(f'rank={rank} wrong slot for layer {layer}')
-            events.append((bound[1], layer))
+    for number, line in enumerate(log.splitlines(), 1):
+        for kind, payload in record.findall(line):
+            if kind == 'layer':
+                bound = boundary.fullmatch(payload.rstrip())
+                if not bound:
+                    raise AssertionError(f'rank={rank} malformed layer record at line {number}: {line}')
+                layer = int(bound[2])
+                if int(bound[3]) != (layer // 4) % step:
+                    raise AssertionError(f'rank={rank} wrong slot for layer {layer} at line {number}: {line}')
+                events.append((bound[1], layer))
+            else:
+                if 'event=h2d ' not in payload or '.input_layernorm.weight' not in payload:
+                    continue
+                copy = transfer.fullmatch(payload.rstrip())
+                if not copy:
+                    raise AssertionError(f'rank={rank} malformed prefetch at line {number}: {line}')
+                layer = int(copy[1])
+                addresses.setdefault(layer, set()).add(copy[2])
+                events.append(('copy', layer))
+            line_numbers.append(number)
+
     initial = [('copy', 3)] + ([('copy', 7)] if step == 2 else [])
     cycle = [('begin', 3), ('end', 3), ('copy', 7 if step == 1 else 3),
              ('begin', 7), ('end', 7), ('copy', 3 if step == 1 else 7)]
-    tail = events[len(initial):]
-    if events[:len(initial)] != initial or len(tail) < 2 * len(cycle) or tail != cycle * (len(tail) // len(cycle)):
-        raise AssertionError(f'rank={rank} unexpected prefetch event sequence: {events}')
+    expected = initial + cycle * forwards
+    if forwards < 2:
+        raise AssertionError(f'rank={rank} insufficient forwards to check prefetch reuse: {forwards}')
+    for index, (actual, wanted) in enumerate(zip_longest(events, expected)):
+        if actual == wanted:
+            continue
+        number = line_numbers[index] if index < len(events) else 'EOF'
+        raise AssertionError(f'rank={rank} unexpected prefetch event sequence at line {number}, '
+                             f'event {index + 1}: expected={wanted} actual={actual} '
+                             f'count={len(events)}/{len(expected)}: {events}')
     if any(len(addresses.get(i, set())) != 1 for i in (3, 7)) or (addresses[3] == addresses[7]) != (step == 1):
         raise AssertionError(f'rank={rank} wrong GPU slot addresses: {addresses}')
 
@@ -225,8 +247,10 @@ def main():
                 log = (directory / label / 'native.stderr.log').read_text()
                 check_dense_ranks(log, mode, config, weights, len(used), label.endswith('filtered'))
                 if mode == 'prefetch':
+                    # 每个请求首 token 由 Prefill 产生，之后每个 token 对应一轮 Decode。
+                    forwards = sum(len(report['token_ids']) for report, _ in proofs)
                     for rank in range(len(used)):
-                        check_prefetch(log, rank, configuration(cfg)['step'])
+                        check_prefetch(log, rank, configuration(cfg)['step'], forwards)
             if flags and label.startswith('ep4'):
                 mode = configuration(cfg)['mode']
                 log = (directory / label / 'native.stderr.log').read_text()
