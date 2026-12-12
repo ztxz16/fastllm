@@ -68,6 +68,18 @@ echo "$!" > "$run_dir/pid"
 - [Python 施压 run_weight_offload_capacity.py:112](../../test/distributed/run_weight_offload_capacity.py#L112) 按同配置空闲对照标定，父进程通过 CUDA Runtime 实际分配显存，在原生进程组退出后释放。使用 [C++ 进程生成入口 tp_generate.cpp:634](../../tools/src/tp_generate.cpp#L634) 执行预填充及两次解码。[C++ 日志 weight_trace.h:22](../../include/weight_trace.h#L22) 在 Linux 下先拼接短记录再一次写入，避免多个 rank 将地址拆开。跟踪开启时记录 [UVA 映射 weight_offload.cpp:186](../../src/weight_offload.cpp#L186)、[槽预算 weight_offload.cpp:214](../../src/weight_offload.cpp#L214)、[建池字节 weight_offload.cpp:229](../../src/weight_offload.cpp#L229)、[模块余量 weight_offload.cpp:268](../../src/weight_offload.cpp#L268)和[分配结果 weight_offload.cpp:279](../../src/weight_offload.cpp#L279)。
 - [Python 验收 run_weight_offload_capacity.py:296](../../test/distributed/run_weight_offload_capacity.py#L296) 检查各 rank 的权重位置和摘要、同拓扑生成对照、错误阶段、退出码及 worker 回收。预期 OOM 必须有 rank 0 原生诊断和协调器错误，未产生任何 token。超时、缺少证据、基线失败或未达到目标压力均计 FAIL。
 
+## 第三轮真实稠密模型
+
+本轮使用 [Qwen3-4B 固定版本](https://huggingface.co/Qwen/Qwen3-4B/tree/1cfa9a7208912126459214e8b04321603b3df60c) 的三个原始权重分片、索引、模型配置和 tokenizer。服务器模型目录为 `/home/models/Qwen3-4B/`。按上面的后台运行方式调用 [run_weight_offload_real.py:300](../../test/distributed/run_weight_offload_real.py#L300)，传入 `--build "$BUILD" --output "$run_dir"`。默认单卡、TP4 顺序执行，共 18 个推理用例及 1 个独立的负步长拒绝用例。仅复测一个拓扑时可指定 `--topology tp1` 或 `--topology tp4`，拒绝项不重复计数。
+
+| 每种拓扑 | 数量 | 主要判据 |
+| --- | --- | --- |
+| 全显存 | 1 | 两条固定中英文请求各生成 8 个 token，验证贪心结果及对应词表证据 |
+| 默认 copy、显式 copy、UVA | 3 | 每 rank 按 256 MiB 预算筛选融合 Gate/Up，达到预算后停止。核对串行及并发加载的每个权重摘要、存放位置和前向读取地址。单卡显式 copy 须观测到不同分片读取重叠 |
+| 分组预取 | 5 | 每 4 层选末 1 层，分别省略步长、显式设 1 或 2。另外测末 2 层双槽、全 4 层单槽。逐次验证同布局槽地址、预取和消费顺序及跨轮复用 |
+
+[Python 模型检查 run_weight_offload_real.py:43](../../test/distributed/run_weight_offload_real.py#L43) 校验文件及分片索引。[Python 正式会话 run_weight_offload_real.py:217](../../test/distributed/run_weight_offload_real.py#L217) 使用进程后端和 FP16 Eager，沿用正式 C++ 加载、CUDA 计算及 NCCL 通信。共享词嵌入使用同一个源张量，加载器仍为输出头生成本地分片，见 [qwen3_shard_loader.cpp:393](../../src/distributed/qwen3_shard_loader.cpp#L393)。[逐 rank 检查 run_weight_offload_real.py:188](../../test/distributed/run_weight_offload_real.py#L188) 与同拓扑全显存对照核对权重摘要。[生成检查 generation_alignment.py:249](../../test/distributed/generation_alignment.py#L249) 保存每一步原生候选和每请求的三级结论。测试只评估本轮输入的功能一致性。
+
 ## 判定与报告
 
 - PD 通过 [Python 控制客户端 http.py:14](../../tools/fastllm_pytools/pd/http.py#L14) 携带本次服务的凭据访问健康接口。[启动检查 run_weight_offload_pd.py:49](../../test/distributed/run_weight_offload_pd.py#L49) 允许连接尚未建立、超时或 HTTP 503 时重试，认证失败直接报告状态码。先确认 P 就绪，再启动 D。D 端两个负例必须在加载权重前按预期拒绝。

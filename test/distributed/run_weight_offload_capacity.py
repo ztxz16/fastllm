@@ -84,7 +84,7 @@ def write_model(path, config):
 
 def rank_sizes(cfg, tp):
     """/** 由源矩阵独立计算均匀 TP 分片及 QKV、Gate/Up 融合后的本地 FP16 字节数。 */"""
-    shapes = tensor_shapes(cfg)
+    shapes = tensor_shapes(dict(cfg, tie_word_embeddings=False))  # 共享源词嵌入时仍生成独立的本地输出头。
     sizes = {}
     for name, shape in shapes.items():
         split = ('.mlp.' in name or '_proj.' in name or name == 'lm_head.weight')
@@ -180,10 +180,10 @@ def rank_records(log, rank):
     return [(kind, dict(re.findall(r'(\w+)=([^\s\[]+)', body))) for kind, body in re.findall(pattern, log)]
 
 
-def check_storage(records, sizes, mode):
-    if mode == 'prefetch':
+def check_storage(records, sizes, mode, *, cpu=None):
+    if cpu is None and mode == 'prefetch':
         cpu = {name for name in sizes if name.startswith('model.layers.')}
-    else:
+    elif cpu is None:
         cpu = set() if mode == 'baseline' else {TARGET}
     digests = {}
     for kind, item in records:
