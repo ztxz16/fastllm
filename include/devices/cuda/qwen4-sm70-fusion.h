@@ -20,10 +20,11 @@ public:
 void ReleaseSm70PackedWeights(Data &owner);
 void RetireSm70ScaleTables(uint8_t **gate, uint8_t **down);
 
-// SM70 (Volta) fused 3-kernel MoE for small decode/verify batches (rows <= 8, 256 experts, top 8):
-//   1. Fused Tensor Core router GEMM + shared expert gate + softmax/top8 + unique-expert grouping
-//   2. Fused grouped skinny NVFP4 W13+SwiGLU + shared expert W13+SwiGLU
-//   3. Fused grouped skinny NVFP4 W2 + weighted route reduction + gated shared expert down + add
+// Select the input precision before fusing the preceding HyperMix.
+bool CanUseHalfMoeInput(std::vector<Data *> *localWeights, int rows, bool verifying, int device);
+
+// Three kernels for Qwen4 decode/verify: router + shared gate/up, grouped
+// expert gate/up + SwiGLU, and expert down + weighted and shared reduction.
 bool TrySm70FusedMoe3Kernel(
     const Data &input,
     const Data &routerWeight,

@@ -1574,16 +1574,11 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         fusedAttnHyperMix = false;
         if (tryDeferAttnProj && deferredAttnCore.cudaData) {
-            // Match the expert backend's input type. FP8 experts use the
-            // FP32 indexed kernels, even when the backbone runs in FP16.
-            const auto *experts = targetMoePlans[layer].weights;
-            const bool packedLocal = threadTpRank < 0 && experts && experts->size() > 2 &&
-                (*experts)[2] && (*experts)[2]->dataType == NVFP4_BLOCK_16_S884_E4M3;
-            const int arch = FastllmCudaRuntimeArch();
-            const bool halfExperts = (arch == 70 && rows <= 8) ||
-                (arch == 120 && packedLocal && (rows <= 8 || allVerifying));
-            const DataType mlpHyperMixOutType = graph && flatWholeGraph && dataType == FLOAT16 &&
-                executionMode == ExecutionMode::Gpu && embed_dim == 2048 && halfExperts ? FLOAT16 : FLOAT32;
+            const bool halfExperts = graph && flatWholeGraph && dataType == FLOAT16 &&
+                executionMode == ExecutionMode::Gpu && embed_dim == 2048 &&
+                qwen4::CanUseHalfMoeInput(threadTpRank < 0 ? targetMoePlans[layer].weights : nullptr,
+                                         rows, allVerifying, hyperMixDev);
+            const DataType mlpHyperMixOutType = halfExperts ? FLOAT16 : FLOAT32;
             Data &hyperMixMixedDst = (mlpHyperMixOutType == FLOAT16) ? fusedMlpInput : mlpInput;
             fusedAttnHyperMix = qwen4::TrySm70FusedHyperMix(
                 residual, &deferredAttnCore, &attnOutProjW, &injection,
