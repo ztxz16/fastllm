@@ -837,6 +837,8 @@ namespace fastllm {
             // Optional per-page payload. Its rows follow the same physical page
             // IDs, references and copy-on-write operations as the primary cache.
             std::unique_ptr<Data> auxiliaryPages;
+            // Half-page Pair-Split-KV shard index (-1 = full page owned, 0 = [0..pageLen/2), 1 = [pageLen/2..pageLen)).
+            int kvShardHalf = -1;
 
             int FreePageCount() const { return (int)freePages.size() + (int)triePages.size(); }
 

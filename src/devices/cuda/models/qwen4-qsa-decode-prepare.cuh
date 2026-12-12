@@ -58,22 +58,47 @@ __global__ __launch_bounds__(64) void PrepareDecodeFused(
         if (!tid) scale = rsqrtf((sums[0] + sums[1]) / float(dim) + g.eps);
         __syncthreads();
         const float sc = scale;
-        float *dst = r.blocks + uint64_t(r.indexPages.Row(block)) * dim;
-        for (int e = 0; e < elemsPerThread; ++e) {
-            const int d = dBase + e;
-            const float nv = vals[e] * sc * ikn[d];
-            if (d < g.rotary) sRot[d] = nv;
-            else dst[d] = nv;
-        }
-        __syncthreads();
-        const int halfRot = g.rotary >> 1;
-        if (tid < halfRot) {
-            const float angle = QsaRopeAngle(float(int(r.tailPositions[0])), tid, g.rotary, g.theta, freqs);
-            float si, co;
-            sincosf(angle, &si, &co);
-            const float a = sRot[tid], b = sRot[tid + halfRot];
-            dst[tid] = a * co - b * si;
-            dst[tid + halfRot] = a * si + b * co;
+        if (dim == 128 && r.indexPages.dtypeMode == 2) {
+            for (int e = 0; e < elemsPerThread; ++e) {
+                const int d = dBase + e;
+                sRot[d] = vals[e] * sc * ikn[d];
+            }
+            __syncthreads();
+            const int halfRot = g.rotary >> 1;
+            float rot0 = 0.0f, rot1 = 0.0f;
+            if (tid < halfRot) {
+                const float angle = QsaRopeAngle(float(int(r.tailPositions[0])), tid, g.rotary, g.theta, freqs);
+                float si, co;
+                sincosf(angle, &si, &co);
+                const float a = sRot[tid], b = sRot[tid + halfRot];
+                rot0 = a * co - b * si;
+                rot1 = a * si + b * co;
+            }
+            __syncthreads();
+            if (tid < halfRot) {
+                sRot[tid] = rot0;
+                sRot[tid + halfRot] = rot1;
+            }
+            __syncthreads();
+            r.indexPages.StoreRow128<64>(r.blocks, r.indexPages.Row(block), sRot, sums, tid);
+        } else {
+            const uint64_t dstBase = uint64_t(r.indexPages.Row(block)) * dim;
+            for (int e = 0; e < elemsPerThread; ++e) {
+                const int d = dBase + e;
+                const float nv = vals[e] * sc * ikn[d];
+                if (d < g.rotary) sRot[d] = nv;
+                else r.indexPages.Store(r.blocks, dstBase + d, nv);
+            }
+            __syncthreads();
+            const int halfRot = g.rotary >> 1;
+            if (tid < halfRot) {
+                const float angle = QsaRopeAngle(float(int(r.tailPositions[0])), tid, g.rotary, g.theta, freqs);
+                float si, co;
+                sincosf(angle, &si, &co);
+                const float a = sRot[tid], b = sRot[tid + halfRot];
+                r.indexPages.Store(r.blocks, dstBase + tid, a * co - b * si);
+                r.indexPages.Store(r.blocks, dstBase + tid + halfRot, a * si + b * co);
+            }
         }
         return;
     }
@@ -88,6 +113,7 @@ __global__ __launch_bounds__(64) void PrepareDecodeFused(
         index + uint64_t(row) * (g.indexHeads + 1) * dim + h * dim;
     const float *weight = isQ ? qn : isK ? kn : iqn;
     const int cachePos = r.meta[0] + token;
+    if (isK && !r.address.OwnsToken(cachePos)) return;
     T *rKey = reinterpret_cast<T*>(r.key);
     T *rVal = reinterpret_cast<T*>(r.value);
     T *dst = isQ ? query + (uint64_t(row) * g.heads + h) * dim :
