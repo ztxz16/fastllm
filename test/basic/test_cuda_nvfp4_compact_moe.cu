@@ -5,6 +5,7 @@
 #include "devices/cuda/fastllm-nvfp4-prefill.h"
 #ifndef USE_ROCM
 #include "devices/cuda/fastllm-awq-sm70.cuh"
+#include "devices/cuda/qwen4-decode-fusion.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "devices/multicuda/fastllm-multicuda.cuh"
 #endif
@@ -170,6 +171,17 @@ static void CheckSm70CompactLayout(const fastllm::Data &weight, const OracleWeig
     }
 }
 
+static void InitNvfp4Checkpoint(fastllm::Data &checkpoint, const OracleWeight &w) {
+    using namespace fastllm;
+    checkpoint.blockK = 1;
+    checkpoint.blockM = 16;
+    checkpoint.Resize({w.rows, w.cols});
+    checkpoint.Allocate(false);
+    checkpoint.scales = w.globals;
+    memcpy(checkpoint.cpuData, w.packed.data(), w.packed.size());
+    memcpy(GetNVFP4ScaleData(checkpoint), w.scales.data(), w.scales.size());
+}
+
 static std::vector<std::unique_ptr<fastllm::Data>> MakeExpertWeights(int hidden, int inter, std::mt19937 &rng,
         std::vector<fastllm::Data*> &canonical, std::vector<fastllm::Data*> *packed = nullptr,
         std::vector<OracleWeight> *original = nullptr, bool s884 = false) {
@@ -211,13 +223,7 @@ static std::vector<std::unique_ptr<fastllm::Data>> MakeExpertWeights(int hidden,
                     Require(!compact && FastllmCudaPackSm70Nvfp4Expert(*data, "qwen4_exp", name, 0),
                             "S884 pack failed");
                     Data checkpoint(NVFP4_BLOCK_16_E4M3);
-                    checkpoint.blockK = 1;
-                    checkpoint.blockM = 16;
-                    checkpoint.Resize({w.rows, w.cols});
-                    checkpoint.Allocate(false);
-                    checkpoint.scales = w.globals;
-                    memcpy(checkpoint.cpuData, w.packed.data(), w.packed.size());
-                    memcpy(GetNVFP4ScaleData(checkpoint), w.scales.data(), w.scales.size());
+                    InitNvfp4Checkpoint(checkpoint, w);
                     Require(FastllmCudaPackSm70Nvfp4Expert(checkpoint, "qwen4_exp", name, 0), "checkpoint S884 pack");
                     if (checkpoint.dataType == NVFP4_BLOCK_16_S884_E4M3) {
                         CheckSm70CompactLayout(checkpoint, w);
@@ -408,17 +414,19 @@ static void CheckSm70Fp16PrefillThenDecode() {
 // Sample the beginning, middle and end of each batch, including a route update
 // that leaves several experts entirely empty.
 template<typename T>
-static void CheckSm70ResidentShape(fastllm::DataType type, int rows, std::mt19937 &rng,
-                                   std::vector<fastllm::Data *> &weights, const std::vector<OracleWeight> &original) {
+static void CheckS884ResidentShape(fastllm::DataType type, int rows, std::mt19937 &rng,
+                                   std::vector<fastllm::Data *> &weights,
+                                   const std::vector<OracleWeight> &original, int top = 3) {
     using namespace fastllm;
-    const int hidden = weights[2]->dims[1], inter = weights[3]->dims[1], experts = weights.size() / 2 - 1, top = 3;
+    const int hidden = weights[2]->dims[1], inter = weights[3]->dims[1], experts = weights.size() / 2 - 1;
     Data x(type, {rows, hidden}), ids(INT32, {rows, top}), scores(FLOAT32, {rows, top});
     for (Data *t : {&x, &ids, &scores}) t->Allocate(false);
     std::vector<T> inputs(rows * hidden);
     std::vector<int> routes(rows * top);
     std::vector<float> mix(rows * top);
     for (auto &value : inputs) value = T(float(int(rng() % 257) - 128) / 127.f);
-    for (int i = 0; i < rows * top; ++i) mix[i] = float(i % top + 1) / 6;
+    const float total = top * (top + 1) * 0.5f;
+    for (int i = 0; i < rows * top; ++i) mix[i] = float(i % top + 1) / total;
     memcpy(x.cpuData, inputs.data(), x.GetBytes());
     memcpy(ids.cpuData, routes.data(), ids.GetBytes());
     memcpy(scores.cpuData, mix.data(), scores.GetBytes());
@@ -453,10 +461,10 @@ static void CheckSm70ResidentShape(fastllm::DataType type, int rows, std::mt1993
                 shared.ToDevice(CUDA, std::vector<int>{0});
                 qwen4::ResidentExpertPrefill prefill;
                 Require(prefill.TryMerge(x, ids, scores, shared, weights, FLOAT32, fused, fusedGate, fusedMiddle),
-                        "SM70 native-half prefill fusion was skipped");
-                Require(fused.dataType == FLOAT16, "SM70 fused prefill changed the MoE output dtype");
+                        "S884 native-half prefill fusion was skipped");
+                Require(fused.dataType == FLOAT16, "S884 fused prefill changed the MoE output dtype");
                 Check(cudaMemcpy(got.data(), fused.cudaData, fused.GetBytes(), cudaMemcpyDeviceToHost));
-                Require(!memcmp(got.data(), expected.data(), fused.GetBytes()), "SM70 fused FP16 shared sum changed rounding");
+                Require(!memcmp(got.data(), expected.data(), fused.GetBytes()), "S884 fused FP16 shared sum changed rounding");
             }
         }
         double squared = 0., norm = 0.;
@@ -489,7 +497,8 @@ static void CheckSm70ResidentShape(fastllm::DataType type, int rows, std::mt1993
             }
         }
         const double relative = std::sqrt(squared / std::max(norm, 1.e-20));
-        printf("SM70 resident dtype=%d rows=%d pass=%d relative_l2=%.6g\n", int(type), rows, pass, relative);
+        printf("SM%d resident dtype=%d rows=%d pass=%d relative_l2=%.6g\n",
+               FastllmCudaRuntimeArch(), int(type), rows, pass, relative);
         Require(relative < (type == BFLOAT16 ? .01 : .004), "S884 MoE differs from original FP4 weights");
         if (!pass && rows <= 8) {
             Check(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
@@ -502,6 +511,40 @@ static void CheckSm70ResidentShape(fastllm::DataType type, int rows, std::mt1993
     if (graph) Check(cudaGraphDestroy(graph));
 }
 
+#ifndef USE_ROCM
+static void CheckSm75ResidentPrefill() {
+    using namespace fastllm;
+    constexpr int hidden = 2048, inter = 256, experts = 256;
+    std::mt19937 rng(751);
+    std::vector<Data *> weights(2 + 2 * experts);
+    std::vector<std::unique_ptr<Data>> storage;
+    std::vector<OracleWeight> original;
+    for (int i = 0; i < 2 * experts; ++i) {
+        const bool down = i % 2;
+        OracleWeight w{down ? hidden : 2 * inter, down ? inter : hidden};
+        w.packed.resize(size_t(w.rows) * w.cols / 2);
+        w.scales.resize(size_t(w.rows) * w.cols / 16);
+        for (auto &v : w.packed) v = rng() % 256;
+        for (auto &v : w.scales) v = rng() % 127;
+        w.globals = down ? std::vector<float>{1.1e-4f} : std::vector<float>{9.264264e-5f, 4.196167e-5f};
+        auto data = std::make_unique<Data>(NVFP4_BLOCK_16_E4M3);
+        InitNvfp4Checkpoint(*data, w);
+        const char *name = down ? "layers.0.mlp.experts.0.down_proj.weight" : "layers.0.mlp.experts.0.gateup_proj.weight";
+        Require(FastllmCudaPackSm70Nvfp4Expert(*data, "qwen4_exp", name, std::vector<int>{0, 1}) &&
+                data->dataType == NVFP4_BLOCK_16_S884_E4M3, "SM75 TP2 expert packing failed");
+        data->ToDevice(CUDA, std::vector<int>{0});
+        weights[2 + i] = data.get();
+        storage.push_back(std::move(data));
+        original.push_back(std::move(w));
+    }
+    // Exercise the dispatch boundary and partial tiles. The second pass routes
+    // every token to the same eight experts and leaves all others empty.
+    for (int rows : {255, 256, 289})
+        CheckS884ResidentShape<half>(FLOAT16, rows, rng, weights, original, 8);
+    ReleaseCudaIndexedMoeWeights(weights.data());
+}
+#endif
+
 static void CheckSm70ResidentExperts() {
     using namespace fastllm;
     std::mt19937 rng(241);
@@ -509,11 +552,11 @@ static void CheckSm70ResidentExperts() {
     std::vector<OracleWeight> original;
     auto storage = MakeExpertWeights(256, 128, rng, weights, nullptr, &original, true);
     for (int rows : {128, 1, 4, 9, 33}) {
-        CheckSm70ResidentShape<half>(FLOAT16, rows, rng, weights, original);
-        CheckSm70ResidentShape<float>(FLOAT32, rows, rng, weights, original);
+        CheckS884ResidentShape<half>(FLOAT16, rows, rng, weights, original);
+        CheckS884ResidentShape<float>(FLOAT32, rows, rng, weights, original);
     }
     for (int rows : {1, 33})
-        CheckSm70ResidentShape<__nv_bfloat16>(BFLOAT16, rows, rng, weights, original);
+        CheckS884ResidentShape<__nv_bfloat16>(BFLOAT16, rows, rng, weights, original);
     ReleaseCudaIndexedMoeWeights(weights.data());
 }
 
@@ -848,6 +891,17 @@ int main(int argc,char**argv) {
             puts("SM70 NVFP4 FP32 graph replay and FP16 prefill/decode passed");
             return 0;
         }
+#ifndef USE_ROCM
+        if (properties.major == 7 && properties.minor == 5 && devices >= 2) {
+            for (int device : {0, 1}) {
+                FastllmCudaSetDevice(device);
+                if (FastllmCudaRuntimeArch() != 75 || !fastllm::qwen4::DecodeFusion::Current().hasLocalKernels()) return 77;
+            }
+            FastllmCudaSetDevice(0);
+            CheckSm75ResidentPrefill();
+            return 0;
+        }
+#endif
         if(properties.major<8)return 77; // BF16 support is required.
         FastllmCudaSetDevice(0);
         if (properties.major == 12 && properties.minor == 0) {
