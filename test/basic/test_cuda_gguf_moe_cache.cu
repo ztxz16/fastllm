@@ -37,7 +37,8 @@ static void Cuda(cudaError_t e) { if (e != cudaSuccess) throw std::runtime_error
 template<class T> static T Cast(float f) { return T(f); }
 static void Gpu(fastllm::Data &d) { d.dataDevice = fastllm::CUDA; d.dataDeviceIds = {0}; d.Allocate(false); }
 
-static std::unique_ptr<fastllm::Data> Weight(ggml_type type, int rows, int cols, int seed, bool ordinaryGGUF = false) {
+static std::unique_ptr<fastllm::Data> Weight(ggml_type type, int rows, int cols, int seed,
+                                             bool ordinaryGGUF = false, float blockScale = 0) {
     const auto dtype = type == GGML_TYPE_F32 ? fastllm::FLOAT32 :
         type == GGML_TYPE_F16 ? fastllm::FLOAT16 : type == GGML_TYPE_BF16 ? fastllm::BFLOAT16 : fastllm::DATA_GGUF_FORMAT;
     auto d = std::make_unique<fastllm::Data>(ordinaryGGUF ? fastllm::DATA_GGUF_FORMAT : dtype);
@@ -49,13 +50,14 @@ static std::unique_ptr<fastllm::Data> Weight(ggml_type type, int rows, int cols,
         d->cpuData[i] = state >> 24;
     }
     const size_t size = ggml_type_size(type);
+    if (blockScale == 0) {
+        blockScale = 0.00390625f * (1 + seed % 3);
+        // IQ4_XS adds a signed 6-bit subscale. Keep the fixture within FP16 range.
+        if (type == GGML_TYPE_IQ4_XS) blockScale /= 32;
+    }
+    const uint16_t scale = __half_as_ushort(__float2half_rn(blockScale));
     for (size_t b = 0; b < d->GetBytes() / size; ++b) {
         uint8_t *p = d->cpuData + b * size;
-        uint16_t scale = __half_as_ushort(__float2half_rn(0.00390625f * (1 + seed % 3)));
-        // IQ4_XS adds a signed 6-bit subscale. Keep random gate/down fixtures
-        // within FP16 range even when both stages use its extreme codes.
-        if (type == GGML_TYPE_IQ4_XS)
-            scale = __half_as_ushort(__float2half_rn(0.00390625f * (1 + seed % 3) / 32));
         if (type == GGML_TYPE_F32) { float f = float(int(state % 17) - 8) / 128; std::memcpy(p, &f, 4); }
         else if (type == GGML_TYPE_BF16) { uint16_t bf = 0x3b80; std::memcpy(p, &bf, 2); }
         else if (type == GGML_TYPE_IQ1_M) {
@@ -1350,6 +1352,13 @@ static void CheckExchangeRegistrationBoundary() {
 static void CheckTypedExchange(fastllm::DataType dtype, ggml_type gateType = GGML_TYPE_Q4_K) {
     using namespace fastllm;
     constexpr int dim = 256, experts = 24, topk = 4;
+    // IQ gates use Q8_1 activations on the GPU and FP32 on the CPU. Make the
+    // input exactly representable by both so a route can change device freely.
+    const bool iqGate = dtype == DATA_GGUF_FORMAT && ExpectedStages(gateType, GGML_TYPE_Q6_K, 1).gate;
+    auto graphInput = [iqGate](int i) {
+        if (!iqGate) return std::cos(i * .09f);
+        return (i % 32 ? (i * 59) % 255 - 127 : 127) / 128.f;
+    };
     std::vector<std::unique_ptr<Data>> owned;
     std::vector<Data *> table(2 * (experts + 1));
     std::vector<std::vector<uint8_t>> original;
@@ -1359,18 +1368,9 @@ static void CheckTypedExchange(fastllm::DataType dtype, ggml_type gateType = GGM
         const int seed = expert * 2 + part + 1;
         std::unique_ptr<Data> w;
         if (dtype == DATA_GGUF_FORMAT) {
-            w = Weight(part ? GGML_TYPE_Q6_K : gateType, rows, dim, seed);
-            const uint16_t scale = __half_as_ushort(__float2half(.0001f * (1 + seed % 3)));
-            for (int b = 0; b < rows * dim / 256; ++b) {
-                if (part) reinterpret_cast<block_q6_K *>(w->cpuData)[b].d = scale;
-                else if (gateType == GGML_TYPE_Q5_K) {
-                    auto &q = reinterpret_cast<block_q5_K *>(w->cpuData)[b];
-                    q.d = q.dmin = scale;
-                } else {
-                    auto &q = reinterpret_cast<block_q4_K *>(w->cpuData)[b];
-                    q.d = q.dmin = scale;
-                }
-            }
+            const auto type = part ? GGML_TYPE_Q6_K : gateType;
+            const float scale = type == GGML_TYPE_IQ4_XS ? .00001f : .0001f * (1 + seed % 3);
+            w = Weight(type, rows, dim, seed, false, scale);
         } else {
             w = std::make_unique<Data>(dtype, std::vector<int>{rows, dim});
             w->Allocate(false);
@@ -1468,7 +1468,7 @@ static void CheckTypedExchange(fastllm::DataType dtype, ggml_type gateType = GGM
         Gpu(x); Gpu(ids); Gpu(scores);
         std::vector<float> input(dim), actual(dim), s(topk);
         std::vector<int32_t> ix(topk);
-        for (int i = 0; i < dim; ++i) input[i] = std::cos(i * .09f);
+        for (int i = 0; i < dim; ++i) input[i] = graphInput(i);
         for (int i = 0; i < topk; ++i) s[i] = .1f * (i + 1);
         Cuda(cudaMemcpy(x.cudaData, input.data(), dim * sizeof(float), cudaMemcpyHostToDevice));
         Cuda(cudaMemcpy(scores.cudaData, s.data(), topk * sizeof(float), cudaMemcpyHostToDevice));
@@ -1492,7 +1492,7 @@ static void CheckTypedExchange(fastllm::DataType dtype, ggml_type gateType = GGM
             Gpu(x); Gpu(ids); Gpu(scores);
             std::vector<float> input(rows * dim), actual(input.size()), s(rows * topk);
             std::vector<int32_t> ix(s.size());
-            for (size_t i = 0; i < input.size(); ++i) input[i] = std::cos(i * .09f);
+            for (size_t i = 0; i < input.size(); ++i) input[i] = graphInput(int(i));
             for (size_t i = 0; i < s.size(); ++i) s[i] = .1f * (1 + i % topk);
             Cuda(cudaMemcpy(x.cudaData, input.data(), input.size() * sizeof(float), cudaMemcpyHostToDevice));
             Cuda(cudaMemcpy(scores.cudaData, s.data(), s.size() * sizeof(float), cudaMemcpyHostToDevice));
@@ -2432,7 +2432,8 @@ int main(int argc, char **argv) {
         }
         if (argc > 1 && std::strcmp(argv[1], "--typed-exchange") == 0) {
             for (auto type : {fastllm::FLOAT16, fastllm::FP8_E4M3, fastllm::DATA_GGUF_FORMAT}) CheckTypedExchange(type);
-            CheckTypedExchange(fastllm::DATA_GGUF_FORMAT, GGML_TYPE_Q5_K);
+            for (auto type : {GGML_TYPE_Q5_K, GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_XS})
+                CheckTypedExchange(fastllm::DATA_GGUF_FORMAT, type);
             std::puts("PASS: typed exchange swaps, grouped projections and exact restoration"); return 0;
         }
         if (argc > 1 && std::strcmp(argv[1], "--native-fp16-cache") == 0) {

@@ -5,6 +5,9 @@
 #include "utils.h"
 #if defined(__AVX2__) && (defined(_MSC_VER) || (defined(__F16C__) && defined(__FMA__)))
 #include <immintrin.h>
+#if defined(__AVX512F__)
+#include "ggml-iq-native.h"
+#endif
 #ifndef _MSC_VER
 #include <cpuid.h>
 #endif
@@ -335,21 +338,39 @@ static void CanonicalFp8Dots(const uint8_t *weight, const float *scales, int blo
     for (int i = 0; i < N; ++i) out[size_t(i)*stride] = _mm512_reduce_add_ps(sum[i]);
 }
 
-// Decode the K-block in registers for one routed token. Multi-row projections
-// below share the unpacked row across tokens. Both accumulate the original
-// activation in float, without a second activation quantization.
-template<class Block>
-static void SingleKQuantProjection(const Block *weights, const float *input, int cols,
-                                   int first, int last, float *output) {
+// Share each register-decoded K block across the routed activation rows.
+// Keep the single-row FP32 reduction order and the original activations.
+template<int N, class Block>
+static void KQuantProjection(const Block *weights, const float *input, int cols,
+                             int first, int last, float *output) {
+    constexpr bool iq3xxs = std::is_same_v<Block, block_iq3_xxs>;
+    constexpr bool iq = iq3xxs || std::is_same_v<Block, block_iq3_s> || std::is_same_v<Block, block_iq4_xs>;
     const int blocks = cols / QK_K;
     for (int row = first; row < last; ++row) {
-        __m512 sum = _mm512_setzero_ps();
+        __m512 sum[N];
+        for (auto &s : sum) s = _mm512_setzero_ps();
         for (int b = 0; b < blocks; ++b) {
             const Block &w = weights[size_t(row)*blocks+b];
             const float d = half_to_float(w.d);
             for (int sub = 0; sub < 8; ++sub) {
                 float scale[2], offset = 0;
-                if constexpr (std::is_same_v<Block, block_q6_K>) {
+                __m256i decoded;
+                uint32_t signs = 0;
+                if constexpr (iq) {
+                    scale[0] = scale[1] = d * iq_native::scale(w, sub) * iq_native::block_scale<Block>();
+                    if constexpr (iq3xxs) {
+                        // Gather eight codewords directly and apply their signs
+                        // after widening, leaving more registers for the row tile.
+                        const auto ids = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(w.qs + 8 * sub));
+                        decoded = _mm256_i32gather_epi32(reinterpret_cast<const int *>(iq3xxs_grid),
+                                                       _mm256_cvtepu8_epi32(ids), 4);
+                        const uint32_t meta = iq_native::iq3_xxs_metadata(w, sub);
+                        for (int i = 0; i < 4; ++i)
+                            signs |= uint32_t(ksigns_iq2xs[(meta >> (7 * i)) & 127]) << (8 * i);
+                    } else {
+                        decoded = iq_native::unpack(w, sub);
+                    }
+                } else if constexpr (std::is_same_v<Block, block_q6_K>) {
                     scale[0] = d*w.scales[sub*2];
                     scale[1] = d*w.scales[sub*2+1];
                 } else {
@@ -362,7 +383,9 @@ static void SingleKQuantProjection(const Block *weights, const float *input, int
                 for (int half = 0; half < 2; ++half) {
                     const int pos = 16*half;
                     __m128i codes;
-                    if constexpr (std::is_same_v<Block, block_q6_K>) {
+                    if constexpr (iq) {
+                        codes = half ? _mm256_extracti128_si256(decoded, 1) : _mm256_castsi256_si128(decoded);
+                    } else if constexpr (std::is_same_v<Block, block_q6_K>) {
                         auto lo = _mm_loadu_si128(reinterpret_cast<const __m128i *>(w.ql + (sub/4)*64 + (sub&1)*32 + pos));
                         auto hi = _mm_loadu_si128(reinterpret_cast<const __m128i *>(w.qh + (sub/4)*32 + pos));
                         lo = _mm_and_si128(_mm_srli_epi16(lo, (sub&2)*2), _mm_set1_epi8(15));
@@ -377,14 +400,19 @@ static void SingleKQuantProjection(const Block *weights, const float *input, int
                             codes = _mm_or_si128(codes, _mm_slli_epi16(set,4));
                         }
                     }
-                    const auto q = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(codes));
-                    auto v = _mm512_mul_ps(q, _mm512_set1_ps(scale[half]));
-                    if constexpr (!std::is_same_v<Block, block_q6_K>) v = _mm512_sub_ps(v, _mm512_set1_ps(offset));
-                    sum = _mm512_fmadd_ps(v, _mm512_loadu_ps(input + b*QK_K + sub*32 + pos), sum);
+                    auto q = _mm512_cvtepi8_epi32(codes);
+                    if constexpr (iq3xxs)
+                        q = _mm512_mask_sub_epi32(q, __mmask16(signs >> pos), _mm512_setzero_si512(), q);
+                    auto v = _mm512_mul_ps(_mm512_cvtepi32_ps(q), _mm512_set1_ps(scale[half]));
+                    if constexpr (!iq && !std::is_same_v<Block, block_q6_K>) v = _mm512_sub_ps(v, _mm512_set1_ps(offset));
+                    const float *x = input + b*QK_K + sub*32 + pos;
+                    for (int i = 0; i < N; ++i)
+                        sum[i] = _mm512_fmadd_ps(v, _mm512_loadu_ps(x + size_t(i)*cols), sum[i]);
                 }
             }
         }
-        output[row-first] = _mm512_reduce_add_ps(sum);
+        for (int i = 0; i < N; ++i)
+            output[size_t(i)*(last-first) + row-first] = _mm512_reduce_add_ps(sum[i]);
     }
 }
 #endif
@@ -413,11 +441,20 @@ static void CanonicalProjection(const Data &w, const uint8_t *payload, const flo
         return;
     }
 #if defined(__AVX512F__) && defined(FASTLLM_HOST_NVFP4_AVX2)
-    if (w.dataType == DATA_GGUF_FORMAT && count == 1 && cols % QK_K == 0) {
+    if (w.dataType == DATA_GGUF_FORMAT && cols % QK_K == 0) {
+        auto project = [&](const auto *weights) {
+            ForProjectionRows(count, [&](int i, auto n) {
+                KQuantProjection<decltype(n)::value>(weights, input + size_t(i)*cols,
+                                                    cols, first, last, out + size_t(i)*stride);
+            });
+        };
         switch (w.ggmlType) {
-            case GGML_TYPE_Q4_K: return SingleKQuantProjection(reinterpret_cast<const block_q4_K *>(payload), input, cols, first, last, out);
-            case GGML_TYPE_Q5_K: return SingleKQuantProjection(reinterpret_cast<const block_q5_K *>(payload), input, cols, first, last, out);
-            case GGML_TYPE_Q6_K: return SingleKQuantProjection(reinterpret_cast<const block_q6_K *>(payload), input, cols, first, last, out);
+            case GGML_TYPE_Q4_K: return project(reinterpret_cast<const block_q4_K *>(payload));
+            case GGML_TYPE_Q5_K: return project(reinterpret_cast<const block_q5_K *>(payload));
+            case GGML_TYPE_Q6_K: return project(reinterpret_cast<const block_q6_K *>(payload));
+            case GGML_TYPE_IQ3_S: return project(reinterpret_cast<const block_iq3_s *>(payload));
+            case GGML_TYPE_IQ3_XXS: return project(reinterpret_cast<const block_iq3_xxs *>(payload));
+            case GGML_TYPE_IQ4_XS: return project(reinterpret_cast<const block_iq4_xs *>(payload));
         }
     }
 #endif
