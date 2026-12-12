@@ -708,7 +708,7 @@ bool TryProjectGdnFusedConvSeq(const Data &input, Data &qkvWeight, Data &zWeight
         allFp8 = allFp8 && (weights[i]->dataType == FP8_E4M3);
     }
     if (!allFp16 && !allFp8) return false;
-    if (allFp16 && (input.dims[1] < 2 || input.dims[1] > 8 || input.dims[2] < 1024 || input.dims[2] % 256 != 0)) {
+    if (allFp16 && (input.dims[1] < 2 || input.dims[2] < 1024 || input.dims[2] % 256 != 0)) {
         return false;
     }
     if (convWeight.dataDevice != CUDA || convWeight.dataType != FLOAT32 || !convWeight.cudaData) return false;
@@ -722,6 +722,14 @@ bool TryProjectGdnFusedConvSeq(const Data &input, Data &qkvWeight, Data &zWeight
         endRow += row.seqLen;
     }
     if (endRow != input.dims[1]) return false;
+    if (allFp16 && deviceSpec && arch == 120 && input.dims[2] == 2048 &&
+        !rows.empty() && convWeight.Count(0) == uint64_t(qkvWeight.dims[0]) * 4 &&
+        std::all_of(rows.begin(), rows.end(), [](const auto &row) {return row.seqLen == 8;})) {
+        Data *outs[4] = {&convolved, &z, &beta, &alpha};
+        if (TrySm70MultiLinear4(input, weights, outs, 4, deviceSpec,
+                static_cast<const float *>(convWeight.cudaData), 8)) return true;
+    }
+    if (input.dims[1] > (allFp16 ? 8 : 32)) return false;
     const int device = FastllmCudaGetDevice();
     auto prep = [&](Data &out, DataType dt, int width) {
         auto dims = input.dims;

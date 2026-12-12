@@ -102,6 +102,7 @@ struct Qwen4ExpModel::BatchGraph {
     bool usePackedDiskPle = false;
     bool capturedPackedDiskPle = false;
     bool indirectVerify = false;
+    Data fusedPleInput, fusedPleNorm;
     bool pleHistoryInPlace = false;
     bool indirectSpecIsDecode = false;
     size_t indirectSpecCount = 0;
@@ -299,7 +300,11 @@ struct Qwen4ExpModel::BatchGraph {
         // Rank zero pins scratch on behalf of all TP participants.
         const void *family = tpModel && tpModel->threadTpOwner
             ? static_cast<const void *>(tpModel->threadTpOwner) : targetWorkspace.get();
-        recorder.RunPrefix(segment, body, true, tpModel, minWarmups, reuseLayerScratch ? family : nullptr);
+        // Local verification has different live temporaries for each captured shape.
+        // Keep the explicit target slabs shared, and pin transient buffers to their own graph.
+        const bool privateTemps = indirectVerify && (!tpModel || !tpModel->threadTpOwner) && FastllmCudaRuntimeArch() == 120;
+        recorder.RunPrefix(segment, body, true, tpModel, minWarmups,
+                           reuseLayerScratch && !privateTemps ? family : nullptr);
         ready &= segment.captured;
         if (segment.captured) children.push_back(segment.graph);
     }

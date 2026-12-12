@@ -1236,13 +1236,22 @@ bool FastllmCudaPackSm70Nvfp4Expert(fastllm::Data &weight, const std::string &mo
           (StringEndWith(name, ".gateup_proj.weight") && weight.dims[0] % 64 == 0))) return false;
     int previous = -1;
     if (devices.empty() || cudaGetDevice(&previous) != cudaSuccess) return false;
+    // The SM120 warp layout is local to a single device. Never share
+    // a packed buffer between Volta and Blackwell or infer its layout
+    // from the caller's current device after restoring it.
+    bool blackwell = false;
     int current = previous;
     for (int device : devices) {
-        if ((device != current && cudaSetDevice(device) != cudaSuccess) || !awq_sm70::Nvfp4Supported()) {
+        if (device != current && cudaSetDevice(device) != cudaSuccess) {
             cudaSetDevice(previous);
             return false;
         }
         current = device;
+        blackwell = FastllmCudaRuntimeArch() == 120;
+        if (blackwell ? (devices.size() != 1 || !compact) : !awq_sm70::Nvfp4Supported()) {
+            cudaSetDevice(previous);
+            return false;
+        }
     }
     if (current != previous) cudaSetDevice(previous);
     const int N = weight.dims[0], groups = weight.dims[1] / 16;
@@ -1278,6 +1287,7 @@ bool FastllmCudaPackSm70Nvfp4Expert(fastllm::Data &weight, const std::string &mo
             }
         }
     }
+    if (blackwell && !canPackE4M3) return false;
     if (canPackE4M3) {
         const int tiles = N / 32;
         const int pairGroups = groups / 2;
@@ -1314,6 +1324,15 @@ bool FastllmCudaPackSm70Nvfp4Expert(fastllm::Data &weight, const std::string &mo
                     encodeBlock(weight.cpuData + (size_t(n) * groups + g0) * 8, lo0, hi0);
                     encodeBlock(weight.cpuData + (size_t(n) * groups + g1) * 8, lo1, hi1);
                     const size_t idx = (size_t(t) * pairGroups + pg) * 32 + c;
+                    if (blackwell) {
+                        const size_t group = idx - c;
+                        const int row = c & 7, sub = c >> 3;
+                        auto *d = reinterpret_cast<uint32_t *>(words128 + group + row * 4) + sub;
+                        d[0] = lo0; d[4] = hi0; d[8] = lo1; d[12] = hi1;
+                        auto *sc = reinterpret_cast<uint8_t *>(scales16 + group) + row * 8 + sub;
+                        sc[0] = rsRow[g0]; sc[4] = rsRow[g1];
+                        continue;
+                    }
                     words128[idx] = make_uint4(lo0, hi0, lo1, hi1);
                     scales16[idx] = uint16_t(rsRow[g0]) | (uint16_t(rsRow[g1]) << 8);
                 }

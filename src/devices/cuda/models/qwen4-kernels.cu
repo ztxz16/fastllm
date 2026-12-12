@@ -2806,7 +2806,7 @@ namespace {
         }
 
         const int limit = min(Tile, sequence - begin);
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 700
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ != 700 && __CUDA_ARCH__ != 1200)
         #pragma unroll 4
 #endif
         for (int offset = 0; offset < limit; ++offset) {
@@ -3452,7 +3452,7 @@ namespace {
                         (uintptr_t(y) & yAlignMask) == 0u &&
                         (uintptr_t(w) & 15u) == 0u) {
                         const int vecCols = channels >> 2;
-                        const bool voltaHalf = std::is_same_v<OutputT, half> && FastllmCudaRuntimeArch() == 70;
+                        const bool voltaHalf = std::is_same_v<OutputT, half> && (FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120);
                         if (voltaHalf && channels <= 4096 && sequence >= 1024) {
                             constexpr int vecTile32 = 32;
                             const int vecTiles32 = (sequence + vecTile32 - 1) / vecTile32;
@@ -10983,7 +10983,7 @@ bool FastllmCudaGatedDeltaRuleSequence(
         if (halfQkvInput && capture == cudaStreamCaptureStatusNone) {
             static thread_local int gdnCarveoutDev = -1;
             const int curDev = FastllmCudaGetDevice();
-            const bool narrowValueTile = valueHeads <= 16 && FastllmCudaRuntimeArch() == 70;
+            const bool narrowValueTile = valueHeads <= 16 && (FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120);
             if (gdnCarveoutDev != curDev) {
                 cudaFuncSetAttribute(Qwen4GdnChunkPrepareWU_8W<float>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
                 cudaFuncSetAttribute(Qwen4GdnChunkPrepareWU_8W<half>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
@@ -13724,6 +13724,10 @@ void Qwen4GatherPinnedPle128Kernel(
         float * __restrict__ output,
         int rows, int rowsPerShard, int shardCount,
         int headsPerNgram, int eosToken) {
+    // Each request owns a separate bigram/trigram history.
+    tokenIds += size_t(blockIdx.y) * rows;
+    history += size_t(blockIdx.y) * 2;
+    output += size_t(blockIdx.y) * rows * 16 * 128;
     __shared__ float sLut[256];
     __shared__ int sTok[3];
     const int tid = threadIdx.x;
@@ -14288,11 +14292,24 @@ void *FastllmCudaQwen4CreatePinnedPle(
 }
 
 bool FastllmCudaQwen4GatherPinnedPle(void *opaque, const void *tokenIdsDevice, const void *historyDevice,
-                                     void *outputDevice, int rows) {
+                                     void *outputDevice, int rows, int requests) {
     auto *ctx = static_cast<FastllmQwen4PinnedPleContext *>(opaque);
     if (!ctx || !tokenIdsDevice || !historyDevice || !outputDevice || rows <= 0 || rows > 65535) return false;
     const bool outAligned16 = (reinterpret_cast<uintptr_t>(outputDevice) & 15u) == 0u;
-    const bool allowSmallGridPle = (rows >= 32 || (FastllmCudaRuntimeArch() == 70 && rows <= 16));
+    const bool allowSmallGridPle = (rows >= 32 || ((FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120) && rows <= 16));
+    if (requests < 1) return false;
+    if (requests > 1 && !(ctx->pleFormat == FASTLLM_QWEN4_PLE_FP8_E4M3 &&
+            ctx->shardsAligned16 && allowSmallGridPle && outAligned16 &&
+            ctx->ngramHeadDim == 128 && ctx->ngramHeads == 16 && requests <= 65535)) {
+        for (int i = 0; i < requests; ++i) {
+            if (!FastllmCudaQwen4GatherPinnedPle(opaque,
+                    static_cast<const int32_t *>(tokenIdsDevice) + size_t(i) * rows,
+                    static_cast<const int32_t *>(historyDevice) + size_t(i) * 2,
+                    static_cast<float *>(outputDevice) + size_t(i) * rows * ctx->ngramHeads * ctx->ngramHeadDim,
+                    rows, 1)) return false;
+        }
+        return true;
+    }
     if (ctx->pleFormat == FASTLLM_QWEN4_PLE_BF16 && ctx->shardsAligned16 &&
         ctx->ngramHeadDim == 128 && ctx->ngramHeads == 16 && outAligned16) {
         Qwen4GatherPinnedPle128Bf16Kernel<<<rows, 128, 0, cudaStreamPerThread>>>(
@@ -14328,7 +14345,7 @@ bool FastllmCudaQwen4GatherPinnedPle(void *opaque, const void *tokenIdsDevice, c
     }
     if (ctx->pleFormat == FASTLLM_QWEN4_PLE_FP8_E4M3 && ctx->shardsAligned16 && allowSmallGridPle && outAligned16) {
         if (ctx->ngramHeadDim == 128 && ctx->ngramHeads == 16) {
-            Qwen4GatherPinnedPle128Kernel<<<rows, 128, 0, cudaStreamPerThread>>>(
+            Qwen4GatherPinnedPle128Kernel<<<dim3(rows, requests), 128, 0, cudaStreamPerThread>>>(
                 static_cast<const int32_t *>(tokenIdsDevice),
                 static_cast<const int32_t *>(historyDevice),
                 ctx->dShardPtrs, ctx->dMultipliers, ctx->dHeadVocabSizes, ctx->dHeadOffsets, ctx->dFp8Lut,

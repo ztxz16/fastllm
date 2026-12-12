@@ -170,12 +170,14 @@ namespace fastllm {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         const bool fp16LocalSm70 = plan.weights != draftMoePlan.weights &&
             !bf16Reduction && !reduceOutput && threadTpRank < 0 &&
-            FastllmCudaRuntimeArch() == 70 && dataType == FLOAT16 &&
+            (FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120) && dataType == FLOAT16 &&
             (input.dataType == FLOAT32 || input.dataType == FLOAT16);
         if (!prepared && executionMode == ExecutionMode::Gpu &&
-            dataType == FLOAT16 && FastllmCudaRuntimeArch() == 70 &&
+            dataType == FLOAT16 && (FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120) &&
             (fp16Reduction || fp16LocalSm70 || (!bf16Reduction && !tpReduceBf16)) &&
-            flattened.dims.size() == 2 && flattened.dims[0] >= 1 && flattened.dims[0] <= 8) {
+            flattened.dims.size() == 2 && flattened.dims[0] >= 1 &&
+            (flattened.dims[0] <= 8 || (threadTpRank < 0 && input.dataType == FLOAT16 && qwen4MtpDecodeEquivalentTarget &&
+                                        FastllmCudaRuntimeArch() == 120))) {
             const auto earlyMoeDevice = SelectSpecialWeightDevice(mlp + "experts.0.gateup_proj.weight", deviceLayer);
             const auto earlyOutDevice = SelectDeviceFromMap(deviceMap, deviceLayer + 1, block_cnt);
             if (earlyMoeDevice == earlyOutDevice) {

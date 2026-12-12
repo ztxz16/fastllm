@@ -8634,7 +8634,7 @@ bool RunHyperProject(void *opaque,int impl) {
             inner == 8192 && down == 256 && c.groups == 4 && rows >= 8 && rows <= 32 &&
             rows >= FastllmCudaGetLinearExactBatchThreshold() &&
             (reinterpret_cast<uintptr_t>(c.input->cudaData) & 15) == 0 &&
-            FastllmCudaRuntimeArch() == 70 && fp16sm70::IsSm70BinaryReady(FastllmCudaGetDevice()) &&
+            (FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120) && fp16sm70::IsSm70BinaryReady(FastllmCudaGetDevice()) &&
             !qwen4::SharesStorage(*c.input, *c.activated) && !qwen4::SharesStorage(*c.input, *c.injection)) {
             const int mWarps = (rows + 7) / 8;
             SplitKWorkspace scratch;

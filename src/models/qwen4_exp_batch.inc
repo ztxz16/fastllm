@@ -1159,10 +1159,16 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
 #endif
     auto runLayerRange = [&](int rangeBegin, int rangeEnd, bool runHead) {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
+    const int tokensPerRequest = frames.empty() ? 0 : frames.front()->work->inputIds.dims[1];
+    const bool uniformHistory = graph && graph->reuseLayerScratch && graph->indirectVerify &&
+        threadTpRank < 0 && FastllmCudaRuntimeArch() == 120 && tokensPerRequest > 0 && tokensPerRequest <= 8 &&
+        std::all_of(frames.begin(), frames.end(), [&](const auto &frame) {
+            return frame->work->inputIds.dims[1] == tokensPerRequest;
+        });
     int pleGatherRegion = 0;
     bool pleGatherPrelaunched = false;
     if (rangeBegin == 0 && pleLayer == 1 && rangeEnd > 1 && graph && flatWholeGraph &&
-        threadTpRank <= 0 && !independentDecode && graph->indirectVerify && frames.size() == 1 &&
+        threadTpRank <= 0 && !independentDecode && graph->indirectVerify && (frames.size() == 1 || uniformHistory) &&
         graph->usePinnedPle && graph->pleEmbeddings.cudaData &&
         graph->pleEmbeddings.dims == std::vector<int>({1, rows, pleEmbedDim})) {
         pleGatherRegion = FastllmCudaGraphBeginIndependentRegion();
@@ -1195,7 +1201,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                 static_cast<const int32_t *>(graph->tokenUpload.storage.cudaData) + starts[0],
                 static_cast<const int32_t *>(graph->pleHistoryUpload.storage.cudaData),
                 static_cast<float *>(graph->pleEmbeddings.cudaData) + size_t(starts[0]) * pleEmbedDim,
-                f0.inputIds.dims[1]),
+                f0.inputIds.dims[1], int(frames.size())),
                 "Qwen batched pinned GPU PLE gather failed");
             FastllmCudaGraphMarkParallelJoin(pleGatherRegion);
             pleGatherRegion = 0;
@@ -1333,11 +1339,11 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                 bool ranSm70GroupedPle = false;
                 Data preKey, preVal;
                 bool hasPreProj = false;
-                if (frames.size() == 1 && graph->indirectVerify && dataType == FLOAT16 &&
-                    FastllmCudaRuntimeArch() == 70) {
-                    auto &f0 = *frames[0]->work;
-                    auto *cap0 = f0.verificationCapture ? &graph->requests[0]->attention.verification : nullptr;
-                    if (cap0) cap0->pleInput.CopyFrom(residual);
+                if ((frames.size() == 1 || uniformHistory) && graph->indirectVerify && dataType == FLOAT16 &&
+                    (FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120)) {
+                    auto *cap0 = frames[0]->work->verificationCapture ? &graph->requests[0]->attention.verification : nullptr;
+                    if (frames.size() > 1) graph->fusedPleInput.CopyFrom(residual);
+                    else if (cap0) cap0->pleInput.CopyFrom(residual);
                     Data &convW = weight[plePrefix + "conv1d.weight"];
                     if (convW.dataType != FLOAT32) {
                         convW.ToDevice(DataDevice::CPU);
@@ -1358,8 +1364,15 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                             nkW, nqW, ncW, convW,
                             graph->requests[0]->pleConvHistoryIn,
                             graph->requests[0]->pleConvHistoryOut,
-                            cap0 ? &cap0->pleNormalized : nullptr,
-                            nullptr, hcCount, pleConvKernel, ngramSize, rms_norm_eps, graph->device)) {
+                            frames.size() > 1 ? &graph->fusedPleNorm : (cap0 ? &cap0->pleNormalized : nullptr),
+                            nullptr, hcCount, pleConvKernel, ngramSize, rms_norm_eps, graph->device, int(frames.size()))) {
+                        if (frames.size() > 1) {
+                            for (size_t i = 0; i < frames.size(); ++i) {
+                                auto &capture = graph->requests[i]->attention.verification;
+                                Qwen4BatchView(capture.pleInput, graph->fusedPleInput, starts[i], tokensPerRequest);
+                                Qwen4BatchView(capture.pleNormalized, graph->fusedPleNorm, starts[i], tokensPerRequest);
+                            }
+                        }
                         ranSm70GroupedPle = true;
                         grouped = true;
                     }
@@ -1421,7 +1434,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
 #endif
                     bool ranSm70Ple = false;
 #if !defined(USE_ROCM)
-                    if (!independentDecode && graph->indirectVerify && FastllmCudaRuntimeArch() == 70) {
+                    if (!independentDecode && graph->indirectVerify && (FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120)) {
                         const std::string plePrefix = languagePrefix + "layers." + std::to_string(pleLayer) + ".ple.";
                         Data &convW = weight[plePrefix + "conv1d.weight"];
                         if (convW.dataType != FLOAT32) {
@@ -1483,6 +1496,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         const int hyperMixDev = graph ? graph->device
             : (residual.dataDeviceIds.empty() ? FastllmCudaGetDevice() : residual.dataDeviceIds.front());
         const bool canSm70HyperMixNoPeer = dataType == FLOAT16 &&
+            (rows <= 8 || (graph && graph->indirectVerify && allVerifying && threadTpRank < 0)) &&
             qwen4::CanSm70FusedHyperMix(hyperMixDev, rows, hcCount, embed_dim, hcLowRank, false);
         const bool canSm70HyperMixPeer = dataType == FLOAT16 && threadTpRank >= 0 && threadTpOwner &&
             !threadTpOwner->hybrid.hostMoe &&
@@ -1552,10 +1566,16 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         fusedAttnHyperMix = false;
         if (tryDeferAttnProj && deferredAttnCore.cudaData) {
-            const DataType mlpHyperMixOutType =
-                (graph && flatWholeGraph && dataType == FLOAT16 && executionMode == ExecutionMode::Gpu &&
-                 FastllmCudaRuntimeArch() == 70 && rows >= 1 && rows <= 8 && embed_dim == 2048)
-                ? FLOAT16 : FLOAT32;
+            // Match the expert backend's input type. FP8 experts use the
+            // FP32 indexed kernels, even when the backbone runs in FP16.
+            const auto *experts = targetMoePlans[layer].weights;
+            const bool packedLocal = threadTpRank < 0 && experts && experts->size() > 2 &&
+                (*experts)[2] && (*experts)[2]->dataType == NVFP4_BLOCK_16_S884_E4M3;
+            const int arch = FastllmCudaRuntimeArch();
+            const bool halfExperts = (arch == 70 && rows <= 8) ||
+                (arch == 120 && packedLocal && (rows <= 8 || allVerifying));
+            const DataType mlpHyperMixOutType = graph && flatWholeGraph && dataType == FLOAT16 &&
+                executionMode == ExecutionMode::Gpu && embed_dim == 2048 && halfExperts ? FLOAT16 : FLOAT32;
             Data &hyperMixMixedDst = (mlpHyperMixOutType == FLOAT16) ? fusedMlpInput : mlpInput;
             fusedAttnHyperMix = qwen4::TrySm70FusedHyperMix(
                 residual, &deferredAttnCore, &attnOutProjW, &injection,
@@ -1684,7 +1704,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
 #ifdef USE_CUDA
         Data &headInput = graph ? graph->layers[block_cnt - 1].readInput : finalHidden;
         Data &output = graph ? graph->logits : logits;
-        const int dflashPreRegion = (graph && doPrecomputeDFlash && FastllmCudaRuntimeArch() != 70)
+        const int dflashPreRegion = (graph && doPrecomputeDFlash && (FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 120))
             ? FastllmCudaGraphBeginIndependentRegion() : 0;
 #else
         Data &headInput = finalHidden, &output = logits;
@@ -1696,10 +1716,10 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
             graph->inGraphTopKBounded = false;
             graph->inGraphTopKCertK = 0;
             graph->inGraphTopKEventValid = false;
-            if (FastllmCudaRuntimeArch() == 70 &&
+            if ((FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120) &&
                 ((threadTpOwner && threadTpOwner->vocabSize > 0) ||
                  (!threadTpOwner && qwen4::IsSm70BoundedHeadEnabled() && weight["lm_head.weight"].dims.size() == 2)) &&
-                allVerifying && rows >= 1 && rows <= 8 && !Qwen4TensorDumpDirectory() &&
+                allVerifying && rows >= 1 && (rows <= 8 || (threadTpRank < 0 && FastllmCudaRuntimeArch() == 120)) && !Qwen4TensorDumpDirectory() &&
                 headInput.dataType == FLOAT32 && weight["lm_head.weight"].dataType == FLOAT16 &&
                 output.dataDevice == CUDA && output.dataType == FLOAT32 && output.cudaData && !output.dims.empty()) {
                 const int width = threadTpOwner
@@ -1848,11 +1868,11 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     };
 #ifdef USE_CUDA
 #ifndef USE_ROCM
-    if (graph && !graph->residentExec && FastllmCudaRuntimeArch() == 70 &&
+    if (graph && !graph->residentExec && (FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120) &&
         ((threadTpOwner && threadTpOwner->vocabSize > 0) ||
          (!threadTpOwner && qwen4::IsSm70BoundedHeadEnabled() && weight["lm_head.weight"].dims.size() == 2)) &&
         endLayer == block_cnt &&
-        allVerifying && rows >= 1 && rows <= 8 && !Qwen4TensorDumpDirectory()) {
+        allVerifying && rows >= 1 && (rows <= 8 || (threadTpRank < 0 && FastllmCudaRuntimeArch() == 120)) && !Qwen4TensorDumpDirectory()) {
         const int width = threadTpOwner
             ? [&]() {
                   const auto range = qwen4_tp::VocabRange(
@@ -2000,7 +2020,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     } else if (flatWholeGraph) {
         finishPendingDiskPle(true);
 #ifndef USE_ROCM
-        if (FastllmCudaRuntimeArch() == 70 && endLayer == block_cnt &&
+        if ((FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120) && endLayer == block_cnt &&
             weight["lm_head.weight"].dataType == FLOAT16 &&
             qwen4::IsSm70BoundedHeadEnabled()) {
             qwen4::PrewarmSm70BoundedHead(weight["lm_head.weight"], graph->device);
@@ -2904,7 +2924,9 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
             const auto &f = *frames[i]->work;
             const auto &cfg = f.generationConfig;
             const size_t nEos = 1 + this->eos_token_ids.size() + cfg.stop_token_ids.size();
-            if (f.inputIds.dims[1] != commonSeq || starts[i] != int(i) * commonSeq ||
+            // A certified candidate set has already completed rejection sampling.
+            // Its full logits buffer was intentionally never materialized.
+            if (f.verificationPrecomputed || f.inputIds.dims[1] != commonSeq || starts[i] != int(i) * commonSeq ||
                 commonSeq > 32 || (cfg.output_token_least > 0 && nEos > 16) ||
                 !f.allVerificationTokens || !f.verificationAccepted || !f.hostInputTokens ||
                 int(f.hostInputTokens->size()) != commonSeq || cfg.IsSimpleGreedy() ||
@@ -3464,7 +3486,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
         (requests.size() > 1 ||
          (requests.size() == 1 &&
           (!canAsyncSingleDFlash ||
-           (FastllmCudaRuntimeArch() == 70 && requests[0]->config && !requests[0]->config->IsSimpleGreedy()))))) {
+           ((FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120) && requests[0]->config && !requests[0]->config->IsSimpleGreedy()))))) {
         std::vector<BatchedRequest*> verifyReqs;
         std::vector<QwenDFlashSession*> verifySessions;
         std::vector<int> verifyCommitted;
@@ -3491,7 +3513,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             (verifyReqs.size() > 1 ||
              (verifyReqs.size() == 1 &&
               (!canAsyncSingleDFlash ||
-               (FastllmCudaRuntimeArch() == 70 && verifyReqs[0]->config && !verifyReqs[0]->config->IsSimpleGreedy()))))) {
+               ((FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120) && verifyReqs[0]->config && !verifyReqs[0]->config->IsSimpleGreedy()))))) {
             ranBatchedDFlash = true;
             std::set<void *> syncedProposalEvents;
             for (size_t i = 0; i < requests.size(); ++i) {

@@ -244,7 +244,7 @@ void *FastllmCudaQwen4CreatePinnedPle(
         int pleFormat, size_t rowBytes, const float *fp8Lut256);
 void FastllmCudaQwen4DestroyPinnedPle(void *opaque);
 bool FastllmCudaQwen4GatherPinnedPle(void *opaque, const void *tokenIdsDevice, const void *historyDevice,
-                                     void *outputDevice, int rows);
+                                     void *outputDevice, int rows, int requests = 1);
 bool FastllmCudaQwen4GatherPinnedPleIndependent(void *opaque, const void *tokenIdsDevice, const void *historyDevice,
                                                 void *outputDevice, int rows);
 bool FastllmCudaQwen4PrefetchPinnedPleHalfAsync(void *opaque, const int32_t *hostTokenIds, int32_t p1, int32_t p2,

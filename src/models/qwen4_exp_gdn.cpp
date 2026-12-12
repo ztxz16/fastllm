@@ -739,34 +739,6 @@ namespace fastllm {
                 }
             }
         }
-#if !defined(USE_ROCM)
-        if (canBatchSeq && useIndirect && batch.size() == 1 &&
-            !GdnOutputUsesTiledLayout(weight[prefix + "out_proj.weight"]) &&
-            typed.dataType == FLOAT16 && dataType == FLOAT16 && FastllmCudaRuntimeArch() == 70 &&
-            num_k_heads > 0 && num_k_heads <= 16 &&
-            (num_v_heads == 8 || num_v_heads == 16 || num_v_heads == 32) &&
-            (num_v_heads % num_k_heads) == 0 && head_k_dim == 128 && head_v_dim == 128) {
-            auto &sm70OutProjWeight = weight[prefix + "out_proj.weight"];
-            ProjectLinearAttention(layer, typed, projections);
-            const int gdnDev = typed.dataDeviceIds.empty() ? FastllmCudaGetDevice() : typed.dataDeviceIds.front();
-            if (qwen4::TrySm70GdnVerifyFused(
-                    qkv, z, beta, alpha,
-                    weight[prefix + "conv1d.weight"],
-                    weight[prefix + "A_log"],
-                    weight[prefix + "dt_bias"],
-                    weight[prefix + "norm.weight"],
-                    indirectConvSpec, indirectGdnSpec, core,
-                    num_k_heads, num_v_heads, 1e-6f, rms_norm_eps, gdnDev)) {
-                if (deferredOutProjInput && core.dataType == FLOAT16 &&
-                    sm70OutProjWeight.dataType == FLOAT16 && core.dataDevice == CUDA && core.cudaData) {
-                    return;
-                }
-                RunGdnOutputProjection(core, sm70OutProjWeight, output);
-                ThreadTpAllReduce(output);
-                return;
-            }
-        }
-#endif
         std::vector<qwen4::GdnSeqConvRow> convRows;
         if (canBatchSeq) {
             convRows.reserve(batch.size());
@@ -790,6 +762,36 @@ namespace fastllm {
                 convRows, convolvedRows, z, beta, alpha, linearConvKernel, indirectConvSpec)) {
             useSequenceConvolution();
         }
+#if !defined(USE_ROCM)
+        if (!batchedSeqConv && canBatchSeq && useIndirect &&
+            (batch.size() == 1 || (threadTpRank < 0 && FastllmCudaRuntimeArch() == 120)) &&
+            std::all_of(batch.begin(), batch.end(), [](const auto &row) { return row.length <= 8; }) &&
+            !GdnOutputUsesTiledLayout(weight[prefix + "out_proj.weight"]) &&
+            typed.dataType == FLOAT16 && dataType == FLOAT16 && (FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120) &&
+            num_k_heads > 0 && num_k_heads <= 16 &&
+            (num_v_heads == 8 || num_v_heads == 16 || num_v_heads == 32) &&
+            (num_v_heads % num_k_heads) == 0 && head_k_dim == 128 && head_v_dim == 128) {
+            auto &sm70OutProjWeight = weight[prefix + "out_proj.weight"];
+            ProjectLinearAttention(layer, typed, projections);
+            const int gdnDev = typed.dataDeviceIds.empty() ? FastllmCudaGetDevice() : typed.dataDeviceIds.front();
+            if (qwen4::TrySm70GdnVerifyFused(
+                    qkv, z, beta, alpha,
+                    weight[prefix + "conv1d.weight"],
+                    weight[prefix + "A_log"],
+                    weight[prefix + "dt_bias"],
+                    weight[prefix + "norm.weight"],
+                    indirectConvSpec, indirectGdnSpec, core,
+                    num_k_heads, num_v_heads, 1e-6f, rms_norm_eps, gdnDev, int(batch.size()))) {
+                if (deferredOutProjInput && core.dataType == FLOAT16 &&
+                    sm70OutProjWeight.dataType == FLOAT16 && core.dataDevice == CUDA && core.cudaData) {
+                    return;
+                }
+                RunGdnOutputProjection(core, sm70OutProjWeight, output);
+                ThreadTpAllReduce(output);
+                return;
+            }
+        }
+#endif
 #endif
         auto convolve = [&] {
 #ifdef USE_CUDA

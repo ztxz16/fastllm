@@ -4,6 +4,19 @@
 namespace fastllm::qwen4 {
 
 #if defined(USE_CUDA) && !defined(USE_ROCM)
+// Keep only the checkpoint layout while the GPU also hosts an expert cache.
+// The CUDA backend chooses the applicable kernels; other devices are unchanged.
+class DirectVerifyWeights {
+    inline static thread_local bool active = false;
+    const bool previous = active;
+public:
+    explicit DirectVerifyWeights(bool enabled) { active = enabled; }
+    ~DirectVerifyWeights() { active = previous; }
+    DirectVerifyWeights(const DirectVerifyWeights &) = delete;
+    DirectVerifyWeights &operator=(const DirectVerifyWeights &) = delete;
+    static bool Enabled() { return active; }
+};
+
 void ReleaseSm70PackedWeights(Data &owner);
 void RetireSm70ScaleTables(uint8_t **gate, uint8_t **down);
 
@@ -54,7 +67,8 @@ bool TrySm70FusedHyperMix(
     float eps,
     int deviceId,
     bool allowPeerShard = false,
-    bool arPrepushed = false);
+    bool arPrepushed = false,
+    const Data *sharedBlock = nullptr);
 
 // Direct 2..4-output SM70 Volta Tensor Core FP16 MultiLinear (writes directly to each output
 // tensor without packed intermediate or SplitPackedRows kernel).
@@ -62,7 +76,7 @@ bool TrySm70MultiLinear4(
     const Data &input,
     const Data *const *weights,
     Data *const *outputs,
-    int count);
+    int count, const void *convSpec = nullptr, const float *convWeight = nullptr, int width = 0);
 
 // Single-kernel SM70 GDN Verify: fuses Conv1D+SiLU + 8-token GDN Recurrence (with full rollback
 // capture & pending commit support) + OutputGateExact4W into 1 kernel (64 CTAs x 128 threads).
@@ -82,7 +96,7 @@ bool TrySm70GdnVerifyFused(
     int valueHeads,
     float recurrentEps,
     float normEps,
-    int deviceId);
+    int deviceId, int requests = 1);
 
 // 2-kernel SM70 DFlash PrecomputeAllKv: fuses BatchCopy + fc + Half2BF16 + RMSNorm + BF162Half
 // into 1 kernel, and allKv + Half2BF16 into 1 kernel.
@@ -119,7 +133,7 @@ bool TrySm70PleTailFused(
     int convKernel,
     int dilation,
     float eps,
-    int deviceId);
+    int deviceId, int requests = 1);
 
 // SM70 TP4-sharded PLE (key_proj + value_proj across all 4 GPUs + NVLink gather +
 // PleTailFused + direct NVLink P2P residual broadcast).

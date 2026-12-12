@@ -3,6 +3,7 @@
 #pragma once
 
 #include "../linear/fastllm-nvfp4-gate-sm70.cuh"
+#include "devices/cuda/qwen4-sm120-mma.cuh"
 
 namespace fastllm {
 namespace {
@@ -280,6 +281,29 @@ void Sm70GateUpSwigluE4M3IndexedKernel(
     const int owner = (lane & 3) + ((lane & 16) >> 2);
     const int col = (lane & 12) * 2 + owner;
     const int tile = blockIdx.x + side * (outCols / 32);
+#if __CUDA_ARCH__ == 1200
+    float acc[8]={};
+    const int seg=lane&3;
+    const half2 g=__float2half2_rn(__ldg(globalPerTile+tile)*256.0f);
+    for (int pg=split;pg<pairGroups;pg+=kSplitWarps) {
+        uint4 x;
+        const Input *src=xRow+pg*32+seg*8;
+        if constexpr(std::is_same_v<Input,half>) x=__ldg(reinterpret_cast<const uint4*>(src));
+        else {
+            half tmp[8];
+#pragma unroll
+            for(int j=0;j<8;j++) tmp[j]=__float2half_rn(float(src[j]));
+            memcpy(&x,tmp,sizeof(x));
+        }
+        q4sm120::block(acc,__ldg(words128+tile*k+pg*32+lane),
+            __ldg(reinterpret_cast<const unsigned*>(scales16)+(tile*k+pg*32)/2+2*(lane>>2)+(seg>>1)),g,x);
+    }
+    __shared__ float partial[Gate?2:1][kSplitWarps][32];
+    if (!seg) {
+#pragma unroll
+        for(int j=0;j<4;j++)partial[side][split][(lane>>2)+8*j]=acc[2*j];
+    }
+#else
     const half2 gPow8 = __float2half2_rn(__ldg(globalPerTile + tile) * 256.0f);
     const half2 kPow14 = __float2half2_rn(16384.0f);
 
@@ -315,6 +339,7 @@ void Sm70GateUpSwigluE4M3IndexedKernel(
         const int c = (lane & 12) * 2 + (lane & 2) + (i & 5);
         if (r == 0) partial[side][split][c] = acc[i];
     }
+#endif
     __syncthreads();
     if (threadIdx.x < 32) {
         const int c = threadIdx.x;
@@ -368,6 +393,14 @@ void Sm70GroupedE4M3Kernel(
 
     for (int base = start; base < end; base += 8) {
         const int cnt = (end - base < 8) ? (end - base) : 8;
+#if __CUDA_ARCH__ == 1200
+        int token=lane>>2;
+        const half *x=token<cnt ? input+size_t(inputIdxs?inputIdxs[base+token]:base+token)*k : nullptr;
+        float acc[8]={};
+        q4sm120::expert<0,0,4>(acc,basePtr,tile,x,split,k,n);
+#pragma unroll
+        for(int j=0;j<8;j++)partial[side][split][(lane&3)*2+(j&1)][token+8*(j>>1)]=acc[j];
+#else
         const half * __restrict__ xRow =
             (owner < cnt) ? (input + size_t(inputIdxs ? inputIdxs[base + owner] : (base + owner)) * k) : nullptr;
         float acc[8] = {};
@@ -398,6 +431,7 @@ void Sm70GroupedE4M3Kernel(
             const int c = (lane & 12) * 2 + (lane & 2) + (i & 5);
             if (r < cnt) partial[side][split][r][c] = acc[i];
         }
+#endif
         __syncthreads();
         const int totalOut = cnt * 32;
         for (int idx = threadIdx.x; idx < totalOut; idx += blockDim.x) {
@@ -448,7 +482,7 @@ static bool TryRunCudaSm70PackedMoe(const Data &input, const Data &indices, cons
         data.Allocate(false);
     };
     prepare(output, outputType, input.dims);
-    const bool indexed = (rows <= 4 || (rows <= 8 && FastllmCudaRuntimeArch() == 70 && top == 8)) && routes <= 65535;
+    const bool indexed = (rows <= 4 || (rows <= 8 && (FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120) && top == 8)) && routes <= 65535;
     const bool indexedGate = !indexed && input.dataType == FLOAT16 &&
         (routes > 256 || (experts == 256 && top == 8 && rows >= 8 && hidden == 2048 && inter == 128));
     const bool indexedFloatGate = !indexed && input.dataType == FLOAT32 && experts == 256 &&

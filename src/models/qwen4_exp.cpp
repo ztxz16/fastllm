@@ -11215,7 +11215,7 @@ namespace fastllm {
         previousLinearExactBatchThreshold = FastllmCudaGetLinearExactBatchThreshold();
         const char *exactVerifyEnv = std::getenv("FASTLLM_CUDA_DFLASH_EXACT_VERIFY");
         const bool forceExactVerify = exactVerifyEnv != nullptr && exactVerifyEnv[0] == '1';
-        const int maxExactVerifyRows = FastllmCudaRuntimeArch() == 70 ? 7 : 8;
+        const int maxExactVerifyRows = (FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120) ? 7 : 8;
         if (verificationCapture != nullptr && inputIds.dims[1] > 1 &&
             inputIds.dims[1] <= maxExactVerifyRows &&
             (generationConfig.IsSimpleGreedy() || forceExactVerify)) {
