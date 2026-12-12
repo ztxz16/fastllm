@@ -18,7 +18,10 @@ struct ActivationTile {
 
 // A half pair represents most BF16 activations exactly. Mark any tile that
 // would overflow, underflow or round so Project reads its original BF16 data.
-static __global__ void Pack(const __nv_bfloat16 *input, ActivationTile *tiles, unsigned *wide, int rows) {
+static __global__ void Pack(const __nv_bfloat16 *input, ActivationTile *tiles, unsigned *wide, int rows,
+                            unsigned *counters) {
+    if (counters && blockIdx.x == 0 && threadIdx.x < Columns / 16)
+        counters[threadIdx.x] = 0;
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     __shared__ unsigned masks[8];
     unsigned mask = 0;
@@ -59,7 +62,8 @@ static __device__ __forceinline__ void Mma(float (&d)[4], unsigned a, unsigned b
 #endif
 }
 
-constexpr int Pitch = Slice * 3 + 1;
+// Pad each staged row to a 16-byte boundary without aligning it to a bank cycle.
+constexpr int Pitch = Slice * 3 + 4;
 
 static __device__ __noinline__ void WideDot(float (&sum)[4], const __nv_bfloat16 *x,
                                             const unsigned *tile, int rows) {
@@ -80,21 +84,24 @@ static __device__ __noinline__ void WideDot(float (&sum)[4], const __nv_bfloat16
 
 template<int RowTiles>
 static __global__ void Project(const __nv_bfloat16 *input, const ActivationTile *tiles,
-                               const unsigned *wide, const unsigned *weight, float *scratch, int rows) {
+                               const unsigned *wide, const unsigned *weight, float *scratch, int rows,
+                               unsigned *counters, __nv_bfloat16 *output) {
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int group = lane / 4, pair = lane % 4;
     const int col = blockIdx.x * 16, begin = Slice * blockIdx.y;
-    __shared__ unsigned staged[16][Pitch];
-    for (int i = threadIdx.x; i < 16 * Slice * 3; i += blockDim.x) {
-        const int c = i / (Slice * 3), j = i % (Slice * 3);
-        staged[c][j] = weight[(size_t(col + c) * Blocks + begin) * 3 + j];
+    __shared__ __align__(16) unsigned staged[16][Pitch];
+#pragma unroll
+    for (int i = threadIdx.x; i < 16 * Slice * 3 / 4; i += Warps * 32) {
+        const int c = i / (Slice * 3 / 4), j = i % (Slice * 3 / 4);
+        const auto *src = reinterpret_cast<const uint4 *>(weight + (size_t(col + c) * Blocks + begin) * 3);
+        reinterpret_cast<uint4 *>(staged[c])[j] = __ldcs(src + j);
     }
     __syncthreads();
     float sum[RowTiles][4]{};
     unsigned masks[RowTiles];
 #pragma unroll
     for (int r = 0; r < RowTiles; ++r) masks[r] = wide[r * Splits + blockIdx.y];
-#pragma unroll
+#pragma unroll 8
     for (int kk = 0; kk < Slice; kk += Warps) {
         const int offset = kk + warp;
         const unsigned *a = &staged[group][offset * 3], *b = &staged[group + 8][offset * 3];
@@ -129,7 +136,30 @@ static __global__ void Project(const __nv_bfloat16 *input, const ActivationTile 
         float result = partial[r][0][item];
 #pragma unroll
         for (int i = 1; i < Warps; ++i) result += partial[r][i][item];
-        scratch[((r * 8 + item / 16) * Splits + blockIdx.y) * Columns + col + item % 16] = result;
+        // The last CTA reads a contiguous tile. Multi-tile launches still
+        // use the original row-major scratch for the separate finish kernel.
+        if (RowTiles == 1 && counters)
+            scratch[(blockIdx.x * Splits + blockIdx.y) * 128 + item] = result;
+        else
+            scratch[((r * 8 + item / 16) * Splits + blockIdx.y) * Columns + col + item % 16] = result;
+    }
+    if constexpr (RowTiles == 1) {
+        if (!counters) return;
+        // Last split finishes the 8x16 tile in the same order as Finish.
+        // Pack resets these per-launch counters even during graph replay.
+        __shared__ int last;
+        __threadfence();
+        __syncthreads();
+        if (item == 0) last = atomicAdd(counters + blockIdx.x, 1u) == Splits - 1;
+        __syncthreads();
+        if (last && item / 16 < rows) {
+            const int column = col + item % 16;
+            const float *p = scratch + blockIdx.x * Splits * 128 + item;
+            float value = 0.f;
+#pragma unroll
+            for (int i = 0; i < Splits; ++i) value += __ldcg(p + i * 128);
+            output[(item / 16) * Columns + column] = __float2bfloat16_rn(value);
+        }
     }
 }
 
@@ -144,7 +174,7 @@ static __global__ void Finish(const float *scratch, __nv_bfloat16 *output) {
 
 static bool TryProject(const __nv_bfloat16 *input, const void *weight, __nv_bfloat16 *output,
                        int rows, int width, int columns) {
-    if (width != Width || columns != Columns || rows <= 0 ||
+    if (width != Width || columns != Columns || rows <= 0 || (uintptr_t(weight) & 15) ||
         FastllmCudaRuntimeArch() != 75) return false;
     // A build containing only older PTX can still run on Turing.
     cudaFuncAttributes image{};
@@ -152,7 +182,8 @@ static bool TryProject(const __nv_bfloat16 *input, const void *weight, __nv_bflo
     constexpr int maxRowsPerLaunch = 32;
     const int rowTiles = (std::min(rows, maxRowsPerLaunch) + 7) / 8;
     const size_t tileCount = size_t(rowTiles) * Blocks;
-    const size_t flagCount = rowTiles * Splits;
+    const bool singleTile = rows <= 8;
+    const size_t flagCount = rowTiles * Splits + (singleTile ? Columns / 16 : 0);
     const size_t partialCount = size_t(rowTiles * 8) * Splits * Columns;
     void *workspace = nullptr;
     const auto status = FastllmCudaTryMalloc(&workspace, tileCount * sizeof(ActivationTile) +
@@ -162,6 +193,7 @@ static bool TryProject(const __nv_bfloat16 *input, const void *weight, __nv_bflo
         throw std::runtime_error("NVFP4 Turing projection workspace allocation failed");
     auto *tiles = static_cast<ActivationTile *>(workspace);
     auto *flags = reinterpret_cast<unsigned *>(tiles + tileCount);
+    auto *counters = singleTile ? flags + rowTiles * Splits : nullptr;
     auto *partial = reinterpret_cast<float *>(flags + flagCount);
     const auto stream = cudaStreamPerThread;
     // Reuse a bounded workspace across row tiles. The last tile replicates the
@@ -170,10 +202,11 @@ static bool TryProject(const __nv_bfloat16 *input, const void *weight, __nv_bflo
         const int count = std::min(rows - first, maxRowsPerLaunch);
         const int countTiles = (count + 7) / 8;
         const auto *x = input + size_t(first) * Width;
-        Pack<<<countTiles * Splits, 256, 0, stream>>>(x, tiles, flags, count);
+        Pack<<<countTiles * Splits, 256, 0, stream>>>(x, tiles, flags, count, counters);
         auto project = [&](auto r) {
             Project<decltype(r)::value><<<dim3(Columns / 16, Splits), Warps * 32, 0, stream>>>(
-                x, tiles, flags, static_cast<const unsigned *>(weight), partial, count);
+                x, tiles, flags, static_cast<const unsigned *>(weight), partial, count, counters,
+                output + size_t(first) * Columns);
         };
         switch (countTiles) {
             case 1: project(std::integral_constant<int, 1>{}); break;
@@ -181,7 +214,8 @@ static bool TryProject(const __nv_bfloat16 *input, const void *weight, __nv_bflo
             case 3: project(std::integral_constant<int, 3>{}); break;
             case 4: project(std::integral_constant<int, 4>{}); break;
         }
-        Finish<<<dim3(Columns / 256, count), 256, 0, stream>>>(partial, output + size_t(first) * Columns);
+        if (!singleTile)
+            Finish<<<dim3(Columns / 256, count), 256, 0, stream>>>(partial, output + size_t(first) * Columns);
         first += count;
     }
     const auto error = cudaPeekAtLastError();

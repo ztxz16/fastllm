@@ -19859,6 +19859,13 @@ struct alignas(8) DFlashU16x4 {
     uint16_t v[4];
 };
 
+template<bool SrcHalf>
+__device__ __forceinline__ float DFlashConvSource(uint16_t bits) {
+    if constexpr (SrcHalf) bits = DFlashFastFloatToBf16Rn(__half2float(__ushort_as_half(bits)));
+    return DFlashFastBf16ToFloat(bits);
+}
+
+template<bool SrcHalf>
 __global__ __launch_bounds__(512, 2)
 void FastllmDFlashConvAddRmsNormBf16Kernel(
         const DFlashBf16Channels * __restrict__ src,
@@ -19883,7 +19890,7 @@ void FastllmDFlashConvAddRmsNormBf16Kernel(
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const uint16_t c0 = DFlashFastFloatToBf16Rn(DFlashFastBf16ToFloat(b0.v[i]) + del0);
-        val[i] = DFlashFastFloatToBf16Rn(DFlashFastBf16ToFloat(sv.v[i]) * DFlashFastBf16ToFloat(c0));
+        val[i] = DFlashFastFloatToBf16Rn(DFlashConvSource<SrcHalf>(sv.v[i]) * DFlashFastBf16ToFloat(c0));
     }
     if (row % blockSize != 0) {
         const DFlashU16x4 prev = reinterpret_cast<const DFlashU16x4 *>(src)[idx - packsPerRow4];
@@ -19892,7 +19899,7 @@ void FastllmDFlashConvAddRmsNormBf16Kernel(
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const uint16_t c1 = DFlashFastFloatToBf16Rn(DFlashFastBf16ToFloat(b1.v[i]) + del1);
-            const uint16_t p1 = DFlashFastFloatToBf16Rn(DFlashFastBf16ToFloat(prev.v[i]) * DFlashFastBf16ToFloat(c1));
+            const uint16_t p1 = DFlashFastFloatToBf16Rn(DFlashConvSource<SrcHalf>(prev.v[i]) * DFlashFastBf16ToFloat(c1));
             val[i] = DFlashFastFloatToBf16Rn(DFlashFastBf16ToFloat(val[i]) + DFlashFastBf16ToFloat(p1));
         }
     }
@@ -19928,8 +19935,10 @@ bool FastllmCudaDFlashConvAddRmsNorm(const fastllm::Data &source, const fastllm:
                                      const fastllm::Data &baseKernel, fastllm::Data &residualInOut,
                                      const fastllm::Data &normWeight, fastllm::Data &normOut,
                                      int blockSize, int groupSize, float eps) {
-    if (FastllmCudaRuntimeArch() != 70) return false;
-    if (source.dataType != fastllm::BFLOAT16 || dynamicProjection.dataType != fastllm::BFLOAT16 ||
+    const int arch = FastllmCudaRuntimeArch();
+    if (arch != 70 && arch != 75) return false;
+    const bool halfSource = arch == 75 && source.dataType == fastllm::FLOAT16;
+    if ((!halfSource && source.dataType != fastllm::BFLOAT16) || dynamicProjection.dataType != fastllm::BFLOAT16 ||
         baseKernel.dataType != fastllm::BFLOAT16 || residualInOut.dataType != fastllm::BFLOAT16 ||
         normWeight.dataType != fastllm::FLOAT32) {
         return false;
@@ -19969,15 +19978,19 @@ bool FastllmCudaDFlashConvAddRmsNorm(const fastllm::Data &source, const fastllm:
     normOut.Resize(residualInOut.dims);
     normOut.Allocate(false);
     if (!normOut.cudaData || (uintptr_t(normOut.cudaData) & 15) != 0) return false;
-    FastllmDFlashConvAddRmsNormBf16Kernel<<<int(tokenCount), 512, 0, cudaStreamPerThread>>>(
-        static_cast<const DFlashBf16Channels *>(source.cudaData),
-        static_cast<const __nv_bfloat16 *>(dynamicProjection.cudaData),
-        static_cast<const DFlashBf16Channels *>(baseKernel.cudaData),
-        static_cast<DFlashBf16Channels *>(residualInOut.cudaData),
-        static_cast<const float *>(normWeight.cudaData),
-        static_cast<DFlashBf16Channels *>(normOut.cudaData),
-        blockSize, hiddenSize / 4, groupSize / 4, eps);
-    checkCudaErrors("DFlash SM70 fused conv+add+rmsnorm", cudaGetLastError());
+    auto launch = [&](auto srcHalf) {
+        FastllmDFlashConvAddRmsNormBf16Kernel<decltype(srcHalf)::value><<<int(tokenCount), 512, 0, cudaStreamPerThread>>>(
+            static_cast<const DFlashBf16Channels *>(source.cudaData),
+            static_cast<const __nv_bfloat16 *>(dynamicProjection.cudaData),
+            static_cast<const DFlashBf16Channels *>(baseKernel.cudaData),
+            static_cast<DFlashBf16Channels *>(residualInOut.cudaData),
+            static_cast<const float *>(normWeight.cudaData),
+            static_cast<DFlashBf16Channels *>(normOut.cudaData),
+            blockSize, hiddenSize / 4, groupSize / 4, eps);
+    };
+    if (halfSource) launch(std::true_type{});
+    else launch(std::false_type{});
+    checkCudaErrors("DFlash fused conv+add+rmsnorm", cudaGetLastError());
     return true;
 }
 
@@ -20332,6 +20345,11 @@ __global__ void FastllmDFlashPrepareQkvBf16Kernel(
     out2[lane + 32] = make_half2(
         __float2half_rz(DFlashFastBf16ToFloat(DFlashFastFloatToBf16Rn(x0 * s0 + y0 * c0))),
         __float2half_rz(DFlashFastBf16ToFloat(DFlashFastFloatToBf16Rn(x1 * s1 + y1 * c1))));
+}
+
+bool FastllmCudaDFlashCanWriteProposalKv(int batch) {
+    const int arch = FastllmCudaRuntimeArch();
+    return arch == 120 || (batch == 1 && (arch == 70 || arch == 75));
 }
 
 bool FastllmCudaDFlashPrepareQKVFused(
@@ -21072,7 +21090,7 @@ bool FastllmCudaDFlashTopK(
 
     int *candidateIds = (int*)packedCandidates.cudaData;
     float *candidateScores = (float*)(candidateIds + (size_t)rows * topk);
-    if ((FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120) && logits.dataType == fastllm::DataType::FLOAT16 &&
+    if (logits.dataType == fastllm::DataType::FLOAT16 &&
         fastllm::qwen4::TrySm70DFlashTopK1(logits.cudaData, candidateIds, candidateScores,
                                           rows, channels, topk, globalIdOffset, device)) {
         return true;

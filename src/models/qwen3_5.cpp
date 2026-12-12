@@ -34789,6 +34789,7 @@ namespace fastllm {
                    *GetEmptyData(), attentionDynamic);
             Data query, key, value, mergedQkv;
             bool fusedQkvPrepared = false;
+            const FastllmDFlashKvView *fusedKvView = nullptr;
             auto mergedQkvIt = weight.weight.find(
                 prefix + "self_attn.mergeqkv.weight");
             const DataType attnInType = (mergedQkvIt != weight.weight.end() && isNvfp4DraftBatch(mergedQkvIt->second))
@@ -34814,11 +34815,10 @@ namespace fastllm {
                         {item.second, totalTokens, dflashHeadDim});
                     item.first->Allocate(false);
                 }
-                const FastllmDFlashKvView *fusedKvView =
-                    (graph && ((batch == 1 && FastllmCudaRuntimeArch() == 70) || FastllmCudaRuntimeArch() == 120))
-                        ? (reinterpret_cast<const FastllmDFlashKvView *>(graph->kvViews.cudaData) +
-                           size_t(layerIndex) * batch)
-                        : nullptr;
+                if (graph && FastllmCudaDFlashCanWriteProposalKv(batch)) {
+                    fusedKvView = reinterpret_cast<const FastllmDFlashKvView *>(graph->kvViews.cudaData) +
+                                  size_t(layerIndex) * batch;
+                }
                 fusedQkvPrepared = FastllmCudaDFlashPrepareQKVFused(
                     mergedQkv,
                     weight[prefix + "self_attn.q_norm.weight"],
@@ -34895,8 +34895,7 @@ namespace fastllm {
                     ? DataType::FLOAT16 : DataType::BFLOAT16;
                 attentionHeads.UpdateUnitSize();
                 ::fastllm::Qwen3CudaPrepareLocalOutput(attentionScratch, device);
-                const bool skipWriteKv = fusedQkvPrepared && graph && ((batch == 1 && FastllmCudaRuntimeArch() == 70) || FastllmCudaRuntimeArch() == 120) &&
-                    mergedQkvIt != weight.weight.end();
+                const bool skipWriteKv = fusedQkvPrepared && fusedKvView != nullptr;
                 FastllmCudaDFlashGraphAttention(query, key, value, views + size_t(layerIndex)*batch,
                     attentionScratch, attentionHeads, runtimeBlockSize, dflashSlidingWindow,
                     1.0f / std::sqrt(float(dflashHeadDim)), batch, skipWriteKv);
@@ -35037,7 +35036,10 @@ namespace fastllm {
                 bool fusedGateupPrepared = false;
                 if (gateupIt != weight.weight.end()) {
                     const bool downIsNvfp4 = isNvfp4DraftBatch(weight[prefix + "mlp.down_proj.weight"]);
-                    if (books && !downIsNvfp4 && books->ProjectSwiglu(mlpInput, gateupIt->second, gate)) {
+                    // A native NVFP4 gate/up can preserve the down projection's
+                    // rounding boundary inside the fused backend operation.
+                    if (books && (!downIsNvfp4 || gateupIt->second.dataType == DataType::NVFP4_BLOCK_16) &&
+                        books->ProjectSwiglu(mlpInput, gateupIt->second, gate)) {
                         fusedGateupPrepared = true;
                     } else {
                         if (!books || !books->Project(mlpInput, gateupIt->second, gateup)) {
