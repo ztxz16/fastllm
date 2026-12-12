@@ -22,6 +22,8 @@ bool TrySm70DFlashPrecomputeAllKv(
     Data &outAllKv,
     bool tp4FcSharded = false);
 
+bool CanShardSm75HalfPle(const Data &key, const Data &value, int deviceId, int rows);
+bool CanShardSm75Fp8Ple(const Data &key, const Data &value, int deviceId, int rows);
 // SM70 TP4 direct NVLink P2P ring-buffer transport for parallel Draft LM Head (2..4 ranks).
 bool FastllmSm70Tp4DraftHeadSend(const void *hiddenData, size_t bytes);
 bool FastllmSm70Tp4DraftHeadRecv(void *packedPeerDst, size_t perPeerBytes);

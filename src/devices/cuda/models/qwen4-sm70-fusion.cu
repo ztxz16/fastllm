@@ -1,4 +1,4 @@
-// SM70 and SM120 fused CUDA kernels for Qwen4-35B-A3B speculative decoding and verification.
+// SM70, SM75 and SM120 fused CUDA kernels for Qwen4-35B-A3B speculative decoding and verification.
 // Design references: 1CatAI/1Cat-vLLM v1.6.1, csrc/sm70_turbomind/ops (Apache-2.0).
 // See sm70_router.cuh and qwen38_gdn_input_batch_sm70.cu for warp scans and
 // routing, and hcx_sm70.cu for the single-hop TP4 schedule and local RMS scaling.
@@ -6,14 +6,16 @@
 #include "devices/cuda/qwen4-sm70-fusion.h"
 #include "devices/cuda/fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-conv.cuh"
+#include "devices/cuda/fastllm-cuda-moe-activation.h"
 #include "devices/cuda/fastllm-fp16-sm70.cuh"
 #include "devices/cuda/fastllm-splitk-workspace.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "devices/multicuda/fastllm-multicuda.cuh"
 #include "../linear/fastllm-nvfp4-gate-sm70.cuh"
 #include "devices/cuda/qwen4-sm120-mma.cuh"
-#include "devices/cuda/fastllm-cuda-moe-activation.h"
+#include "devices/cuda/fastllm-dflash-graph.h"
 #include "qwen4-sm120-fp8-moe.cuh"
+#include "../linear/fastllm-fp8-float-tile.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -32,6 +34,14 @@
 
 bool FastllmCudaGetSm70Nvfp4ExpertTables(fastllm::Data **weights, int count, int hidden, int inter,
                                          uint8_t **&gateWeights, uint8_t **&downWeights);
+
+// Keep the device passes in sync with DecodeFusion::hasLocalKernels.
+// The host pass needs the declarations for all supported images.
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 750 || __CUDA_ARCH__ == 1200)
+#define QWEN4_LOCAL_FUSION_IMAGE 1
+#else
+#define QWEN4_LOCAL_FUSION_IMAGE 0
+#endif
 
 namespace fastllm::q4sm120 {
 // [32 output channels, 8 positions] tile. All four K segments are
@@ -330,7 +340,7 @@ void Qwen4Sm70RouterTop8GroupSharedGateKernel(
         Sm70MoeRouteMeta * __restrict__ meta,
         int * __restrict__ arriveCounter,
         int rows, int hidden, int inter, float routeScale) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -695,7 +705,7 @@ void Qwen4Sm70Router2048HalfKernel(
         Sm70MoeRouteMeta * __restrict__ meta,
         int * __restrict__ arriveCounter,
         int rows, float routeScale) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     constexpr int kHidden = 2048;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -1067,10 +1077,10 @@ __global__ void PackSm70Shared16Kernel(const half * __restrict__ src, uint4 * __
 
 // Coalesced packed FP16 router (64 Split-K=2 router CTAs + (kInter/8) shared-expert W13+SwiGLU CTAs),
 // off-critical-path shared gate, and exact FP32 Top-8 selection + route grouping.
-template <int kInter = 128>
+template <int kInter = 128, typename InputT = half, bool FullTile = false, bool PackFp8 = false>
 __global__ __launch_bounds__(256, 4)
 void Qwen4Sm70RouterPacked80HalfKernel(
-        const half * __restrict__ input,
+        const InputT * __restrict__ input,
         const uint4 * __restrict__ routerWPack,
         const half * __restrict__ sharedGateW,
         const uint4 * __restrict__ sharedGateUpWPack,
@@ -1079,8 +1089,13 @@ void Qwen4Sm70RouterPacked80HalfKernel(
         half * __restrict__ sharedAct,
         Sm70MoeRouteMeta * __restrict__ meta,
         int * __restrict__ arriveCounter,
-        int rows, float routeScale) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+        int rows, float routeScale, bool sharedMarlin = false) {
+#if QWEN4_LOCAL_FUSION_IMAGE
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 750
+    // Only Turing launches the float-input router with an FP8 shared branch.
+    if constexpr (std::is_same_v<InputT, half>) {
+#endif
+    if constexpr (FullTile) rows = 8;
     constexpr int kHidden = 2048;
     const int group = blockIdx.y;
     input += group * 8 * kHidden;
@@ -1102,7 +1117,7 @@ void Qwen4Sm70RouterPacked80HalfKernel(
     const int rLane = (lane & 3) | ((lane & 16) >> 2);
 #endif
     const bool validRow = (rLane < rows);
-    const half * __restrict__ xRow = validRow ? (input + size_t(rLane) * kHidden) : nullptr;
+    const InputT * __restrict__ xRow = validRow ? (input + size_t(rLane) * kHidden) : nullptr;
 
     __shared__ union {
         float routerSmem[8][64];
@@ -1126,31 +1141,64 @@ void Qwen4Sm70RouterPacked80HalfKernel(
     __shared__ int sRtrRanks[64];
     __shared__ int sArr;
 
-    auto runSharedGateHalf = [&]() {
-        if (warp < rows) {
-            const half * __restrict__ sgRow = input + size_t(warp) * kHidden;
+    auto runSharedGate = [&]() {
+        if constexpr (std::is_same_v<InputT, float>) {
+            constexpr int hidden = kHidden;
+            const int r = warp;
+            if (r >= rows) return;
+            const float * __restrict__ xRow = input + size_t(r) * hidden;
             float acc = 0.0f;
-#pragma unroll 4
-            for (int k = lane * 8; k < kHidden; k += 256) {
-                const uint4 wRaw = __ldg(reinterpret_cast<const uint4 *>(sharedGateW + k));
-                const uint4 xRaw = __ldg(reinterpret_cast<const uint4 *>(sgRow + k));
+            for (int k = lane * 4; k < hidden; k += 128) {
+                const uint2 wRaw = __ldg(reinterpret_cast<const uint2 *>(sharedGateW + k));
                 const half2 *wh = reinterpret_cast<const half2 *>(&wRaw);
-                const half2 *xh = reinterpret_cast<const half2 *>(&xRaw);
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const float2 wf = __half22float2(wh[j]);
-                    const float2 xf = __half22float2(xh[j]);
-                    acc = fmaf(xf.x, wf.x, acc);
-                    acc = fmaf(xf.y, wf.y, acc);
-                }
+                const float2 w0 = __half22float2(wh[0]);
+                const float2 w1 = __half22float2(wh[1]);
+                const float4 xv = __ldg(reinterpret_cast<const float4 *>(xRow + k));
+                acc = fmaf(xv.x, w0.x, acc);
+                acc = fmaf(xv.y, w0.y, acc);
+                acc = fmaf(xv.z, w1.x, acc);
+                acc = fmaf(xv.w, w1.y, acc);
             }
 #pragma unroll
             for (int d = 16; d > 0; d >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, d);
-            if (lane == 0) meta->sharedGateProb[warp] = 1.0f / (1.0f + __expf(-acc));
+            if (lane == 0) {
+                meta->sharedGateProb[r] = 1.0f / (1.0f + expf(-acc));
+            }
+        } else {
+            if (warp < rows) {
+                const half * __restrict__ sgRow = input + size_t(warp) * kHidden;
+                float acc = 0.0f;
+#pragma unroll 4
+                for (int k = lane * 8; k < kHidden; k += 256) {
+                    const uint4 wRaw = __ldg(reinterpret_cast<const uint4 *>(sharedGateW + k));
+                    const uint4 xRaw = __ldg(reinterpret_cast<const uint4 *>(sgRow + k));
+                    const half2 *wh = reinterpret_cast<const half2 *>(&wRaw);
+                    const half2 *xh = reinterpret_cast<const half2 *>(&xRaw);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float2 wf = __half22float2(wh[j]);
+                        const float2 xf = __half22float2(xh[j]);
+                        acc = fmaf(xf.x, wf.x, acc);
+                        acc = fmaf(xf.y, wf.y, acc);
+                    }
+                }
+#pragma unroll
+                for (int d = 16; d > 0; d >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, d);
+                if (lane == 0) meta->sharedGateProb[warp] = 1.0f / (1.0f + __expf(-acc));
+            }
         }
     };
 
     if (bid >= 64) {
+        if constexpr (PackFp8) {
+            const int kb = bid - 64;
+            auto &tile = reinterpret_cast<fp8_fused::FloatTile *>(sharedAct)[kb];
+            const auto p = reinterpret_cast<const float4 *>(input + min(warp, rows - 1) * 2048 + kb * 128);
+            const auto v = __ldg(p + lane);
+            if (sharedMarlin) fp8_fused::PackFloatFragment<true>(tile, v, warp);
+            else fp8_fused::PackFloatFragment<false>(tile, v, warp);
+            return;
+        }
         const int sCta = bid - 64; // 0..15
         const int side = warp >> 2;
         const int split = warp & 3;
@@ -1170,8 +1218,8 @@ void Qwen4Sm70RouterPacked80HalfKernel(
                 const int k0 = ((sBegin + st) << 5) + (qp << 3);
                 const uint4 w0 = LoadGlobalCsU4(wp + st * 32);
                 const uint4 w1 = LoadGlobalCsU4(wp + (st + 1) * 32);
-                const uint4 a0 = __ldg(reinterpret_cast<const uint4 *>(xRow + k0));
-                const uint4 a1 = __ldg(reinterpret_cast<const uint4 *>(xRow + k0 + 32));
+                const uint4 a0 = fp16sm70::LoadInput8Half(xRow + k0);
+                const uint4 a1 = fp16sm70::LoadInput8Half(xRow + k0 + 32);
                 fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
                 fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
                 fp16sm70::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
@@ -1184,8 +1232,8 @@ void Qwen4Sm70RouterPacked80HalfKernel(
                 const uint4 w1 = LoadGlobalCsU4(wp + (st + 1) * 32);
                 uint4 a0 = make_uint4(0, 0, 0, 0), a1 = make_uint4(0, 0, 0, 0);
                 if (validRow) {
-                    a0 = __ldg(reinterpret_cast<const uint4 *>(xRow + k0));
-                    a1 = __ldg(reinterpret_cast<const uint4 *>(xRow + k0 + 32));
+                    a0 = fp16sm70::LoadInput8Half(xRow + k0);
+                    a1 = fp16sm70::LoadInput8Half(xRow + k0 + 32);
                 }
                 fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
                 fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
@@ -1221,6 +1269,14 @@ void Qwen4Sm70RouterPacked80HalfKernel(
         return;
     }
 
+    if constexpr (std::is_same_v<InputT, float>) {
+        // The same half activations feed the routed HMMA instructions.
+        const int r = tid / 4, start = bid * 32 + (tid & 3) * 8;
+        if (r < rows) {
+            *reinterpret_cast<uint4 *>(&meta->inputHalf[r][start]) =
+                fp16sm70::LoadInput8Half(input + r * kHidden + start);
+        }
+    }
     // CTAs 0..63: 32 colTiles x 2 split-K halves, coalesced packed uint4 Mma884
     const int colTile = bid & 31;
     const int sp = bid >> 5;
@@ -1240,8 +1296,8 @@ void Qwen4Sm70RouterPacked80HalfKernel(
             const int k0 = ((sBegin + st) << 5) + (qp << 3);
             const uint4 w0 = LoadGlobalCsU4(wp + st * 32);
             const uint4 w1 = LoadGlobalCsU4(wp + (st + 1) * 32);
-            const uint4 a0 = __ldg(reinterpret_cast<const uint4 *>(xRow + k0));
-            const uint4 a1 = __ldg(reinterpret_cast<const uint4 *>(xRow + k0 + 32));
+            const uint4 a0 = fp16sm70::LoadInput8Half(xRow + k0);
+            const uint4 a1 = fp16sm70::LoadInput8Half(xRow + k0 + 32);
             fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
             fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
             fp16sm70::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
@@ -1255,8 +1311,8 @@ void Qwen4Sm70RouterPacked80HalfKernel(
             const uint4 w1 = LoadGlobalCsU4(wp + (st + 1) * 32);
             uint4 a0 = make_uint4(0, 0, 0, 0), a1 = make_uint4(0, 0, 0, 0);
             if (validRow) {
-                a0 = __ldg(reinterpret_cast<const uint4 *>(xRow + k0));
-                a1 = __ldg(reinterpret_cast<const uint4 *>(xRow + k0 + 32));
+                a0 = fp16sm70::LoadInput8Half(xRow + k0);
+                a1 = fp16sm70::LoadInput8Half(xRow + k0 + 32);
             }
             fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
             fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
@@ -1297,7 +1353,7 @@ void Qwen4Sm70RouterPacked80HalfKernel(
     }
     __syncthreads();
     if (sArr == 1) {
-        runSharedGateHalf();
+        runSharedGate();
         return;
     }
     // Last `rows` CTAs (sArr in 65-rows .. 64) execute bit-exact FP32 Top-8 in parallel (1 CTA/row, 1 thread/expert).
@@ -1360,7 +1416,27 @@ void Qwen4Sm70RouterPacked80HalfKernel(
     float myTopVal = -1.0e38f;
     int myTopId = 0;
     if (total <= 32) {
-        if (warp == 0) {
+        if constexpr (FullTile) {
+            // Each group of eight lanes ranks one unique (score, expert) key.
+            const int candidate = tid >> 3;
+            const int sub = lane & 7;
+            const uint64_t key = candidate < total ? smem.t8.sCand[candidate] : 0ull;
+            int rank = 0;
+#pragma unroll
+            for (int i = sub; i < 32; i += 8)
+                rank += i < total && smem.t8.sCand[i] > key;
+#pragma unroll
+            for (int d = 4; d > 0; d >>= 1)
+                rank += __shfl_xor_sync(0xffffffffu, rank, d);
+            if (sub == 0 && candidate < total && rank < 8)
+                smem.t8.sWarpBest[rank] = key;
+            __syncthreads();
+            if (tid < 8) {
+                const uint64_t k = smem.t8.sWarpBest[tid];
+                myTopVal = UnpackRouterValSm70(k);
+                myTopId = 255 - int(k & 511ull);
+            }
+        } else if (warp == 0) {
             uint64_t k = (lane < total) ? smem.t8.sCand[lane] : 0ull;
             auto bstep64 = [&](int j, bool dir) {
                 const uint64_t o = __shfl_xor_sync(0xffffffffu, k, j);
@@ -1498,6 +1574,9 @@ void Qwen4Sm70RouterPacked80HalfKernel(
             meta->routeScores[pos] = sRtrScores[tid];
         }
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 750
+    }
+#endif
 #endif
 }
 
@@ -1510,7 +1589,7 @@ void Qwen4Sm70SkinnyW13RoutedOnlyKernel(
         const half * __restrict__ zeroRow,
         const Sm70MoeRouteMeta * __restrict__ meta,
         half * __restrict__ routedAct) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     constexpr int kSplitWarps = 4;
     constexpr int kHidden = 2048;
     constexpr int kInter = 128;
@@ -1620,7 +1699,7 @@ void Qwen4Sm70SkinnyW13RoutedOnlyE4M3Kernel(
         const half * __restrict__ zeroRow,
         const Sm70MoeRouteMeta * __restrict__ meta,
         half * __restrict__ routedAct, float *const *blockScales = nullptr) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
 
     constexpr int kHidden = 2048;
     constexpr int kN = 2 * kInter;
@@ -1713,7 +1792,11 @@ void Qwen4Sm70SkinnyW13RoutedOnlyE4M3Kernel(
     uint4 b0 = __ldg(reinterpret_cast<const uint4 *>(xHalfRow + kOff0 + 8));
     uint4 c0 = __ldg(reinterpret_cast<const uint4 *>(xHalfRow + kOff0 + 16));
     uint4 d0 = __ldg(reinterpret_cast<const uint4 *>(xHalfRow + kOff0 + 24));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+#pragma unroll 1
+#else
 #pragma unroll 2
+#endif
     for (int it = 0; it < (kPairGroups / kSplitWarps) - 1; ++it) {
         const int pg = split + (it + 1) * kSplitWarps;
         const uint4 w1 = LoadGlobalCsU4(words128 + pg * 32);
@@ -1753,7 +1836,12 @@ void Qwen4Sm70SkinnyW13RoutedOnlyE4M3Kernel(
     for (int i = 0; i < 8; ++i) {
         const int r = (lane & 1) + ((lane & 16) >> 2) + (i & 2);
         const int c = (lane & 12) * 2 + (lane & 2) + (i & 5);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+        // Rows beyond cnt are zero padded and ignored after the barrier.
+        partial[side][split][r][c] = acc[i];
+#else
         if (r < cnt) partial[side][split][r][c] = acc[i];
+#endif
     }
 #endif
     __syncthreads();
@@ -1793,7 +1881,7 @@ void Qwen4Sm70SkinnyW13SwigluWithSharedKernel(
         half * __restrict__ routedAct,
         half * __restrict__ sharedAct,
         int rows, int hidden, int inter) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     constexpr int kSplitWarps = 4;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -1973,7 +2061,7 @@ void Qwen4Sm70SkinnyW2Reduce5SliceKernel(
         Sm70W2Scratch * __restrict__ w2Ws,
         OutT * __restrict__ output,
         int rows) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     constexpr int kHidden = 2048;
     constexpr int kInter = 128;
     constexpr int kSlices = 5;
@@ -2367,7 +2455,7 @@ static cudaStream_t GetSm70PackStream(int dev) {
 static std::mutex gSm70HyperMixSentMutex;
 static std::unordered_map<int, Sm70HyperMixPeerBuffer *> gSm70HyperMixPeerBuffers;
 
-enum class Sm70PackKind { Router, SharedGateUp, SharedDown, HcDown, HcUp, HcInject, HcOutput, Projection, DraftFc, Head };
+enum class Sm70PackKind { Router, SharedGateUp, SharedDown, SharedRow, HcDown, HcUp, HcInject, HcOutput, Projection, DraftFc, Head };
 
 struct Sm70WeightPackKey {
     Sm70PackKind kind;
@@ -2509,7 +2597,7 @@ thread_local int gSm70W2PrepushedRows = 0;
 
 __global__ __launch_bounds__(96)
 void Qwen4Sm70DrainPrepushedArSentKernel(Sm70HyperMixPeerBuffers sent, int rows) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     const int colTile = blockIdx.x; // 0..63
     const int peerSlot = threadIdx.x >> 5; // 0..2
     const int lane = threadIdx.x & 31;
@@ -2556,10 +2644,111 @@ void PackSm70SharedDown64Kernel(const half * __restrict__ src, uint4 * __restric
     }
 }
 
+// FP32 shared expert. Router CTAs pack the activation once. In W13 the
+// first 16 CTAs project it without rounding the hidden activation to half.
+static __device__ __forceinline__ void Sm75SharedFp8Gate(
+        const float *x, const fp8_fused::FloatTile *tiles, fp8_fused::FloatProjectionWeight w,
+        bool marlin, int col, float *hidden, int rows) {
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int cb = col + (warp >= 4 ? 256 : 0);
+    float sum[4] = {};
+    w.inner = 2048;
+    w.columns = 512;
+#pragma unroll 1
+    for (int kb = warp % 4; kb < 16; kb += 4) {
+        if (marlin) fp8_fused::FloatTileDot<true>(w, x, tiles[kb], 0, cb, kb, rows, sum);
+        else fp8_fused::FloatTileDot<false>(w, x, tiles[kb], 0, cb, kb, rows, sum);
+    }
+    __shared__ float4 part[8][32];
+    part[warp][lane] = {sum[0], sum[1], sum[2], sum[3]};
+    __syncthreads();
+    if (warp) return;
+#pragma unroll
+    for (int v = 0; v < 4; ++v) {
+        const int row = lane % 4 * 2 + v % 2;
+        if (row >= rows) continue;
+        float gate = 0.f, up = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            gate += reinterpret_cast<const float *>(&part[i][lane])[v];
+            up += reinterpret_cast<const float *>(&part[i+4][lane])[v];
+        }
+        hidden[row * 256 + col + lane / 4 + v / 2 * 8] = (gate / (1.f + expf(-gate))) * up;
+    }
+}
+
+// Marlin stores each 16x64 tile in lane order. Each half of the CTA
+// computes 32 columns for one side of SwiGLU over the same routed rows.
+template<bool SharedFp8>
+__global__ __launch_bounds__(256) void Sm75Fp8ExpertGateUp(
+        uint8_t *const *weights, float *const *scales,
+        const Sm70MoeRouteMeta *meta, half *routedAct, const void *input,
+        const fp8_fused::FloatTile *tiles, fp8_fused::FloatProjectionWeight sharedW,
+        bool sharedMarlin, float *hidden, int rows) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    // With FP16 projections the router already computed the shared expert.
+    // Its input is the original half tensor, not the float router's cached copy.
+    if constexpr (SharedFp8) {
+        if (blockIdx.y < 2) {
+            Sm75SharedFp8Gate(static_cast<const float *>(input), tiles, sharedW, sharedMarlin,
+                              (blockIdx.y * 8 + blockIdx.x) * 16, hidden, rows);
+            return;
+        }
+    }
+    const half *x = SharedFp8 ? &meta->inputHalf[0][0] : static_cast<const half *>(input);
+    const int u = blockIdx.y - (SharedFp8 ? 2 : 0);
+    if (u >= meta->numUnique) return;
+    const int expert = meta->uniqueExperts[u];
+    const int begin = meta->uniqueOffsets[u], count = meta->uniqueOffsets[u + 1] - begin;
+    const int tid = threadIdx.x, side = tid / 128, warp = tid / 32 % 4, lane = tid % 32;
+    const int tile = blockIdx.x + side * 8;
+    const int token[1] = {meta->routeTokens[begin + (lane / 4 < count ? lane / 4 : 0)]};
+    const auto *w = reinterpret_cast<const uint32_t *>(weights[expert]);
+    const float *sc = scales[expert] + tile / 4 * 16;
+    float sum[2][4] = {};
+#pragma unroll 1
+    for (int kb = warp; kb < 16; kb += 4) {
+        float acc[2][1][4] = {};
+        fp8_fused::DotMarlinBlock128Half<half, 1, 2>(
+            w, 8, tile / 2, tile % 2 * 2, x, token, 2048, kb, lane / 4, lane % 4, acc);
+        const float scale = __ldg(sc + kb) * 256.f;
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) sum[j][i] = fmaf(acc[j][0][i], scale, sum[j][i]);
+    }
+    __shared__ float4 partial[2][2][4][32];
+#pragma unroll
+    for (int j = 0; j < 2; ++j)
+        partial[side][j][warp][lane] = {sum[j][0], sum[j][1], sum[j][2], sum[j][3]};
+    __syncthreads();
+    const int row = tid / 32, col = tid % 32;
+    if (row >= count) return;
+    float v[2] = {};
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            v[p] += reinterpret_cast<const float *>(&partial[p][col / 16][i][(col & 7) * 4 + row / 2])
+                        [(col / 8 % 2) * 2 + row % 2];
+        v[p] = __half2float(__float2half_rn(v[p]));
+    }
+    routedAct[(begin + row) * 256 + blockIdx.x * 32 + col] =
+        __float2half_rn((v[0] / (1.f + __expf(-v[0]))) * v[1]);
+#endif
+}
+
 // LDG.E.128 (.cs streaming!) + Native FP8 E4M3 scales + software prefetch + 4KB sOut (ZERO __syncthreads() in expert loop!).
 // ArDirectPush=true: producer directly pushes 16B uint4 Ex1 vectors to peers' 4-page sentinel ring in sIsLastSlice!
-template <typename OutT, int kInter, bool ArDirectPush, int kWorldSize, bool Ordered, bool Fp8 = false>
+template <typename OutT, int kInter, bool ArDirectPush, int kWorldSize, bool Ordered, bool Fp8 = false,
+          bool BlockFp8 = false, bool SharedFp8 = false>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+// 64 column tiles x 5 slices fit in five blocks per SM on a 68-SM card.
+// Leave enough registers for both K steps instead of forcing eight blocks.
+__global__ __launch_bounds__(128, 5)
+#else
 __global__ __launch_bounds__(128, Fp8 ? 5 : 8)
+#endif
 void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
         const half * __restrict__ routedAct,
         const half * __restrict__ sharedAct,
@@ -2570,9 +2759,10 @@ void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
         Sm70W2Scratch * __restrict__ w2Ws,
         OutT * __restrict__ output,
         Sm70HyperMixPeerBuffers sent,
-        int rows, float *const *blockScales = nullptr) {
+        int rows, float *const *blockScales = nullptr,
+        fp8_fused::FloatProjectionWeight sharedW = {}, bool sharedMarlin = false) {
     static_assert(!Fp8 || (kInter == 512 && !Ordered && !ArDirectPush));
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     const int kSlices = Ordered ? 5 : int(gridDim.z);
     constexpr int kHidden = 2048;
     const int group = blockIdx.y;
@@ -2591,7 +2781,7 @@ void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
     const int colBase = colTile * 32;
 
     __shared__ const uint8_t *sDownPtrs[64];
-    __shared__ const float *sScales[Fp8 ? 64 : 1];
+    __shared__ const float *sScales[(Fp8 || BlockFp8) ? 64 : 1];
     __shared__ int32_t sUniqueOffsets[65];
     __shared__ int32_t sRouteTokens[64];
     __shared__ float sRouteScores[64];
@@ -2614,6 +2804,7 @@ void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
                 if (match) {
                     const int dst = used + __popc(mask & ((1u << lane) - 1u));
                     sDownPtrs[dst] = downTable[id];
+                    if constexpr (BlockFp8) sScales[dst] = blockScales[id];
                     sUniqueOffsets[dst] = meta->uniqueOffsets[idx];
                     orderedEnds[dst] = meta->uniqueOffsets[idx + 1];
                 }
@@ -2626,7 +2817,7 @@ void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
         if (tid < numUnique && tid < 64) {
             const int id = meta->uniqueExperts[tid];
             sDownPtrs[tid] = downTable[id];
-            if constexpr (Fp8) sScales[tid] = blockScales[id];
+            if constexpr (Fp8 || BlockFp8) sScales[tid] = blockScales[id];
         }
     }
     if (tid < 64) {
@@ -2701,7 +2892,80 @@ void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
     constexpr size_t kScalesByteOff = size_t(kHidden) * kInter / 2;
     constexpr size_t kGlobalByteOff = kScalesByteOff + size_t(kHidden) * (kInter / 16);
     const half2 kPow14 = __float2half2_rn(16384.0f);
-    if (firstExpert < numUnique) {
+    if constexpr (BlockFp8) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+        if (SharedFp8 && slice == 0) {
+            // One warp per 16 columns and 128-wide K segment. Reuse the
+            // shared tile for both segments, retaining FP32 outlier handling.
+            __shared__ fp8_fused::FloatTile tile;
+            float value[4] = {};
+            const float *x = reinterpret_cast<const float *>(sharedAct);
+            const int cb = colBase + (split % 2) * 16;
+            sharedW.inner = 256;
+            sharedW.columns = 2048;
+#pragma unroll 1
+            for (int kb = 0; kb < 2; ++kb) {
+                for (int r = split; r < 8; r += 4) {
+                    const auto p = reinterpret_cast<const float4 *>(x + min(rows - 1, r) * 256 + kb * 128);
+                    const auto v = __ldg(p + lane);
+                    if (sharedMarlin) fp8_fused::PackFloatFragment<true>(tile, v, r);
+                    else fp8_fused::PackFloatFragment<false>(tile, v, r);
+                }
+                __syncthreads();
+                if (split / 2 == kb) {
+                    if (sharedMarlin)
+                        fp8_fused::FloatTileDotRows<1, true, true, true>(sharedW, x, &tile, 0, cb, kb, rows, &value);
+                    else
+                        fp8_fused::FloatTileDotRows<1, false, false, true>(sharedW, x, &tile, 0, cb, kb, rows, &value);
+                }
+                __syncthreads();
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int r = lane % 4 * 2 + i % 2;
+                if (r < rows)
+                    sOut[split][r][cb - colBase + lane / 4 + i / 2 * 8] = value[i] * sSharedProb[r];
+            }
+            __syncwarp();
+        }
+        // A warp owns a complete expert dot product for this output tile.
+        // Use the original Marlin FP32 scales and retain the FP16 output
+        // boundary before applying the per-route score.
+        for (int u = firstExpert + split * stride; u < numUnique; u += 4 * stride) {
+            const int begin = sUniqueOffsets[u];
+            const int count = (Ordered ? orderedEnds[u] : sUniqueOffsets[u + 1]) - begin;
+            const int pos[1] = {begin + (lane / 4 < count ? lane / 4 : 0)};
+            const auto *w = reinterpret_cast<const uint32_t *>(sDownPtrs[u]);
+            const float *sc = sScales[u] + colTile / 4 * 2;
+            float sum[2][4] = {};
+#pragma unroll
+            for (int kb = 0; kb < 2; ++kb) {
+                float acc[2][1][4] = {};
+                fp8_fused::DotMarlinBlock128Half<half, 1, 2>(
+                    w, 32, colTile / 2, colTile % 2 * 2, routedAct, pos, 256, kb, lane / 4, lane % 4, acc);
+                const float scale = __ldg(sc + kb) * 256.f;
+#pragma unroll
+                for (int j = 0; j < 2; ++j)
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) sum[j][i] = fmaf(acc[j][0][i], scale, sum[j][i]);
+            }
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const int row = lane % 4 * 2 + r;
+                if (row < count) {
+                    const int tok = sRouteTokens[begin + row];
+                    const float score = sRouteScores[begin + row];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        float &dst = sOut[split][tok][lane / 4 + 8 * j];
+                        dst = fmaf(score, __half2float(__float2half_rn(sum[j / 2][j % 2 * 2 + r])), dst);
+                    }
+                }
+            }
+            __syncwarp();
+        }
+#endif
+    } else if (firstExpert < numUnique) {
         if constexpr (kSteps == 1) {
             const uint8_t *bp0 = sDownPtrs[firstExpert];
             uint4 w0 = LoadGlobalCsU4(reinterpret_cast<const uint4 *>(bp0) + wElemOff);
@@ -2839,7 +3103,7 @@ void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
         }
     }
 
-    if (slice == 4) {
+    if (!SharedFp8 && slice == 4) {
         float sAcc[8] = {};
         const half *wRowBase = sharedDownPacked ? nullptr : (sharedDownW + size_t(colBase + col) * kInter);
 #pragma unroll
@@ -3008,7 +3272,7 @@ void Qwen4Sm70SkinnyW2ReduceWithSharedKernel(
         const Sm70MoeRouteMeta * __restrict__ meta,
         OutT * __restrict__ output,
         int rows, int hidden, int inter) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     constexpr int kSplitWarps = 8;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -3215,6 +3479,84 @@ void Qwen4Sm70SkinnyW2ReduceWithSharedKernel(
 }
 
 
+// Build directly into the tensor-core layout once, including the local HC
+// shard. No whole-matrix FP16 temporary is required. Logical FP8 rows may
+// have been reordered in place for the Marlin prefill path.
+struct Sm75ProjectionScales {
+    float values[128];
+};
+
+__global__ void PackSm75Fp8FusionKernel(fp8_fused::FloatProjectionWeight w, Sm75ProjectionScales scales, bool marlin,
+                                        Sm70PackKind kind, int rank, half *packed) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int lane = i & 31;
+    const int quad = (lane >> 2) & 3;
+    const int owner = (lane & 3) + ((lane >> 2) & 4);
+    const int bid = i >> 11, warp = (i >> 7) & 15, step = (i >> 5) & 3;
+    int row, k;
+    if (kind == Sm70PackKind::HcDown) {
+        row = rank * 128 + (warp >> 2) * 32 + quad * 8 + owner;
+        k = (warp & 3) * 2048 + bid * 32 + step * 8;
+    } else if (kind == Sm70PackKind::HcUp) {
+        row = quad * 2048 + bid * 32 + rank * 16 + (warp >> 3) * 8 + owner;
+        k = (warp & 7) * 32 + step * 8;
+    } else if (kind == Sm70PackKind::HcInject) {
+        row = rank * 2 + ((i >> 4) & 1);
+        k = ((i >> 2) & 3) * 2048 + (i >> 5) * 32 + (i & 3) * 8;
+    } else if (kind == Sm70PackKind::SharedGateUp) {
+        const int warp8 = (i >> 9) & 7;
+        row = (warp8 >> 2) * (w.columns / 2) + (i >> 12) * 8 + owner;
+        k = (warp8 & 3) * 512 + ((i >> 5) & 15) * 32 + quad * 8;
+    } else if (kind == Sm70PackKind::SharedDown) {
+        const int steps = w.inner / 128;
+        const int block = (i >> 7) / steps;
+        row = (block >> 2) * 32 + quad * 8 + owner;
+        k = ((i >> 7) % steps * 4 + (block & 3)) * 32 + step * 8;
+    } else {
+        row = i * 8 / w.inner;
+        k = i * 8 % w.inner;
+    }
+    const float scale = scales.values[(row / w.blockK) * (w.inner / 128) + k / 128];
+    uint2 bytes;
+    if (!marlin) {
+        bytes = *reinterpret_cast<const uint2 *>(w.words + (row * w.inner + k) / 4);
+    } else {
+        const int tile = (k / 16) * (w.columns / 64) + row / 64;
+        const int off = tile * 256 + (row % 8) * 32 + ((row % 64) / 16) * 2 + (row / 8) % 2;
+        const int shift = k & 8;
+        const unsigned a = w.words[off] >> shift, b = w.words[off + 8] >> shift;
+        const unsigned c = w.words[off + 16] >> shift, d = w.words[off + 24] >> shift;
+        bytes = make_uint2(__byte_perm(a, b, 0x6420), __byte_perm(c, d, 0x6420));
+    }
+    half out[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        out[j] = __float2half_rn(fp8_fused::E4m3Float((j < 4 ? bytes.x : bytes.y) >> ((j & 3) * 8)) * scale);
+    }
+    uint4 word;
+    memcpy(&word, out, sizeof(word));
+    reinterpret_cast<uint4 *>(packed)[i] = word;
+}
+
+static const half *PackSm75Fp8Projection(const Data &w, int device, Sm70PackKind kind, int rank = 0) {
+    bool marlin = false;
+    if (w.dims.size() != 2 || w.IsRepacked || FastllmCudaRuntimeArch() != 75 ||
+        !fp8_fused::ValidBlock128Fp8Weight(w, device, w.dims[1], w.dims[0], marlin)) return nullptr;
+    const bool shard = kind == Sm70PackKind::HcDown || kind == Sm70PackKind::HcUp || kind == Sm70PackKind::HcInject;
+    const int count = (w.dims[0] * w.dims[1]) / (shard ? 2 : 1);
+    if (count <= 0 || count % 2048) return nullptr;
+    if (w.scales.size() > 128) return nullptr;
+    const size_t bytes = count * sizeof(half);
+    const Sm70WeightPackKey key{kind, device, {&w}, {rank, w.dims[0], w.dims[1], 8}};
+    return static_cast<const half *>(GetSm70WeightPack(key, bytes, [&](void *dst, cudaStream_t st) {
+        Sm75ProjectionScales table{};
+        std::copy(w.scales.begin(), w.scales.end(), table.values);
+        PackSm75Fp8FusionKernel<<<count / 2048, 256, 0, st>>>(
+            fp8_fused::FloatWeight(w, nullptr), table, marlin, kind, rank, static_cast<half *>(dst));
+        return cudaGetLastError() == cudaSuccess;
+    }));
+}
+
 static const uint4 *GetOrPackSm70RouterOrShared(int device, bool isRouter, int inter, const Data &weight) {
     const auto *orig = static_cast<const half *>(weight.cudaData);
     const size_t bytes = size_t(isRouter ? 256 : 2 * inter) * 2048 * sizeof(half);
@@ -3264,8 +3606,8 @@ static bool GetLocalFp8Slots(Data **weights, int count, int device, CudaIndexedM
 
 static bool CanUseHalfMoeInput(std::vector<Data *> *localWeights, int rows, bool verifying, int device) {
     const int arch = FastllmCudaRuntimeArch();
-    if (arch == 70) return rows > 0 && rows <= 8;
-    if (arch != 120 || !localWeights || localWeights->size() <= 2 || !(*localWeights)[2] ||
+    if (arch != 120) return rows > 0 && rows <= 8 && DecodeFusion::Current().hasLocalKernels();
+    if (!localWeights || localWeights->size() <= 2 || !(*localWeights)[2] ||
         (rows > 8 && !verifying) || !FitsMoeTiles(rows)) return false;
     if ((*localWeights)[2]->dataType == NVFP4_BLOCK_16_S884_E4M3) return true;
     CudaIndexedMoeSlots slots{};
@@ -3301,17 +3643,19 @@ bool TryFusedDecodeMoe(
     gSm70W2Prepushed = false;
     gSm70W2PrepushedRows = 0;
     const int arch = FastllmCudaRuntimeArch();
-    if (arch != 70 && arch != 120) return false;
+    if (!DecodeFusion::Current().hasLocalKernels()) return false;
     if (!normalize || topK != 8 || !expertWeights || expertWeightCount < 4 ||
         expertWeights[0] != nullptr || !expertWeights[2] || !expertWeights[3] ||
         (expertWeights[2]->dataType != NVFP4_BLOCK_16_S884 &&
          expertWeights[2]->dataType != NVFP4_BLOCK_16_S884_E4M3 &&
-         expertWeights[2]->dataType != FP8_E4M3) ||
+         expertWeights[2]->dataType != FP8_E4M3 &&
+         expertWeights[2]->dataType != FP8_E4M3_MARLIN) ||
         expertWeights[3]->dims.size() != 2) {
         return false;
     }
     const bool fp8 = expertWeights[2]->dataType == FP8_E4M3;
     const bool isE4M3 = fp8 || expertWeights[2]->dataType == NVFP4_BLOCK_16_S884_E4M3;
+    const bool blockFp8 = expertWeights[2]->dataType == FP8_E4M3_MARLIN;
     const int experts = expertWeightCount / 2 - 1;
     if (experts != 256) return false;
     const bool inputIsHalf = (input.dataType == FLOAT16);
@@ -3323,7 +3667,7 @@ bool TryFusedDecodeMoe(
     const int rows = input.dims[0];
     const int hidden = input.dims[1];
     const int inter = expertWeights[3]->dims[1];
-    const bool fastInterOk = (hidden == 2048 && (inter == 128 || (isE4M3 && (inter == 256 || inter == 512))));
+    const bool fastInterOk = (hidden == 2048 && (inter == 128 || ((isE4M3 || blockFp8) && (inter == 256 || inter == 512))));
     if (fp8 && (arch != 120 || !inputIsHalf || wantDirectPush ||
                 hidden != 2048 || inter != 512)) return false;
     if (!FitsMoeTiles(rows)) return false;
@@ -3335,28 +3679,70 @@ bool TryFusedDecodeMoe(
         (inputIsHalf && !fastInterOk)) {
         return false;
     }
-    auto checkHalfW = [&](const Data &w, int r0, int r1) {
-        return w.dataDevice == CUDA && w.dataType == FLOAT16 && w.cudaData &&
+    const bool sm75Experts = (isE4M3 || blockFp8) && fastInterOk && inter == 256 && fp16Output &&
+        FastllmCudaRuntimeArch() == 75;
+    const bool fp8Shared = sm75Experts && !inputIsHalf &&
+        sharedGateUpWeight.dataType == FP8_E4M3 && sharedDownWeight.dataType == FP8_E4M3;
+    const bool halfShared = sm75Experts && inputIsHalf &&
+        sharedGateUpWeight.dataType == FLOAT16 && sharedDownWeight.dataType == FLOAT16;
+    CudaIndexedMoeSlots slots{};
+    if (blockFp8 && ((!fp8Shared && !halfShared) || expertWeightCount != 514 ||
+        expertWeights[3]->dataType != FP8_E4M3_MARLIN || expertWeights[3]->dims[0] != hidden ||
+        expertWeights[2]->dims != std::vector<int>({2 * inter, hidden}) ||
+        expertWeights[2]->dataDeviceIds != input.dataDeviceIds || expertWeights[3]->dataDeviceIds != input.dataDeviceIds ||
+        !GetCudaBlockFp8MarlinSlots(expertWeights, expertWeightCount, slots))) return false;
+    auto checkMoeWeight = [&](const Data &w, int r0, int r1) {
+        const bool fp8 = fp8Shared && &w != &routerWeight && w.dataType == FP8_E4M3;
+        return w.dataDevice == CUDA && (fp8 || w.dataType == FLOAT16) && w.cudaData &&
                !w.multiDeviceData && w.dims.size() == 2 && w.dims[0] == r0 && w.dims[1] == r1 &&
                w.dataDeviceIds == input.dataDeviceIds &&
                (reinterpret_cast<uintptr_t>(w.cudaData) & 15) == 0;
     };
     if ((reinterpret_cast<uintptr_t>(input.cudaData) & 15) != 0 ||
-        !checkHalfW(routerWeight, 256, hidden) ||
-        !checkHalfW(sharedGateUpWeight, 2 * inter, hidden) ||
-        !checkHalfW(sharedDownWeight, hidden, inter) ||
-        !checkHalfW(sharedGateWeight, 1, hidden)) {
+        !checkMoeWeight(routerWeight, 256, hidden) ||
+        !checkMoeWeight(sharedGateUpWeight, 2 * inter, hidden) ||
+        !checkMoeWeight(sharedDownWeight, hidden, inter) ||
+        !checkMoeWeight(sharedGateWeight, 1, hidden)) {
         return false;
+    }
+    const auto *sharedW = static_cast<const half *>(sharedGateUpWeight.cudaData);
+    const auto *gateW = static_cast<const half *>(sharedGateWeight.cudaData);
+    const uint4 *fp8Down = nullptr, *fp8Router = nullptr;
+    fp8_fused::FloatProjectionWeight sharedUp{}, sharedDown{};
+    bool upMarlin = false, downMarlin = false;
+    if (blockFp8 && fp8Shared) {
+        const int dev = input.dataDeviceIds.front();
+        auto project = [&](const Data &w, bool &marlin, fp8_fused::FloatProjectionWeight &dst) {
+            if (!fp8_fused::ValidBlock128Fp8Weight(w, dev, w.dims[1], w.dims[0], marlin)) return false;
+            auto *sc = FastllmCudaBlockFp8Scales(const_cast<Data &>(w));
+            if (!sc) return false;
+            dst = fp8_fused::FloatWeight(w, sc);
+            return true;
+        };
+        if (!project(sharedGateUpWeight, upMarlin, sharedUp) || !project(sharedDownWeight, downMarlin, sharedDown))
+            return false;
+        fp8Router = GetOrPackSm70RouterOrShared(dev, true, inter, routerWeight);
+        if (sharedGateWeight.dataType == FP8_E4M3)
+            gateW = PackSm75Fp8Projection(sharedGateWeight, dev, Sm70PackKind::SharedRow);
+        if (!fp8Router || !gateW) return false;
+    } else if (fp8Shared) {
+        const int dev = input.dataDeviceIds.front();
+        sharedW = PackSm75Fp8Projection(sharedGateUpWeight, dev, Sm70PackKind::SharedGateUp);
+        if (sharedGateWeight.dataType == FP8_E4M3)
+            gateW = PackSm75Fp8Projection(sharedGateWeight, dev, Sm70PackKind::SharedRow);
+        fp8Down = reinterpret_cast<const uint4 *>(
+            PackSm75Fp8Projection(sharedDownWeight, dev, Sm70PackKind::SharedDown));
+        fp8Router = GetOrPackSm70RouterOrShared(dev, true, inter, routerWeight);
+        if (!sharedW || !gateW || !fp8Down || !fp8Router) return false;
     }
     uint8_t **gateWeights = nullptr;
     uint8_t **downWeights = nullptr;
-    CudaIndexedMoeSlots slots{};
     if (fp8) {
         if (!GetLocalFp8Slots(expertWeights, expertWeightCount, input.dataDeviceIds.front(), slots))
             return false;
         gateWeights = slots.gate;
         downWeights = slots.down;
-    } else if (!FastllmCudaGetSm70Nvfp4ExpertTables(expertWeights, expertWeightCount, hidden, inter, gateWeights, downWeights)) {
+    } else if (!blockFp8 && !FastllmCudaGetSm70Nvfp4ExpertTables(expertWeights, expertWeightCount, hidden, inter, gateWeights, downWeights)) {
         return false;
     }
 
@@ -3365,7 +3751,8 @@ bool TryFusedDecodeMoe(
     if (!PrepareOutput(indexOut, INT32, {rows, topK}, device) ||
         !PrepareOutput(scoreOut, FLOAT32, {rows, topK}, device) ||
         !PrepareOutput(output, fp16Output ? FLOAT16 : FLOAT32, {rows, hidden}, device) ||
-        !PrepareOutput(activationWorkspace, FLOAT16, {rows * topK + rows, inter}, device)) {
+        !PrepareOutput(activationWorkspace, FLOAT16, {rows * topK + (blockFp8 && fp8Shared ?
+            2 * rows + int(16 * sizeof(fp8_fused::FloatTile) / (256 * sizeof(half))) : rows), inter}, device)) {
         return false;
     }
 
@@ -3384,10 +3771,11 @@ bool TryFusedDecodeMoe(
 
     auto *routedAct = static_cast<half *>(activationWorkspace.cudaData);
     auto *sharedAct = routedAct + size_t(rows * topK) * inter;
+    auto *sharedTiles = blockFp8 && fp8Shared ? reinterpret_cast<fp8_fused::FloatTile *>(sharedAct + 2 * rows * inter) : nullptr;
     Sm70W2Scratch *w2Ws = tiles > 1 ? VerifyTiles<Sm70W2Scratch>(device, tiles) :
                                  fastInterOk ? GetSm70W2Scratch(device) : nullptr;
     const bool fuseSharedInRouter = (fastInterOk && w2Ws != nullptr);
-    if ((inputIsHalf || isE4M3) && !fuseSharedInRouter) return false;
+    if ((inputIsHalf || isE4M3 || blockFp8) && !fuseSharedInRouter) return false;
 
     // Kernel 1: (64 + inter/8)-CTA Router + Top8 + Parallel SharedExpert W13+SwiGLU + SharedGate + Grouping!
     if (inputIsHalf) {
@@ -3438,19 +3826,62 @@ bool TryFusedDecodeMoe(
                     sharedAct, meta, counter, rows, routeScale);
             }
         }
+    } else if (blockFp8) {
+        Qwen4Sm70RouterPacked80HalfKernel<256, float, false, true><<<80, 256, 0, stream>>>(
+            static_cast<const float *>(input.cudaData), fp8Router, gateW, nullptr,
+            static_cast<int32_t *>(indexOut.cudaData), static_cast<float *>(scoreOut.cudaData),
+            reinterpret_cast<half *>(sharedTiles), meta, counter, rows, routeScale, upMarlin);
+    } else if (fp8Shared) {
+        auto launch = [&](auto fullTile) {
+            Qwen4Sm70RouterPacked80HalfKernel<256, float, decltype(fullTile)::value><<<96, 256, 0, stream>>>(
+                static_cast<const float *>(input.cudaData), fp8Router, gateW,
+                reinterpret_cast<const uint4 *>(sharedW), static_cast<int32_t *>(indexOut.cudaData),
+                static_cast<float *>(scoreOut.cudaData), sharedAct, meta, counter, rows, routeScale);
+        };
+        if (rows == 8) launch(std::true_type{});
+        else launch(std::false_type{});
     } else {
         Qwen4Sm70RouterTop8GroupSharedGateKernel<<<fuseSharedInRouter ? (64 + inter / 8) : 65, 256, 0, stream>>>(
             static_cast<const float *>(input.cudaData),
             static_cast<const half *>(routerWeight.cudaData),
-            static_cast<const half *>(sharedGateWeight.cudaData),
-            fuseSharedInRouter ? static_cast<const half *>(sharedGateUpWeight.cudaData) : nullptr,
+            gateW, fuseSharedInRouter ? sharedW : nullptr,
             static_cast<int32_t *>(indexOut.cudaData),
             static_cast<float *>(scoreOut.cudaData),
             fuseSharedInRouter ? sharedAct : nullptr,
             meta, counter, rows, hidden, inter, routeScale);
     }
 
-    // Grouped gate/up with fused SwiGLU.
+    if (blockFp8) {
+        Sm70HyperMixPeerBuffers peers{};
+        const bool push = wantDirectPush && (reinterpret_cast<uintptr_t>(output.cudaData) & 15) == 0 &&
+                          GetSm70HyperMixPeerBuffers(device, peers) && peers.worldSize == 2;
+        auto run = [&](auto sharedTag) {
+            constexpr bool SharedFp8 = decltype(sharedTag)::value;
+            Sm75Fp8ExpertGateUp<SharedFp8><<<dim3(8, rows * topK + (SharedFp8 ? 2 : 0)), 256, 0, stream>>>(
+                slots.gate, slots.gateScales, meta, routedAct, input.cudaData,
+                sharedTiles, sharedUp, upMarlin, reinterpret_cast<float *>(sharedAct), rows);
+            const auto *rawDown = SharedFp8 ? nullptr : static_cast<const half *>(sharedDownWeight.cudaData);
+            const auto *packedDown = SharedFp8 ? nullptr : GetOrPackSm70SharedDown(device, inter, sharedDownWeight);
+            auto launch = [&](auto send, auto policy) {
+                Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel<half, 256, decltype(send)::value, 2,
+                                                       decltype(policy)::value, false, true, SharedFp8>
+                    <<<dim3(64, 1, 5), 128, 0, stream>>>(
+                        routedAct, sharedAct, slots.down, rawDown, packedDown, meta, w2Ws,
+                        static_cast<half *>(output.cudaData), peers, rows, slots.downScales, sharedDown, downMarlin);
+            };
+            DispatchSm70Reduction([&](auto policy) {
+                if (push) launch(std::true_type{}, policy);
+                else launch(std::false_type{}, policy);
+            });
+        };
+        if (fp8Shared) run(std::true_type{});
+        else run(std::false_type{});
+        gSm70W2Prepushed = push;
+        gSm70W2PrepushedRows = push ? rows : 0;
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    // Kernel 2: Branchless Software-Pipelined NVFP4 W13+SwiGLU!
     if (fuseSharedInRouter) {
         const half *xHalfPtr = inputIsHalf ? static_cast<const half *>(input.cudaData) : &meta->inputHalf[0][0];
         const dim3 w13Grid(inter / 32, tiles, 64);
@@ -3498,7 +3929,7 @@ bool TryFusedDecodeMoe(
         const dim3 w2Grid(64, 5, 1);
         if (isE4M3) {
             const half *sdOrig = static_cast<const half *>(sharedDownWeight.cudaData);
-            const uint4 *sdPacked = arch == 120 ? nullptr : GetOrPackSm70SharedDown(device, inter, sharedDownWeight);
+            const uint4 *sdPacked = arch == 120 ? nullptr : fp8Down ? fp8Down : GetOrPackSm70SharedDown(device, inter, sharedDownWeight);
             Sm70HyperMixPeerBuffers sentPeers{};
             auto launchW2E4M3 = [&](auto interTag, auto policy, auto fp8Tag) {
                 // Adjacent request tiles read the same expert intervals while they are hot in L2.
@@ -3606,7 +4037,19 @@ bool ConsumeExpertDownPush() {
 // ============================================================================
 namespace {
 
+// One block per 128 input channels, reused by successive layers. The
+// reduction keeps the same 8 x 8 grouping as FloatTileLinear.
+struct alignas(128) Sm75Fp8MixScratch {
+    float sq[8][4][64];
+    float norm[8][8192];
+    float4 down[64][16][32];
+    float4 inject[64][32];
+    float low[8][256];
+    int nextPage;
+};
+
 struct alignas(128) Sm70HyperMixWorkspace {
+    Sm75Fp8MixScratch fp8Mix;
     float sumSq[2][8][4];          // Double-buffered RMSNorm sumSq (256 B)
     float injectSum[2][8][4];      // Double-buffered inject projection sum (256 B)
     float downPartials[8][8][256]; // [sp 0..7][row 0..7][col 0..255] = 64 KB
@@ -3618,9 +4061,13 @@ struct alignas(128) Sm70HyperMixWorkspace {
     float pleSumGated[8][4];
     float dflashSumSq[2][8];
     alignas(16) half lowRankAll[8][256];
-    alignas(16) half normHalf[8][8192];
+    union {
+        alignas(16) half normHalf[8][8192];
+        fp8_fused::FloatTile pleTiles[16]; // Bcast through PLE projection only
+    };
     alignas(16) float pleEmbedF32[8][4096];
     int downTileDone[8];
+    alignas(16) float gdnQkv[8 * 64 * 128]; // SM75: shared across value tiles and layers
     int gdnKhReadDone[16];
     int gdnVhDone[32];
     int ex2Done;
@@ -3739,7 +4186,7 @@ void Qwen4Sm70FusedHyperMixTp4UnpackedKernel(
         Sm70HyperMixWorkspace * __restrict__ ws,
         Sm70HyperMixPeerPtrs peer,
         int rows, int outProjK, float eps) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     constexpr int kHidden = 2048;
     constexpr int kChannels = 8192;
     constexpr int kRank = 256;
@@ -4660,6 +5107,8 @@ __global__ void PackSm70HyperMixOutProjKernel(
 }
 
 static const uint4 *GetOrPackSm70HyperMixDown(int dev, int rank, int worldSize, const Data &weight) {
+    if (worldSize == 2 && weight.dataType == FP8_E4M3)
+        return reinterpret_cast<const uint4 *>(PackSm75Fp8Projection(weight, dev, Sm70PackKind::HcDown, rank));
     const auto *orig = static_cast<const half *>(weight.cudaData);
     const size_t mult = (worldSize == 1) ? 32 : ((worldSize == 2) ? 16 : 8);
     const Sm70WeightPackKey key{Sm70PackKind::HcDown, dev, {&weight}, {worldSize, rank}};
@@ -4673,6 +5122,8 @@ static const uint4 *GetOrPackSm70HyperMixDown(int dev, int rank, int worldSize, 
 }
 
 static const half *GetOrPackSm70HyperMixInject(int dev, int rank, int worldSize, const Data &weight) {
+    if (worldSize == 2 && weight.dataType == FP8_E4M3)
+        return reinterpret_cast<const half *>(PackSm75Fp8Projection(weight, dev, Sm70PackKind::HcInject, rank));
     const auto *orig = static_cast<const half *>(weight.cudaData);
     const size_t perCta = (worldSize == 1) ? 512 : ((worldSize == 2) ? 256 : 128);
     const Sm70WeightPackKey key{Sm70PackKind::HcInject, dev, {&weight}, {worldSize, rank}};
@@ -4686,6 +5137,8 @@ static const half *GetOrPackSm70HyperMixInject(int dev, int rank, int worldSize,
 }
 
 static const uint4 *GetOrPackSm70HyperMixUp(int dev, int rank, int worldSize, const Data &weight) {
+    if (worldSize == 2 && weight.dataType == FP8_E4M3)
+        return reinterpret_cast<const uint4 *>(PackSm75Fp8Projection(weight, dev, Sm70PackKind::HcUp, rank));
     const auto *orig = static_cast<const half *>(weight.cudaData);
     const size_t mult = (worldSize == 1) ? 32 : ((worldSize == 2) ? 16 : 8);
     const Sm70WeightPackKey key{Sm70PackKind::HcUp, dev, {&weight}, {worldSize, rank}};
@@ -4726,7 +5179,7 @@ void Qwen4Sm70FusedHyperMixTp4Kernel(
         float * __restrict__ injectionOut,
         Sm70HyperMixPeerBuffers sent,
         int rows, int outProjK, float eps) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     constexpr int kHidden = 2048;
 
     const int bid = blockIdx.x;   // 0..63
@@ -5334,7 +5787,7 @@ void Qwen4Sm70FusedHyperMixTp2Kernel(
         float * __restrict__ injectionOut,
         Sm70HyperMixPeerBuffers sent,
         int rows, int outProjK, float eps) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     constexpr int kHidden = 2048;
 
     const int bid = blockIdx.x;   // 0..63
@@ -5891,7 +6344,7 @@ void Qwen4Sm70FusedHyperMixLocalKernel(
         float * __restrict__ injectionOut,
         Sm70HyperMixWorkspace * __restrict__ ws,
         int rows, int outProjK, float eps) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     constexpr int kHidden = 2048;
 
     const int bid = blockIdx.x;   // 0..63
@@ -6340,7 +6793,229 @@ void Qwen4Sm70FusedHyperMixLocalKernel(
 #endif
 }
 
+// DFlash TP2 verification: retain FP32 HC activations, including the low-rank
+// SiLU, throughout the fused operation. Each rank computes the same HC result
+// after exchanging only its FP16 output-projection partial.
+template<bool Project>
+__global__ __launch_bounds__(512, 1)
+void Sm75Fp8OutputHyperMix(
+        const float *input, const half *core, fp8_fused::FloatProjectionWeight op,
+        const float *prev, const float *normW, fp8_fused::FloatProjectionWeight down,
+        fp8_fused::FloatProjectionWeight up, fp8_fused::FloatProjectionWeight inject,
+        float *residual, std::conditional_t<Project, float, half> *mixed, float *injection,
+        Sm70HyperMixPeerBuffers peers, Sm70HyperMixWorkspace *ws, float eps) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    using namespace fp8_fused;
+    const int bid = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int g = lane >> 2, t = lane & 3;
+    auto &tmp = ws->fp8Mix;
+    int sense = LoadAcquireGpuS32(&ws->barrierSense);
+    auto syncGrid = [&]() { GridBarrier64(&ws->barrierCounter, &ws->barrierSense, sense); };
+    __shared__ union {
+        struct { float4 part[16][2][32]; half projected[8][32]; } proj;
+        FloatTile tile;
+        float4 rdown[8][32];
+        FloatTile local[2];
+        float injectSum[8];
+        struct { float4 parts[2][2][128]; float partial[2][128]; } mix;
+    } sm;
+
+    if constexpr (Project) {
+        // 16 K blocks per output. Match the standalone Marlin FP32 sum order.
+        const int tokens[1] = {g};
+        float dot[2][1][4]{};
+        const float scale = __ldg(op.scales + (bid >> 2) * 16 + warp) * Fp8HalfScaleMultiplier();
+        DotMarlinBlock128Half<half, 1, 2>(op.words, 32, bid >> 1, (bid & 1) * 2,
+                                         core, tokens, 2048, warp, g, t, dot);
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const float *a = dot[j][0];
+            sm.proj.part[warp][j][lane] = make_float4(a[0] * scale, a[1] * scale, a[2] * scale, a[3] * scale);
+        }
+        __syncthreads();
+        // The first two warps reduce the projection while four otherwise
+        // idle warps fetch the first half of this CTA's HC down weights.
+        if (tid >= 256 && tid < 384) {
+            const auto *line = down.words + (tid - 256) * 2048 + bid * 32;
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(line));
+        }
+        if (tid < 64) {
+            const int j = tid >> 5;
+            float4 v = sm.proj.part[0][j][lane];
+#pragma unroll
+            for (int k = 1; k < 16; ++k) {
+                const float4 a = sm.proj.part[k][j][lane];
+                v.x += a.x; v.y += a.y; v.z += a.z; v.w += a.w;
+            }
+            const int r = t * 2, c = j * 16 + g;
+            sm.proj.projected[r][c] = __float2half_rn(v.x);
+            sm.proj.projected[r + 1][c] = __float2half_rn(v.y);
+            sm.proj.projected[r][c + 8] = __float2half_rn(v.z);
+            sm.proj.projected[r + 1][c + 8] = __float2half_rn(v.w);
+        }
+        __syncthreads();
+
+        // TP2 uses peer slot 0 for ordinary HC and W2. Use slot 1 with
+        // alternating pages for this exchange, independent of hyperMixSeq.
+        if (warp == 0) {
+            const int page = tmp.nextPage;
+            auto &local = reinterpret_cast<uint4 *>(sm.proj.projected)[lane];
+            StoreGlobalWtU4(&peers.p0->arSent[page][1][bid][lane], local);
+            auto *slot = &peers.self->arSent[page][1][bid][lane];
+            uint4 v;
+            do { v = LoadGlobalCvU4(slot); } while (IsHyperMixSentU4(v));
+            StoreGlobalCgU4(slot, make_uint4(kSm70HyperMixSentU32, kSm70HyperMixSentU32,
+                                          kSm70HyperMixSentU32, kSm70HyperMixSentU32));
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                auto *p = reinterpret_cast<half2 *>(&local);
+                p[j] = __hadd2(p[j], reinterpret_cast<const half2 *>(&v)[j]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // Eight lanes per (token, channel group), four residual elements per lane.
+    if (tid < 256) {
+        const int r = warp, group = lane / 8, col = (lane & 7) * 4;
+        const int off = (r * 4 + group) * 2048 + bid * 32 + col;
+        float4 h = *reinterpret_cast<const float4 *>(input + off);
+        if constexpr (Project) {
+            const auto *p = reinterpret_cast<const half2 *>(&sm.proj.projected[r][col]);
+            const float2 a = __half22float2(p[0]), b = __half22float2(p[1]);
+            const float gate = prev[r * 4 + group];
+            h.x = fmaf(a.x, gate, h.x); h.y = fmaf(a.y, gate, h.y);
+            h.z = fmaf(b.x, gate, h.z); h.w = fmaf(b.y, gate, h.w);
+            *reinterpret_cast<float4 *>(residual + off) = h;
+        }
+        float sq = h.x * h.x + h.y * h.y + h.z * h.z + h.w * h.w;
+#pragma unroll
+        for (int d = 4; d; d >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, d);
+        if ((lane & 7) == 0) tmp.sq[r][group][bid] = sq;
+    }
+    syncGrid();
+    if (Project && bid == 0 && tid == 0) tmp.nextPage ^= 1;
+    const int stream = bid >> 4;
+    down.inner = 8192; down.columns = 256;
+    up.inner = 256; up.columns = 8192;
+    inject.inner = 8192; inject.columns = 4;
+    if (warp < 8) {
+        const float *src = Project ? residual : input;
+        const int idx = bid * 128 + lane * 4;
+        const float4 v = *reinterpret_cast<const float4 *>(src + warp * 8192 + idx);
+        const float4 w = __ldg(reinterpret_cast<const float4 *>(normW + idx));
+        const float2 p = reinterpret_cast<const float2 *>(tmp.sq[warp][stream])[lane];
+        float ss = p.x + p.y;
+#pragma unroll
+        for (int d = 16; d; d >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, d);
+        const float inv = rsqrtf(ss * (1.f / 2048.f) + eps);
+        const float4 y = make_float4(v.x * inv * w.x, v.y * inv * w.y, v.z * inv * w.z, v.w * inv * w.w);
+        *reinterpret_cast<float4 *>(&tmp.norm[warp][idx]) = y;
+        PackFloatFragment<false>(sm.tile, y, warp);
+    }
+    __syncthreads();
+    float a[1][4]{};
+    FloatTileDotRows<1, false, false, true>(down, tmp.norm[0], &sm.tile, 0, warp * 16, bid, 8, a);
+    tmp.down[bid][warp][lane] = make_float4(a[0][0], a[0][1], a[0][2], a[0][3]);
+    if (warp == 0) {
+        float b[1][4]{};
+        FloatTileDotRows<1, false, false, true>(inject, tmp.norm[0], &sm.tile, 0, 0, bid, 8, b);
+        tmp.inject[bid][lane] = make_float4(b[0][0], b[0][1], b[0][2], b[0][3]);
+    }
+    syncGrid();
+
+    // CTAs 0..15 fold the rank, 16..23 fold injection, 24..55 fetch up weights.
+    if (bid >= 24) {
+        const int line = (bid - 24) * 512 + tid;
+        if (line < 16384)
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(up.words + line * 32));
+    }
+    // One block per 8 x 16 tile, eight independent 128-wide partials per warp.
+    if (bid < 16 && warp < 8) {
+        float4 val = {};
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float4 f = tmp.down[warp * 8 + j][bid][lane];
+            val.x += f.x; val.y += f.y; val.z += f.z; val.w += f.w;
+        }
+        sm.rdown[warp][lane] = val;
+    }
+    __syncthreads();
+    if (bid < 16 && warp < 4) {
+        float v = 0.f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            v += reinterpret_cast<const float *>(&sm.rdown[j][lane])[warp];
+        v *= 0.25f;
+        tmp.low[t * 2 + warp % 2][bid * 16 + g + (warp / 2) * 8] = v / (1.f + expf(-v));
+    }
+    if (bid >= 16 && bid < 24 && tid < 256) {
+        const int group = tid >> 6;
+        const float4 v = tmp.inject[tid & 63][group * 4 + (bid - 16) / 2];
+        float total = (bid & 1) ? v.y : v.x;
+#pragma unroll
+        for (int d = 16; d; d >>= 1) total += __shfl_xor_sync(0xffffffffu, total, d);
+        if (!lane) sm.injectSum[warp] = total;
+    }
+    __syncthreads();
+    if (bid >= 16 && bid < 24 && tid < 4) {
+        const float total = sm.injectSum[tid * 2] + sm.injectSum[tid * 2 + 1];
+        injection[(bid - 16) * 4 + tid] = 2.f / (1.f + expf(-total * 0.25f));
+    }
+    syncGrid();
+    // Repack in shared memory to avoid a second grid-wide handoff.
+    const int tile = warp >> 3, token = warp & 7;
+    const float4 low = reinterpret_cast<const float4 *>(tmp.low[token])[tile * 32 + lane];
+    PackFloatFragment<false>(sm.local[tile], low, token);
+    __syncthreads();
+
+    // Two 16-column tiles per CTA, four streams and two rank halves per tile.
+    const int halfTile = warp >> 3, kb = (warp >> 2) & 1, channel = warp & 3;
+    const int first = bid * 32 + halfTile * 16;
+    float z[1][4]{};
+    FloatTileDotRows<1, false, false, true>(up, tmp.low[0], &sm.local[kb], 0,
+                                           channel * 2048 + first, kb, 8, z);
+    __syncthreads();
+    sm.mix.parts[halfTile][kb][tid % 128] = make_float4(z[0][0], z[0][1], z[0][2], z[0][3]);
+    __syncthreads();
+    const int row = t * 2 + (channel & 1), col = first + g + (channel >> 1) * 8;
+    float term[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int group = kb * 2 + i, idx = group * 32 + lane;
+        const float u = reinterpret_cast<const float *>(&sm.mix.parts[halfTile][0][idx])[channel] +
+                        reinterpret_cast<const float *>(&sm.mix.parts[halfTile][1][idx])[channel];
+        term[i] = tmp.norm[row][group * 2048 + col] / (1.f + expf(-u));
+    }
+    if (kb) sm.mix.partial[halfTile][tid % 128] = term[0] + term[1];
+    __syncthreads();
+    if (!kb) {
+        const float v = 0.25f * ((term[0] + term[1]) + sm.mix.partial[halfTile][tid % 128]);
+        if constexpr (Project) mixed[row * 2048 + col] = v;
+        else mixed[row * 2048 + col] = __float2half_rn(v);
+    }
+#endif
+}
+
 } // namespace
+
+// TP2 HyperMix synchronizes 64 CTAs. Require a native image and space
+// for the full grid. A PTX or older cubin fallback cannot supply these kernels.
+bool DecodeFusion::hasNativeSm75Kernels() {
+    const int dev = FastllmCudaGetDevice();
+    static thread_local int cachedDevice = -1;
+    static thread_local bool eligible = false;
+    if (dev < 0) return false;
+    if (dev != cachedDevice) {
+        int sms = 0;
+        cudaFuncAttributes attr{};
+        eligible = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+                   sms >= 64 && cudaFuncGetAttributes(&attr, PackSm70Router64Kernel) == cudaSuccess &&
+                   attr.binaryVersion == 75 && attr.ptxVersion == 75;
+        cachedDevice = dev;
+    }
+    return eligible;
+}
 
 // At more than two 16-row tiles, GEMM reuses the same weights across
 // more queries than the small verification kernels. Hybrid keeps direct weights.
@@ -6352,7 +7027,7 @@ bool CanFuseDecodeHyperMix(int deviceId, DataType activation, int rows, int hcCo
                           const std::vector<Data *> *localWeights) {
     if (activation != FLOAT16) return false;
     const int arch = FastllmCudaRuntimeArch();
-    if (arch != 70 && arch != 120) return false;
+    if (!DecodeFusion::Current().hasLocalKernels()) return false;
     if (arch == 120 && !CanRunVerifyCohort(deviceId)) return false;
     // A wide S884 batch groups routes across all requests. The FP8 path
     // still consumes the half output of the fused HyperMix directly.
@@ -6370,6 +7045,13 @@ bool CanFuseDecodeHyperMix(int deviceId, DataType activation, int rows, int hcCo
         }
     }
     return true;
+}
+
+static bool CanDeferSm7xOutputProjection(const Data &w, int deviceId, int rows, bool needsPeer) {
+    if (w.dataType == FLOAT16) return true;
+    bool marlin = false;
+    return needsPeer && rows == 8 && FastllmCudaRuntimeArch() == 75 &&
+           fp8_fused::ValidBlock128Fp8Weight(w, deviceId, 2048, 2048, marlin) && marlin;
 }
 
 bool TryFusedDecodeHyperMix(
@@ -6407,7 +7089,7 @@ bool TryFusedDecodeHyperMix(
                                      : (blockInput ? int(blockInput->Count(0) / 2048) : 0),
                    cudaStreamPerThread};
     if (FastllmCudaRuntimeArch() == 120 && !CanRunVerifyCohort(deviceId)) return false;
-    if ((FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 120) || hcCount != 4 || !std::isfinite(eps) || eps < 0.0f) return false;
+    if (!DecodeFusion::Current().hasLocalKernels() || hcCount != 4 || !std::isfinite(eps) || eps < 0.0f) return false;
     if (mixedType != FLOAT32 && mixedType != FLOAT16) return false;
     if (hyperInput.dataDevice != CUDA || hyperInput.dataType != FLOAT32 || !hyperInput.cudaData ||
         hyperInput.dims.empty() || hyperInput.dims.back() != 8192 ||
@@ -6423,18 +7105,32 @@ bool TryFusedDecodeHyperMix(
         bool(injectWeight) != bool(injectionOut) || (outProjWeight && !blockInput)) {
         return false;
     }
-    auto checkHalf2D = [&](const Data &w, int r0, int r1) {
-        return w.dataDevice == CUDA && w.dataType == FLOAT16 && w.cudaData && !w.multiDeviceData &&
+    // Retain the FP32 router input for FP8 output projection and shared experts.
+    if (outProjWeight && outProjWeight->dataType == FP8_E4M3 && FastllmCudaRuntimeArch() == 75)
+        mixedType = FLOAT32;
+    const bool fp8Mix = rows == 8 && injectWeight && FastllmCudaRuntimeArch() == 75 &&
+        ((outProjWeight && allowPeerShard && mixedType == FLOAT32 &&
+          outProjWeight->dataType == FP8_E4M3 &&
+          CanDeferSm7xOutputProjection(*outProjWeight, deviceId, rows, true)) ||
+         (!allowPeerShard && !blockInput && mixedType == FLOAT16)) &&
+        fp8_fused::ValidBlock128Fp8RowMajor(downWeight, deviceId, 8192, 256) &&
+        fp8_fused::ValidBlock128Fp8RowMajor(upWeight, deviceId, 256, 8192) &&
+        fp8_fused::ValidBlock128Fp8RowMajor(*injectWeight, deviceId, 8192, 4);
+    const bool fp8Hc = fp8Mix || (downWeight.dataType == FP8_E4M3 && upWeight.dataType == FP8_E4M3 &&
+        (!injectWeight || injectWeight->dataType == FP8_E4M3) && allowPeerShard &&
+        FastllmCudaRuntimeArch() == 75 && !outProjWeight);
+    auto checkHcWeight = [&](const Data &w, int r0, int r1) {
+        return w.dataDevice == CUDA && w.dataType == (fp8Hc ? FP8_E4M3 : FLOAT16) && w.cudaData && !w.multiDeviceData &&
                w.dims.size() == 2 && w.dims[0] == r0 && w.dims[1] == r1 &&
                w.dataDeviceIds == std::vector<int>{deviceId} &&
                (reinterpret_cast<uintptr_t>(w.cudaData) & 15) == 0;
     };
     if (normWeight.dataDevice != CUDA || normWeight.dataType != FLOAT32 || !normWeight.cudaData ||
         normWeight.Count(0) != 8192 || normWeight.dataDeviceIds != std::vector<int>{deviceId} ||
-        !checkHalf2D(downWeight, 256, 8192) || !checkHalf2D(upWeight, 8192, 256)) {
+        !checkHcWeight(downWeight, 256, 8192) || !checkHcWeight(upWeight, 8192, 256)) {
         return false;
     }
-    if (injectWeight && !checkHalf2D(*injectWeight, 4, 8192)) return false;
+    if (injectWeight && !checkHcWeight(*injectWeight, 4, 8192)) return false;
 
     // The output precision of the expert backend is independent of HC
     // weight packing. Both FP8 and hybrid experts can produce FP32 here.
@@ -6454,7 +7150,7 @@ bool TryFusedDecodeHyperMix(
             return false;
         }
         if (outProjWeight) {
-            if (outProjWeight->dataDevice != CUDA || outProjWeight->dataType != FLOAT16 ||
+            if (outProjWeight->dataDevice != CUDA || outProjWeight->dataType != (fp8Mix ? FP8_E4M3 : FLOAT16) ||
                 !outProjWeight->cudaData || outProjWeight->dims.size() != 2 ||
                 outProjWeight->dims[0] != 2048 || outProjWeight->dims[1] < 128 ||
                 (outProjWeight->dims[1] % 32) != 0 ||
@@ -6484,6 +7180,7 @@ bool TryFusedDecodeHyperMix(
             return false;
         }
     }
+    if (fp8Hc && !fp8Mix && (!usePeer || peer.worldSize != 2)) return false;
     if (arPrepushed && (!usePeer || !blockInput || outProjWeight)) return false;
     if ((rows > 8 || direct) && usePeer) return false;
     Sm70HyperMixWorkspace *ws = GetSm70HyperMixWorkspace(deviceId);
@@ -6514,6 +7211,29 @@ bool TryFusedDecodeHyperMix(
     const auto *iW = injectWeight ? static_cast<const half *>(injectWeight->cudaData) : nullptr;
     auto *rOut = residualOut ? static_cast<float *>(residualOut->cudaData) : nullptr;
     auto *iOut = injectionOut ? static_cast<float *>(injectionOut->cudaData) : nullptr;
+
+    if (fp8Mix) {
+        Sm70HyperMixPeerBuffers peers{};
+        if (outProjWeight && (!GetSm70HyperMixPeerBuffers(deviceId, peers) || peers.worldSize != 2))
+            return false;
+        auto fp8 = [](const Data &w) {
+            return fp8_fused::FloatWeight(w, FastllmCudaBlockFp8Scales(const_cast<Data &>(w)));
+        };
+        auto down = fp8(downWeight), up = fp8(upWeight), inj = fp8(*injectWeight);
+        if (!down.scales || !up.scales || !inj.scales) return false;
+        if (outProjWeight) {
+            const auto op = fp8(*outProjWeight);
+            if (!op.scales) return false;
+            Sm75Fp8OutputHyperMix<true><<<64, 512, 0, stream>>>(
+                hIn, bIn, op, pInj, nW, down, up, inj, rOut, static_cast<float *>(mixedOut.cudaData),
+                iOut, peers, ws, eps);
+        } else {
+            Sm75Fp8OutputHyperMix<false><<<64, 512, 0, stream>>>(
+                hIn, nullptr, {}, nullptr, nW, down, up, inj, nullptr, static_cast<half *>(mixedOut.cudaData),
+                iOut, peers, ws, eps);
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
 
     // Fast path: 16-warp coalesced exact-FP16 4-page uint4 sentinel 1-hop HyperMix (TP4 & TP2)
     // and local 0-peer fused HyperMix (TP1).
@@ -6636,7 +7356,7 @@ bool TryFusedDecodeHyperMix(
     // Legacy Qwen4Sm70FusedHyperMixTp4UnpackedKernel peer mode assumes four ranks and tagged-u64 slots
     // (never sentinel-prepushed W2 data). Return false on TP2 or when arPrepushed is set
     // so prepushGuard drains arSent and the caller executes the standard AllReduce fallback.
-    if (usePeer && (peer.worldSize != 4 || arPrepushed)) {
+    if (fp8Hc || (usePeer && (peer.worldSize != 4 || arPrepushed))) {
         return false;
     }
 
@@ -6690,7 +7410,7 @@ __global__ void PackSm70MultiLinear4Tile8ContigKernel(
         const half * __restrict__ w2, const half * __restrict__ w3,
         int c1, int c2, int c3,
         uint4 * __restrict__ dst) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     const int tile = blockIdx.x;
     const int tid = threadIdx.x; // 0..127
     const int warp = tid >> 5;   // 0..3
@@ -6733,7 +7453,12 @@ struct Qwen4ProjectionWeights {
 };
 
 template <bool Exact8, bool Conv = false, bool RowMajor = false>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+// Two balanced waves for a 6176-column projection on 68 SMs.
+__global__ __launch_bounds__(128, 6)
+#else
 __global__ __launch_bounds__(128, 8)
+#endif
 void Qwen4Sm70MultiLinear4Packed8ContigKernel(
         const half * __restrict__ input,
         const uint4 * __restrict__ packedW,
@@ -6743,7 +7468,7 @@ void Qwen4Sm70MultiLinear4Packed8ContigKernel(
         int n0, int n1, int n2, int n3,
         int rows, const Sm70BatchConv1DItem *items = nullptr, const float *conv = nullptr,
         float *convolved = nullptr, int width = 0, Qwen4ProjectionWeights original = {}) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     constexpr int rowsPerTile = 16;
     const int rowStart = int(blockIdx.x) * rowsPerTile;
     input += size_t(rowStart) * 2048;
@@ -6883,7 +7608,35 @@ void Qwen4Sm70MultiLinear4Packed8ContigKernel(
 #endif
 }
 
-template <typename InT, typename OutT>
+struct Sm70BatchGdnSeqItem {
+    float *state;
+    float *nextState;
+    float *updates;
+    void *alphaCap;
+    void *betaCap;
+    const float *pendingUpdates;
+    int startRow;
+    int seqLen;
+    int pendingCommitted;
+};
+
+__device__ __forceinline__ float FastSiluPromotedSm70(float x) {
+    const float e = expf(-x);
+    if (!isfinite(e)) return 0.0f;
+#if __CUDA_ARCH__ == 1200
+    return x / (1.0f + e);
+#else
+    const double den = 1.0 + double(e);
+    double rcp;
+    asm("rcp.approx.ftz.f64 %0, %1;" : "=d"(rcp) : "d"(den));
+    rcp = __fma_rn(rcp, __fma_rn(-den, rcp, 1.0), rcp);
+    double q = double(x) * rcp;
+    q = __fma_rn(__fma_rn(-q, den, double(x)), rcp, q);
+    return float(q);
+#endif
+}
+
+template <typename InT, typename OutT, bool FullTile, bool GdnConv = false>
 __global__ __launch_bounds__(128, 8)
 void Qwen4Sm70MultiLinear4Kernel(
         const InT * __restrict__ input,
@@ -6893,8 +7646,18 @@ void Qwen4Sm70MultiLinear4Kernel(
         OutT * __restrict__ o2, OutT * __restrict__ o3,
         int c1, int c2, int c3,
         int n0, int n1, int n2, int n3,
-        int rows, int K) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+        int rows, int K, const float *convWeight = nullptr,
+        const Sm70BatchConv1DItem *convSpec = nullptr) {
+#if QWEN4_LOCAL_FUSION_IMAGE
+    // Stream weights once per verify tile. Keep activations in the read-only cache.
+    if constexpr (FullTile) {
+        rows = 8;
+        K = 2048;
+    }
+    auto loadWeight = [](const uint4 *p) {
+        if constexpr (FullTile) return __ldcs(p);
+        return __ldg(p);
+    };
     const int tid = threadIdx.x;
     const int kWarp = tid >> 5;  // 0..3
     const int lane = tid & 31;
@@ -6926,10 +7689,12 @@ void Qwen4Sm70MultiLinear4Kernel(
 
     float acc[8] = {};
     int s = sBegin;
+    constexpr int unrollPairs = FullTile ? 4 : 1;
+#pragma unroll unrollPairs
     for (; s + 1 < sEnd; s += 2) {
         const int kOff0 = (s << 5) + (qp << 3);
-        const uint4 wv0 = __ldg(reinterpret_cast<const uint4 *>(wRow + kOff0));
-        const uint4 wv1 = __ldg(reinterpret_cast<const uint4 *>(wRow + kOff0 + 32));
+        const uint4 wv0 = loadWeight(reinterpret_cast<const uint4 *>(wRow + kOff0));
+        const uint4 wv1 = loadWeight(reinterpret_cast<const uint4 *>(wRow + kOff0 + 32));
         uint4 a0 = make_uint4(0, 0, 0, 0), a1 = make_uint4(0, 0, 0, 0);
         if (validRow) {
             a0 = MultiLinLoadA8(xRow + kOff0);
@@ -6942,7 +7707,7 @@ void Qwen4Sm70MultiLinear4Kernel(
     }
     for (; s < sEnd; ++s) {
         const int kOff = (s << 5) + (qp << 3);
-        const uint4 wv = __ldg(reinterpret_cast<const uint4 *>(wRow + kOff));
+        const uint4 wv = loadWeight(reinterpret_cast<const uint4 *>(wRow + kOff));
         uint4 a = make_uint4(0, 0, 0, 0);
         if (validRow) a = MultiLinLoadA8(xRow + kOff);
         fp16sm70::Mma884(acc, a.x, a.y, wv.x, wv.y);
@@ -6965,6 +7730,45 @@ void Qwen4Sm70MultiLinear4Kernel(
     }
     __syncthreads();
 
+    if constexpr (GdnConv) {
+        // One CTA owns all eight input rows for eight QKV channels. Round
+        // exactly once before the causal filter and save the raw rollback tile.
+        if (globalColBase < c1) {
+            const int ch = globalColBase + (tid & 7);
+            const int t = tid >> 3;
+            const auto &conv = convSpec[0];
+            float4 *history = reinterpret_cast<float4 *>(conv.state) + ch;
+            if (tid < 64) {
+                const float sum = smem[0][tid] + smem[1][tid] + smem[2][tid] + smem[3][tid];
+                const half raw = __float2half_rn(sum);
+                smem[0][tid] = __half2float(raw);
+                if (conv.captureOut) conv.captureOut[t * n0 + ch] = raw;
+            }
+            __syncthreads();
+            // Stage history separately so the writers cannot race the first three rows.
+            if (tid < 8) {
+                const float4 h = *history;
+                smem[1][tid] = h.y;
+                smem[1][8 + tid] = h.z;
+                smem[1][16 + tid] = h.w;
+                *history = make_float4(smem[0][32 + tid], smem[0][40 + tid],
+                                       smem[0][48 + tid], smem[0][56 + tid]);
+            }
+            __syncthreads();
+            if (tid < 64) {
+                const float4 w = __ldg(reinterpret_cast<const float4 *>(convWeight) + ch);
+                const float a = t < 3 ? smem[1][tid] : smem[0][tid - 24];
+                const float b = t < 2 ? smem[1][tid + 8] : smem[0][tid - 16];
+                const float c = t < 1 ? smem[1][tid + 16] : smem[0][tid - 8];
+                float v = fastllm::cuda_conv::Accumulate<half, false>(0.f, a, w.x);
+                v = fastllm::cuda_conv::Accumulate<half, false>(v, b, w.y);
+                v = fastllm::cuda_conv::Accumulate<half, false>(v, c, w.z);
+                v = fastllm::cuda_conv::Accumulate<half, false>(v, smem[0][tid], w.w);
+                reinterpret_cast<float *>(o0)[t * n0 + ch] = FastSiluPromotedSm70(v);
+            }
+            return;
+        }
+    }
     if (tid < rows * 8) {
         const int rr = tid >> 3;
         const int cc = tid & 7;
@@ -6982,39 +7786,51 @@ void Qwen4Sm70MultiLinear4Kernel(
 // ============================================================================
 // Single-Kernel SM70 GDN Verify
 // ============================================================================
-
-struct Sm70BatchGdnSeqItem {
-    float *state;
-    float *nextState;
-    float *updates;
-    void *alphaCap;
-    void *betaCap;
-    const float *pendingUpdates;
-    int startRow;
-    int seqLen;
-    int pendingCommitted;
-};
-
-__device__ __forceinline__ float FastSiluPromotedSm70(float x) {
-    const float e = expf(-x);
-    if (!isfinite(e)) return 0.0f;
-#if __CUDA_ARCH__ == 1200
-    return x / (1.0f + e);
-#else
-    const double den = 1.0 + double(e);
-    double rcp;
-    asm("rcp.approx.ftz.f64 %0, %1;" : "=d"(rcp) : "d"(den));
-    rcp = __fma_rn(rcp, __fma_rn(-den, rcp, 1.0), rcp);
-    double q = double(x) * rcp;
-    q = __fma_rn(__fma_rn(-q, den, double(x)), rcp, q);
-    return float(q);
+// On Turing the promoted SiLU dominates repeated Q/K work. Compute all QKV
+// convolutions once, keeping the previous four samples and SiLU rounding.
+__global__ void Qwen4Sm75GdnQkvKernel(
+        const half *__restrict__ qkvRaw, const float *__restrict__ convWeight,
+        const Sm70BatchConv1DItem *__restrict__ convSpec,
+        const Sm70BatchGdnSeqItem *__restrict__ gdnSpec,
+        Sm70HyperMixWorkspace *__restrict__ ws, int keyHeads, int valueHeads) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    const int c = threadIdx.x & 31;
+    const int ch = blockIdx.x * 32 + c;
+    const int tok = threadIdx.x >> 5;
+    const int width = (2 * keyHeads + valueHeads) * 128;
+    const auto &conv = convSpec[0];
+    const auto &spec = gdnSpec[0];
+    const int sequence = spec.seqLen;
+    auto *history = reinterpret_cast<float4 *>(conv.state) + ch;
+    const float4 w = __ldg(reinterpret_cast<const float4 *>(convWeight) + ch);
+    __shared__ float samples[12][32];
+    if (tok == 0) {
+        const float4 h = *history;
+        samples[0][c] = h.x; samples[1][c] = h.y; samples[2][c] = h.z; samples[3][c] = h.w;
+    }
+    if (tok < sequence) {
+        const half raw = __ldg(qkvRaw + (spec.startRow + tok) * width + ch);
+        if (conv.captureOut) conv.captureOut[tok * width + ch] = raw;
+        samples[4 + tok][c] = __half2float(raw);
+    }
+    __syncthreads();
+    if (tok >= sequence) return;
+    float val = fastllm::cuda_conv::Accumulate<half, false>(0.f, samples[tok + 1][c], w.x);
+    val = fastllm::cuda_conv::Accumulate<half, false>(val, samples[tok + 2][c], w.y);
+    val = fastllm::cuda_conv::Accumulate<half, false>(val, samples[tok + 3][c], w.z);
+    val = fastllm::cuda_conv::Accumulate<half, false>(val, samples[tok + 4][c], w.w);
+    ws->gdnQkv[tok * width + ch] = FastSiluPromotedSm70(val);
+    if (tok == 0) {
+        *history = make_float4(samples[sequence][c], samples[sequence + 1][c],
+                               samples[sequence + 2][c], samples[sequence + 3][c]);
+    }
 #endif
 }
 
 // 64-CTA 512-thread warp-local GDN Verify (dim3(8, 8), VTILE=16, 64B coalesced .cs state).
 __global__ __launch_bounds__(512, 2)
 void Qwen4Sm70GdnVerifyFusedKernel(
-        const half * __restrict__ qkvRaw,
+        const half * __restrict__ qkvRaw, const float *convolved,
         const half * __restrict__ zGate,
         const half * __restrict__ betaRaw,
         const half * __restrict__ alphaRaw,
@@ -7027,7 +7843,7 @@ void Qwen4Sm70GdnVerifyFusedKernel(
         half * __restrict__ coreOut,
         Sm70HyperMixWorkspace * __restrict__ ws,
         int keyHeads, int valueHeads, float recurrentEps, float normEps, float inverseHead) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     constexpr int KEY_DIM = 128;
     constexpr int VALUE_DIM = 128;
     constexpr int VTILE = 16;
@@ -7042,9 +7858,12 @@ void Qwen4Sm70GdnVerifyFusedKernel(
     const int keyHead = valueHead / repeat;
     const int vBase = tile * VTILE;
     const int qkvChannels = (2 * keyHeads + valueHeads) * KEY_DIM;
-
     ws += blockIdx.z;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    if (!convolved) convolved = ws->gdnQkv;
+#else
     const Sm70BatchConv1DItem cItem = convSpec[blockIdx.z];
+#endif
     const Sm70BatchGdnSeqItem gItem = gdnSpec[blockIdx.z];
     const int rowBase = gItem.startRow;
     const int sequence = gItem.seqLen;
@@ -7053,7 +7872,12 @@ void Qwen4Sm70GdnVerifyFusedKernel(
     __shared__ __align__(16) float sQ[8][KEY_DIM];
     __shared__ __align__(16) float sK[8][KEY_DIM];
     __shared__ float sV[8][VTILE];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    // One previous update is shared by all 16 value warps in the block.
+    __shared__ float sPending[8][KEY_DIM + VTILE + 4];  // key, 16 deltas, decay, padding
+#else
     __shared__ float sVBuf[VTILE][12];
+#endif
     __shared__ float sB[8];
     __shared__ float sG[8];
     __shared__ float sTileSq[8][VTILE];
@@ -7065,16 +7889,39 @@ void Qwen4Sm70GdnVerifyFusedKernel(
     const float4 myState4 = LoadGlobalCsF32x4(
         reinterpret_cast<const float4 *>(headState + uint64_t(sRow) * VALUE_DIM + vBase) + sV4);
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 750
     // ------------------------------------------------------------------------
     // Phase 1: Parallel Conv1D(QK) in warps 0..7 + V/Gates load in warps 8..15!
     // ------------------------------------------------------------------------
     float4 *histBase4 = reinterpret_cast<float4 *>(cItem.state);
     const bool ownsQKWrite = ((valueHead % repeat) == (repeat - 1) && tile == 7);
     half *capBase = cItem.captureOut;
+#endif
     half *reqAlphaCap = static_cast<half *>(gItem.alphaCap);
     half *reqBetaCap = static_cast<half *>(gItem.betaCap);
     float *reqUpdates = gItem.updates;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    if (gItem.pendingUpdates) {
+        const int count = min(8, gItem.pendingCommitted);
+        // Round up to five warps per record so a warp never straddles updates.
+        for (int idx = tid; idx < count * 160; idx += 512) {
+            const int pt = idx / 160;
+            const int c = idx % 160;
+            if (c <= KEY_DIM + VTILE) {
+                const float *u = gItem.pendingUpdates +
+                    (uint64_t(pt) * valueHeads + valueHead) * (KEY_DIM + VALUE_DIM + 1);
+                sPending[pt][c] = __ldg(u + (c == KEY_DIM + VTILE ? KEY_DIM + VALUE_DIM :
+                                              c >= KEY_DIM ? c + vBase : c));
+            }
+        }
+    }
+    if (tid >= 256) {
+        const int t2 = tid - 256;
+        if (t2 < sequence * VTILE) {
+            sV[t2 >> 4][t2 & 15] = convolved[(t2 >> 4) * qkvChannels + (2 * keyHeads + valueHead) * 128 + vBase + (t2 & 15)];
+        }
+#else
     const int chVBase = (2 * keyHeads + valueHead) * KEY_DIM + vBase;
     float4 wV = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float h_0 = 0.0f, h_1 = 0.0f, h_2 = 0.0f, h_3 = 0.0f;
@@ -7138,6 +7985,7 @@ void Qwen4Sm70GdnVerifyFusedKernel(
             const float4 hv = histBase4[chVBase + c];
             sVBuf[c][0] = hv.x; sVBuf[c][1] = hv.y; sVBuf[c][2] = hv.z; sVBuf[c][3] = hv.w;
         }
+#endif
         if (t2 >= 160 && (t2 - 160) < sequence) {
             const int tk = t2 - 160;
             const float aLogNegExp = -expf(__ldg(aLog + valueHead));
@@ -7160,14 +8008,21 @@ void Qwen4Sm70GdnVerifyFusedKernel(
             }
         }
     }
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 750
     __syncthreads();
     if (tid == 0) atomicAdd(&ws->gdnKhReadDone[keyHead], 1);
 
     // Parallel L2Norm(QK) in warps 0..7 + V Conv1D in warps 8..11!
+#endif
     if (warp < sequence) {
         const int token = warp;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+        const float4 qv = reinterpret_cast<const float4 *>(convolved + token * qkvChannels + keyHead * 128)[lane];
+        const float4 kv = reinterpret_cast<const float4 *>(convolved + token * qkvChannels + (keyHeads + keyHead) * 128)[lane];
+#else
         const float4 qv = reinterpret_cast<const float4 *>(sQ[token])[lane];
         const float4 kv = reinterpret_cast<const float4 *>(sK[token])[lane];
+#endif
         float qs = qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w;
         float ks = kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w;
 #pragma unroll
@@ -7196,6 +8051,7 @@ void Qwen4Sm70GdnVerifyFusedKernel(
             record[lane * 4 + 2] = kn.z;
             record[lane * 4 + 3] = kn.w;
         }
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 750
     } else if (tid >= 256 && (tid - 256) < sequence * VTILE) {
         const int t2 = tid - 256;
         const int tok = t2 >> 4;
@@ -7210,6 +8066,7 @@ void Qwen4Sm70GdnVerifyFusedKernel(
                 sVBuf[c][sequence + 0], sVBuf[c][sequence + 1],
                 sVBuf[c][sequence + 2], sVBuf[c][sequence + 3]);
         }
+#endif
     }
     // Write register-prefetched float4 headState (already arrived from HBM!) into sState right before Phase 2!
     sState[sV4 * 4 + 0][sRow] = myState4.x;
@@ -7225,7 +8082,20 @@ void Qwen4Sm70GdnVerifyFusedKernel(
     if (gItem.pendingCommitted > 0 && gItem.pendingUpdates) {
         const float *pendingUpdates = gItem.pendingUpdates;
         const int pendingCommitted = gItem.pendingCommitted;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+#pragma unroll 2
+#endif
         for (int pt = 0; pt < pendingCommitted; ++pt) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+            const float *u = pt < 8 ? sPending[pt] : pendingUpdates +
+                (uint64_t(pt) * valueHeads + valueHead) * (KEY_DIM + VALUE_DIM + 1);
+            const float decay = u[pt < 8 ? KEY_DIM + VTILE : KEY_DIM + VALUE_DIM];
+            const float delta = u[KEY_DIM + (pt < 8 ? 0 : vBase) + warp];
+            const float k0 = u[lane * 4 + 0];
+            const float k1 = u[lane * 4 + 1];
+            const float k2 = u[lane * 4 + 2];
+            const float k3 = u[lane * 4 + 3];
+#else
             const float *u = pendingUpdates + (uint64_t(pt) * valueHeads + valueHead) * (KEY_DIM + VALUE_DIM + 1);
             const float decay = __ldg(&u[KEY_DIM + VALUE_DIM]);
             const float delta = __ldg(&u[KEY_DIM + vBase + warp]);
@@ -7233,6 +8103,7 @@ void Qwen4Sm70GdnVerifyFusedKernel(
             const float k1 = __ldg(u + lane * 4 + 1);
             const float k2 = __ldg(u + lane * 4 + 2);
             const float k3 = __ldg(u + lane * 4 + 3);
+#endif
             s.x = fmaf(k0, delta, __fmul_rn(s.x, decay));
             s.y = fmaf(k1, delta, __fmul_rn(s.y, decay));
             s.z = fmaf(k2, delta, __fmul_rn(s.z, decay));
@@ -7360,6 +8231,7 @@ void Qwen4Sm70GdnVerifyFusedKernel(
         StoreGlobalCsF32x4(
             reinterpret_cast<float4 *>(headNextState + uint64_t(sRow) * VALUE_DIM + vBase) + sV4, out4);
     }
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 750
     // Deferred histBase4[chQK] write at kernel tail -> ZERO spin-wait on gdnKhReadDone!
     if (ownsQKWrite) {
         if (tid == 0) {
@@ -7371,6 +8243,7 @@ void Qwen4Sm70GdnVerifyFusedKernel(
             histBase4[chQK] = make_float4(h_0, h_1, h_2, h_3);
         }
     }
+#endif
 #endif
 }
 
@@ -7391,7 +8264,7 @@ void Qwen4Sm70DFlashGatherFcNormKernel(
         half * __restrict__ scHalfOut,
         Sm70HyperMixWorkspace * __restrict__ ws,
         int rows, float eps) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     constexpr int kHidden = 2048;
     constexpr int kTotalK = 10240;
     const int bid = blockIdx.x;   // 0..127 (16 cols/CTA = 2048 cols, 4 CTAs/SM -> 100% co-resident!)
@@ -7512,7 +8385,7 @@ void Qwen4Sm70LinearFp16ToBf16Kernel(
         const half * __restrict__ weight,
         __nv_bfloat16 * __restrict__ output,
         int rows, int K, int N) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     const int tid = threadIdx.x;
     const int kWarp = tid >> 5;
     const int lane = tid & 31;
@@ -7599,7 +8472,7 @@ void Qwen4Sm70PleTailFusedKernel(
         float * __restrict__ pleOut,
         Sm70HyperMixWorkspace * __restrict__ ws,
         int rows, float eps) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     constexpr int kHidden = 2048;
     constexpr int kChannels = 8192;
     constexpr int kHistLen = 9; // (4 - 1) * 3
@@ -7762,6 +8635,8 @@ void Qwen4Sm70PleTailFusedKernel(
 static const uint4 *GetOrPackSm70MultiLinear4(int device, const Data *const *weights, int count,
                                              const int widths[4], const int colOffsets[5], int columns) {
     if (columns <= 0 || columns % 16 != 0) return nullptr;
+    // Avoid a second copy of the attention projections in low-memory TP.
+    if (FastllmCudaRuntimeArch() == 75 && !GetCudaEmbeddingRequested()) return nullptr;
     Sm70WeightPackKey key{Sm70PackKind::Projection, device, {}, {}};
     const half *w[4] = {};
     for (int i = 0; i < count; ++i) {
@@ -7817,7 +8692,7 @@ bool TryFusedDecodeProjections(
         Data *const *outputs,
         int count, const void *convSpec, const float *convWeight, int width) {
     if (convSpec && (!convWeight || width != 8 || count != 4 || (uintptr_t(convWeight) & 15))) return false;
-    if (FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 120) return false;
+    if (!DecodeFusion::Current().hasLocalKernels()) return false;
     if (!weights || !outputs || count < 2 || count > 4) return false;
     if (input.dataDevice != CUDA || input.dataType != FLOAT16 || !input.cudaData ||
         input.multiDeviceData || input.dims.empty() || input.dims.back() <= 0) {
@@ -7835,6 +8710,13 @@ bool TryFusedDecodeProjections(
     const int rows = int(rows64);
     const int device = input.dataDeviceIds.empty() ? FastllmCudaGetDevice() : input.dataDeviceIds[0];
 
+    // The indirect QSA graph supplies the indexer alongside Q/K/V.
+    if (!convSpec && count == 4 && rows == 8 && K == 2048 && FastllmCudaRuntimeArch() == 75 &&
+        weights[0] && weights[0]->dataType == FP8_E4M3) {
+        Data *fp8[4];
+        for (int i = 0; i < 4; ++i) fp8[i] = const_cast<Data *>(weights[i]);
+        return TryProjectQsaWithIndexer(input, fp8, outputs);
+    }
     const half *wPtrs[4] = {nullptr, nullptr, nullptr, nullptr};
     int widths[4] = {0, 0, 0, 0};
     int colOffsets[5] = {0, 0, 0, 0, 0};
@@ -7863,7 +8745,7 @@ bool TryFusedDecodeProjections(
         if (!PrepareOutput(*outputs[i], (convSpec && !i) ? FLOAT32 : FLOAT16, outDims, device)) return false;
         oPtrs[i] = static_cast<half *>(outputs[i]->cudaData);
     }
-    if (K == 2048 && (colOffset % 16) == 0 && device >= 0 && device < 8) {
+    if ((!convSpec || FastllmCudaRuntimeArch() == 120) && K == 2048 && (colOffset % 16) == 0 && device >= 0 && device < 8) {
         if (DirectVerifyWeights::Enabled() && FastllmCudaRuntimeArch() == 120) {
             const Qwen4ProjectionWeights direct{{wPtrs[0], wPtrs[1], wPtrs[2], wPtrs[3]}};
             auto launch = [&](auto conv) {
@@ -7909,15 +8791,21 @@ bool TryFusedDecodeProjections(
             return cudaGetLastError() == cudaSuccess;
         }
     }
-    if (convSpec) return false;
     if (rows > 8) return false;
-    Qwen4Sm70MultiLinear4Kernel<half, half><<<totalTiles8, 128, 0, cudaStreamPerThread>>>(
-        static_cast<const half *>(input.cudaData),
-        wPtrs[0], wPtrs[1], wPtrs[2], wPtrs[3],
-        oPtrs[0], oPtrs[1], oPtrs[2], oPtrs[3],
-        colOffsets[1], colOffsets[2], colOffsets[3],
-        widths[0], widths[1], widths[2], widths[3],
-        rows, K);
+    auto launch = [&](auto full, auto conv) {
+        Qwen4Sm70MultiLinear4Kernel<half, half, decltype(full)::value, decltype(conv)::value>
+            <<<totalTiles8, 128, 0, cudaStreamPerThread>>>(
+            static_cast<const half *>(input.cudaData),
+            wPtrs[0], wPtrs[1], wPtrs[2], wPtrs[3],
+            oPtrs[0], oPtrs[1], oPtrs[2], oPtrs[3],
+            colOffsets[1], colOffsets[2], colOffsets[3],
+            widths[0], widths[1], widths[2], widths[3],
+            rows, K, convWeight,
+            static_cast<const Sm70BatchConv1DItem *>(convSpec));
+    };
+    if (convSpec) launch(std::true_type{}, std::true_type{});
+    else if (rows == 8 && K == 2048 && FastllmCudaRuntimeArch() == 75) launch(std::true_type{}, std::false_type{});
+    else launch(std::false_type{}, std::false_type{});
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -7938,13 +8826,14 @@ bool TryFusedGdnVerify(
         float recurrentEps,
         float normEps,
         int deviceId, int requests) {
-    if (FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 120) return false;
+    if (!DecodeFusion::Current().hasLocalKernels()) return false;
     if (!indirectConvSpec || !indirectGdnSpec || keyHeads <= 0 || keyHeads > 16 ||
         (valueHeads != 8 && valueHeads != 16 && valueHeads != 32) ||
         (valueHeads % keyHeads) != 0) {
         return false;
     }
-    if (qkv.dataDevice != CUDA || qkv.dataType != FLOAT16 || !qkv.cudaData || qkv.dims.size() != 3 ||
+    const bool preconvolved = qkv.dataType == FLOAT32 && FastllmCudaRuntimeArch() == 75;
+    if (qkv.dataDevice != CUDA || (!preconvolved && qkv.dataType != FLOAT16) || !qkv.cudaData || qkv.dims.size() != 3 ||
         qkv.dims[0] != 1 || qkv.dims[1] < 1 || requests <= 0 || qkv.dims[1] > 8 * requests ||
         qkv.dims[2] != (2 * keyHeads + valueHeads) * 128) {
         return false;
@@ -7971,8 +8860,16 @@ bool TryFusedGdnVerify(
     if (!PrepareOutput(coreOut, FLOAT16, {1, rows, valueHeads * 128}, deviceId)) return false;
 
     const float inverseHead = 1.0f / std::sqrt(128.0f);
+    if (!preconvolved && FastllmCudaRuntimeArch() == 75) {
+        Qwen4Sm75GdnQkvKernel<<<4 * (2 * keyHeads + valueHeads), 256, 0, cudaStreamPerThread>>>(
+            static_cast<const half *>(qkv.cudaData), static_cast<const float *>(convWeight.cudaData),
+            static_cast<const Sm70BatchConv1DItem *>(indirectConvSpec),
+            static_cast<const Sm70BatchGdnSeqItem *>(indirectGdnSpec), ws, keyHeads, valueHeads);
+        if (cudaGetLastError() != cudaSuccess) return false;
+    }
     Qwen4Sm70GdnVerifyFusedKernel<<<dim3(8, valueHeads, requests), 512, 0, cudaStreamPerThread>>>(
-        static_cast<const half *>(qkv.cudaData),
+        preconvolved ? nullptr : static_cast<const half *>(qkv.cudaData),
+        preconvolved ? static_cast<const float *>(qkv.cudaData) : nullptr,
         static_cast<const half *>(z.cudaData),
         static_cast<const half *>(beta.cudaData),
         static_cast<const half *>(alpha.cudaData),
@@ -8000,7 +8897,7 @@ void Qwen4Sm70DFlashFcPeerShardKernel(
         Sm70HyperMixPeerBuffer * __restrict__ wsSelf,
         Sm70HyperMixPeerBuffer * __restrict__ wsRoot,
         int peerSlot, int rows) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     constexpr int kTotalK = 10240;
     constexpr int kCtas = (kWorldSize == 2) ? 128 : 64;
     const int bid = blockIdx.x;  // TP4: 0..63 (512 cols), TP2: 0..127 (1024 cols)
@@ -8102,7 +8999,7 @@ void Qwen4Sm70DFlashGatherFcNormTp2RootKernel(
         half * __restrict__ scHalfOut,
         Sm70HyperMixPeerBuffer * __restrict__ wsSelf,
         int rows, float eps) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     constexpr int kHidden = 2048;
     constexpr int kTotalK = 10240;
     const int bid = blockIdx.x;  // 0..127 -> 8 cols/rank x 2 ranks = 16 cols/CTA!
@@ -8241,7 +9138,7 @@ void Qwen4Sm70DFlashGatherFcNormTp4RootKernel(
         half * __restrict__ scHalfOut,
         Sm70HyperMixPeerBuffer * __restrict__ wsSelf,
         int rows, float eps) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     constexpr int kHidden = 2048;
     constexpr int kTotalK = 10240;
     const int bid = blockIdx.x;  // 0..63 -> 8 cols/rank x 4 ranks = 32 cols/CTA!
@@ -8376,7 +9273,7 @@ void Qwen4Sm70DFlashGatherFcNormTp4RootKernel(
 }
 
 bool PrepareSm70DFlashFcTp4(int rootDevice, const Data &fcWeight, const void **peerShards) {
-    if ((FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 120) || !peerShards || rootDevice < 0 || rootDevice >= 8) return false;
+    if (!DecodeFusion::Current().hasLocalKernels() || !peerShards || rootDevice < 0 || rootDevice >= 8) return false;
     if (fcWeight.dataDevice != CUDA || fcWeight.dataType != FLOAT16 || !fcWeight.cudaData ||
         fcWeight.dims != std::vector<int>({2048, 10240}) ||
         (reinterpret_cast<uintptr_t>(fcWeight.cudaData) & 15) != 0) return false;
@@ -8405,7 +9302,7 @@ bool PrepareSm70DFlashFcTp4(int rootDevice, const Data &fcWeight, const void **p
 }
 
 bool TryDraftFcPeerShard(int deviceId, int rows, const std::vector<Data> &features, const void *shard) {
-    if ((FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 120) || rows != 8 || features.size() != 5 ||
+    if (!DecodeFusion::Current().hasLocalKernels() || rows != 8 || features.size() != 5 ||
         deviceId < 0 || deviceId >= 8) return false;
     const auto *fcShard = static_cast<const half *>(shard);
     if (!fcShard) return false;
@@ -8450,8 +9347,19 @@ bool TrySm70DFlashPrecomputeAllKv(
         Data &scHalf,
         Data &outAllKv,
         bool tp4FcSharded) {
-    if (FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 120) return false;
+    if (!DecodeFusion::Current().hasLocalKernels()) return false;
     if (rows != 8 || features.size() != 5) return false;
+    if (!tp4FcSharded && FastllmCudaRuntimeArch() == 75 && fcWeight.dataType == NVFP4_BLOCK_16 &&
+        allKvWeight.dataType == NVFP4_BLOCK_16 && allKvWeight.dims == std::vector<int>({2560, 2048}) &&
+        normWeight.dataDevice == CUDA && normWeight.cudaData && normWeight.dataType == FLOAT32 &&
+        normWeight.dataDeviceIds == fcWeight.dataDeviceIds && normWeight.Count(0) == 2048) {
+        // Keep the two BF16 rounding points in the non-sharded draft.
+        Data projected, normalized;
+        return FastllmCudaDFlashNvfp4Sm75(features.front(), fcWeight, projected, &features) &&
+               PrepareOutput(normalized, BFLOAT16, projected.dims, deviceId) &&
+               FastllmCudaRMSNorm(projected, const_cast<Data &>(normWeight), normalized, eps) &&
+               FastllmCudaDFlashNvfp4Sm75(normalized, allKvWeight, outAllKv);
+    }
     if (fcWeight.dataDevice != CUDA || fcWeight.dataType != FLOAT16 || !fcWeight.cudaData ||
         fcWeight.dims != std::vector<int>({2048, 10240}) ||
         (reinterpret_cast<uintptr_t>(fcWeight.cudaData) & 15) != 0 ||
@@ -8560,7 +9468,7 @@ bool TryFusedPleTail(
         float eps,
         int deviceId, int requests) {
     if (FastllmCudaRuntimeArch() == 120 && !CanRunVerifyCohort(deviceId)) return false;
-    if (FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 120) return false;
+    if (!DecodeFusion::Current().hasLocalKernels()) return false;
     if (hcCount != 4 || convKernel != 4 || dilation != 3) return false;
     if (key.dataDevice != CUDA || key.dataType != FLOAT32 || !key.cudaData ||
         hyperInput.dataDevice != CUDA || hyperInput.dataType != FLOAT32 || !hyperInput.cudaData ||
@@ -8616,6 +9524,7 @@ __device__ __forceinline__ uint64_t PleNextPeerStep(uint64_t s) {
 
 // Kernel 1 (32 CTAs x 256 threads): Rank 0 converts pleEmbeddings FP32->FP16 into ws->normHalf
 // and pushes rows*(K/8) 16B uint4 sentinel packets to Ranks 1..3; Ranks 1..3 receive into ws->normHalf.
+template<bool PackFp8 = false, bool PackHalf = false>
 __global__ __launch_bounds__(256, 4)
 void Qwen4Sm70PleBcastEmbedKernel(
         const float * __restrict__ pleEmbedRank0,
@@ -8623,7 +9532,7 @@ void Qwen4Sm70PleBcastEmbedKernel(
         Sm70HyperMixPeerPtrs peer,
         Sm70HyperMixPeerBuffers sent,
         int rows, int K) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     const int bid = blockIdx.x;  // 0..31 (each CTA owns peer.epochs[bid]!)
     const int tid = threadIdx.x; // 0..255
     __shared__ uint64_t sStep;
@@ -8636,7 +9545,7 @@ void Qwen4Sm70PleBcastEmbedKernel(
 
     const int embedPage = int(sStep & 3ULL);
     const uint4 kSent = make_uint4(kSm70HyperMixSentU32, kSm70HyperMixSentU32, kSm70HyperMixSentU32, kSm70HyperMixSentU32);
-    if (sent.worldSize == 2) {
+    if (sent.worldSize == 2 && !PackHalf) {
         // Exact FP32 PLE embedding broadcast for TP2 (preserves exact FP32 precision matching rows=1).
         const int u4Count = rows * (K >> 2);
         uint4 * __restrict__ dstU4 = reinterpret_cast<uint4 *>(&ws->pleEmbedF32[0][0]);
@@ -8645,6 +9554,9 @@ void Qwen4Sm70PleBcastEmbedKernel(
             for (int idx = bid * 256 + tid; idx < u4Count; idx += 32 * 256) {
                 const uint4 v = __ldg(srcU4 + idx);
                 dstU4[idx] = v;
+                if constexpr (PackFp8)
+                    fp8_fused::PackFloatFragment<false>(ws->pleTiles[(idx >> 5) & 15],
+                        *reinterpret_cast<const float4 *>(&v), idx >> 9);
                 StoreGlobalWtU4(&sent.p0->pleEmbedSent[embedPage][idx], v);
             }
         } else {
@@ -8654,6 +9566,9 @@ void Qwen4Sm70PleBcastEmbedKernel(
                 do { v = LoadGlobalCvU4(slot); } while (IsHyperMixSentU4(v));
                 StoreGlobalCgU4(slot, kSent);
                 dstU4[idx] = v;
+                if constexpr (PackFp8)
+                    fp8_fused::PackFloatFragment<false>(ws->pleTiles[(idx >> 5) & 15],
+                        *reinterpret_cast<const float4 *>(&v), idx >> 9);
             }
         }
         return;
@@ -8677,8 +9592,10 @@ void Qwen4Sm70PleBcastEmbedKernel(
                 *reinterpret_cast<const uint32_t *>(&h3));
             dstU4[idx] = v;
             StoreGlobalWtU4(&sent.p0->pleEmbedSent[embedPage][idx], v);
-            StoreGlobalWtU4(&sent.p1->pleEmbedSent[embedPage][idx], v);
-            StoreGlobalWtU4(&sent.p2->pleEmbedSent[embedPage][idx], v);
+            if constexpr (!PackHalf) {
+                StoreGlobalWtU4(&sent.p1->pleEmbedSent[embedPage][idx], v);
+                StoreGlobalWtU4(&sent.p2->pleEmbedSent[embedPage][idx], v);
+            }
         }
     } else {
         for (int idx = bid * 256 + tid; idx < u4Count; idx += 32 * 256) {
@@ -8690,6 +9607,46 @@ void Qwen4Sm70PleBcastEmbedKernel(
         }
     }
 #endif
+}
+
+// Each CTA owns sixteen output features. Reuse the FP32 decomposition
+// and K-warp reduction order of FloatTileLinear, sending peer output directly
+// to the existing PLE tail in 16-byte packets.
+__global__ __launch_bounds__(128)
+void Sm75Fp8PleShard(fp8_fused::FloatProjectionWeight key, fp8_fused::FloatProjectionWeight value,
+                     float *keyOut, float *valueOut, const Sm70HyperMixWorkspace *ws,
+                     Sm70HyperMixPeerPtrs peer, Sm70HyperMixPeerBuffers sent) {
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const bool isKey = blockIdx.x < 256;
+    const int col = int(isKey ? blockIdx.x : blockIdx.x - 256) * 16;
+    const int cb = col + peer.rank * (isKey ? 4096 : 1024);
+    float sum[4] = {};
+    for (int kb = warp; kb < 16; kb += 4)
+        fp8_fused::FloatTileDot<false>(isKey ? key : value, &ws->pleEmbedF32[0][0],
+                                      ws->pleTiles[kb], 0, cb, kb, 8, sum);
+    __shared__ float4 partial[4][32];
+    __shared__ alignas(16) float tile[8][16];
+    partial[warp][lane] = make_float4(sum[0], sum[1], sum[2], sum[3]);
+    __syncthreads();
+    const int r = tid >> 4, c = tid & 15;
+    float acc = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+        acc += reinterpret_cast<const float *>(&partial[i][(c & 7) * 4 + r / 2])[(c / 8) * 2 + r % 2];
+    tile[r][c] = acc;
+    __syncthreads();
+    if (tid < 32) {
+        const int row = tid >> 2, u = (col >> 2) + (tid & 3);
+        const uint4 v = reinterpret_cast<const uint4 *>(tile[row])[tid & 3];
+        if (peer.rank == 0) {
+            float *dst = isKey ? keyOut + row * 4096 : valueOut + row * 2048;
+            reinterpret_cast<uint4 *>(dst)[u] = v;
+        } else {
+            const int page = int(peer.epochs[0] & 3ULL);
+            if (isKey) StoreGlobalWtU4(&sent.p0->pleKeySent[page][u / 512][row][u % 512], v);
+            else StoreGlobalWtU4(&sent.p0->pleValSent[page][u / 128][row][u % 128], v);
+        }
+    }
 }
 
 // Kernel 2 (TP2 exact FP32 x FP16 -> FP32, 640 CTAs x 128 threads):
@@ -8705,7 +9662,7 @@ void Qwen4Sm70PleProjShardTp2F32Kernel(
         Sm70HyperMixPeerPtrs peer,
         Sm70HyperMixPeerBuffers sent,
         int rows, int K) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     const int bid = blockIdx.x;  // 0..639
     const int tid = threadIdx.x; // 0..127
     const int warp = tid >> 5;   // 0..3 (each warp computes 2 output cols)
@@ -8796,7 +9753,7 @@ void Qwen4Sm70PleProjShardKernel(
         Sm70HyperMixPeerPtrs peer,
         Sm70HyperMixPeerBuffers sent,
         int rows, int K) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     const int bid = blockIdx.x;  // 0..319
     const int tid = threadIdx.x; // 0..127
     const int kWarp = tid >> 5;  // 0..3
@@ -8863,7 +9820,9 @@ void Qwen4Sm70PleProjShardKernel(
     __syncthreads();
 
     if (tid < rows * 8) {
-        smem[0][tid] = smem[0][tid] + smem[1][tid] + smem[2][tid] + smem[3][tid];
+        const float sum = smem[0][tid] + smem[1][tid] + smem[2][tid] + smem[3][tid];
+        // TP2 replaces the FP16 cuBLAS projections and their casts to float.
+        smem[0][tid] = sent.worldSize == 2 ? __half2float(__float2half_rn(sum)) : sum;
     }
     __syncthreads();
 
@@ -8926,7 +9885,7 @@ void Qwen4Sm70PleTailFusedPeerKernel(
         Sm70HyperMixPeerPtrs peer,
         Sm70HyperMixPeerBuffers sent,
         int rows, float eps) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     constexpr int kHidden = 2048;
     constexpr int kChannels = 8192;
     constexpr int kHistLen = 9;
@@ -9144,7 +10103,7 @@ void Qwen4Sm70PlePeerRecvResidualKernel(
         Sm70HyperMixPeerPtrs peer,
         Sm70HyperMixPeerBuffer * __restrict__ wsSelf,
         int rows) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     constexpr int kChannels = 8192;
     const int bid = blockIdx.x;  // 0..31 (each CTA owns peer.epochs[bid] and handles 2x 128-ch blocks!)
     const int tid = threadIdx.x; // 0..255
@@ -9177,6 +10136,25 @@ void Qwen4Sm70PlePeerRecvResidualKernel(
 
 } // namespace
 
+bool CanShardSm75Fp8Ple(const Data &key, const Data &value, int deviceId, int rows) {
+    if (rows != 8 || FastllmCudaRuntimeArch() != 75 ||
+        !fp8_fused::ValidBlock128Fp8RowMajor(key, deviceId, 2048, 8192) ||
+        !fp8_fused::ValidBlock128Fp8RowMajor(value, deviceId, 2048, 2048) ||
+        !fp8_fused::Fp8FusedImageSupports()) return false;
+    Sm70HyperMixPeerBuffers peers{};
+    return GetSm70HyperMixPeerBuffers(deviceId, peers) && peers.worldSize == 2 &&
+        FastllmCudaBlockFp8Scales(const_cast<Data &>(key)) &&
+        FastllmCudaBlockFp8Scales(const_cast<Data &>(value));
+}
+
+bool CanShardSm75HalfPle(const Data &key, const Data &value, int deviceId, int rows) {
+    if (rows != 8 || FastllmCudaRuntimeArch() != 75 ||
+        key.dataType != FLOAT16 || value.dataType != FLOAT16 ||
+        key.dims != std::vector<int>({8192, 2048}) || value.dims != std::vector<int>({2048, 2048})) return false;
+    Sm70HyperMixPeerBuffers peers{};
+    return GetSm70HyperMixPeerBuffers(deviceId, peers) && peers.worldSize == 2;
+}
+
 bool TryShardedPle(
         const Data *pleEmbeddings,
         const Data &keyProjWeight,
@@ -9196,7 +10174,7 @@ bool TryShardedPle(
         int dilation,
         float eps,
         int deviceId) {
-    if (FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 120) return false;
+    if (!DecodeFusion::Current().hasLocalKernels()) return false;
     if (hcCount != 4 || convKernel != 4 || dilation != 3) return false;
     if (hyperInput.dataDevice != CUDA || hyperInput.dataType != FLOAT32 || !hyperInput.cudaData ||
         hyperInput.dims.size() != 3 || hyperInput.dims[0] != 1 || hyperInput.dims[2] != 8192) {
@@ -9204,14 +10182,16 @@ bool TryShardedPle(
     }
     const int rows = hyperInput.dims[1];
     if (rows < 1 || rows > 8) return false;
-    if (keyProjWeight.dataDevice != CUDA || keyProjWeight.dataType != FLOAT16 || !keyProjWeight.cudaData ||
+    const bool fp8 = CanShardSm75Fp8Ple(keyProjWeight, valProjWeight, deviceId, rows);
+    const bool directHalfPle = CanShardSm75HalfPle(keyProjWeight, valProjWeight, deviceId, rows);
+    if (keyProjWeight.dataDevice != CUDA || (!fp8 && keyProjWeight.dataType != FLOAT16) || !keyProjWeight.cudaData ||
         keyProjWeight.multiDeviceData || keyProjWeight.dims.size() != 2 || keyProjWeight.dims[0] != 8192 ||
         (reinterpret_cast<uintptr_t>(keyProjWeight.cudaData) & 15) != 0) {
         return false;
     }
     const int K = keyProjWeight.dims[1];
     if (K < 128 || (K % 64) != 0 || K > 4096 || rows * (K >> 1) > 32768) return false;
-    if (valProjWeight.dataDevice != CUDA || valProjWeight.dataType != FLOAT16 || !valProjWeight.cudaData ||
+    if (valProjWeight.dataDevice != CUDA || (!fp8 && valProjWeight.dataType != FLOAT16) || !valProjWeight.cudaData ||
         valProjWeight.multiDeviceData || valProjWeight.dims != std::vector<int>({2048, K}) ||
         (reinterpret_cast<uintptr_t>(valProjWeight.cudaData) & 15) != 0) {
         return false;
@@ -9261,13 +10241,27 @@ bool TryShardedPle(
     }
 
     const auto stream = cudaStreamPerThread;
-    Qwen4Sm70PleBcastEmbedKernel<<<32, 256, 0, stream>>>(pleEmbedPtr, ws, peerPtrs, sent, rows, K);
-    if (sent.worldSize == 2) {
+    if (fp8) {
+        Qwen4Sm70PleBcastEmbedKernel<true><<<32, 256, 0, stream>>>(pleEmbedPtr, ws, peerPtrs, sent, rows, K);
+        auto proj = [](const Data &w) {
+            return fp8_fused::FloatWeight(w, FastllmCudaBlockFp8Scales(const_cast<Data &>(w)));
+        };
+        Sm75Fp8PleShard<<<320, 128, 0, stream>>>(proj(keyProjWeight), proj(valProjWeight),
+            keyBuf, valBuf, ws, peerPtrs, sent);
+    } else if (directHalfPle) {
+        Qwen4Sm70PleBcastEmbedKernel<false, true><<<32, 256, 0, stream>>>(pleEmbedPtr, ws, peerPtrs, sent, rows, K);
+        Qwen4Sm70PleProjShardKernel<<<640, 128, 0, stream>>>(
+            static_cast<const half *>(keyProjWeight.cudaData),
+            static_cast<const half *>(valProjWeight.cudaData),
+            keyBuf, valBuf, ws, peerPtrs, sent, rows, K);
+    } else if (sent.worldSize == 2) {
+        Qwen4Sm70PleBcastEmbedKernel<false><<<32, 256, 0, stream>>>(pleEmbedPtr, ws, peerPtrs, sent, rows, K);
         Qwen4Sm70PleProjShardTp2F32Kernel<<<640, 128, 0, stream>>>(
             static_cast<const half *>(keyProjWeight.cudaData),
             static_cast<const half *>(valProjWeight.cudaData),
             keyBuf, valBuf, ws, peerPtrs, sent, rows, K);
     } else {
+        Qwen4Sm70PleBcastEmbedKernel<false><<<32, 256, 0, stream>>>(pleEmbedPtr, ws, peerPtrs, sent, rows, K);
         Qwen4Sm70PleProjShardKernel<<<320, 128, 0, stream>>>(
             static_cast<const half *>(keyProjWeight.cudaData),
             static_cast<const half *>(valProjWeight.cudaData),
@@ -9539,11 +10533,16 @@ static void FreeSm70DraftBuffer(T *&buffer) {
 }
 
 bool TryInitPeerDraftHead(const std::vector<int> &devices, size_t maxRows, int hiddenSize, int topK) {
-    if (FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 120) return false;
+    if (!DecodeFusion::Current().hasLocalKernels()) return false;
     const int world = int(devices.size());
     if (world < 2 || world > 4 || maxRows == 0 || hiddenSize <= 0 || topK <= 0 || (hiddenSize & 7) != 0) {
         return false;
     }
+    // An independent checkpoint draft head uses the regular TP2 transport
+    // even when the target uses the SM7x peer kernels. Prepare both before capture.
+    if (world == 2 && FastllmCudaRuntimeArch() == 75 &&
+        !FastllmInitTP2DraftHead(devices[0], devices[1], maxRows, hiddenSize, topK))
+        return false;
     const size_t rawHidden = maxRows * size_t(hiddenSize) * sizeof(half);
     const size_t rawTopk = maxRows * size_t(topK) * 2 * sizeof(int32_t);
     const size_t hiddenSlot = (rawHidden + 255) & ~size_t(255);
@@ -9696,7 +10695,7 @@ void Qwen4Sm70DFlashTopK1Kernel(
         float * __restrict__ outScores,
         Sm70DFlashTopKRowScratch * __restrict__ scratch,
         int N, int topK, int offset) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     constexpr int kChunks = 8;
     const int row = blockIdx.x / kChunks;
     const int chunk = blockIdx.x % kChunks;
@@ -9994,7 +10993,7 @@ void Qwen4Sm70DFlashTopK32Kernel(
         float * __restrict__ outScores,
         Sm70DFlashTopKRowScratch * __restrict__ scratch,
         int N, int topK, int offset) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     constexpr int kChunks = 16;
     const int row = blockIdx.x / kChunks;
     const int chunk = blockIdx.x % kChunks;
@@ -10165,7 +11164,7 @@ void Qwen4Sm70DFlashTopK32Kernel(
 
 bool TrySm70DFlashTopK1(const void *logitsHalf, int *outIds, float *outScores,
                         int rows, int channels, int topk, int globalIdOffset, int deviceId) {
-    if (FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 120) return false;
+    if (!DecodeFusion::Current().hasLocalKernels()) return false;
     if (!logitsHalf || !outIds || !outScores) return false;
     if (rows < 1 || rows > INT_MAX / 16 || topk < 1 || topk > 32) return false;
     if (channels < 256 || (channels & 7) != 0 || (reinterpret_cast<uintptr_t>(logitsHalf) & 15) != 0) return false;
@@ -10200,7 +11199,7 @@ void Qwen4Sm70LinearBf16ToFp32Kernel(
         const uint4 * __restrict__ wRow4,
         float * __restrict__ outFp32,
         int rows, int N, int kU4) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     // Keep the BF16 rounding and the FP32 writeback in the projection.
     const int first = int(blockIdx.x) * 8;
     const int col = blockIdx.y;
@@ -10284,7 +11283,7 @@ void Qwen4Sm70LinearBf16ToFp32Kernel(
 } // namespace
 
 bool TrySm70LinearBf16Fp16ToFp32(const Data &input, const Data &weight, Data &output, int deviceId) {
-    if (FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 120) return false;
+    if (!DecodeFusion::Current().hasLocalKernels()) return false;
     if (input.dataDevice != CUDA || input.dataType != BFLOAT16 || !input.cudaData ||
         weight.dataDevice != CUDA || !weight.cudaData ||
         (weight.dataType != FLOAT16 && weight.dataType != BFLOAT16) ||
@@ -10397,7 +11396,7 @@ void Sm70DraftBroadcastSentU4Kernel(
         const uint4 * __restrict__ src, int u4Count,
         uint4 * __restrict__ p1, uint4 * __restrict__ p2, uint4 * __restrict__ p3,
         uint32_t * __restrict__ epochs) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     const int bid = blockIdx.x, tid = threadIdx.x;
     __shared__ uint32_t sSeq;
     if (tid == 0) {
@@ -10424,7 +11423,7 @@ __global__ __launch_bounds__(256)
 void Sm70DraftPeerWaitLoadSentU4Kernel(
         uint4 * __restrict__ dst, int u4Count,
         uint4 * __restrict__ recvBuf, uint32_t * __restrict__ epochs) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     const int bid = blockIdx.x, tid = threadIdx.x;
     __shared__ uint32_t sSeq;
     if (tid == 0) {
@@ -10467,7 +11466,7 @@ __global__ __launch_bounds__(64)
 void Sm70DraftPeerPushSentU4Kernel(
         const uint4 * __restrict__ src, int u4Count,
         uint4 * __restrict__ rootRecv, uint32_t * __restrict__ epochs) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     const int bid = blockIdx.x, tid = threadIdx.x;
     __shared__ uint32_t sSeq;
     if (tid == 0) {
@@ -10494,7 +11493,7 @@ void Sm70DraftRootWaitSumBf16SentU4Kernel(
         uint4 * __restrict__ r3,
         uint4 * __restrict__ out, int u4Count,
         uint32_t * __restrict__ epochs) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     const int bid = blockIdx.x, tid = threadIdx.x;
     __shared__ uint32_t sSeq;
     if (tid == 0) {
@@ -10541,7 +11540,7 @@ void Sm70DraftRootWaitRecvSentU4Kernel(
         uint4 * __restrict__ r2,
         uint4 * __restrict__ r3,
         uint32_t * __restrict__ epochs) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     const int bid = blockIdx.x, tid = threadIdx.x;
     __shared__ uint32_t sSeq;
     if (tid == 0) {
@@ -10583,7 +11582,7 @@ void Sm70DraftRootWaitRecvSentU4Kernel(
 } // namespace
 
 bool FastllmInitSm70Tp4DraftSync(const std::vector<int> &devices) {
-    if ((FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 120) || (devices.size() != 2 && devices.size() != 4)) return false;
+    if (!DecodeFusion::Current().hasLocalKernels() || (devices.size() != 2 && devices.size() != 4)) return false;
     const int world = int(devices.size());
     const int numPeers = world - 1;
     auto &st = GetSm70Tp4DraftSyncState();
@@ -10746,7 +11745,7 @@ void Sm70DraftDynConvBroadcastSentU4Kernel(
         uint4 * __restrict__ p1, uint4 * __restrict__ p2, uint4 * __restrict__ p3,
         uint32_t * __restrict__ epochs,
         int side, int blockSize, int hiddenSize, int groupSize) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     const int bid = blockIdx.x, tid = threadIdx.x;
     __shared__ uint32_t sSeq;
     if (tid == 0) {
@@ -10815,7 +11814,7 @@ void Sm70DraftConvAddRmsNormBroadcastSentU4Kernel(
         uint4 * __restrict__ p1, uint4 * __restrict__ p2, uint4 * __restrict__ p3,
         uint32_t * __restrict__ epochs,
         int blockSize, int packsPerRow8, int packsPerGroup8, float eps) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     const int row = blockIdx.x;
     const int pack = threadIdx.x; // 0..255
     const int lane = pack & 31, warp = pack >> 5;
@@ -10941,7 +11940,7 @@ void Sm70DraftRootWaitSumConvAddRmsNormSentU4Kernel(
         int packsPerRow8,
         int packsPerGroup8,
         float eps) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     constexpr int kBlockSize = 8;
     const int row = blockIdx.x;
     const int pack = threadIdx.x; // 0..255 (8 BF16s = 1 uint4/thread!)
@@ -11095,7 +12094,7 @@ bool FastllmSm70Tp4DraftDynConvBroadcast(const Data &source, const Data &dynamic
                                          const Data &baseKernel, Data &output,
                                          int side, int blockSize, int groupSize, int kernelSize, int deviceId) {
     auto &st = GetSm70Tp4DraftSyncState();
-    if (!st.available || (FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 120) || kernelSize != 2 || blockSize <= 0) return false;
+    if (!st.available || !DecodeFusion::Current().hasLocalKernels() || kernelSize != 2 || blockSize <= 0) return false;
     if (source.dataDevice != CUDA || source.dataType != BFLOAT16 || !source.cudaData ||
         dynamicProjection.dataDevice != CUDA || dynamicProjection.dataType != BFLOAT16 || !dynamicProjection.cudaData ||
         baseKernel.dataDevice != CUDA || baseKernel.dataType != BFLOAT16 || !baseKernel.cudaData ||
@@ -11131,7 +12130,7 @@ bool FastllmSm70Tp4DraftConvAddRmsNormBroadcast(const Data &source, const Data &
                                                 Data *headFp16Out) {
     auto &st = GetSm70Tp4DraftSyncState();
     if (!st.available || (st.worldSize != 2 && st.worldSize != 4) ||
-        (FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 120) || blockSize <= 1 || blockSize > kSm70DraftSyncCtas) return false;
+        !DecodeFusion::Current().hasLocalKernels() || blockSize <= 1 || blockSize > kSm70DraftSyncCtas) return false;
     if (source.dataDevice != CUDA || source.dataType != BFLOAT16 || !source.cudaData ||
         dynamicProjection.dataDevice != CUDA || dynamicProjection.dataType != BFLOAT16 || !dynamicProjection.cudaData ||
         baseKernel.dataDevice != CUDA || baseKernel.dataType != BFLOAT16 || !baseKernel.cudaData ||
@@ -11195,7 +12194,7 @@ bool FastllmSm70Tp4DraftRootWaitSumConvAddRmsNorm(const Data &localPartial, Data
                                                   Data *headFp16Out) {
     auto &st = GetSm70Tp4DraftSyncState();
     if (!st.available || !st.rootBarrier || (st.worldSize != 2 && st.worldSize != 4) ||
-        (FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 120) || blockSize != 8) return false;
+        !DecodeFusion::Current().hasLocalKernels() || blockSize != 8) return false;
     if (headFp16Out && !doHeadBroadcast) return false;
     if (localPartial.dataDevice != CUDA || localPartial.dataType != BFLOAT16 || !localPartial.cudaData ||
         dynamicProjection.dataDevice != CUDA || dynamicProjection.dataType != BFLOAT16 || !dynamicProjection.cudaData ||
@@ -11264,7 +12263,7 @@ void Sm70DraftEmbedRmsNormBf16Kernel(
         DraftSyncU16x4 * __restrict__ hiddenOut,
         DraftSyncU16x4 * __restrict__ normOut,
         int vocabSize, int packsPerRow4, float eps) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     const int row = blockIdx.x;
     const int pack = threadIdx.x; // 0..511 (for hidden=2048)
     const int lane = pack & 31, warp = pack >> 5;
@@ -11323,7 +12322,7 @@ bool FastllmSm70DraftEmbedRmsNormBf16(const Data &tokenIds, const Data &embedWei
                                       const Data &normWeight, float eps,
                                       Data &hiddenOut, Data &normOut) {
     const int arch = FastllmCudaRuntimeArch();
-    if (arch != 70 && arch != 120) return false;
+    if (!DecodeFusion::Current().hasLocalKernels()) return false;
     if (tokenIds.dataDevice != CUDA || !tokenIds.cudaData || tokenIds.dataType != FLOAT32 ||
         embedWeight.dataDevice != CUDA || !embedWeight.cudaData || embedWeight.dataType != BFLOAT16 ||
         embedWeight.multiDeviceData || embedWeight.dims.size() != 2 ||
@@ -11476,7 +12475,7 @@ void Qwen4Sm70BoundedHeadStage1Kernel(
         const float * __restrict__ errNorm,
         Sm70BoundedHeadScratch * __restrict__ out,
         int rows, int V) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -11657,7 +12656,7 @@ void Qwen4Sm70BoundedHeadStage2Kernel(
         Sm70BoundedHeadScratch * __restrict__ buf,
         Sm70BoundedCand * __restrict__ outTop64,
         int rows, int V) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     constexpr int kSlices = 16;
     constexpr int kPerSlice = 12;
     constexpr int kValidCand = 192;
@@ -11958,7 +12957,7 @@ void Sm70BroadcastProposalTokensKernel(
         int32_t * __restrict__ dstRoot,
         Sm70HyperMixPeerBuffers sent,
         int slots) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     const int tid = threadIdx.x;
     Sm70HyperMixPeerBuffer *const wsSelf = sent.self;
     const int seq = LoadGlobalCgS32(&wsSelf->propSeq) + 1;
@@ -11991,7 +12990,7 @@ void Sm70RecvProposalTokensKernel(
         int32_t * __restrict__ dstPeer,
         Sm70HyperMixPeerBuffers sent,
         int slots) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if QWEN4_LOCAL_FUSION_IMAGE
     const int tid = threadIdx.x;
     Sm70HyperMixPeerBuffer *const wsSelf = sent.self;
     const int seq = LoadGlobalCgS32(&wsSelf->propSeq) + 1;
@@ -12022,7 +13021,7 @@ bool TrySyncPeerProposals(
         const void *tokensCudaOnRoot,
         void *dstTokensCuda,
         int slots) {
-    if ((FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 120) || tpRank < 0 || tpRank >= 4 ||
+    if (!DecodeFusion::Current().hasLocalKernels() || tpRank < 0 || tpRank >= 4 ||
         !dstTokensCuda || slots < 1 || slots > 7) {
         return false;
     }
@@ -12050,7 +13049,7 @@ bool IsBoundedHeadEnabled() {
 
 void PrewarmBoundedHead(const Data &weight, int deviceId) {
     if (!Sm70BoundedHeadEnvEnabled()) return;
-    if (FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 120) return;
+    if (!DecodeFusion::Current().hasLocalKernels()) return;
     if (weight.dataDevice != CUDA || weight.dataType != FLOAT16 || !weight.cudaData ||
         weight.dims.size() != 2 || weight.dims[1] != 2048) return;
     GetOrPackSm70BoundedHead(weight, weight.dims[0], deviceId);
@@ -12067,7 +13066,7 @@ bool TryBoundedExactHeadTopK(
     if (!Sm70BoundedHeadEnvEnabled()) return false;
     // Once wider GEMMs are enabled, do not rescan the head in eight-row tiles.
     if (PreferWideVerifyGemm(rows)) return false;
-    if (FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 120) return false;
+    if (!DecodeFusion::Current().hasLocalKernels()) return false;
     if (!outCandidates || rows < 1 || (rows > 8 && FastllmCudaRuntimeArch() != 120) || vocabShard < 128 || certK < 1 || certK > 64) return false;
     if (hidden.dataDevice != CUDA || hidden.dataType != FLOAT32 || !hidden.cudaData ||
         weight.dataDevice != CUDA || weight.dataType != FLOAT16 || !weight.cudaData ||
@@ -12091,7 +13090,7 @@ bool TryBoundedExactHeadTopK(
 }
 
 void PreparePeerDecodeWorkspace(int deviceId) {
-    if (FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 120) return;
+    if (!DecodeFusion::Current().hasLocalKernels()) return;
     GetSm70PackStream(deviceId);
     GetSm70W2Scratch(deviceId);
     GetSm70HyperMixWorkspace(deviceId);
@@ -12106,7 +13105,15 @@ void PreparePeerHyperMixWeights(
         const Data &upWeight,
         const Data *injectWeight,
         const Data *outProjWeight) {
-    if (FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 120) return;
+    if (!DecodeFusion::Current().hasLocalKernels()) return;
+    if (downWeight.dataType == FP8_E4M3 && FastllmCudaRuntimeArch() == 75) {
+        for (auto *w : {&downWeight, &upWeight, injectWeight, outProjWeight}) {
+            if (w && w->dataType == FP8_E4M3 && w->dataDevice == CUDA && w->cudaData &&
+                w->dataDeviceIds == std::vector<int>{deviceId} && !w->scales.empty())
+                FastllmCudaBlockFp8Scales(const_cast<Data &>(*w));
+        }
+        return;
+    }
     if (downWeight.dataDevice != CUDA || downWeight.dataType != FLOAT16 || !downWeight.cudaData ||
         upWeight.dataDevice != CUDA || upWeight.dataType != FLOAT16 || !upWeight.cudaData) {
         return;
@@ -12137,7 +13144,17 @@ void PreparePeerMoeWeights(
         const Data &routerWeight,
         const Data &sharedGateUpWeight,
         const Data &sharedDownWeight) {
-    if (FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 120) return;
+    if (!DecodeFusion::Current().hasLocalKernels()) return;
+    if (FastllmCudaRuntimeArch() == 75 && sharedGateUpWeight.dataType == FP8_E4M3 && sharedDownWeight.dataType == FP8_E4M3 &&
+        sharedDownWeight.dims.size() == 2 && sharedDownWeight.dims[0] == 2048 &&
+        sharedDownWeight.dims[1] == 256 && sharedGateUpWeight.dims == std::vector<int>({512, 2048})) {
+        if (routerWeight.dataType == FLOAT16 && routerWeight.dims == std::vector<int>({256, 2048}) &&
+            routerWeight.dataDeviceIds == std::vector<int>{deviceId})
+            GetOrPackSm70RouterOrShared(deviceId, true, 256, routerWeight);
+        PackSm75Fp8Projection(sharedGateUpWeight, deviceId, Sm70PackKind::SharedGateUp);
+        PackSm75Fp8Projection(sharedDownWeight, deviceId, Sm70PackKind::SharedDown);
+        return;
+    }
     if (routerWeight.dataDevice != CUDA || routerWeight.dataType != FLOAT16 || !routerWeight.cudaData ||
         routerWeight.dims.size() != 2 || routerWeight.dims[0] != 256 || routerWeight.dims[1] != 2048 ||
         sharedGateUpWeight.dataDevice != CUDA || sharedGateUpWeight.dataType != FLOAT16 || !sharedGateUpWeight.cudaData ||
@@ -12157,7 +13174,7 @@ void PreparePeerProjectionWeights(
         int deviceId,
         const Data *const *weights,
         int count) {
-    if ((FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 120) || !weights || count < 2 || count > 4) return;
+    if (!DecodeFusion::Current().hasLocalKernels() || !weights || count < 2 || count > 4) return;
     int widths[4] = {0, 0, 0, 0};
     int colOffsets[5] = {0, 0, 0, 0, 0};
     int colOffset = 0;
@@ -12180,3 +13197,5 @@ void PreparePeerProjectionWeights(
 }
 
 } // namespace fastllm::qwen4
+
+#undef QWEN4_LOCAL_FUSION_IMAGE

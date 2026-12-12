@@ -9,12 +9,13 @@ namespace fastllm::qwen4 {
 class DecodeFusion {
     int arch;
     explicit DecodeFusion(int arch) : arch(arch) {}
-    bool hasLocalKernels() const { return arch == 70 || arch == 120; }
+    static bool hasNativeSm75Kernels();
 public:
     static DecodeFusion Current();
+    bool hasLocalKernels() const { return arch == 70 || arch == 75 || arch == 120; }
 
     // Only the peer transport needs agreement across ranks before launching.
-    bool peerTransport() const { return arch == 70; }
+    bool peerTransport() const { return arch == 70 || arch == 75; }
     bool peerPrepack(int rows, int hidden) const {
         return peerTransport() && rows > 0 && rows <= 8 && hidden == 2048;
     }
@@ -35,6 +36,9 @@ public:
         return peerTransport() && type == FLOAT16 && rows >= 1 && rows <= 8 &&
                groups == 4 && kernel == 4 && ngram == 3 && dim >= 128 && dim <= 4096 && dim % 64 == 0;
     }
+    bool gdnVerifyConvolved(size_t requests, int rows) const {
+        return arch == 75 && requests == 1 && rows == 8;
+    }
     bool gdnVerify(DataType input, DataType activation, bool local, size_t requests,
                    int keys, int values, int keyDim, int valueDim) const {
         return hasLocalKernels() && (requests == 1 || (local && arch == 120)) &&
@@ -47,7 +51,8 @@ public:
     }
     // Both the producer and consumer must agree before skipping o_proj.
     static bool deferAttention(DataType weight, const Data *core = nullptr) {
-        return weight == FLOAT16 && (!core || (core->dataType == FLOAT16 && core->dataDevice == CUDA && core->cudaData));
+        if (weight != FLOAT16 && !(weight == FP8_E4M3 && Current().arch == 75)) return false;
+        return !core || (core->dataType == FLOAT16 && core->dataDevice == CUDA && core->cudaData);
     }
     bool halfExpertOutput(DataType activation, DataType input) const {
         return activation == FLOAT16 && (input == FLOAT32 || input == FLOAT16);
@@ -185,8 +190,11 @@ bool TryFusedPleTail(
 
 // Sharded PLE (key_proj + value_proj across ranks + NVLink gather +
 // PleTailFused + direct NVLink P2P residual broadcast).
-bool CanShardPleProjections(const Data &key, const Data &value, const Data &residual,
-                            int device, int rows, int embedding);
+// Direct shards can consume a single request's embedding and leave a
+// complete local residual for the following HyperMix on each rank.
+enum class PleSharding { None, Staged, Direct };
+PleSharding SelectPleSharding(const Data &key, const Data &value, const Data &residual,
+                               int device, int rows, int embedding);
 bool TryShardedPle(
     const Data *pleEmbeddings, // non-null on rank 0 only: [1, rows, 2560] FP32
     const Data &keyProjWeight, // [8192, 2560] FP16 on each rank

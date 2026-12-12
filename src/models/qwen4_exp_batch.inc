@@ -1232,6 +1232,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                 *decodeEmbedding.weight, graph->hidden, hcCount), "Qwen graph embedding failed");
 #endif
         bool shardedPleDone = false;
+        bool peerMixAfterPle = false;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         if (layer == pleLayer && pleGatherRegion) {
             auto &f0 = *frames[0]->work;
@@ -1292,12 +1293,15 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                 const std::string plePrefix = languagePrefix + "layers." + std::to_string(layer) + ".ple.";
                 Data &kpW = weight[plePrefix + "key_proj.weight"];
                 Data &vpW = weight[plePrefix + "value_proj.weight"];
-                bool localOk = qwen4::CanFuseDecodeHyperMix(graph->device, dataType, rows, hcCount, embed_dim, hcLowRank, true) &&
-                    qwen4::CanShardPleProjections(kpW, vpW, residual, graph->device, rows, pleEmbedDim);
+                const auto plan = qwen4::SelectPleSharding(kpW, vpW, residual, graph->device, rows, pleEmbedDim);
+                bool localOk = plan != qwen4::PleSharding::None &&
+                    qwen4::CanFuseDecodeHyperMix(graph->device, dataType, rows, hcCount, embed_dim, hcLowRank, true);
+                Data *source = nullptr;
                 if (localOk && threadTpRank == 0) {
-                    localOk = ((graph->usePinnedPle || graph->usePackedDiskPle) &&
-                        graph->pleEmbeddings.cudaData &&
-                        graph->pleEmbeddings.dims == std::vector<int>({1, rows, pleEmbedDim}) &&
+                    if (graph->usePinnedPle || graph->usePackedDiskPle) source = &graph->pleEmbeddings;
+                    else if (plan == qwen4::PleSharding::Direct) source = &graph->requests[0]->ple;
+                    localOk = (source && source->cudaData && source->dataType == FLOAT32 &&
+                        source->dims == std::vector<int>({1, rows, pleEmbedDim}) &&
                         graph->requests[0]->pleConvHistoryIn.cudaData &&
                         graph->requests[0]->pleConvHistoryOut.cudaData);
                 }
@@ -1329,7 +1333,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                         ncW.ToDevice(CUDA, residual.dataDeviceIds);
                         Data preKey, preVal;
                         AssertInFastLLM(qwen4::TryShardedPle(
-                            &graph->pleEmbeddings, kpW, vpW, residual,
+                            source, kpW, vpW, residual,
                             &preKey, &preVal, &nkW, &nqW, &ncW, &convW,
                             &graph->requests[0]->pleConvHistoryIn,
                             &graph->requests[0]->pleConvHistoryOut,
@@ -1346,6 +1350,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                     }
                     grouped = true;
                     shardedPleDone = true;
+                    peerMixAfterPle = plan == qwen4::PleSharding::Staged;
                 }
             }
             if (threadTpRank <= 0 && !grouped && graph && !independentDecode &&
@@ -1543,7 +1548,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                     weight[attn + "input_mix_weight_up.weight"],
                     &weight[attn + "block_inject_weight.weight"],
                     nullptr, attentionInput, &injection, dataType, hcCount, rms_norm_eps, hyperMixDev,
-                    peerMix && (layer != pleLayer || shardedPleDone)))
+                    peerMix && (layer != pleLayer || peerMixAfterPle)))
 #endif
             HyperRead(residual,attn,attentionInput,&injection,nullptr,nullptr,nullptr,dataType);
         }

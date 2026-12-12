@@ -8,6 +8,7 @@
 #include "devices/cuda/cudaworkspace.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "devices/cuda/qwen4-qsa-workspace.h"
+#include "devices/cuda/qwen4-decode-fusion.h"
 #include "fastllm-cuda.cuh"
 #endif
 #include <algorithm>
@@ -1945,6 +1946,10 @@ namespace fastllm {
         Qwen4AttentionInput(input, typed, dataType);
         FullAttentionProjections projections{&qGate, &key, &value};
 #ifdef USE_CUDA
+        auto deferProjection = [&] {
+            return deferredOutProjInput && qwen4::DecodeFusion::deferAttention(
+                weight[prefix + "o_proj.weight"].dataType, &unprojected);
+        };
         if (pagedMeta || (kvMemConfig.enabled && executionMode == ExecutionMode::Gpu &&
             std::all_of(batch.begin(), batch.end(), [](const auto &row) { return row.graph != nullptr; }))) {
             std::vector<FullAttentionGraphRequest> requests;
@@ -1956,11 +1961,7 @@ namespace fastllm {
             }
             if (RunFullAttentionBatchGraph(layer, prefix, typed, requests, projections, unprojected,
                                            false, pagedMeta, indirectQsaPack, indirectQsaMaxCap)) {
-                if (deferredOutProjInput && unprojected.dataType == FLOAT16 &&
-                    weight[prefix + "o_proj.weight"].dataType == FLOAT16 &&
-                    unprojected.dataDevice == CUDA && unprojected.cudaData) {
-                    return;
-                }
+                if (deferProjection()) return;
                 if (!qwen4MtpDecodeEquivalentTarget ||
                     !qwen4::TryGdnVerifyLinear(unprojected, weight[prefix + "o_proj.weight"], output)) {
                     Linear(unprojected, weight[prefix + "o_proj.weight"], Data(), output);
@@ -2007,11 +2008,9 @@ namespace fastllm {
             parts.push_back(&contexts[i]);
         }
         Qwen4BatchPack(parts, unprojected);
-        if (deferredOutProjInput && unprojected.dataType == FLOAT16 &&
-            weight[prefix + "o_proj.weight"].dataType == FLOAT16 &&
-            unprojected.dataDevice == CUDA && unprojected.cudaData) {
-            return;
-        }
+#ifdef USE_CUDA
+        if (deferProjection()) return;
+#endif
         Linear(unprojected, weight[prefix + "o_proj.weight"], Data(), output);
         ThreadTpAllReduce(output);
     }
