@@ -9,7 +9,7 @@
 | 总开关 | `--enable-cpu-weight-offload` | 默认关闭。省略全部卸载选项时沿用原加载方式 |
 | 普通卸载 | `--cpu-offload-gb G`，可选 `--cpu-offload-params`，可显式指定 `--offload-backend uva` 或 `--offload-backend copy` | 每张 GPU 的预算为 G GiB。名称筛选限定候选权重。显式选 UVA 时启用失败须报错退出，选 copy 时在调用模块时复制所需权重。[UVA 启动规则](IMPLEMENTATION_CHECKLIST.md#budget-uva) · [按需复制](IMPLEMENTATION_CHECKLIST.md#budget-copy) |
 | 分组卸载 | `--offload-group-size N`、`--offload-num-in-group M`、可选的 `--offload-prefetch-step S` | N、M 决定选层，默认分别为 0、1。启用分组后默认预取，S 默认为 1，按实际卸载层计步。[预取步长与示例](IMPLEMENTATION_CHECKLIST.md#group-prefetch) |
-| 专家分页 | `--enable-paged-experts`，可选 `--paged-experts-num-resident` 和 `--paged-experts-enable-disk` | 单卡 MoE 的路由专家分页。显式设置驻留数或启用磁盘层都需要总开关和分页开关。[GPU 槽位数](#paged-gpu-capacity) |
+| 专家分页 | `--enable-paged-experts`，可选 `--paged-experts-host-memory-gb G`、`--paged-experts-num-resident` 和 `--paged-experts-enable-disk` | 单卡 MoE 的路由专家分页。三个可选参数都依赖总开关和分页开关。磁盘层开启或关闭时均可指定 [CPU 总预算](#paged-host-budget)。[GPU 槽位数](#paged-gpu-capacity) |
 
 - **缺少总开关**：显式传入任何卸载选项都应报错，包括手写 `--cpu-offload-gb 0`。解析器自动给出的默认值不算显式传参。
 - **模式互斥**：开了总开关，普通＋分组、普通＋分页、分组＋分页以及三类混用都应报错。只混入辅助参数也算冲突，例如分页开关加 `--cpu-offload-params experts`。
@@ -98,6 +98,28 @@ EP 单独验证 `--cpu-offload-params experts.0`。只有持有 E0 的 rank 卸�
 <a id="paged-gpu-initial-experts"></a>
 
 **GPU 初始专家（LOAD-24）**　K 确定后，每层按逻辑专家编号装入 `0..K-1`。例如 A、B、C、D 对应编号 0～3，K=2 时槽位 0、1 分别装 A、B，K=4 时四个专家全部驻留 GPU。验收时打乱 checkpoint 中的专家存放顺序，在首次路由前逐层核对槽位、专家编号与权重内容。[SGLang 初始填槽，method.py:335](https://github.com/sgl-project/sglang/blob/dd93fc66f723949afb5fb2c8b06446f200a14568/python/sglang/srt/layers/moe/paged_experts/method.py#L335)
+
+<a id="paged-host-budget"></a>
+
+**CPU 专家缓存总预算（LOAD-25）**　`--paged-experts-host-memory-gb G` 为单卡实例的所有分页层合计设置 G GiB 的 CPU 锁页内存上限，用于存放路由专家权重。初始化时先确定总预算，再按层计算能容纳的完整专家数。[SGLang 参数说明](https://docs.sglang.io/docs/advanced_features/paged_experts#related-parameters)
+
+| CPU 预算 | 关闭磁盘层 | 开启磁盘层 |
+| --- | --- | --- |
+| 显式设置 G | 全部分页专家必须能在预算内实际驻留 CPU，否则启动失败 | 预算充足时 CPU 保存全部专家。预算不足时，磁盘保留完整专家，CPU 按层分配缓存 |
+| 省略 | 尝试把全部分页专家放入 CPU，内存分配失败则启动失败 | 启动时按主机可用内存与容器剩余额度的较小值估算一次。能容纳全部专家就全部驻留；只有需要磁盘分层时，才从可用量中预留 10 GiB，再分配 CPU 专家缓存。无法取得自动估算所需的内存信息时，启动报错并提示显式设置 G |
+
+普通层均分预算，分母取模型隐藏层总数。每个 MoE 层的 CPU 槽位数为 `min(该层路由专家总数, floor(该层预算字节 / 单个专家实际存储字节))`，稠密层不分配专家槽位。模型含前置 token ID 哈希路由层时，若这些层全部专家合计不超过总预算的一半，则先为其保留完整专家，其余隐藏层均分余额。对实际使用磁盘分层的层，CPU 槽位数必须能覆盖该层固定的 GPU 槽位数。[自动预算，disk_tier.py:84](https://github.com/sgl-project/sglang/blob/dd93fc66f723949afb5fb2c8b06446f200a14568/python/sglang/srt/layers/moe/paged_experts/disk_tier.py#L84) · [分层预算，disk_tier.py:171](https://github.com/sgl-project/sglang/blob/dd93fc66f723949afb5fb2c8b06446f200a14568/python/sglang/srt/layers/moe/paged_experts/disk_tier.py#L171)
+
+**验收示例**　单卡，4 个相同的普通 MoE 层，每层 4 个路由专家，每个占 1 GiB，每层 GPU 固定 2 个槽位。显式预算用例保证主机实际可用内存充足，核对各层实际驻留数和总字节数。
+
+| CPU 总预算 | 开启磁盘层 | 关闭磁盘层 |
+| --- | --- | --- |
+| 16 GiB | 每层 4 个，CPU 合计 16 GiB | 同左，启动成功 |
+| 8 GiB | 每层 2 个，CPU 合计 8 GiB，磁盘每层保留 4 个 | 启动失败，完整专家需要 16 GiB |
+| 10 GiB | 每层预算 2.5 GiB，只放 2 个完整专家，CPU 合计 8 GiB | 启动失败 |
+| 4 GiB | 每层 CPU 只够 1 个，少于固定的 2 个 GPU 槽位，启动失败 | 启动失败 |
+
+自动估算用例省略 G 并开启磁盘层，固定路由 `top_k=1`，保持宿主机内存充足。按估算时刻的容器可用量测试：16 GiB 时每层应放 4 个。14 GiB 时预留 10 GiB 后每层只够 1 个，固定 2 个 GPU 槽位应拒绝启动，改为 1 个应成功。每次均核对实际采用的预算。
 
 **留给第二部分验证的分页行为**　CPU 能放下全部专家时，初始化后 GPU 缺某个专家，应该从 CPU 取，该次请求的专家磁盘补读次数应为 0。GPU、CPU 都未命中时，开启磁盘层的路径为磁盘 → CPU → GPU。此前讨论的候选缓存策略是启动时优先缓存 GPU 未驻留的专家，运行时优先用空位，满时再按 LRU 选择可替换项。
 

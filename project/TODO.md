@@ -353,6 +353,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [LOAD-22](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-copy) | 普通卸载显式指定 copy 后端 | 设计已确认，待实现 | 待验证 | 未验收 | 核对模块调用时的 CPU 到 GPU 复制、显存副本的实际读取及 CPU 原件保留 |
 | [LOAD-23](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-gpu-capacity) | 单卡专家分页通过 `--paged-experts-num-resident` 自动或手动确定每层 GPU 槽位数 | 设计已确认，待实现 | 待验证 | 未验收 | 核对默认与显式 auto、手动 K 的槽位数、KV 预算顺序、非法值和磁盘层容量边界 |
 | [LOAD-24](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-gpu-initial-experts) | 单卡专家分页按编号填充 GPU 初始槽位 | 设计已确认，待实现 | 待验证 | 未验收 | 首次路由前核对 K=2、K=4 的专家编号和内容，覆盖打乱 checkpoint 顺序 |
+| [LOAD-25](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-host-budget) | 单卡专家分页按 CPU 总预算确定每层缓存容量 | 设计已确认，待实现 | 待验证 | 未验收 | 核对显式 `--paged-experts-host-memory-gb` 和缺省自动估算、容器限额、逐层驻留数及磁盘开关对应的容量边界 |
 
 ### 通用 KV 与实例路由
 

@@ -17,6 +17,7 @@
 | [LOAD-22](#budget-copy) | 普通卸载显式指定 copy 后端 | 在调用当前模块时，将其 CPU 常驻权重复制到 GPU 后计算 |
 | [LOAD-23](INITIALIZATION_AND_TEST_CASES.md#paged-gpu-capacity) | `--paged-experts-num-resident` 对齐 SGLang | 默认 `auto` 先安排 KV 再确定专家槽位数，手动 K 先固定每层 GPU 专家槽位 |
 | [LOAD-24](INITIALIZATION_AND_TEST_CASES.md#paged-gpu-initial-experts) | 分页专家的 GPU 初始权重对齐 SGLang | 每层按专家编号装入前 K 个 |
+| [LOAD-25](INITIALIZATION_AND_TEST_CASES.md#paged-host-budget) | 分页专家的 CPU 总预算 `--paged-experts-host-memory-gb` 对齐 SGLang | 支持显式预算和磁盘模式下自动估算，按层预算计算可驻留的完整专家数 |
 
 <a id="load-01"></a>
 
