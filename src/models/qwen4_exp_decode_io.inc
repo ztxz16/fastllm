@@ -22,7 +22,9 @@ struct Qwen4ExpModel::BatchGraph::DecodeEmbedding {
     std::vector<DeviceProposalRow> deviceProposalRows;
 
     bool Prepare(Qwen4ExpModel &model, const std::vector<ForwardState*> &frames) {
-        if (frames.empty() || model.executionMode != ExecutionMode::Gpu ||
+        const bool localHybrid = BatchGraph::LocalHybridTarget(model) &&
+            std::all_of(frames.begin(), frames.end(), [](auto *frame) { return frame->work->verificationCapture != nullptr; });
+        if (frames.empty() || (!localHybrid && model.executionMode != ExecutionMode::Gpu) ||
             model.threadTpState || model.kvMemConfig.enabled || GetKVCacheInCPU() ||
             !GetFastllmEnv().cudaGraph || !GetCudaEmbedding() || GetLowMemMode() ||
             Qwen4TensorDumpDirectory()) return false;
@@ -45,10 +47,10 @@ struct Qwen4ExpModel::BatchGraph::DecodeEmbedding {
         const std::string local = "cuda:" + std::to_string(device);
         auto localPlacement = [&](const auto &entry) { return entry.first == "cuda" || entry.first == local; };
         if (model.deviceMap.empty() || !std::all_of(model.deviceMap.begin(), model.deviceMap.end(), localPlacement) ||
-            !std::all_of(model.moeDeviceMap.begin(), model.moeDeviceMap.end(), localPlacement) ||
+            (!localHybrid && !std::all_of(model.moeDeviceMap.begin(), model.moeDeviceMap.end(), localPlacement)) ||
             model.targetMoePlans.size() != size_t(model.block_cnt) ||
-            !std::all_of(model.targetMoePlans.begin(), model.targetMoePlans.end(),
-                [](const auto &plan) { return plan.backend == ExecutionMode::Gpu; })) return false;
+            (!localHybrid && !std::all_of(model.targetMoePlans.begin(), model.targetMoePlans.end(),
+                [](const auto &plan) { return plan.backend == ExecutionMode::Gpu; }))) return false;
         for (auto *frame : frames) {
             auto &f = *frame->work;
             RequestState *reqState = f.requestState;

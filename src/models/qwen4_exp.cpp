@@ -10837,6 +10837,11 @@ namespace fastllm {
         std::optional<LayerWorkspace> layerData;
         Qwen4MtpGdnModeGuard mtpGdnMode;
         Qwen38ForwardScope qwenDispatch;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        // Scalar warmup must use the same weight layout as batched verification.
+        qwen4::DirectVerifyWeights directWeights{graphMode == ExecutionMode::Hybrid &&
+            model.dflash && model.threadTpRank < 0 && !model.threadTpState && model.deviceMap.size() == 1};
+#endif
         std::optional<HybridExecutionScope> hybridStep;
 #ifdef USE_CUDA
         int previousLinearExactBatchThreshold = FastllmCudaGetLinearExactBatchThreshold();

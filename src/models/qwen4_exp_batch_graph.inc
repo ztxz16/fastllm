@@ -3,11 +3,36 @@
 // The stage cache retains bounded shape/slot combinations across Forward calls.
 // Slot release invalidates compositions before captured storage is destroyed.
 struct Qwen4ExpModel::BatchGraph {
+    static bool HybridGraphEnabled() {
+        const char *value = std::getenv("FASTLLM_QWEN38_HYBRID_GRAPH");
+        return !value || std::strcmp(value, "1") == 0;
+    }
+    // Only the dense backbone is resident. Keep the native expert graphs
+    // between dense segments so the host dispatcher still owns each route.
+    static bool LocalHybridTarget(const Qwen4ExpModel &m) {
+#if defined(USE_NUMAS) && !defined(USE_ROCM)
+        if (m.executionMode != ExecutionMode::Hybrid || m.threadTpState || m.threadTpRank >= 0 ||
+            m.hybridOwnedPp || m.autoWarmupRunning.load() || !m.dflash || !m.MoeCudaCacheRequested() ||
+            m.dataType != FLOAT16 || m.kvMemConfig.enabled ||
+            !GetFastllmEnv().cudaGraph || GetKVCacheInCPU() || m.deviceMap.size() != 1 ||
+            !Qwen4CudaOnlyDeviceMap(m.deviceMap) || m.targetMoePlans.size() != size_t(m.block_cnt))
+            return false;
+        if (!HybridGraphEnabled()) return false;
+        return std::all_of(m.targetMoePlans.begin(), m.targetMoePlans.end(), [](const auto &p) {
+            return p.backend == ExecutionMode::Hybrid && p.weights && p.weights->size() > 2 &&
+                (*p.weights)[2] && ((*p.weights)[2]->dataType == NVFP4_BLOCK_16_E4M3 ||
+                                    (*p.weights)[2]->dataType == NVFP4_BLOCK_16_E4M3_PACKED);
+        });
+#else
+        return false;
+#endif
+    }
     // Per-rank target batches execute serially. Verification records have
     // additional asynchronous readers; DFlash features remain graph-owned.
     struct Records { Data conv, alpha, beta, rawKeys; };
     struct SamplerWorkspace {
         Data scratch, candidates;
+        int reservedRows = 0;
         void *pinnedHost = nullptr;
         size_t pinnedBytes = 0;
         ~SamplerWorkspace() {

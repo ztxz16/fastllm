@@ -9,15 +9,23 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
         (threadTpRank >= 0 && executionMode != ExecutionMode::Gpu && !(executionMode == ExecutionMode::Hybrid && hybridEpWorld > 1)) ||
         kvMemConfig.enabled || !Qwen4CudaOnlyDeviceMap(deviceMap) || hidden.empty()) return false;
     const bool exchangeGraph = !weights.empty() && weights[0].size() > 2 && IsMoeExchangeWeight(weights[0][2]);
+    const bool localHybridVerify = indirectVerify && drafts.empty() && BatchGraph::LocalHybridTarget(*this);
     const bool fullHybridGraph = executionMode == ExecutionMode::Hybrid &&
-        ((threadTpRank >= 0 && hybridEpWorld > 1) || exchangeGraph);
+        ((threadTpRank >= 0 && hybridEpWorld > 1) || exchangeGraph || localHybridVerify);
     if (executionMode == ExecutionMode::Hybrid) {
 #ifdef USE_ROCM
         // Batched hybrid graphs require the CUDA native expert child graph.
         return false;
 #else
-        const char *hybridGraph = std::getenv("FASTLLM_QWEN38_HYBRID_GRAPH");
-        if (hybridGraph && std::strcmp(hybridGraph, "1") != 0) return false;
+        if (!BatchGraph::HybridGraphEnabled()) return false;
+        if (localHybridVerify) {
+            if (!hidden.front() || hidden.front()->dims.size() != 3 || hidden.front()->dims[1] <= 0 ||
+                hidden.size() > size_t(INT_MAX / hidden.front()->dims[1])) return false;
+            const int rows = int(hidden.size()) * hidden.front()->dims[1];
+            for (const auto &plan : targetMoePlans) {
+                if (!FastllmCudaNativeMoeGraphOwner(plan.weights->data(), plan.weights->size(), rows)) return false;
+            }
+        }
         if (drafts.empty() && !fullHybridGraph) {
             int totalRows = 0;
             for (const Data *part : hidden) {
@@ -95,7 +103,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
     }
     g.device = device; g.recorder.device = device;
     const int64_t plannedRows = servingCache ? int64_t(maxBatch) * (1LL + servingCache->verifyLookahead) : 0;
-    g.reuseLayerScratch = indirectVerify && (embedTokens || (threadTpRank >= 0 && attentionDpRank < 0 && packedVerify)) && !draft && hasDFlash &&
+    g.reuseLayerScratch = indirectVerify && (embedTokens || localHybridVerify || (threadTpRank >= 0 && attentionDpRank < 0 && packedVerify)) && !draft && hasDFlash &&
         plannedRows > 0 && plannedRows <= INT_MAX && count * hidden.front()->dims[1] <= size_t(plannedRows);
     g.firstLayer = firstLayer; g.endLayer = endLayer;
     if (g.indirectVerify != indirectVerify) {
@@ -153,6 +161,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
         auto &ws = frames.front()->work->requestState->batchState->targetWorkspaces[device];
         if (!ws) ws = std::make_shared<TargetWorkspace>();
         g.targetWorkspace = ws;
+        ws->sampler.reservedRows = int(plannedRows);
         if (shareRecords) ws->WaitForRecords(device);
         pleHistoryCurrent = ws->pleHistoryOwner == &g;
         ws->pleHistoryOwner = &g;

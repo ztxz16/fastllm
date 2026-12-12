@@ -357,8 +357,10 @@ bool Qwen4ExpModel::TryForwardDecodeBatch(const Data &inputIds, const Data &atte
 #ifndef USE_CUDA
     return false;
 #else
-    // Hybrid scalar decode already owns its cache/NUMA graph lifecycle.
-    // Resident decode previously missed that entry; share the batch backend.
+    // DFlash can share the target graph across scalar and batched requests.
+    // Ordinary scalar hybrid decode retains its own cache/NUMA lifecycle.
+    const bool mtp = !state.mtpDisabled && MtpSupportsGenerationConfig(config);
+    const bool localHybridVerify = mtp && BatchGraph::LocalHybridTarget(*this);
     const bool tpHybridSingleGraph = executionMode == ExecutionMode::Hybrid &&
         threadTpState && threadTpState->hybrid.hybridEp;
 #ifndef USE_ROCM
@@ -368,12 +370,11 @@ bool Qwen4ExpModel::TryForwardDecodeBatch(const Data &inputIds, const Data &atte
 #else
     const bool ppExchangeSingleGraph = false;
 #endif
-    if ((executionMode != ExecutionMode::Gpu && !tpHybridSingleGraph && !ppExchangeSingleGraph) || !GetFastllmEnv().cudaGraph ||
+    if ((executionMode != ExecutionMode::Gpu && !tpHybridSingleGraph && !ppExchangeSingleGraph && !localHybridVerify) || !GetFastllmEnv().cudaGraph ||
         threadTpRank >= 0 || kvMemConfig.enabled ||
         state.UsesMediaPositions() || GetKVCacheInCPU() ||
         !Qwen4CudaOnlyDeviceMap(deviceMap) || inputIds.dims != std::vector<int>({1, 1}) ||
         cache.empty() || cache.front().first.dims.empty()) return false;
-    const bool mtp = !state.mtpDisabled && MtpSupportsGenerationConfig(config);
     if (mtp) {
         const bool hasProposals = threadTpState ? threadTpState->ReadMtpOutput(&cache.front().first, false).hasProposals
                                                : state.mtpState && !state.mtpState->proposals.empty();
@@ -648,12 +649,13 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     int uniformVerifyRows = (!frames.empty() ? frames.front()->work->inputIds.dims[1] : 0);
     const bool tpHybridRankGraph = executionMode == ExecutionMode::Hybrid &&
         threadTpRank >= 0 && hybridEpWorld > 1;
-    bool useIndirectVerifyGraph = (executionMode == ExecutionMode::Gpu || tpHybridRankGraph) &&
+    const bool localHybridVerify = !independentDecode && BatchGraph::LocalHybridTarget(*this);
+    bool useIndirectVerifyGraph = (executionMode == ExecutionMode::Gpu || tpHybridRankGraph || localHybridVerify) &&
         !GetKVCacheInCPU() && !kvMemConfig.enabled && (dataType == FLOAT16 || (executionMode == ExecutionMode::Gpu && dataType == BFLOAT16)) &&
         linearConvKernel == 4 && head_k_dim == 128 && head_v_dim == 128 &&
         !frames.empty() && frames.size() <= 65535 &&
         Qwen4CudaOnlyDeviceMap(deviceMap) &&
-        ((!independentDecode && (decodeEmbedding.weight != nullptr || dpVerify || stagedTpVerify) && qwen4MtpDecodeEquivalentTarget &&
+        ((!independentDecode && (decodeEmbedding.weight != nullptr || dpVerify || stagedTpVerify || localHybridVerify) && qwen4MtpDecodeEquivalentTarget &&
           uniformVerifyRows >= 2 && uniformVerifyRows <= (UsesNativeMtpServingGraphs() ? 9 : 8)) ||
          (independentDecode && uniformVerifyRows == 1));
     for (size_t i = 0; useIndirectVerifyGraph && i < frames.size(); ++i) {
@@ -1190,6 +1192,11 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         auto &mlpInput = localInput; auto &mlpInjection = localInjection; auto &mlpOutput = localOutput;
 #endif
         auto dense = [&] {
+#ifdef USE_CUDA
+        if (layer == firstLayer && graph && !flatWholeGraph && decodeEmbedding.weight)
+            AssertInFastLLM(qwen4::RepeatDecodeEmbedding(graph->tokenUpload.storage,
+                *decodeEmbedding.weight, graph->hidden, hcCount), "Qwen graph embedding failed");
+#endif
         bool shardedPleDone = false;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         if (layer == pleLayer && pleGatherRegion) {
@@ -1324,14 +1331,15 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                 graph->pleEmbeddings.cudaData &&
                 graph->pleEmbeddings.dims == std::vector<int>({1, rows, pleEmbedDim})) {
                 if (graph->usePinnedPle && !pleGatherPrelaunched) {
-                    for (size_t i = 0; i < frames.size(); ++i) {
+                    const size_t lanes = uniformHistory ? frames.size() : 1;
+                    for (size_t i = 0; i < frames.size(); i += lanes) {
                         auto &f = *frames[i]->work;
                         AssertInFastLLM(FastllmCudaQwen4GatherPinnedPle(
                             pinnedPleCtx,
                             static_cast<const int32_t *>(graph->tokenUpload.storage.cudaData) + starts[i],
                             static_cast<const int32_t *>(graph->pleHistoryUpload.storage.cudaData) + 2 * i,
                             static_cast<float *>(graph->pleEmbeddings.cudaData) + size_t(starts[i]) * pleEmbedDim,
-                            f.inputIds.dims[1]),
+                            f.inputIds.dims[1], int(lanes)),
                             "Qwen batched pinned GPU PLE gather failed");
                     }
                 }
@@ -1617,7 +1625,8 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
             !threadTpOwner->hybrid.hostMoe && layer + 1 != pleLayer &&
             !(layer + 1 == endLayer && endLayer < block_cnt) &&
             qwen4::CanSm70FusedHyperMix(tailHyperMixDev, rows, hcCount, embed_dim, hcLowRank, true);
-        const bool fuseLocalMoeTailHyperMix = dataType == FLOAT16 && graph && flatWholeGraph && attentionDpRank < 0 &&
+        const bool fuseLocalMoeTailHyperMix = dataType == FLOAT16 && graph &&
+            (flatWholeGraph || (localHybridVerify && graph->indirectVerify)) && attentionDpRank < 0 &&
             threadTpRank < 0 &&
             layer + 1 != pleLayer && !(layer + 1 == endLayer && endLayer < block_cnt) &&
             qwen4::CanSm70FusedHyperMix(tailHyperMixDev, rows, hcCount, embed_dim, hcLowRank, false);
@@ -1647,7 +1656,8 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         auto tail = [&] {
 #ifdef USE_CUDA
         if (graph) {
-            if (attentionDpRank < 0) graph->Join(*scratch);
+            const bool joinInMixer = fuseLocalMoeTailHyperMix && !scratch->moe.result.sharedOutput.dims.empty();
+            if (attentionDpRank < 0 && !joinInMixer) graph->Join(*scratch);
             if (threadTpRank >= 0 && attentionDpRank < 0 && !flatWholeGraph) ThreadTpAllReduce(mlpOutput);
             if (layer + 1 == pleLayer || (layer + 1 == endLayer && endLayer < block_cnt)) {
                 HyperCombine(next, mlpOutput, mlpInjection, scratch->residual);
@@ -1669,9 +1679,11 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                         &scratch->residual, graph->layers[layer].readInput,
                         isFinal ? nullptr : &graph->layers[layer].readInjection,
                         isFinal ? FLOAT32 : dataType, hcCount, rms_norm_eps, tailHyperMixDev,
-                        deferMoeReduce, deferMoeReduce && w2Prepushed)) {
+                        deferMoeReduce, deferMoeReduce && w2Prepushed,
+                        joinInMixer ? &scratch->moe.result.sharedOutput : nullptr)) {
                     return;
                 }
+                if (joinInMixer) graph->Join(*scratch);
                 if (deferMoeReduce) ThreadTpAllReduce(mlpOutput);
             }
 #endif
@@ -1881,9 +1893,12 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
               }()
             : weight["lm_head.weight"].dims[0];
         const int capacity = FastllmCudaLogitsTopKCapacity;
-        const size_t igScratchBytes = FastllmCudaLogitsTopKWorkspaceBytes(rows, width);
-        const size_t igCandCount = size_t(rows) * capacity;
+        // A captured D2H node retains both addresses. Allocate the shared
+        // sampler for the whole serving pool before the first shape captures.
         auto &igSampling = graph->Sampling();
+        const int samplerRows = std::max(rows, igSampling.reservedRows);
+        const size_t igScratchBytes = FastllmCudaLogitsTopKWorkspaceBytes(samplerRows, width);
+        const size_t igCandCount = size_t(samplerRows) * capacity;
         if (igScratchBytes > 0 && (igScratchBytes + 3) / 4 <= INT_MAX && igCandCount <= INT_MAX / 2) {
             Qwen4PrepareDecodeGraphWorkspace(igSampling.scratch, INT32, {int((igScratchBytes + 3) / 4)}, graph->device);
             Qwen4PrepareDecodeGraphWorkspace(igSampling.candidates, INT32, {int(igCandCount * 2)}, graph->device);
@@ -3600,7 +3615,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             allowAsyncBatchOut = asyncDraft.active &&
                 asyncDraft.resultsCuda != nullptr && asyncDraft.slots > 0 &&
                 pinnedPleCtx != nullptr && Qwen4HasDraftEmbedding(weight, languagePrefix, embed_dim) && threadTpRank < 0 && !threadTpState &&
-                executionMode == ExecutionMode::Gpu && !kvMemConfig.enabled &&
+                (executionMode == ExecutionMode::Gpu || BatchGraph::LocalHybridTarget(*this)) && !kvMemConfig.enabled &&
                 !GetKVCacheInCPU() && GetFastllmEnv().cudaGraph && GetCudaEmbedding() &&
                 !GetLowMemMode() && verifyReqs.size() == requests.size() &&
                 std::all_of(verifyReqs.begin(), verifyReqs.end(), [](const BatchedRequest *br) {
