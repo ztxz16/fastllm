@@ -13,6 +13,12 @@ namespace cuda { class MappedHostBuffer; }
 class Qwen4KvMem final : public KvMemCache {
 public:
     static constexpr int pageTokens = 4;
+    // Keep small request indices device-local. Longer requests own a mapped
+    // FP32 index, staged one layer at a time during prefill.
+    static constexpr int deviceIndexTokens = 32768;
+    static constexpr int stageTokens = 131072;
+    static std::shared_ptr<Data> CreateIndex(int device, int blocks, int dim);
+    static void StageIndex(const Data &index, void *destination);
     Qwen4KvMem(const KvMemConfig &config, DataType type, int heads, int dim, int device);
     ~Qwen4KvMem() override;
     Qwen4KvMem(const Qwen4KvMem &) = delete;
@@ -23,6 +29,10 @@ public:
     // Copy the token-major prefix on the current stream, respecting host
     // registration boundaries when the backing allocation was split.
     bool StagePrefix(void *key, void *value, int length) const;
+    // A non-null source supplies only the selected rows for each query tile.
+    static bool SparsePrefill(const Data &query, const Data &key, const Data &value,
+                              const Data &indices, Data &output, int groups, float scale,
+                              const Qwen4KvMem *source);
     void Prepare(const Data &indices, int rowStart, int rows, int length,
                  const int32_t *decodeMeta = nullptr, int appended = 1);
     bool HasResidentPrefix(int length) const { return prefixResident && length <= resident; }
@@ -42,6 +52,7 @@ public:
     size_t gpuBytes = 0;
 
 private:
+    void StageSelected(const int *ids, int count, const Data &key, const Data &value) const;
     std::unique_ptr<cuda::MappedHostBuffer> keyStorage, valueStorage;
     void InitializeSlots();
     void Release() noexcept;

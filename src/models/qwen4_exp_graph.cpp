@@ -592,6 +592,10 @@ namespace fastllm {
         } else {
             int kvCapacity =
                 std::min(Qwen4AxisCapacity(pastKey, 1), Qwen4AxisCapacity(pastValue, 1));
+            // A reused single-slot KV allocation can span the entire pool.
+            // Its request-private index and graph need only the reserved rows.
+            if (pastKey.kvMemCache && requestState.kvMemTokens > 0)
+                kvCapacity = std::min(kvCapacity, requestState.kvMemTokens + KvMemLookahead());
             // Paged KV advertises the pool for all serving slots. This index is
             // private to one request; its address only needs to cover one context.
             if (Qwen4IsPagedKV(pastKey) && max_positions > 0) {

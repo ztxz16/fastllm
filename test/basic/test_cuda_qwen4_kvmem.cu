@@ -67,6 +67,13 @@ struct Qwen4PrefixCacheTestAccess {
         auto *base = arena.get();
         model.ReserveKvMemPrefill(0, 8192);
         Check(arena.get() == base, "smaller prompt replaced the workspace");
+        model.ReserveKvMemPrefill(0, Qwen4KvMem::stageTokens);
+        const size_t plane = size_t(Qwen4KvMem::stageTokens) * stride;
+        Check(arena && arena->Capacity() >= plane && arena->Capacity() <= 2 * plane,
+              "unexpected staged KV capacity");
+        base = arena.get();
+        model.ReserveKvMemPrefill(0, 1048576);
+        Check(arena.get() == base && arena->Capacity() <= 2 * plane, "unbounded long KV workspace");
     }
 };
 }
@@ -149,10 +156,65 @@ static void GPU(Data &d, int device) {
     d.dataDevice = CUDA; d.dataDeviceIds = {device}; d.Allocate(false);
 }
 static void Equal(Data &a, Data &b) {
-    std::vector<unsigned char> x(a.Count(0) * 2), y(x.size());
+    Check(a.dataType == b.dataType && a.dims == b.dims, "KVMem reference shape mismatch");
+    std::vector<unsigned char> x(a.GetBytes()), y(x.size());
     C(cudaMemcpy(x.data(), a.cudaData, x.size(), cudaMemcpyDeviceToHost));
     C(cudaMemcpy(y.data(), b.cudaData, y.size(), cudaMemcpyDeviceToHost));
     Check(x == y, "KVMem differs from full GPU reference");
+}
+
+static void CheckMappedIndex() {
+    constexpr int dim = 128, rows = 1025;
+    auto a = Qwen4KvMem::CreateIndex(0, 4 * rows, dim);
+    auto b = Qwen4KvMem::CreateIndex(0, 2 * rows, dim);
+    Data temp(FLOAT32, {rows, dim});
+    GPU(temp, 0);
+    std::mt19937 rng(73);
+    std::uniform_real_distribution<float> random(-1, 1);
+    std::vector<float> expected(rows * dim), actual(expected.size());
+    for (float &v : expected) v = random(rng);
+    C(cudaMemcpy(temp.cudaData, expected.data(), temp.GetBytes(), cudaMemcpyHostToDevice));
+    Qwen4KvMem::StageIndex(temp, a->cudaData);
+    C(cudaMemsetAsync(temp.cudaData, 0, temp.GetBytes(), cudaStreamPerThread));
+    Qwen4KvMem::StageIndex(temp, b->cudaData);
+    for (const auto &index : {b, a}) {
+        index->Resize({rows, dim});
+        Qwen4KvMem::StageIndex(*index, temp.cudaData);
+        C(cudaStreamSynchronize(cudaStreamPerThread));
+        C(cudaMemcpy(actual.data(), temp.cudaData, temp.GetBytes(), cudaMemcpyDeviceToHost));
+        if (index == b) Check(std::all_of(actual.begin(), actual.end(), [](float x) { return x == 0; }),
+                              "QSA zero index was overwritten");
+        else Check(expected == actual, "QSA requests must keep independent mapped indices");
+    }
+
+    // Compare identical prefill arithmetic with and without borrowed scratch.
+    // Include the TP range selector as well as expanded token IDs.
+    constexpr int n = 65, heads = 4, budget = 2048, ratio = 4, length = rows * ratio;
+    size_t capacity = 0;
+    void *arena = FastllmCudaGetFlashInferFloatWorkspace(&capacity);
+    Data staged;
+    staged.FakeFrom(*a, 0);
+    staged.Resize(a->dims);
+    staged.cudaData = qwen4::QsaValueTail(arena, capacity, a->GetBytes());
+    Check(staged.cudaData && qwen4::QsaPlanFits(arena, n * rows * sizeof(float), staged.cudaData),
+          "QSA score and index scratch overlap");
+    Qwen4KvMem::StageIndex(*a, staged.cudaData);
+    std::vector<float> queries(n * heads * dim);
+    for (float &v : queries) v = random(rng);
+    Data query(FLOAT16, {n, 1, heads, dim}, queries);
+    query.ToDevice(CUDA, {0});
+    for (bool range : {false, true}) {
+        auto select = [&](Data &keys, Data &output) {
+            GPU(output, 0);
+            if (range) return FastllmCudaQwen4QSASelectBlocksRange(query, keys, output,
+                length, heads, dim, budget, ratio, length - n, 0, n);
+            return FastllmCudaQwen4QSASelect(query, keys, output, length, heads, dim, budget, ratio, length - n);
+        };
+        Data reference(INT32, {n, range ? budget / ratio : budget + ratio - 1}), result(INT32, reference.dims);
+        Check(select(temp, reference) && select(staged, result), "QSA staged score dispatch");
+        C(cudaStreamSynchronize(cudaStreamPerThread));
+        Equal(reference, result);
+    }
 }
 
 static void PrefillAcrossHotWindow(DataType type) {
@@ -306,6 +368,41 @@ static void Run(int device, int heads, int dim, int rows, int resident, int grou
         select(length, round + 5);
         run(fullK, fullV, a); run(hk, hv, b); Equal(a, b);
     }
+    // SM80+ can choose a different reduction order for the union kernel.
+    const bool unionShape = FastllmCudaRuntimeArch() >= 80 && dim == 256 && group == 8;
+    if (!causal && rows >= 32 && cacheType != FP4_E2M1 && !unionShape) {
+        // Force several tiles, including a final partial tile, with the
+        // same duplicated and noncontiguous IDs as the full-cache reference.
+        constexpr int tile = 7 * width;
+        Data table(INT32, {length});
+        GPU(table, device);
+        PagedCacheManager pools[2];
+        Data views[2];
+        for (int i = 0; i < 2; ++i) {
+            auto &p = pools[i];
+            p.dataType = cacheType;
+            p.pageLen = 1;
+            p.maxPages = std::max(tile, length);
+            p.Resize({p.maxPages, 1, heads, dim});
+            GPU(p, device);
+            Qwen4AttachPagedCache(p, views[i], table.cudaData);
+            views[i].Resize({heads, length, dim});
+        }
+        // Compare with the same paged attention kernel over an identity
+        // table. Dense attention can use a different reduction order.
+        std::vector<int> identity(length);
+        for (int i = 0; i < length; ++i) identity[i] = i;
+        C(cudaMemcpy(table.cudaData, identity.data(), length * sizeof(int), cudaMemcpyHostToDevice));
+        Check(owner->StagePrefix(pools[0].cudaData, pools[1].cudaData, length), "paged reference copy");
+        run(views[0], views[1], a);
+        for (auto &p : pools) p.maxPages = width - 1;
+        Check(!Qwen4KvMem::SparsePrefill(q, views[0], views[1], ids, b, group, scale, owner.get()),
+              "accepted a tile smaller than one query row");
+        for (auto &p : pools) p.maxPages = tile;
+        Check(Qwen4KvMem::SparsePrefill(q, views[0], views[1], ids, b, group, scale, owner.get()),
+              "tiled KVMem sparse prefill rejected");
+        Equal(a, b);
+    }
     const auto &stats = owner->Stats();
     Check(stats.tokens == length && stats.residentPages == resident / 4, "incorrect cache length stats");
     if (rows == 1) Check(stats.restoredPages > 0 && stats.evictedPages == stats.restoredPages,
@@ -412,6 +509,7 @@ int main(int argc, char **argv) {
             return 0;
         }
         CheckSparseWorkspace();
+        CheckMappedIndex();
         ModelPolicy();
         ModelPolicy(FP8_E4M3);
         PrefillAcrossHotWindow(FLOAT16);

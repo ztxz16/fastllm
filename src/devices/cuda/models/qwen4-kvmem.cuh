@@ -9,6 +9,43 @@ namespace {
             std::string("Qwen4 KVMem: ") + cudaGetErrorString(status));
     }
 
+    struct Qwen4IndexBacking {
+        fastllm::cuda::MappedHostBuffer storage;
+        fastllm::Data view{fastllm::FLOAT32};
+        ~Qwen4IndexBacking() {
+            if (storage.Device()) {
+                fastllm::Qwen4CudaDeviceGuard guard(view.dataDeviceIds);
+                cudaDeviceSynchronize();
+                storage.Reset();
+            }
+        }
+    };
+
+    __global__ void Qwen4CopyIndex(const uint4 *src, uint4 *dst, size_t count) {
+        for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += blockDim.x * gridDim.x)
+            dst[i] = src[i];
+    }
+
+    __global__ void Qwen4StageSelected(const int *ids, int count, int length, int *table,
+                                       const uint4 *srcK, const uint4 *srcV,
+                                       uint4 *dstK, uint4 *dstV, int vectors) {
+        // One warp claims a logical token. The consumer runs on the same
+        // stream after all claims and both payload copies have completed.
+        const int lane = threadIdx.x % 32;
+        for (int i = (blockIdx.x * blockDim.x + threadIdx.x) / 32; i < count;
+             i += blockDim.x * gridDim.x / 32) {
+            const int id = ids[i];
+            if (id < 0 || id >= length) continue;
+            int won = 0;
+            if (!lane) won = atomicCAS(table + id, -1, i) == -1;
+            if (!__shfl_sync(0xffffffff, won, 0)) continue;
+            for (int j = lane; j < vectors; j += 32) {
+                dstK[size_t(i) * vectors + j] = srcK[size_t(id) * vectors + j];
+                dstV[size_t(i) * vectors + j] = srcV[size_t(id) * vectors + j];
+            }
+        }
+    }
+
     __global__ void Qwen4KvMemMark(const int *indices, int count, int *needed,
                                   int length, const int *decodeMeta, int appended) {
         if (decodeMeta) length = decodeMeta[0] + appended;
@@ -67,6 +104,48 @@ namespace {
 }
 
 namespace fastllm {
+    std::shared_ptr<Data> Qwen4KvMem::CreateIndex(int device, int blocks, int dim) {
+        Qwen4CudaDeviceGuard guard({device});
+        auto backing = std::make_shared<Qwen4IndexBacking>();
+        auto &view = backing->view;
+        view.dataDevice = CUDA;
+        view.dataDeviceIds = {device};
+        view.Resize({blocks, dim});
+        view.expansionDims = view.dims;
+        view.expansionSize = view.Count(0);
+        view.expansionBytes = view.GetBytes();
+        Qwen4KvMemCheck(backing->storage.Allocate(view.expansionBytes));
+        view.cudaData = backing->storage.Device();
+        view.cudaDataBorrowed = true;
+        view.Resize({0, dim});
+        return std::shared_ptr<Data>(backing, &view);
+    }
+
+    void Qwen4KvMem::StageIndex(const Data &index, void *destination) {
+        const size_t bytes = index.GetBytes();
+        if (!bytes || bytes % sizeof(uint4) || !index.cudaData || !destination ||
+            ((uintptr_t(index.cudaData) | uintptr_t(destination)) & 15))
+            throw std::invalid_argument("Qwen4 KVMem: invalid index staging shape");
+        // A single mapped address can span several host registrations.
+        const int grid = int(std::min<size_t>(512, (bytes + 4095) / 4096));
+        Qwen4CopyIndex<<<grid, 256, 0, cudaStreamPerThread>>>(
+            (const uint4 *)index.cudaData, (uint4 *)destination, bytes / sizeof(uint4));
+        Qwen4KvMemCheck(cudaGetLastError());
+    }
+
+    void Qwen4KvMem::StageSelected(const int *ids, int count, const Data &key, const Data &value) const {
+        // SparsePrefill bounds the tile by the number of physical rows.
+        // Duplicated token IDs share the first writer's row.
+        auto *table = static_cast<int *>(key.cudaData);
+        const int length = key.dims[1];
+        Qwen4KvMemCheck(cudaMemsetAsync(table, 0xff, size_t(length) * sizeof(int), cudaStreamPerThread));
+        Qwen4StageSelected<<<std::min(2048, (count + 3) / 4), 128, 0, cudaStreamPerThread>>>(
+            ids, count, length, table, static_cast<const uint4 *>(mappedKey), static_cast<const uint4 *>(mappedValue),
+            static_cast<uint4 *>(key.pagedKVCacheData->cudaData), static_cast<uint4 *>(value.pagedKVCacheData->cudaData),
+            pageBytes / pageTokens / sizeof(uint4));
+        Qwen4KvMemCheck(cudaGetLastError());
+    }
+
     Qwen4KvMem::Qwen4KvMem(const KvMemConfig &config, DataType type, int heads,
                           int dim, int device)
         : device(device), heads(heads), dim(dim), type(type), config(config) {

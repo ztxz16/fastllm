@@ -32,6 +32,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <type_traits>
@@ -9555,6 +9556,28 @@ bool FastllmCudaHybridDsaSelect(const fastllm::Data &scores, const fastllm::Data
     return cudaGetLastError() == cudaSuccess;
 }
 
+// With a staged KVMem index, the front of the device's prefill arena
+// is free until sparse attention. Reuse it instead of leaving a series
+// of growing score allocations in the CUDA pool as the prompt advances.
+struct Qwen4PrefillScores {
+    std::unique_ptr<void, decltype(&FastllmCudaFree)> owned{nullptr, FastllmCudaFree};
+    float *data = nullptr;
+    Qwen4PrefillScores(const fastllm::Data &keys, int rows, int blocks) {
+        const size_t bytes = size_t(rows) * blocks * sizeof(float);
+        if (keys.isFake && !keys.pagedKVCacheData && !FastllmCudaGraphIsCapturingFast()) {
+            size_t capacity = 0;
+            void *arena = FastllmCudaTryGetFlashInferFloatWorkspace(&capacity);
+            if (arena && fastllm::qwen4::QsaValueTail(arena, capacity, keys.GetBytes()) == keys.cudaData &&
+                fastllm::qwen4::QsaPlanFits(arena, bytes, keys.cudaData)) {
+                data = static_cast<float *>(arena);
+                return;
+            }
+        }
+        owned.reset(FastllmCudaMalloc(bytes));
+        data = static_cast<float *>(owned.get());
+    }
+};
+
 bool FastllmCudaQwen4QSASelect(
         const fastllm::Data &query,
         const fastllm::Data &compressedKeys,
@@ -9594,12 +9617,10 @@ bool FastllmCudaQwen4QSASelect(
     // A query's top-K uses all its visible blocks, independently of other
     // query rows. Reuse the score storage on the same stream across tiles.
     const int tileRows = fastllm::qwen4::QsaScoreTileRows(rows, completeBlocks);
-    float *scores = (float*)FastllmCudaMalloc(
-        (size_t)tileRows * completeBlocks * sizeof(float));
+    Qwen4PrefillScores scores(compressedKeys, tileRows, completeBlocks);
     int32_t *selectedBlocks = (int32_t*)FastllmCudaMalloc(
         (size_t)tileRows * selectedK * sizeof(int32_t));
-    if (scores == nullptr || selectedBlocks == nullptr) {
-        FastllmCudaFree(scores);
+    if (scores.data == nullptr || selectedBlocks == nullptr) {
         FastllmCudaFree(selectedBlocks);
         return false;
     }
@@ -9631,14 +9652,13 @@ bool FastllmCudaQwen4QSASelect(
     bool success = true;
     for (int first = 0; first < rows && success; first += tileRows) {
         success = FastllmCudaQwen4QSASelectLaunch(
-            query, compressedKeys, nullptr, scores, selectedBlocks, &indices,
+            query, compressedKeys, nullptr, scores.data, selectedBlocks, &indices,
             std::min(tileRows, rows - first), completeBlocks, selectedK, outputWidth,
             heads, headDim, compressRatio, queryStart < 0 ? queryStart : queryStart + first,
             keyLength, first, splitKHi, splitKLo);
     }
     FastllmCudaFree(splitKHi);
     FastllmCudaFree(splitKLo);
-    FastllmCudaFree(scores);
     FastllmCudaFree(selectedBlocks);
     return success;
 }
@@ -9674,20 +9694,19 @@ bool FastllmCudaQwen4QSASelectBlocksRange(
     }
 
     const int tileRows = fastllm::qwen4::QsaScoreTileRows(rowCount, completeBlocks);
-    float *scores = (float*)FastllmCudaMalloc((size_t)tileRows * completeBlocks * sizeof(float));
-    if (scores == nullptr) return false;
+    Qwen4PrefillScores scores(compressedKeys, tileRows, completeBlocks);
+    if (!scores.data) return false;
     bool success = true;
     for (int offset = 0; offset < rowCount && success; offset += tileRows) {
         const int first = rowStart + offset;
         const int n = std::min(tileRows, rowCount - offset);
         int32_t *dst = static_cast<int32_t *>(selectedBlocks.cudaData) + (size_t)first * selectedK;
         success = FastllmCudaQwen4QSASelectLaunch(
-            query, compressedKeys, nullptr, scores, dst, nullptr,
+            query, compressedKeys, nullptr, scores.data, dst, nullptr,
             n, completeBlocks, selectedK, 0,
             heads, headDim, compressRatio, queryStart < 0 ? queryStart : queryStart + first,
             keyLength, first);
     }
-    FastllmCudaFree(scores);
     return success;
 }
 
@@ -12841,6 +12860,12 @@ void Memset0BatchAsync(void *const *ptrs, const size_t *bytes, int count) {
 bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Data &key,
                                    const fastllm::Data &value, const fastllm::Data &indices,
                                    fastllm::Data &output, int groups, float scale) {
+    return fastllm::Qwen4KvMem::SparsePrefill(query, key, value, indices, output, groups, scale, nullptr);
+}
+
+bool fastllm::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, const Data &value,
+                                        const Data &indices, Data &output, int groups, float scale,
+                                        const Qwen4KvMem *tileSource) {
 #if defined(USE_ROCM) || defined(CUDA_NO_TENSOR_CORE)
     return false;
 #else
@@ -12887,13 +12912,25 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
     if ((key.pagedKVCacheData && key.pagedKVCacheData->dataType != key.dataType) ||
         (value.pagedKVCacheData && value.pagedKVCacheData->dataType != value.dataType))
         return false;
+    const auto *tiered = Qwen4GetKvMem(key);
+    int tileRows = std::min(rows, 512);
+    if (tileSource) {
+        if (tiered || !Qwen4IsPagedKV(key) || !Qwen4IsPagedKV(value) ||
+            key.pageLen != 1 || value.pageLen != 1 || key.cudaData != value.cudaData ||
+            key.dataType != tileSource->type || key.dataType == FP4_E2M1 ||
+            key.dims[0] != tileSource->heads || dim != tileSource->dim ||
+            key.dims[1] > tileSource->capacity || device != tileSource->device ||
+            key.pagedKVCacheData->maxPages != value.pagedKVCacheData->maxPages)
+            return false;
+        tileRows = std::min(tileRows, key.pagedKVCacheData->maxPages / width);
+        if (tileRows <= 0) return false;
+    }
     const auto address = Qwen4GetCacheAddress(key, value);
     const void *keyData = Qwen4CachePayload(key);
     const void *valueData = Qwen4CachePayload(value);
     if (!keyData || !valueData || (reinterpret_cast<uintptr_t>(keyData) & 15) ||
         (reinterpret_cast<uintptr_t>(valueData) & 15))
         return false;
-    const auto *tiered = Qwen4GetKvMem(key);
     const bool stage = tiered && !tiered->HasResidentPrefix(key.dims[1]);
     Data stagedKey(key.dataType), stagedValue(value.dataType);
     if (stage) {
@@ -12909,7 +12946,7 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
         AssertInFastLLM(tiered->StagePrefix(stagedKey.cudaData, stagedValue.cudaData, key.dims[1]),
             "Qwen4 KVMem prefill staging failed.");
     }
-    if (arch >= 80 && dim == 256 && groups == 8 && rows >= 16 && width > 0 &&
+    if (!tileSource && arch >= 80 && dim == 256 && groups == 8 && rows >= 16 && width > 0 &&
         (!tiered || address.fp8 || address.fp4Blocks)) {
         using namespace qwen4_prefill;
         const int numPages = (key.dims[1] + 3) / 4;
@@ -13000,7 +13037,7 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
             }
         }
     }
-    if (arch == 70 && !tiered && dim == 256 && groups <= 16 && width > 0) {
+    if (!tileSource && arch == 70 && !tiered && dim == 256 && groups <= 16 && width > 0) {
         static thread_local int spCarveoutDev = -1;
         if (spCarveoutDev != device) {
             cudaFuncSetAttribute(Qwen4SparseFlashSm70<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
@@ -13070,8 +13107,6 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
         return true;
     }
 
-    constexpr int sparseTileRowsCfg = 512;
-    const int tileRows = std::min(rows, sparseTileRowsCfg);
     const bool bulkShape = !tiered && arch >= 75 && dim == 256 && rows >= 128 && width >= 512;
     // Older PTX can run on newer GPUs without containing the SM75 MMA body.
     static thread_local int bulkDevice = -1;
@@ -13117,6 +13152,9 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
     const float roundedScale = __half2float(__float2half_rn(scale));
     for (int start = 0; start < rows; start += tileRows) {
         const int n = std::min(tileRows, rows - start);
+        if (tileSource)
+            tileSource->StageSelected(static_cast<const int *>(indices.cudaData) + size_t(start) * width,
+                                      n * width, key, value);
         scores.Resize({n, heads, pitch});
         const dim3 qkGrid((width + 63) / 64, n, static_cast<unsigned int>(headTiles));
         auto attend = [&](auto staged, auto physical, auto fp8Tag) {

@@ -12741,7 +12741,7 @@ namespace fastllm {
             if (!context->pastKeyValues.empty()) {
                 auto &state = this->requestStates[&context->pastKeyValues[0].first];
                 state = RequestState();
-                if (kvMemConfig.enabled && maxBatch > 1)
+                if (kvMemConfig.enabled)
                     state.kvMemTokens = KVReservationTokens(*context, kvMemConfig.maxTokens);
                 state.cacheOwner = &context->pastKeyValues;
                 state.prefixSessionKey = context->requestMetadata.sessionKey;
@@ -12753,7 +12753,7 @@ namespace fastllm {
                 // and short-context attention retain their established path.
                 state.reusableGraphRequest = GetFastllmEnv().cudaGraph && !autoWarmupRunning.load() &&
                     !threadTpState && threadTpRank < 0 &&
-                    servingCache && !state.kvMemTokens &&
+                    servingCache && !(kvMemConfig.enabled && maxBatch > 1) &&
                     Qwen4CudaOnlyDeviceMap(deviceMap) && !GetKVCacheInCPU() &&
                     !saveHistoryChat && !PrefixCacheEnabled() &&
                     !state.hasMultimodalInput && context->cacheLen == 0 &&
