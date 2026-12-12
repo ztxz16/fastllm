@@ -4,6 +4,7 @@
 
 #include "../linear/fastllm-nvfp4-gate-sm70.cuh"
 #include "devices/cuda/qwen4-sm120-mma.cuh"
+#include "devices/cuda/fastllm-cuda-moe-prefill.h"
 
 namespace fastllm {
 namespace {
@@ -961,6 +962,97 @@ void RunCudaSm70PackedMoe(const Data &input, const Data &indices, const Data &sc
                                 input.dataType, nullptr, nullptr))
         throw std::runtime_error("SM70 NVFP4 expert table is unavailable");
 }
+}
+
+// Convert the cache's planar records straight to Volta GEMM tiles. The two
+// projections share scratch, and neither representation is retained per layer.
+template<bool Gate>
+static __global__ void PackSm70CacheProjection(const uint8_t *const *records, const int *offsets,
+        uint8_t **packed, uint8_t *storage, int k, int n, size_t downOffset, size_t scalesOffset) {
+    const int expert = blockIdx.z;
+    const size_t elements = size_t(k) * n;
+    uint8_t *dst = storage + expert * (elements / 2 + elements / 8);
+    if (!(blockIdx.x | blockIdx.y | threadIdx.x)) packed[expert] = dst;
+    if (offsets[expert] == offsets[expert + 1]) return;
+    const uint8_t *record = records[expert];
+    const uint8_t *src = record + (Gate ? 0 : downOffset);
+    const int groups = k / 16;
+    const int rowBase = blockIdx.y * 32, groupBase = blockIdx.x * 16;
+    const float global = reinterpret_cast<const float *>(record + scalesOffset)[Gate ? rowBase / (n / 2) : 2];
+    __shared__ uint3 tile[32][17];
+    #pragma unroll
+    for (int i = threadIdx.x; i < 512; i += 256) {
+        const int r = i / 16, g = i % 16;
+        const int idx = (rowBase + r) * groups + groupBase + g;
+        const uint2 bytes = reinterpret_cast<const uint2 *>(src)[idx];
+        __nv_fp8_e4m3 scale;
+        scale.__x = src[elements / 2 + idx];
+        tile[r][g] = make_uint3(bytes.x, bytes.y, __half_as_ushort(__float2half_rn(float(scale) * global)));
+    }
+    __syncthreads();
+    const int row = threadIdx.x % 32;
+    auto reorder = [](uint32_t word) {
+        const uint32_t lo = word & 0x0f0f0f0fu, hi = (word >> 4) & 0x0f0f0f0fu;
+        return __byte_perm(lo | (lo >> 4), hi | (hi >> 4), 0x6420);
+    };
+    #pragma unroll
+    for (int g = threadIdx.x / 32; g < 16; g += 8) {
+        const uint3 b = tile[row][g];
+        auto *codes = reinterpret_cast<uint32_t *>(dst) + rowBase * groups * 2 + (groupBase + g) * 64 + row;
+        codes[0] = reorder(b.x);
+        codes[32] = reorder(b.y);
+        reinterpret_cast<uint16_t *>(dst + elements / 2)[(groupBase + g) * n + rowBase + row] = b.z;
+    }
+}
+
+bool FastllmCudaSm70HybridPrefill(const fastllm::Data &input, const fastllm::Data &index,
+        const fastllm::Data &score, fastllm::Data &output, const uint8_t *const *records,
+        int experts, int inter, size_t downOffset, size_t scalesOffset) {
+    using namespace fastllm;
+    const int rows = input.dims[0], hidden = input.dims[1], top = index.dims[1], routes = rows * top;
+    const auto stream = cudaStreamPerThread;
+    const size_t weightBytes = size_t(experts) * GetDataBytes(NVFP4_BLOCK_16_S884, 2 * inter, hidden);
+    const size_t actSize = std::max(size_t(rows) * hidden, size_t(routes) * inter);
+    const size_t projSize = size_t(routes) * std::max(2 * inter, hidden);
+    const size_t descBytes = awq_sm70::ResidentNvfp4WorkspaceBytes(experts);
+    const size_t bytes = weightBytes + descBytes + experts * sizeof(uint8_t *) +
+        (actSize + projSize) * sizeof(half) + (experts + 1 + 2 * routes) * sizeof(int);
+    void *ptr = nullptr;
+    if (FastllmCudaTryMalloc(&ptr, bytes) == FASTLLM_CUDA_TRY_MALLOC_ERROR)
+        throw std::runtime_error("SM70 hybrid projection workspace failed");
+    std::unique_ptr<void, decltype(&FastllmCudaFree)> scratch(ptr, FastllmCudaFree);
+    if (!ptr) return false;
+    auto *packed = static_cast<uint8_t *>(ptr);
+    auto *desc = packed + weightBytes;
+    auto **table = reinterpret_cast<uint8_t **>(desc + descBytes);
+    auto *a = reinterpret_cast<half *>(table + experts);
+    auto *p = a + actSize;
+    int *offsets = reinterpret_cast<int *>(p + projSize);
+    int *positions = offsets + experts + 1, *order = positions + routes;
+    const auto *ids = static_cast<const int *>(index.cudaData);
+    const int blocks = (routes + 255) / 256;
+    legacy_experts::check(cudaMemsetAsync(offsets, 0, experts * sizeof(int), stream));
+    legacy_experts::rankRoutes<<<blocks, 256, 0, stream>>>(ids, offsets, positions, experts, routes);
+    legacy_experts::prefixCounts<<<1, 32, 0, stream>>>(offsets, experts);
+    SortRoutesToTokenKernel<<<blocks, 256, 0, stream>>>(ids, offsets, positions, order, top, routes);
+    FastllmFloatToHalf(input.cudaData, a, rows * hidden);
+    auto project = [&](auto gate) {
+        constexpr bool first = decltype(gate)::value;
+        const int k = first ? hidden : inter, n = first ? 2 * inter : hidden;
+        PackSm70CacheProjection<first><<<dim3(k / 256, n / 32, experts), 256, 0, stream>>>(
+            records, offsets, table, packed, k, n, downOffset, scalesOffset);
+        legacy_experts::check(cudaGetLastError());
+        return awq_sm70::GroupedResidentNvfp4(table, experts, offsets, routes, k, n,
+                                               a, p, desc, stream, first ? order : nullptr);
+    };
+    if (!project(std::true_type{})) return false;
+    Data gate(FLOAT16, {routes, 2 * inter}, CUDA, p), act(FLOAT16, {routes, inter}, CUDA, a);
+    gate.cudaDataBorrowed = act.cudaDataBorrowed = true;
+    if (!FastllmCudaSwiglu(gate, act) || !project(std::false_type{})) return false;
+    ReduceS884RoutesVec8<float, S884SharedAdd::None><<<dim3(hidden / 512, rows), 64, 0, stream>>>(
+        p, static_cast<const float *>(score.cudaData), positions, static_cast<float *>(output.cudaData), top, hidden);
+    legacy_experts::check(cudaGetLastError());
+    return true;
 }
 
 bool FastllmCudaTrySm70PrefillAddSharedTyped(const fastllm::Data &input, const fastllm::Data &index,

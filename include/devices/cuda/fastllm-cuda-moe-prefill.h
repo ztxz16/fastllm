@@ -6,6 +6,12 @@
 
 namespace fastllm { class Data; class CudaWorkspace; }
 
+// Canonical cache records (codes, E4M3 block scales and global multipliers).
+// The pointer array is on the device and may include transient cache misses.
+bool FastllmCudaSm70HybridPrefill(const fastllm::Data &input, const fastllm::Data &index,
+        const fastllm::Data &score, fastllm::Data &output, const uint8_t *const *records,
+        int experts, int inter, size_t downOffset, size_t scalesOffset);
+
 // A serialized eager prefill may temporarily borrow empty/evictable cache
 // payload slots. Addresses and graph mapping tables remain stable. Call only
 // between complete decode steps; release all scratch before the next decode.

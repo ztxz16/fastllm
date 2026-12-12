@@ -15,6 +15,12 @@ struct OrdinaryPrefillWorkspace {
     cudaEvent_t stageReady[2]{};
     cudaEvent_t computeDone[2]{};
 
+    // A ring of canonical records is shared by two consecutive Volta layers.
+    // The slot map is valid for immutable NUMA weights, never for cache slots.
+    std::unique_ptr<void, decltype(&FastllmCudaFree)> sm70Staging{nullptr, FastllmCudaFree};
+    int stagedTable = -1, stagedEnd = 0, stagedCount = 0;
+    std::vector<int> stagedSlots;
+
     fastllm::cuda::MappedHostBuffer hostBuf;
     size_t hostBytes = 0;
 
@@ -92,6 +98,7 @@ struct OrdinaryPrefillWorkspace {
         if (devGate) { cudaFree(devGate); devGate = nullptr; devGateBytes = 0; }
         if (devOrder) { cudaFree(devOrder); devOrder = nullptr; devOrderBytes = 0; }
         if (devTiles) { cudaFree(devTiles); devTiles = nullptr; devTilesBytes = 0; }
+        sm70Staging.reset();
         hostBuf.Reset();
         hostBytes = 0;
         cudaSetDevice(prev);
@@ -102,6 +109,212 @@ struct OrdinaryPrefillWorkspace {
 };
 
 } // namespace
+
+#ifdef USE_NUMAS
+static OrdinaryPrefillWorkspace *GetOrdinaryPrefillWorkspace(DeviceCache &cache) {
+    if (!cache.ordinaryPrefill) {
+        auto ptr = std::make_shared<OrdinaryPrefillWorkspace>();
+        if (!ptr->Init(cache.device)) return nullptr;
+        cache.ordinaryPrefill = std::move(ptr);
+    }
+    auto *ws = static_cast<OrdinaryPrefillWorkspace *>(cache.ordinaryPrefill.get());
+    return ws->device == cache.device ? ws : nullptr;
+}
+
+// NUMA rows contain a float header followed by groups of 8 code bytes
+// and one original E4M3 scale byte. Read 32 consecutive groups per warp
+// once across PCIe, then separate the two planes in device memory.
+static __global__ void Sm70LoadPackedExperts(fastllm::cuda::SharedExpertLayout layout,
+        void *const *pointers, const uint8_t *metadata, uint8_t *records,
+        const int *sources, const int *slots, int count) {
+    __shared__ uint4 tiles[16][19];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
+    constexpr int gateTiles = 1024 * 4, totalTiles = gateTiles + 2048;
+    for (int i = blockIdx.x * 16 + warp; i < count * totalTiles; i += gridDim.x * 16) {
+        const int request = i / totalTiles, tile = i % totalTiles;
+        const int expert = sources[request], part = tile >= gateTiles;
+        const auto &w = layout.weights[part];
+        const int physical = part ? tile - gateTiles : tile / 4;
+        const int row = part ? physical : (physical / 2 + (physical & 1) * 512);
+        const int group = part ? 0 : tile % 4;
+        const int shard = physical / w.rowsPerShard;
+        const auto *src = static_cast<const uint8_t *>(pointers[(expert * 2 + part) * layout.shards + shard]) +
+            (physical % w.rowsPerShard) * w.rowStride + sizeof(float) + group * 288;
+        // Each shard starts and ends on a 16-byte boundary.
+        const int skew = uintptr_t(src) & 15;
+        if (lane < 18 + (skew != 0))
+            tiles[warp][lane] = reinterpret_cast<const uint4 *>(src - skew)[lane];
+        __syncwarp();
+        const auto *p = reinterpret_cast<const uint32_t *>(tiles[warp]) + (skew + lane * 9) / 4;
+        const int shift = (lane & 3) * 8;
+        const uint2 codes = make_uint2(__funnelshift_r(p[0], p[1], shift), __funnelshift_r(p[1], p[2], shift));
+        const uint8_t scale = p[2] >> shift;
+        __syncwarp();
+        auto *record = records + size_t(slots[request]) * layout.recordBytes;
+        auto *dst = record + w.destinationOffset;
+        const int block = row * (part ? 32 : 128) + group * 32 + lane;
+        reinterpret_cast<uint2 *>(dst)[block] = codes;
+        dst[w.rows * w.rowBytes + block] = scale;
+        if (!tile && !lane) {
+            const auto &span = layout.auxiliary[2];
+            *reinterpret_cast<uint4 *>(record + span.destinationOffset) =
+                *reinterpret_cast<const uint4 *>(metadata + size_t(expert) * layout.auxiliaryBytes + span.sourceOffset);
+        }
+    }
+}
+
+// Volta consumes selected experts in two grouped GEMMs using one layer of scratch.
+static bool RunSm70CachedPrefill(OffloadGroup &group, DeviceCache &cache, int table,
+        const fastllm::Data &input, const fastllm::Data &index, const fastllm::Data &score,
+        fastllm::Data &output, fastllm::Data **weights) {
+    const auto &l = group.layout;
+    const auto &layout = group.sharedLayout;
+    const int n = input.dims[0], top = index.dims[1], experts = l.experts;
+    if (n < 512 || n > 16384 || index.dims[0] != n || top != 8 || experts != 256 ||
+        l.hidden != 2048 || l.inter != 512 || !layout.shards || !group.deviceHostRecords ||
+        !cache.numaPointers || cache.prefillOwnerCount != 1 ||
+        fastllm::qwen4::Sm70StrictReduction()) return false;
+    FastllmCudaMoePrefillResidents residents;
+    if (!FastllmCudaGetMoePrefillResidents(weights, experts, residents)) return false;
+    const auto stream = cudaStreamPerThread;
+    const int routes = n * top;
+    std::vector<int> ids(routes);
+    std::vector<float> scores(routes);
+    checkCudaErrors("SM70 prefill routes", cudaMemcpyAsync(ids.data(), index.cudaData,
+        routes * sizeof(int), cudaMemcpyDeviceToHost, stream));
+    checkCudaErrors("SM70 prefill scores", cudaMemcpyAsync(scores.data(), score.cudaData,
+        routes * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    checkCudaErrors("SM70 prefill readback", cudaStreamSynchronize(stream));
+    std::vector<int> active(experts);
+    for (int id : ids) {
+        if (unsigned(id) >= unsigned(experts)) return false;
+        active[id] = 1;
+    }
+    auto *ws = GetOrdinaryPrefillWorkspace(cache);
+    if (!ws) return false;
+    const size_t dataBytes = size_t(experts) * l.recordStride;
+    const size_t tableBytes = experts * sizeof(uint8_t *);
+    struct Transfer { int ids[256], slots[256], counts[2]; };
+    if (!ws->sm70Staging) {
+        void *ptr = nullptr;
+        if (FastllmCudaTryMalloc(&ptr, dataBytes + tableBytes + sizeof(Transfer)) ==
+                FASTLLM_CUDA_TRY_MALLOC_ERROR) throw std::runtime_error("SM70 expert staging failed");
+        if (!ptr) return false;
+        ws->sm70Staging.reset(ptr);
+    }
+    auto *base = static_cast<uint8_t *>(ws->sm70Staging.get());
+    auto **devRecords = reinterpret_cast<const uint8_t **>(base + dataBytes);
+    auto *devList = reinterpret_cast<Transfer *>(base + dataBytes + tableBytes);
+    checkCudaErrors("SM70 prefetched experts", cudaStreamWaitEvent(stream, ws->stageReady[0], 0));
+
+    // A layer can be skipped, or an admission can change residency after the
+    // prediction. Resolve actual hits first, then fill any remaining misses.
+    const bool predicted = ws->stagedTable == table;
+    int cursor = predicted ? ws->stagedEnd : 0;
+    int used = predicted ? ws->stagedCount : 0;
+    ws->stagedTable = -1;
+    std::vector<const uint8_t *> records(experts);
+    std::unordered_set<int> candidates;
+    Transfer transfer{};
+    int count = 0;
+    auto stage = [&](int e) {
+        const int slot = cursor;
+        cursor = (cursor + 1) % experts;
+        transfer.ids[count] = e;
+        transfer.slots[count++] = slot;
+        return slot;
+    };
+    const bool compact = weights[2]->dataType == fastllm::NVFP4_BLOCK_16_E4M3_PACKED &&
+        weights[3]->dataType == fastllm::NVFP4_BLOCK_16_E4M3_PACKED &&
+        !((layout.weights[0].shardBytes | layout.weights[1].shardBytes | layout.auxiliaryBytes) & 15);
+    auto copy = [&](int layer, int pass, cudaStream_t queue) {
+        const size_t first = size_t(layer) * experts;
+        const int offset = pass ? transfer.counts[0] : 0;
+        auto **pointers = cache.numaPointers + first * 2 * layout.shards;
+        const auto *metadata = group.deviceHostRecords + first * layout.auxiliaryBytes;
+        if (compact) {
+            Sm70LoadPackedExperts<<<8, 512, 0, queue>>>(layout, pointers, metadata, base,
+                devList->ids + offset, devList->slots + offset, transfer.counts[pass]);
+            return cudaGetLastError() == cudaSuccess;
+        }
+        return fastllm::cuda::CopySharedExpertRecords(layout, pointers, metadata, base,
+            devList->ids + offset, devList->slots + offset, devList->counts + pass,
+            transfer.counts[pass], cache.copyLaunch, queue);
+    };
+    for (int e = 0; e < experts; ++e) {
+        records[e] = static_cast<const uint8_t *>(residents.weights[2 * e]);
+        if (!active[e] || records[e]) continue;
+        candidates.insert(e + 1);
+        int slot = predicted ? ws->stagedSlots[e] : -1;
+        if (slot < 0) slot = stage(e);
+        records[e] = base + size_t(slot) * l.recordStride;
+    }
+    if (count) {
+        used += count;
+        transfer.counts[0] = count;
+        checkCudaErrors("SM70 expert misses", cudaMemcpyAsync(devList, &transfer, sizeof(transfer),
+                                                              cudaMemcpyHostToDevice, stream));
+        if (!copy(table, 0, stream)) return false;
+    }
+    checkCudaErrors("SM70 expert table", cudaMemcpyAsync(devRecords, records.data(), tableBytes,
+                                                          cudaMemcpyHostToDevice, stream));
+
+    // For long prompts, predict cold experts from the fenced residency mirror.
+    // Upload both lists before publishing any cache changes. Only the second
+    // transfer reuses slots still needed by this layer's projections.
+    const int next = table + 1;
+    const bool lookahead = compact && n >= 4096 && next < int(group.tableKeys.size()) &&
+        group.expertDevices.empty() && (group.cacheDevices[next] < 0 || group.cacheDevices[next] == cache.device);
+    auto prefetch = [&](int pass) {
+        if (!transfer.counts[pass]) return;
+        checkCudaErrors("SM70 staging released", cudaEventRecord(ws->computeDone[pass], stream));
+        checkCudaErrors("SM70 staging acquired", cudaStreamWaitEvent(ws->copyStream, ws->computeDone[pass], 0));
+        if (!copy(next, pass, ws->copyStream)) throw std::runtime_error("SM70 prefetch launch failed");
+        checkCudaErrors("SM70 staging complete", cudaEventRecord(ws->stageReady[0], ws->copyStream));
+    };
+    if (lookahead) {
+        count = 0;
+        ws->stagedSlots.assign(experts, -1);
+        for (int e = 0; e < experts; ++e) {
+            if (cache.hostKeyToSlot[next * experts + e] < 0) ws->stagedSlots[e] = stage(e);
+        }
+        transfer.counts[0] = std::min(count, experts - used);
+        transfer.counts[1] = count - transfer.counts[0];
+        checkCudaErrors("SM70 prefetch lists", cudaMemcpyAsync(devList, &transfer, sizeof(transfer),
+                                                               cudaMemcpyHostToDevice, stream));
+        prefetch(0);
+    }
+    output.dataType = input.dataType;
+    output.Resize(input.dims);
+    output.ToDevice(fastllm::CUDA, input.dataDeviceIds, false);
+    output.Allocate(false);
+    if (!FastllmCudaSm70HybridPrefill(input, index, score, output, devRecords,
+            experts, l.inter, l.downOffset, l.scalesOffset)) {
+        checkCudaErrors("SM70 abandon prefetch", cudaStreamWaitEvent(stream, ws->stageReady[0], 0));
+        ws->sm70Staging.reset();
+        return false;
+    }
+    // Publish only after both projections have consumed the old residency.
+    FastllmCudaMoePrefillPlan plan;
+    FastllmCudaPlanMoePrefill(weights, experts, ids.data(), scores.data(), n, top, candidates, plan);
+    for (int key : plan.keys) {
+        const int e = key % experts;
+        checkCudaErrors("SM70 expert cache admission", cudaMemcpyAsync(plan.weights[2 * e],
+            records[e], l.recordStride, cudaMemcpyDeviceToDevice, stream));
+    }
+    FastllmCudaPublishMoePrefill(plan);
+    cache.prefillStats[7] += plan.keys.size();
+    if (lookahead) {
+        prefetch(1);
+        ws->stagedCount = count;
+        ws->stagedTable = next;
+        ws->stagedEnd = cursor;
+    } else {
+        ws->sm70Staging.reset();
+    }
+    return true;
+}
+#endif
 
 static bool RunOrdinaryNVFP4Prefill(OffloadGroup &group, DeviceCache &cache, int table,
                                     const fastllm::Data &input, const fastllm::Data &index,
@@ -126,6 +339,13 @@ static bool RunOrdinaryNVFP4Prefill(OffloadGroup &group, DeviceCache &cache, int
     if ((hidden % 64) != 0 || (l.inter % 64) != 0 || l.swigluLimit != 0.0f) return false;
     if (!cache.ready || !cache.records || !cache.hostKeyToSlot || !group.layerLayouts.empty()) return false;
     if (!weights || weightsBatch != (l.experts + 1) * 2 || !weights[2] || !weights[3]) return false;
+    cudaStreamCaptureStatus capture;
+    if (cudaStreamIsCapturing(cudaStreamPerThread, &capture) != cudaSuccess ||
+        capture != cudaStreamCaptureStatusNone) return false;
+    if (FastllmCudaRuntimeArch() == 70) {
+        if (isVerify || launchParallel || weights[0]) return false;
+        return RunSm70CachedPrefill(group, cache, table, input, index, score, output, weights);
+    }
     if (weights[2]->dataType != fastllm::NVFP4_BLOCK_16_E4M3_PACKED ||
         weights[3]->dataType != fastllm::NVFP4_BLOCK_16_E4M3_PACKED) return false;
     if (weights[2]->numasData.empty() || weights[3]->numasData.empty()) return false;
@@ -139,10 +359,6 @@ static bool RunOrdinaryNVFP4Prefill(OffloadGroup &group, DeviceCache &cache, int
     cudaDeviceGetAttribute(&ccMajor, cudaDevAttrComputeCapabilityMajor, cache.device);
     if (ccMajor < 8) return false;
 
-    cudaStreamCaptureStatus capStatus;
-    if (cudaStreamIsCapturing(cudaStreamPerThread, &capStatus) != cudaSuccess ||
-        capStatus != cudaStreamCaptureStatusNone) return false;
-
     const size_t packedGateBytes = weights[2]->GetBytes();
     const size_t packedDownBytes = weights[3]->GetBytes();
     const size_t gShardBytes = packedGateBytes / size_t(numShards);
@@ -150,13 +366,9 @@ static bool RunOrdinaryNVFP4Prefill(OffloadGroup &group, DeviceCache &cache, int
     if (packedGateBytes != gShardBytes * size_t(numShards) ||
         packedDownBytes != dShardBytes * size_t(numShards)) return false;
 
-    if (!cache.ordinaryPrefill) {
-        auto ptr = std::make_shared<OrdinaryPrefillWorkspace>();
-        if (!ptr->Init(cache.device)) return false;
-        cache.ordinaryPrefill = std::move(ptr);
-    }
-    auto &ws = *static_cast<OrdinaryPrefillWorkspace *>(cache.ordinaryPrefill.get());
-    if (ws.device != cache.device) return false;
+    auto *workspace = GetOrdinaryPrefillWorkspace(cache);
+    if (!workspace) return false;
+    auto &ws = *workspace;
 
     using Clock = std::chrono::steady_clock;
     const int experts = l.experts, inter = l.inter;
