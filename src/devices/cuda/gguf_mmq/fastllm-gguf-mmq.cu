@@ -1,4 +1,7 @@
 #include "fastllm-cuda-gguf-projections.h"
+#ifndef USE_ROCM
+#include "devices/cuda/qwen4-sm120-mma.cuh"
+#endif
 #include "devices/cuda/fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-device-scope.h"
 #include "fastllm-cuda-gguf-linear-add.h"
@@ -2297,7 +2300,100 @@ static __global__ void q6_verify_logits(const char *weight, const block_q8_1_mmq
 #endif
 }
 
+#ifndef USE_ROCM
+// Share one grid between Q8_1 packing and the narrow FP16 projections.
+// Four K partitions and pairwise reduction match the packed gate kernel.
+template<mmq_q8_1_ds_layout Layout>
+static __global__ void __launch_bounds__(128) pack_q8_with_gate_pair(
+        const half *x, block_q8_1_mmq *packed, const half *b, const half *a, half *bo, half *ao,
+        int rows, int stride, int width) {
+#if __CUDA_ARCH__ >= 800
+    const int packTiles = 4 * stride;
+    if (blockIdx.x < packTiles) {
+        quantize_mmq_q8_1_tile<Layout, half>(x, packed, 2048, rows, 2048, stride,
+                                            blockIdx.x % 4, blockIdx.x / 4);
+        return;
+    }
+    const int gateTiles = width / 4;
+    const int tile = (blockIdx.x - packTiles) % gateTiles;
+    const int start = (blockIdx.x - packTiles) / gateTiles * 16;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = start + (lane >> 2);
+    const int base = (tile * 8) % width;
+    const int k = warp * 512 + (lane & 3) * 8;
+    const half *w = tile * 8 < width ? b : a;
+    const auto *wp = reinterpret_cast<const uint4 *>(w + (base + (lane >> 2)) * 2048 + k);
+    float frag[4] = {};
+#pragma unroll 4
+    for (int i = 0; i < 16; ++i) {
+        const uint4 weight = __ldg(wp + 4 * i);
+        const int off = k + 32 * i;
+        const uint4 lo = r < rows ? __ldg(reinterpret_cast<const uint4 *>(x + r * 2048 + off)) : make_uint4(0,0,0,0);
+        const uint4 hi = r + 8 < rows ? __ldg(reinterpret_cast<const uint4 *>(x + (r+8) * 2048 + off)) : make_uint4(0,0,0,0);
+        fastllm::q4sm120::mma(frag, lo.x, hi.x, lo.y, hi.y, weight.x, weight.y);
+        fastllm::q4sm120::mma(frag, lo.z, hi.z, lo.w, hi.w, weight.z, weight.w);
+    }
+    __shared__ __align__(8) float partial[4][128];
+    *reinterpret_cast<float2 *>(&partial[warp][lane * 2]) = make_float2(frag[0], frag[1]);
+    *reinterpret_cast<float2 *>(&partial[warp][64 + lane * 2]) = make_float2(frag[2], frag[3]);
+    __syncthreads();
+    const int t = threadIdx.x;
+    const int row = start + t / 8;
+    if (row < rows) {
+        half *out = tile * 8 < width ? bo : ao;
+        out[row * width + base + (t & 7)] = __float2half_rn(
+            (partial[0][t] + partial[1][t]) + (partial[2][t] + partial[3][t]));
+    }
+#endif
+}
+#endif
+
 } // namespace fastllm_gguf_mmq
+
+bool FastllmCudaGGUFWithGatePair(const fastllm::Data &input, const fastllm::Data *const *weights,
+                                    fastllm::Data *const *outputs) {
+#if !defined(USE_ROCM) && defined(FASTLLM_HAS_GGUF_W8A8_SM120)
+    using namespace fastllm_gguf_mmq;
+    const bool q5 = weights[0]->ggmlType == GGML_TYPE_Q5_K;
+    if (FastllmCudaRuntimeArch() != 120 || input.dims.empty() || input.dims.back() != 2048 ||
+        input.dataType != fastllm::FLOAT16 || input.Count(0) < 8 * 2048 || input.Count(0) > 32 * 2048 ||
+        (!q5 && weights[0]->ggmlType != GGML_TYPE_Q8_0) || weights[1]->ggmlType != weights[0]->ggmlType ||
+        ((uintptr_t(weights[0]->cudaData) | uintptr_t(weights[1]->cudaData)) & 7) ||
+        weights[0]->forceGGUFFp32Dequant || weights[1]->forceGGUFFp32Dequant ||
+        weights[0]->dims[0] % 16 || weights[1]->dims[0] % 16 ||
+        weights[2]->dims[0] % 8 || weights[2]->dims != weights[3]->dims ||
+        ((uintptr_t(input.cudaData) | uintptr_t(weights[2]->cudaData) | uintptr_t(weights[3]->cudaData)) & 15) ||
+        !q8_verify_direct_supported(FastllmCudaGetDevice())) return false;
+    const int rows = input.Count(0) / 2048, stride = ((rows + 7) / 8) * 8;
+    const int width = weights[2]->dims[0];
+    block_q8_1_mmq *packed = nullptr;
+    if (FastllmCudaTryMalloc(reinterpret_cast<void **>(&packed), stride * 16 * sizeof(*packed)) !=
+        FASTLLM_CUDA_TRY_MALLOC_SUCCESS) return false;
+    const auto stream = cudaStreamPerThread;
+    const void *w[] = {weights[0]->cudaData, weights[1]->cudaData};
+    half *out[] = {static_cast<half *>(outputs[0]->cudaData), static_cast<half *>(outputs[1]->cudaData)};
+    const int widths[] = {weights[0]->dims[0], weights[1]->dims[0]};
+    const int tiles = 4 * stride + (width / 4) * ((rows + 15) / 16);
+    auto pack = [&](auto layout) {
+        pack_q8_with_gate_pair<decltype(layout)::value><<<tiles, 128, 0, stream>>>(
+            static_cast<const half *>(input.cudaData), packed, static_cast<const half *>(weights[2]->cudaData),
+            static_cast<const half *>(weights[3]->cudaData), static_cast<half *>(outputs[2]->cudaData),
+            static_cast<half *>(outputs[3]->cudaData), rows, stride, width);
+    };
+    if (q5) {
+        pack(std::integral_constant<mmq_q8_1_ds_layout, MMQ_Q8_1_DS_LAYOUT_DS4>{});
+        launch_q5_verify_direct_multi(w, packed, out, widths, 2, 8, rows, stride, stream);
+    } else {
+        pack(std::integral_constant<mmq_q8_1_ds_layout, MMQ_Q8_1_DS_LAYOUT_D4>{});
+        launch_q8_verify_direct_multi(w, packed, out, widths, 2, 16, rows, stride, stream);
+    }
+    FastllmCudaFree(packed);
+    return true;
+#else
+    return false;
+#endif
+}
 
 bool FastllmCudaTryGGUFRoundedLogits(const fastllm::Data &input, const fastllm::Data &weight,
                                     const fastllm::Data &bias, fastllm::Data &output) {

@@ -262,18 +262,16 @@ __global__ void Prepare(Batch batch, Geometry g, QsaInvFreq freqs, const T *qgat
 // padded verifier/draft rows never update persistent state.
 
 template<class Batch, typename T = half>
-__global__ __launch_bounds__(128) void Prepare256Fast(
+__device__ __forceinline__ void Prepare256Tile(
         Batch batch, Geometry g, QsaInvFreq freqs,
         const T * __restrict__ qgate, const T * __restrict__ key,
         const T * __restrict__ value, const float * __restrict__ qn,
-        const float * __restrict__ kn, T * __restrict__ query, int firstRow) {
+        const float * __restrict__ kn, T * __restrict__ query, int row, int role) {
     using E = QsaElem<T>;
     using Vec2 = typename E::Vec2;
-    const int row = firstRow + blockIdx.y;
     const Request &r = batch.Find(row);
     const int token = row - r.start;
     if (r.valid && token >= *r.valid) return;
-    const int role = blockIdx.x;
     const int tid = threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31;
     const bool isQ = role < g.heads;
@@ -372,6 +370,15 @@ __global__ __launch_bounds__(128) void Prepare256Fast(
 }
 
 template<class Batch, typename T = half>
+__global__ __launch_bounds__(128) void Prepare256Fast(
+        Batch batch, Geometry g, QsaInvFreq freqs,
+        const T * __restrict__ qgate, const T * __restrict__ key,
+        const T * __restrict__ value, const float * __restrict__ qn,
+        const float * __restrict__ kn, T * __restrict__ query, int firstRow) {
+    Prepare256Tile(batch, g, freqs, qgate, key, value, qn, kn, query, firstRow + blockIdx.y, blockIdx.x);
+}
+
+template<class Batch, typename T = half>
 __global__ void Compress(Batch batch, Geometry g, QsaInvFreq freqs, const T *index, const float *norm) {
     using E = QsaElem<T>;
     const Request &r = batch.items[blockIdx.x];
@@ -420,13 +427,25 @@ __global__ void Compress(Batch batch, Geometry g, QsaInvFreq freqs, const T *ind
 
 // Fused 128-thread register-cached Compress (blockIdx.x == 0) + Prepare<true> (blockIdx.x >= 1)
 // for indexDim == 128, ratio == 4: eliminates global r.tail round-trips and overlaps indexQuery prep.
-template<class Batch, typename T = half>
+template<class Batch, typename T = half, bool WithQkv = false>
 __global__ __launch_bounds__(128)
 void CompressAndIndexQuery128(Batch batch, Geometry g, QsaInvFreq freqs,
         const T * __restrict__ index, const float * __restrict__ indexKeyNorm,
-        const float * __restrict__ indexQueryNorm, T * __restrict__ indexQuery) {
+        const float * __restrict__ indexQueryNorm, T * __restrict__ indexQuery,
+        const T *qgate = nullptr, const T *key = nullptr, const T *value = nullptr,
+        const float *qn = nullptr, const float *kn = nullptr, T *query = nullptr, int qkvStart = 0) {
     using E = QsaElem<T>;
     const Request &r = batch.items[blockIdx.y];
+    if constexpr (WithQkv) {
+        const int tile = int(blockIdx.x) - qkvStart;
+        if (tile >= 0) {
+            const int token = tile / (g.heads + g.keyHeads);
+            if (token < r.rows)
+                Prepare256Tile(batch, g, freqs, qgate, key, value, qn, kn, query,
+                               r.start + token, tile % (g.heads + g.keyHeads));
+            return;
+        }
+    }
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
@@ -2700,7 +2719,14 @@ static void PrepareQsaRequestsTyped(const std::vector<Batch> &batches,
         }
         return;
     }
-    const int region = FastllmCudaGraphBeginIndependentRegion();
+    // Direct verification graphs can outlive the short-context window.
+    // Merge only the independent prep tiles; keep score selection dynamic.
+    const bool joint = std::is_same_v<Batch, Requests> && !projectIndex && !projectQkv &&
+        maxRequestRows > 1 && maxRequestRows <= 16 && g.dim == 256 && g.indexDim == 128 && g.ratio == 4 &&
+        g.rotary <= 128 && !(g.rotary & 1) && FastllmCudaRuntimeArch() == 120 &&
+        ((uintptr_t(queryGate.cudaData) | uintptr_t(key.cudaData) | uintptr_t(value.cudaData) |
+          uintptr_t(query.cudaData)) & 3u) == 0;
+    const int region = joint ? 0 : FastllmCudaGraphBeginIndependentRegion();
     if (projectIndex) projectIndex();
 
     for (const auto &p : batches) {
@@ -2708,7 +2734,17 @@ static void PrepareQsaRequestsTyped(const std::vector<Batch> &batches,
         const bool useFusedCompress = g.indexDim == 128 && g.ratio == 4 &&
             maxRequestRows >= 1 && maxRequestRows <= 16 && p.count > 0 && n <= 65535 &&
             (1 + g.indexHeads * maxRequestRows) <= 65535;
-        if (useFusedCompress) {
+        if (joint) {
+            const int qkvStart = 1 + g.indexHeads * maxRequestRows;
+            const dim3 grid(qkvStart + (g.heads + g.keyHeads) * maxRequestRows, p.count);
+            CompressAndIndexQuery128<Batch, T, true><<<grid, 128, 0, cudaStreamPerThread>>>(
+                p, g, invFreqs, static_cast<const T *>(indexProjection.cudaData),
+                static_cast<const float *>(indexKeyNorm.cudaData), static_cast<const float *>(indexQueryNorm.cudaData),
+                static_cast<T *>(indexQuery.cudaData), static_cast<const T *>(queryGate.cudaData),
+                static_cast<const T *>(key.cudaData), static_cast<const T *>(value.cudaData),
+                static_cast<const float *>(queryNorm.cudaData), static_cast<const float *>(keyNorm.cudaData),
+                static_cast<T *>(query.cudaData), qkvStart);
+        } else if (useFusedCompress) {
             CompressAndIndexQuery128<Batch, T><<<dim3(1 + g.indexHeads * maxRequestRows, p.count), 128, 0, cudaStreamPerThread>>>(
                 p, g, invFreqs, static_cast<const T*>(indexProjection.cudaData),
                 (const float*)indexKeyNorm.cudaData, (const float*)indexQueryNorm.cudaData,
@@ -2757,6 +2793,7 @@ static void PrepareQsaRequestsTyped(const std::vector<Batch> &batches,
         }
     }
     if (region) {FastllmCudaGraphMarkParallelFirstDone(region);FastllmCudaGraphMarkParallelSecondBegin(region);}
+    if (joint) return;
     if (projectQkv) projectQkv();
     for (const auto &p : batches) {
         const int n = p.RowCount();

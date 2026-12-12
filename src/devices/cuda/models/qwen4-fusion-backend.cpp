@@ -421,6 +421,29 @@ void ProjectGdn(Data &input, Data &qkvWeight, Data &zWeight, Data &betaWeight, D
     const Data *weights[] = {
         &qkvWeight, &zWeight, &betaWeight, &alphaWeight};
     Data *outputs[] = {&qkv, &z, &beta, &alpha};
+    if (pass == GdnProjectionPass::Verify && input.dataType == FLOAT16 && input.dataDevice == CUDA &&
+        !input.multiDeviceData && input.cudaData && input.dataDeviceIds.size() == 1 &&
+        !input.dims.empty() && input.dims.back() == 2048 &&
+        input.Count(0) >= 8 * 2048 && input.Count(0) <= 32 * 2048 &&
+        qkvWeight.dataType == DATA_GGUF_FORMAT && zWeight.dataType == DATA_GGUF_FORMAT &&
+        qkvWeight.ggmlType == zWeight.ggmlType && !qkvWeight.forceGGUFFp32Dequant && !zWeight.forceGGUFFp32Dequant &&
+        betaWeight.dataType == FLOAT16 && alphaWeight.dataType == FLOAT16 &&
+        std::all_of(weights, weights + 4, [&](const Data *w) {
+            return w->dims.size() == 2 && w->dims[1] == 2048 && w->dims[0] > 0 && w->cudaData &&
+                   w->dataDevice == CUDA && w->dataDeviceIds == input.dataDeviceIds && !w->multiDeviceData;
+        })) {
+        CudaDeviceScope guard(input.dataDeviceIds);
+        auto dims = input.dims;
+        bool ready = FastllmCudaRuntimeArch() == 120;
+        for (int i = 0; i < 4 && ready; ++i) {
+            dims.back() = weights[i]->dims[0];
+            ready = PrepareOutput(*outputs[i], FLOAT16, dims, input.dataDeviceIds[0]);
+        }
+        if (ready && FastllmCudaGGUFWithGatePair(input, weights, outputs)) {
+            if (qkvReady) qkvReady();
+            return;
+        }
+    }
     if (TryMultiLinear(input, weights, outputs, 4, pass != GdnProjectionPass::Forward)) {
         if (qkvReady) qkvReady();
         return;
@@ -597,6 +620,18 @@ bool TryHyperRead(const Data &input, const Data *block, const Data *previousInje
                   const std::function<void()> &reference) {
 #if !defined(USE_ROCM)
 #ifndef CUDA_NO_TENSOR_CORE
+    // GGUF output projections stay packed and run before this call. Reuse
+    // the local HC epilogue on the materialized block without packing any
+    // extra matrices or depending on the token embedding layout.
+    if (referenceMode && down.isGGUFData && block && residual && &input != residual &&
+        input.cudaData != residual->cudaData && input.dataDevice == CUDA && input.dataDeviceIds.size() == 1 &&
+        !input.dims.empty() && input.dims.back() == 8192 && input.Count(0) / 8192 <= 64 &&
+        FastllmCudaRuntimeArch() == 120) {
+        CudaDeviceScope guard(input.dataDeviceIds);
+        DirectVerifyWeights direct(true);
+        if (TryFusedDecodeHyperMix(input, block, nullptr, previousInjection, norm, down, up, inject,
+                residual, mixed, injection, mixedType, groups, eps, FastllmCudaGetDevice())) return true;
+    }
     // Retain just the residual, per-group RMS scales and half input to
     // down/inject. The warp mix reconstructs the FP32 values in registers.
     if (block && previousInjection && inject && injection && residual &&

@@ -3,28 +3,29 @@
 constexpr int kQuantizeBlockSize = 128;
 
 template <mmq_q8_1_ds_layout layout, typename InputType, bool QuantizedSum = false, bool MatchQ8Projection = false>
-static __global__ void quantize_mmq_q8_1(
+static __device__ __forceinline__ void quantize_mmq_q8_1_tile(
         const InputType *__restrict__ input, void *__restrict__ quantized,
-        int64_t cols, int64_t rows, int64_t padded_cols, int64_t row_stride = 0) {
+        int64_t cols, int64_t rows, int64_t padded_cols, int64_t row_stride,
+        unsigned tile, unsigned row_in_batch) {
     constexpr int values_per_scale =
         layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
     constexpr int values_per_sum =
         layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
 
     const int64_t col =
-        (static_cast<int64_t>(blockDim.x) * blockIdx.x + threadIdx.x) * 4;
+        (static_cast<int64_t>(blockDim.x) * tile + threadIdx.x) * 4;
     if (col >= padded_cols) {
         return;
     }
 
     const int64_t stride = row_stride > 0 ? row_stride : rows;
-    const int64_t row = stride * blockIdx.z + blockIdx.y;
+    const int64_t row = stride * blockIdx.z + row_in_batch;
     block_q8_1_mmq *output = static_cast<block_q8_1_mmq *>(quantized);
     const int64_t first_block =
         blockIdx.z * (static_cast<int64_t>(gridDim.y) * gridDim.x *
                       blockDim.x / QK8_1);
     const int64_t block = first_block + (col / (4 * QK8_1)) * stride +
-                          blockIdx.y;
+                          row_in_batch;
     const int64_t quant_index = col % (4 * QK8_1);
 
     float4 values = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -96,4 +97,12 @@ static __global__ void quantize_mmq_q8_1(
             }
         }
     }
+}
+
+template <mmq_q8_1_ds_layout layout, typename InputType, bool QuantizedSum = false, bool MatchQ8Projection = false>
+static __global__ void quantize_mmq_q8_1(
+        const InputType *__restrict__ input, void *__restrict__ quantized,
+        int64_t cols, int64_t rows, int64_t padded_cols, int64_t row_stride = 0) {
+    quantize_mmq_q8_1_tile<layout, InputType, QuantizedSum, MatchQ8Projection>(
+        input, quantized, cols, rows, padded_cols, row_stride, blockIdx.x, blockIdx.y);
 }

@@ -30,6 +30,10 @@ bool FastllmCudaTryGGUFRoundedLogits(const fastllm::Data &input, const fastllm::
 bool FastllmCudaGGUFLinearShared(const fastllm::Data &input, fastllm::Data *const *weights,
                                  fastllm::Data *const *outputs, int count);
 
+// Two Q8_0 or Q5_K matrices and a narrow pair of FP16 gates sharing the same activation.
+bool FastllmCudaGGUFWithGatePair(const fastllm::Data &input, const fastllm::Data *const *weights,
+                                    fastllm::Data *const *outputs);
+
 // Call-local scheduling hooks. Incremental backends prepare shared activations
 // before prepared() and retain them through all projected(index) callbacks.
 // A backend may instead finish the whole group before notifying consumers.
