@@ -80,6 +80,8 @@ echo "$!" > "$run_dir/pid"
 
 [Python 模型检查 run_weight_offload_real.py:43](../../test/distributed/run_weight_offload_real.py#L43) 校验文件及分片索引。[Python 正式会话 run_weight_offload_real.py:217](../../test/distributed/run_weight_offload_real.py#L217) 使用进程后端和 FP16 Eager，沿用正式 C++ 加载、CUDA 计算及 NCCL 通信。共享词嵌入使用同一个源张量，加载器仍为输出头生成本地分片，见 [qwen3_shard_loader.cpp:393](../../src/distributed/qwen3_shard_loader.cpp#L393)。[逐 rank 检查 run_weight_offload_real.py:188](../../test/distributed/run_weight_offload_real.py#L188) 与同拓扑全显存对照核对权重摘要。[生成检查 generation_alignment.py:249](../../test/distributed/generation_alignment.py#L249) 保存每一步原生候选和每请求的三级结论。测试只评估本轮输入的功能一致性。
 
+[C++ 分片读取顺序 qwen3_shard_loader.cpp:509](../../src/distributed/qwen3_shard_loader.cpp#L509) 按每个文件内的任务序号稳定排序，每轮从各分片取至多一项，融合权重按第一片来源归组。[C++ 派发 qwen3_device_weights.cpp:139](../../src/distributed/qwen3_device_weights.cpp#L139) 仅在稠密 Qwen3 多线程加载时使用此顺序，已确定的 CPU/GPU 清单和本地张量下标不变。串行、单文件和 MoE 沿用原顺序。[Python 时间区间核对 run_weight_offload_real.py:86](../../test/distributed/run_weight_offload_real.py#L86) 依据实际读取线程、文件和起止时间判定是否重叠，任务交错本身不能作为重叠证据。
+
 ## 判定与报告
 
 - PD 通过 [Python 控制客户端 http.py:14](../../tools/fastllm_pytools/pd/http.py#L14) 携带本次服务的凭据访问健康接口。[启动检查 run_weight_offload_pd.py:49](../../test/distributed/run_weight_offload_pd.py#L49) 允许连接尚未建立、超时或 HTTP 503 时重试，认证失败直接报告状态码。先确认 P 就绪，再启动 D。D 端两个负例必须在加载权重前按预期拒绝。

@@ -506,6 +506,26 @@ const Qwen3ShardPlan &Qwen3ShardLoader::Plan() const {
     return impl->plan;
 }
 
+std::vector<std::size_t> Qwen3ShardLoader::ParallelReadOrder() const {
+    const auto &tensors = impl->plan.tensors;
+    std::map<fs::path, size_t> counts;
+    std::vector<size_t> rounds;
+    rounds.reserve(tensors.size());
+    for (const auto &tensor : tensors) {
+        const auto &file = impl->sources.at(tensor.slices.front().source).file;
+        rounds.push_back(counts[file]++);
+    }
+    if (counts.size() <= 1) return {};
+
+    // 同一文件的第 k 个任务进入第 k 轮，每轮至多从每个文件取一个任务。
+    std::vector<size_t> order(tensors.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return rounds[a] < rounds[b];
+    });
+    return order;
+}
+
 LoadedShardTensor Qwen3ShardLoader::LoadTensor(const std::string &name, uint64_t maxBytes) const {
     auto found = std::find_if(impl->plan.tensors.begin(), impl->plan.tensors.end(),
                              [&](const ShardTensorPlan &tensor) { return tensor.name == name; });

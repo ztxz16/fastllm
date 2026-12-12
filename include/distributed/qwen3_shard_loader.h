@@ -1,6 +1,7 @@
 #ifndef FASTLLM_DISTRIBUTED_QWEN3_SHARD_LOADER_H
 #define FASTLLM_DISTRIBUTED_QWEN3_SHARD_LOADER_H
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -54,6 +55,7 @@ struct LoadedShardTensor {
     uint64_t bytesRead = 0; // 请求读取的张量 payload，不是物理磁盘 I/O。
 };
 
+/** 进程后端的单 rank 权重读取器。独占文件索引及分片计划，构造后供加载线程并发只读。 */
 class Qwen3ShardLoader {
 public:
     /**
@@ -80,6 +82,15 @@ public:
     const Qwen3ShardPlan &Plan() const;
 
     /**
+     * 生成按源文件轮流派发的并行加载顺序，保留每个文件内的原计划顺序。
+     *
+     * 融合权重以第一片来源归组，整项由一个线程读取，不拆分写入者。
+     * 不修改权重放置、预算遍历顺序或张量内部的拼接顺序。
+     * @return 本地张量下标的排列，由调用者持有。单文件返回空数组表示顺序读取。
+     */
+    std::vector<std::size_t> ParallelReadOrder() const;
+
+    /**
      * 直接将源文件行/列片段读入最终 rank-local 缓冲区。
      *
      * QKV 与 Gate/Up 在目标缓冲区内按行合并，不创建完整源张量或临时分片。
@@ -92,7 +103,7 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl;
+    std::unique_ptr<Impl> impl; // 加载器持有的只读源文件索引和本 rank 的张量计划。
 };
 
 } // namespace distributed
