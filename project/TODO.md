@@ -329,11 +329,11 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 
 | 编号 | 事项 | 实现状态 | 验证状态 | 验收状态 | 下一步 |
 | --- | --- | --- | --- | --- | --- |
-| <a id="load-01"></a>[LOAD-01](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#load-01) | 单卡初始化时多线程读取 safetensors 权重分片 | 进程加载器按张量并发读取；线程后端沿用 HF 加载器 | [用户回传](#load-v100-first)单卡全卸载时 1/4 线程内容、跨分片读重叠通过 | 部分验收 | 补 CPU 和 GPU 各保留部分权重时的串行与并发对照 |
+| <a id="load-01"></a>[LOAD-01](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#load-01) | 单卡初始化时多线程读取 safetensors 权重分片 | 进程加载器按张量并发读取；线程后端沿用 HF 加载器 | [首轮](#load-v100-first)全卸载对照通过，[第三轮](#load-v100-real)部分卸载的四线程任务未观察到跨文件重叠 | 部分验收 | 修复分片派发顺序后复测 |
 | <a id="load-02"></a>[LOAD-02](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#load-02) | CPU 权重卸载总开关 `--enable-cpu-weight-offload`，默认关闭 | 正式入口已接入 | [用户回传](#load-v100-first)单卡默认关闭及启用预算后的实际放置通过 | 验收成功 | 单卡进程后端开关对照完成 |
-| <a id="load-03"></a>[LOAD-03](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#load-03) | CPU 权重卸载分组选层对齐 vLLM | C++ 已接入按组选择和本地清单 | [用户回传](#load-v100-first)单卡 8 层、分组 3/2 的完整组及尾组放置通过 | 部分验收 | 补默认组选层数、4/1、4/2 与全选时的实际放置 |
+| <a id="load-03"></a>[LOAD-03](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#load-03) | CPU 权重卸载分组选层对齐 vLLM | C++ 已接入按组选择和本地清单 | [首轮](#load-v100-first)3/2 尾组检查通过，[第三轮](#load-v100-real)单卡及 TP4 的 4/1 默认、显式、4/2 与 4/4 清单通过 | 验收成功 | 限分组选层与实际放置，预取时序见 LOAD-20 |
 | [LOAD-04](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#budget) | 每卡 CPU 常驻权重预算 | 已接入每 rank 完整张量预算 | [用户回传](#load-v100-first)单卡恰好达标、完整张量跨过预算、候选耗尽均通过 | 验收成功 | TP4 各 rank 分片预算见 LOAD-06 |
-| [LOAD-05](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#filter) | 参数名筛选与本地卸载清单 | 已接入完整名称片段筛选 | [用户回传](#load-v100-first)单卡重叠名称筛选、候选耗尽、全模型无匹配拒绝通过 | 部分验收 | 补匹配项充足、筛选后达到预算即停止的对照 |
+| [LOAD-05](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#filter) | 参数名筛选与本地卸载清单 | 已接入完整名称片段筛选 | [首轮](#load-v100-first)重叠名称、候选耗尽和无匹配通过，[第三轮](#load-v100-real)匹配充足时按预算停止通过 | 验收成功 | 真实 Qwen3-4B 按 Gate/Up 过滤，单卡选中 3 项、TP4 每 rank 11 项 |
 | [LOAD-06](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#tp) | TP 各 rank 的 CPU 权重分片 | 已接入 TP 本地分片 | [用户回传](#load-v100-tp4)TP4 初始化 9/9，逐 rank 清单、分片内容、预算和放置通过 | 验收成功 | 仅涵盖初始化，分组推理另见 LOAD-20 |
 | [LOAD-07](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#dp) | 普通 DP 各副本的 CPU 常驻权重 | 已接入独立进程 DP 副本 | [用户回传](#load-v100-dp)DP4、DP2×TP2 副本覆盖、各 rank 权重集合和生成通过 | 部分验收 | 补预算加名称筛选和各副本分片内容的逐字节对照 |
 | [LOAD-08](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#attention-ep) | Attention DP/EP 各 rank 的 CPU 常驻权重 | 已接入 Qwen2 MoE Attention DP/EP | [用户回传](#load-v100-tp4)EP4 专家归属、E2 筛选及无匹配 rank 正常运行 | 部分验收 | 补仅预算配置和复制权重、本地专家的逐张量内容 |
@@ -349,7 +349,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [LOAD-17A](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-offload) | PD 三种正常启动配置的完整权重清单 | 已支持指定权重读回 | 本轮按端和 rank 核对两处代表权重 | 未验收 | 按端和 rank 对照全部权重的位置及内容，独立于 V100 的 91 项 |
 | [LOAD-18](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-missing-switch) | P 开启卸载时 D 缺少总开关 | 已接入服务本地开关校验 | [用户回传复测](#load-v100-pd-retry) D 因缺少总开关在读取权重前非零退出，未就绪 | 验收成功 | 限 D 显式传分组参数、仅 P 开启总开关 |
 | [LOAD-19](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-paging-topology) | PD 专家分页按开启端校验单卡限制 | 已接入服务本地拓扑校验 | [用户回传复测](#load-v100-pd-retry) P 单卡分页就绪，D 因 TP=2 在读取权重前拒绝分页 | 验收成功 | 与 LOAD-15 的 D 默认模式对照 |
-| [LOAD-20](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#group-prefetch) | 分组默认预取、`--offload-prefetch-step` 步长和触发时机对齐 vLLM | 已接入按实际卸载层推进预取 | [用户回传](#load-v100-tp4)单卡步长 1/2 通过，TP4 按 rank 复核两项顺序和槽地址均通过 | 部分验收 | 补 12 层、显式步长 1 和负数拒绝 |
+| [LOAD-20](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#group-prefetch) | 分组默认预取、`--offload-prefetch-step` 步长和触发时机对齐 vLLM | 已接入按实际卸载层推进预取 | [第三轮](#load-v100-real)单卡及 TP4 的 36 层默认步长、显式 1/2 的顺序与地址及负步长拒绝通过 | 验收成功 | 36 层覆盖第 3、7、11 层和跨轮复用，步长 0 拒绝见首轮 |
 | [LOAD-21](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-uva) | 普通卸载显式指定 UVA 时的启动校验 | 已接入严格 UVA 设备及映射检查 | [用户回传](#load-v100-tp4)单卡及 TP4 的 UVA 读取、零 H2D 和 EP4 筛选生成通过 | 部分验收 | 补设备不支持或映射失败时的报错和非零退出码 |
 | [LOAD-22](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-copy) | 普通卸载显式指定 copy 后端 | 已接入按模块复制及回收 | [用户回传](#load-v100-capacity)单卡、TP4 显式 copy 的内容摘要、复制地址与生成对照通过 | 部分验收 | 补 DP、EP、PD |
 | [LOAD-23](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-gpu-capacity) | 单卡专家分页通过 `--paged-experts-num-resident` 自动或手动确定每层 GPU 槽位数 | 已接入按 KV 预留或手动槽数分配 | [用户回传](#load-v100-tp4)默认 auto、手动 2 和 6 槽生成通过 | 部分验收 | 补显式 auto、实际容量、KV 预算顺序、非法值和磁盘层边界 |
@@ -387,17 +387,22 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [LOAD-V19](#load-v100-capacity) | 第二轮单卡显存边界 | 正式进程 Eager，合成 FP16 Qwen3 | 用户回传模块 5/5、预取复测 5/5，共 **10/10** | 验收成功 | 仅限第二轮缩比配置 |
 | [LOAD-V20](#load-v100-capacity) | 第二轮 TP4 显存边界 | 正式进程 Eager，仅 rank 0 限制显存 | 用户回传模块 5/5、预取复测 5/5，共 **10/10** | 验收成功 | 仅限第二轮缩比配置，复测不重复计数 |
 | [LOAD-V21](#load-v100-real) | 第三轮 Qwen3-4B 模型准备 | 原版三分片和 tokenizer | 用户回传迁移或下载命令退出 0，文件校验通过 | 验收成功 | 目录 `/home/models/Qwen3-4B/` |
-| [LOAD-V22](#load-v100-real) | 第三轮 Qwen3-4B 单卡推理 | 进程 FP16 Eager | 9 项已准备，待服务器执行 | 未验收 | 含单线程和四线程读分片、生成及预取检查 |
-| [LOAD-V23](#load-v100-real) | 第三轮 Qwen3-4B TP4 推理 | 进程 FP16 Eager | 9 项已准备，待服务器执行 | 未验收 | 按本地分片逐 rank 核对，同 TP4 全显存对照 |
-| [LOAD-V24](#load-v100-real) | 预取负步长启动拒绝 | 正式配置解析 | 本地 Python 检查通过，待服务器执行 | 未验收 | 在读权重之前拒绝，独立计 1 项 |
+| [LOAD-V22](#load-v100-real) | 第三轮 Qwen3-4B 单卡推理 | 进程 FP16 Eager | 用户回传初测 8/9，四线程 copy 跨分片读取未重叠 | 部分验收 | 修复后复测 |
+| [LOAD-V23](#load-v100-real) | 第三轮 Qwen3-4B TP4 推理 | 进程 FP16 Eager | 用户回传初测 9/9，18 条请求均 exact | 验收成功 | 初测版本 ea113999，读取顺序调整后复测 |
+| [LOAD-V24](#load-v100-real) | 预取负步长启动拒绝 | 正式配置解析 | 用户回传负步长 -1 在读权重前被拒绝 | 验收成功 | 独立计 1 项 |
 
 <a id="load-v100-real"></a>
 
 **2026-12-12，第三轮模型准备。** 用户回传服务器 `f39dccac`，`/home/models/Qwen3-4B/`
 占用 7.6G，三个权重分片和 tokenizer 通过校验，四张 V100 当时均空闲。
 [第三轮方案](../docs/cpu_offload/V100_TEST_PLAN.md#第三轮真实稠密模型) 使用 36 层真实稠密权重。
-本地离线核对参数、分片形状、合成事件及拒绝分支，28/28 通过。下一步在服务器更新 master，
-通过正式进程入口依次执行单卡和 TP4，按实际报告回填本表。
+本地离线核对参数、分片形状、合成事件及拒绝分支，28/28 通过，未在本地编译。
+
+**用户回传初测 ea113999。** 结果在
+`20261212T154130Z_offload_round3_f396f331/20261212T154132Z_offload_real_a6337722/`。
+18/19，退出码 1，36 条请求均为 exact。单卡显式 copy 四线程的 399 次读取来自 3 个分片，
+同文件重叠 77 对，跨文件重叠 0 对。串行清单、权重摘要、搬运和生成已通过。
+并发派发改为按源文件轮转后，保留同一判据，在服务器增量编译后复测 19 项。
 
 <a id="load-v100-capacity"></a>
 
