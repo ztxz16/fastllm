@@ -3606,6 +3606,25 @@ namespace fastllm {
                 base[id] = (base[id] < 0 ? base[id] * config.repeat_penalty : base[id] / config.repeat_penalty);
             }
         }
+
+        // 零温度直接在惩罚后的分数上取最大值，避免正分数除零后都变成正无穷。
+        // 有约束时只比较允许的 Token，同分取较小 ID。无有效候选时沿用全词表回退。
+        if (config.temperature == 0.0f) {
+            int best = -1;
+            for (int id : config.tool_call_allowed_token_ids) {
+                if (id < 0 || id >= vocabSize) {
+                    continue;
+                }
+                if (best < 0 || base[id] > base[best] || (base[id] == base[best] && id < best)) {
+                    best = id;
+                }
+            }
+            if (best >= 0) {
+                return best;
+            }
+            return static_cast<int>(std::max_element(base, base + vocabSize) - base);
+        }
+
         float invTemp = 1.0f / config.temperature;
         int topk = std::min(vocabSize, config.top_k);
         if (topk <= 0) {
