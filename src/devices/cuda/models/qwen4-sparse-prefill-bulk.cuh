@@ -7,10 +7,17 @@ __global__ void Qwen4ResolvePages(const int *selected, int *keyRows, int *valueR
     const int row = i / pitch, col = i % pitch;
     const int token = col < width ? selected[uint64_t(row) * width + col] : -1;
     int k = -1, v = -1;
-    if (unsigned(token) < unsigned(length)) {
+    if (unsigned(token) < unsigned(length) && address.OwnsToken(token)) {
         const int page = token / address.pageLen, slot = token % address.pageLen;
-        k = address.keyPages[page] * address.pageLen + slot;
-        v = address.valuePages[page] * address.pageLen + slot;
+        if (address.kvShardHalf >= 0) {
+            const int halfLen = address.pageLen >> 1;
+            const int localSlot = slot - address.kvShardHalf * halfLen;
+            k = address.keyPages[page] * halfLen + localSlot;
+            v = address.valuePages[page] * halfLen + localSlot;
+        } else {
+            k = address.keyPages[page] * address.pageLen + slot;
+            v = address.valuePages[page] * address.pageLen + slot;
+        }
     }
     keyRows[i] = k;
     valueRows[i] = v;
@@ -48,7 +55,7 @@ __global__ void Qwen4BulkQK(const half *query, const void *key, const int *indic
             break;
         const int token =
             lane < 16 && base + lane < width ? indices[uint64_t(row) * width + base + lane] : -1;
-        const bool valid = unsigned(token) < unsigned(length);
+        const bool valid = unsigned(token) < unsigned(length) && address.OwnsToken(token);
         const uint64_t offset = valid ? address.Offset(false, head, token, keyStride) : 0;
         const unsigned mask = __ballot_sync(0xffffffffu, valid);
 #pragma unroll

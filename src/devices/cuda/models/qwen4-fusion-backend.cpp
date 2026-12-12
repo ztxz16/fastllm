@@ -26,6 +26,10 @@
 
 #ifndef USE_ROCM
 bool FastllmCudaQwen4FusedRouter256Top8(const void *, const void *, void *, void *, int, int, float);
+bool FastllmCudaSm75GdnProjBA8(const void *, const void *, const void *, void *, void *, int, int);
+bool FastllmCudaCanUseSm75Nvfp4TcPrefill(const fastllm::Data &input, fastllm::Data **weights, int weightsBatch);
+bool FastllmCudaHasDualFp16Cache(int dev);
+const void *FastllmCudaLookupDualFp16Weight(int dev, const void *fp8Src, int k, int m);
 #endif
 
 namespace fastllm::qwen4 {
@@ -162,9 +166,11 @@ bool TryTopExperts(const Data &input, const Data &weight, int top, bool normaliz
     if (!normalize || top != 8 || input.dataType != FLOAT32 || weight.dataType != FLOAT16 ||
         input.dataDevice != CUDA || weight.dataDevice != CUDA || input.dims.size() != 2 ||
         weight.dims.size() != 2 || input.dims[1] != weight.dims[1] || weight.dims[0] != 256 ||
-        input.dims[0] < 1 || input.dataDeviceIds.size() != 1 ||
+        input.dims[0] < 1 ||
+        (input.dims[0] > 8 && FastllmCudaRuntimeArch() < 120) ||
+        input.dataDeviceIds.size() != 1 ||
         input.dataDeviceIds != weight.dataDeviceIds || input.dataDeviceIds.front() != FastllmCudaGetDevice() ||
-        (FastllmCudaRuntimeArch() != 120 && FastllmCudaRuntimeArch() != 70)) return false;
+        (FastllmCudaRuntimeArch() < 75 && FastllmCudaRuntimeArch() != 70)) return false;
     auto prepare = [&](Data &out, DataType type) {
         out.dataType = type;
         out.UpdateUnitSize();
@@ -181,19 +187,25 @@ bool TryTopExperts(const Data &input, const Data &weight, int top, bool normaliz
 
 bool ResidentExpertPrefill::ProjectRouterAndShared(const Data &input, Data &router, Data &gateUp,
         Data &down, Data &gate, std::vector<Data*> &experts, int topK, bool prefill, Data &logits, Data &shared,
-        const Data *precomputedHalf, Data *preinitOutput) {
+        const Data *precomputedHalf, Data *preinitOutput,
+        Data *fusedIndex, Data *fusedScore, bool normTopkProb, float routeScale, bool *fusedRoutedOut) {
+    if (fusedRoutedOut) *fusedRoutedOut = false;
     const uint64_t routes = uint64_t(input.dims.front()) * topK;
-    const bool reuse = prefill && FastllmCudaCanShareMarlinPrefillInput(experts.data(), experts.size(), routes);
-    const bool sm70 = prefill && input.dataType == FLOAT16 &&
+    const bool sm75Nvfp4Tc = prefill && FastllmCudaCanUseSm75Nvfp4TcPrefill(
+        input, experts.data(), (int)experts.size());
+    const bool reuse = prefill && !sm75Nvfp4Tc && FastllmCudaCanShareMarlinPrefillInput(
+        experts.data(), experts.size(), routes);
+    const bool sm70 = prefill && !sm75Nvfp4Tc && input.dataType == FLOAT16 &&
                       FastllmCudaCanShareSm70PrefillInput(experts.data(), experts.size(), routes);
     const bool deferGate = (reuse || sm70) &&
         ((experts.size() > 2 && experts[2] && experts[2]->dims.size() == 2 && experts[2]->dims[0] > 0) ||
          (experts.size() >= 6 && experts[4] && experts[4]->dims.size() == 2 && experts[4]->dims[0] > 0));
     // The FP8 shared branch has a local W8A16 input. Routed A4 quantization still uses the FP32 residual.
     return TryRouterSharedPrefill(input, router, gateUp, down, gate, logits, shared,
-                                  reuse && gateUp.dataType == FLOAT16 ? &halfInput : nullptr,
+                                  reuse && (gateUp.dataType == FLOAT16 || gateUp.dataType == FP8_E4M3_BLOCK_128) ? &halfInput : nullptr,
                                   deferGate ? &terms : nullptr, precomputedHalf,
-                                  reuse && deferGate ? preinitOutput : nullptr);
+                                  reuse && deferGate ? preinitOutput : nullptr,
+                                  fusedIndex, fusedScore, topK, normTopkProb, routeScale, fusedRoutedOut);
 }
 
 bool ResidentExpertPrefill::TryMerge(const Data &input, const Data &index, const Data &score, Data &shared,
@@ -397,11 +409,22 @@ static bool TryMultiLinear(const Data &input, const Data *const *weights,
     if (isBf16 && rows > 8) return false;
     const int device = input.dataDeviceIds.empty()
         ? FastllmCudaGetDevice() : input.dataDeviceIds[0];
+#ifndef USE_ROCM
+    const bool hasDualFp16 = FastllmCudaHasDualFp16Cache(device);
+#else
+    const bool hasDualFp16 = false;
+#endif
+    bool hasFp8 = false;
     for (int i = 0; i < count; i++) {
         const Data *weight = weights[i];
+        const bool okType = weight != nullptr &&
+            (weight->dataType == input.dataType ||
+             (input.dataType == DataType::FLOAT16 &&
+              weight->dataType == DataType::FP8_E4M3_BLOCK_128 &&
+              rows >= 1 && (rows <= 16 || hasDualFp16) && (columns & 127) == 0));
         if (weight == nullptr || outputs[i] == nullptr ||
             weight->dataDevice != DataDevice::CUDA ||
-            weight->dataType != input.dataType ||
+            !okType ||
             weight->cudaData == nullptr ||
             weight->multiDeviceData || weight->dims.size() != 2 ||
             weight->dims[0] <= 0 || weight->dims[1] != columns ||
@@ -409,7 +432,9 @@ static bool TryMultiLinear(const Data &input, const Data *const *weights,
              weight->dataDeviceIds[0] != device)) {
             return false;
         }
+        if (weight->dataType == DataType::FP8_E4M3_BLOCK_128) hasFp8 = true;
     }
+    if (hasFp8 && FastllmCudaRuntimeArch() != 75) return false;
 
     CudaDeviceScope deviceGuard(input.dataDeviceIds);
 #if defined(USE_CUDA) && !defined(USE_ROCM)
@@ -505,6 +530,28 @@ void ProjectGdn(Data &input, Data &qkvWeight, Data &zWeight, Data &betaWeight, D
 #endif
 #ifndef USE_ROCM
         if (TryFastllmCudaFp8GdnProjAb(input, betaWeight, alphaWeight, beta, alpha, aLog, dtBias, fusedGatesDone)) return;
+        if (pass == GdnProjectionPass::Forward && !FastllmCudaGraphIsCapturing() &&
+            FastllmCudaRuntimeArch() == 75 && input.dataType == FLOAT16 &&
+            betaWeight.dataType == FLOAT16 && alphaWeight.dataType == FLOAT16 &&
+            input.dataDeviceIds.size() == 1 && input.dataDeviceIds.front() == FastllmCudaGetDevice() &&
+            DenseOn(input, input.dataDeviceIds) && DenseOn(betaWeight, input.dataDeviceIds) &&
+            DenseOn(alphaWeight, input.dataDeviceIds) &&
+            betaWeight.dims.size() == 2 && alphaWeight.dims.size() == 2 &&
+            betaWeight.dims[0] == 8 && alphaWeight.dims[0] == 8) {
+            const int width = input.dims.back();
+            const uint64_t totalRows = (width > 0) ? (input.Count(0) / uint64_t(width)) : 0;
+            if (width > 0 && (width & 31) == 0 && betaWeight.dims[1] == width && alphaWeight.dims[1] == width &&
+                totalRows >= 64 && totalRows <= uint64_t(INT_MAX)) {
+                auto outDims = input.dims;
+                outDims.back() = 8;
+                if (PrepareOutput(beta, FLOAT16, outDims, input.dataDeviceIds.front()) &&
+                    PrepareOutput(alpha, FLOAT16, outDims, input.dataDeviceIds.front()) &&
+                    FastllmCudaSm75GdnProjBA8(input.cudaData, betaWeight.cudaData, alphaWeight.cudaData,
+                                              beta.cudaData, alpha.cudaData, int(totalRows), width)) {
+                    return;
+                }
+            }
+        }
 #endif
         const Data *weights[] = {&betaWeight, &alphaWeight};
         Data *outputs[] = {&beta, &alpha};
@@ -581,9 +628,11 @@ int HyperProjectTcMaxN() {
 }
 
 bool UseHyperProjectionStorage(const Data &input, const Data &down, const Data &inject, uint64_t rows, bool independent) {
-    if (input.dataDevice != CUDA || input.dataType != FLOAT32 ||
-        down.dataType != FLOAT16 || inject.dataType != FLOAT16) return false;
+    if (input.dataDevice != CUDA || input.dataType != FLOAT32 || inject.dataType != FLOAT16) return false;
     const int arch = FastllmCudaRuntimeArch();
+    if (arch == 75 && down.dataType == FP8_E4M3_BLOCK_128 &&
+        ((rows >= 1 && rows <= 16) || (rows >= 32 && rows <= 64))) return true;
+    if (down.dataType != FLOAT16) return false;
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
     if (arch >= 80 && rows >= 2 && rows <= uint64_t(HyperProjectTcMaxN())) return true;
 #endif
@@ -596,8 +645,10 @@ bool TryProjectedMix(const Data &normalized, const Data &lowRank, Data &up, int 
 #else
     if (normalized.dataDevice != CUDA || normalized.dataType != FLOAT32 ||
         normalized.dims.empty() || normalized.dims.back() <= 0 ||
-        lowRank.dataType != FLOAT32 || up.dataType != FLOAT16) return false;
+        lowRank.dataType != FLOAT32 ||
+        (up.dataType != FLOAT16 && up.dataType != FP8_E4M3_BLOCK_128)) return false;
     const auto rows = normalized.Count(0) / normalized.dims.back();
+    if (up.dataType == FP8_E4M3_BLOCK_128 && (rows < 1 || rows > 64)) return false;
     if (rows < 8 && !(rows >= 1 && rows <= 8 && SupportsSingleProjectedMix(up, groups))) return false;
     Qwen4HyperMixProjected(normalized, lowRank, up, groups, mixed);
     return true;
@@ -688,6 +739,12 @@ GdnPrefill SelectGdnPrefill(const Data &qkv, int keyDim, int valueDim, int chunk
     if (qkv.dataType == FLOAT16 && FastllmCudaCanUseTritonChunkGdnPrefill(batch,
             (sequence + chunkSize - 1) / chunkSize, chunkSize, keyDim, valueDim, true))
         return GdnPrefill::MixedChunk;
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+    static const bool forceChunkGdn = std::getenv("FASTLLM_QWEN4_FORCE_CHUNK_GDN") != nullptr;
+    if (forceChunkGdn && qkv.dataType == FLOAT16 && sequence >= 64 &&
+        SupportsGdnDimensions(keyDim, valueDim))
+        return GdnPrefill::MixedChunk;
+#endif
     if (sequence >= 64 && SupportsGdnDimensions(keyDim, valueDim)) return GdnPrefill::Recurrent;
     return GdnPrefill::Chunk;
 }
@@ -722,7 +779,8 @@ bool TryCaptureGdn(const Data &qkv, const Data &alpha, const Data &beta, const D
 
 bool TryGdnOutputGate(const Data &core, const Data &z, const Data &weight, DataType activation,
                       float eps, Data &output, bool tiledOutput, int keyHeads, int valueHeads) {
-    if ((activation != FLOAT16 && activation != BFLOAT16) || core.dataDevice != CUDA || core.dataType != FLOAT32 ||
+    if ((activation != FLOAT16 && activation != BFLOAT16) || core.dataDevice != CUDA ||
+        (core.dataType != FLOAT32 && !(activation == FLOAT16 && core.dataType == FLOAT16)) ||
         z.dataDevice != CUDA || z.dataType != activation) return false;
     CudaDeviceScope guard(core.dataDeviceIds);
     return PrepareOutput(output, activation, core.dims, FastllmCudaGetDevice()) &&
@@ -1027,13 +1085,14 @@ bool TrySelectExperts(const Data &logits, int topK, bool normalize, float scale,
     FusedSoftmaxSelectExpert(logits, ids, scores, topK, normalize, scale, nullptr);
     return true;
 }
-static bool SupportsPleProjection(const Data &weight, int inputWidth) {
-    return weight.dataType == FLOAT16 && weight.dims.size() == 2 &&
+static bool SupportsPleProjection(const Data &weight, int inputWidth, bool allowFp8 = false) {
+    return (weight.dataType == FLOAT16 || (allowFp8 && weight.dataType == FP8_E4M3_BLOCK_128)) &&
+           weight.dims.size() == 2 &&
            weight.dims[1] == inputWidth && inputWidth > 512 && inputWidth != 640;
 }
 bool TryPleProjection(const Data &input, Data &weight, Data &out) {
     if (input.dataDevice != CUDA || input.dataType != FLOAT32 || input.dims.size() < 2 ||
-        input.dims[1] <= 1 || !SupportsPleProjection(weight, input.dims.back())) return false;
+        input.dims[1] <= 1 || !SupportsPleProjection(weight, input.dims.back(), false)) return false;
     CudaDeviceScope guard(input.dataDeviceIds);
     auto dims = input.dims;
     dims.back() = weight.dims.front();
@@ -1049,7 +1108,7 @@ bool TryBatchPle(Data &residual, const Data &key, const Data &value, const Data 
         kernel < 2 || dilation <= 0) return false;
     const int channels = residual.dims.back();
     if (residual.dataType != FLOAT32 || residual.dataDevice != CUDA ||
-        !SupportsPleProjection(key, embed) || !SupportsPleProjection(value, embed) ||
+        !SupportsPleProjection(key, embed, true) || !SupportsPleProjection(value, embed, true) ||
         conv.dataDevice != CUDA || conv.dataDeviceIds != residual.dataDeviceIds ||
         conv.dataType != FLOAT32 || !conv.cudaData || conv.Count(0) != size_t(channels)*kernel)
         return false;
