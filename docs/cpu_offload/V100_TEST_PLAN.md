@@ -1,0 +1,62 @@
+# 4 × V100 16 GB 的 CPU 权重卸载功能测试计划
+
+目标是在 FastLLM 正式 Eager 推理入口上，核实哪些权重留在 CPU、GPU 计算时从哪里读、生成结果是否与同拓扑全显存基线一致。四张卡可覆盖单卡、TP4、DP4、DP2×TP2、Attention DP4/EP4 和同机 PD。单卡专家分页及批内权重复用均在一张 16 GB 卡上验证。以下按 `sk` 的 `0229868e` 整理，运行时另记服务器实际提交。逐项验收见[项目主表 TODO.md:332](../../project/TODO.md#load-01)。
+
+## 模型准备
+
+首轮只需自行准备一份 **Qwen/Qwen3-0.6B 原版未量化 HF checkpoint**，包含配置、tokenizer 和 safetensors。初始化、TP/DP/EP 和 PD 用例会在各自结果目录生成所需模型。进程加载器支持未量化的稠密 `qwen3` 与 `qwen2_moe`，源张量允许 F16、BF16、F32。V100 用 FP16 执行，官方 Qwen3 的 BF16 源权重可以保留。参见[加载器支持的类型 qwen3_shard_loader.cpp:49](../../src/distributed/qwen3_shard_loader.cpp#L49)、[模型与量化校验 qwen3_shard_loader.cpp:230](../../src/distributed/qwen3_shard_loader.cpp#L230)和[实现范围 IMPLEMENTATION_CHECKLIST.md:17](IMPLEMENTATION_CHECKLIST.md#L17)。
+
+| 模型 | 获取方式 | 对应测试及选择理由 |
+| --- | --- | --- |
+| 小型稠密 Qwen3，8 层，权重内容可区分 | 脚本生成。放置和主推理用例使用带索引的 safetensors 分片 | 检查并发读分片、预算和名称筛选、TP 分片内容及 DP 副本归属。按 4 层一组选最后 1 层时，实际选中 3、7 层，可跨前向核对预取槽地址。[run_weight_offload_placement.py:43](../../test/distributed/run_weight_offload_placement.py#L43) · [run_weight_offload.py:159](../../test/distributed/run_weight_offload.py#L159) |
+| 小型 Qwen2 MoE，2 层，每层 6 个路由专家，top-k=1，另有共享专家 | 脚本生成，首层可用固定 token ID 触发指定专家。PD 脚本扩展到 6 层 | 可在一张卡上先取得相同模型的全显存基线，再用两个 GPU 槽测命中、换入、分轮和磁盘补读。EP4 检查各 rank 的专家归属；PD 可区分第 0 层专家和第 3 层 Attention。[qwen_moe_reference.py:13](../../test/distributed/qwen_moe_reference.py#L13) · [run_weight_offload.py:28](../../test/distributed/run_weight_offload.py#L28) · [run_weight_offload_pd.py:115](../../test/distributed/run_weight_offload_pd.py#L115) |
+| 真实稠密 Qwen3-0.6B，28 层 | 准备完整本地模型目录，记录模型 revision。原始权重约 1.2 GB，另留 KV、工作区及加载余量 | 用于 LOAD-35。脚本要求至少 8 层、词表至少 17 项，使用单卡线程后端和 FP16，跟踪第 3 层融合 Gate/Up 权重。按该模型配置估算，此张量为 12 MiB，验收以 trace 的实际字节数为准。[run_weight_offload_batch.py:20](../../test/distributed/run_weight_offload_batch.py#L20) · [Qwen 官方配置](https://huggingface.co/Qwen/Qwen3-0.6B/raw/main/config.json) · [模型文件](https://huggingface.co/Qwen/Qwen3-0.6B/tree/main) |
+| 可选真实 MoE，Qwen/Qwen1.5-MoE-A2.7B-Chat，`model_type=qwen2_moe` | 首轮之后，若要验证真实专家规模，再准备原版 safetensors | 适合四卡 Attention DP4/EP4，先测该拓扑的全显存基线。14.3B 总参数、每 token 激活 2.7B，完整 FP16 权重估算约 28.6 GB，单张 16 GB V100 装不下该基线。单卡分页验收保留小 MoE。[Qwen 官方模型卡](https://huggingface.co/Qwen/Qwen1.5-MoE-A2.7B-Chat) · [官方配置](https://huggingface.co/Qwen/Qwen1.5-MoE-A2.7B-Chat/blob/main/config.json) |
+
+## 上机检查
+
+1. 保存 `nvidia-smi -L`、`nvidia-smi topo -m`、逐卡显存占用、驱动和现有任务。确认分配到四张独立物理卡，记录卡号与 UUID。现场检查 P2P、NCCL 和 PD 所用卡对的 CUDA IPC 可达性。单卡的可用显存按该卡实测。
+2. V100 的计算能力为 7.0。截图的 Max CUDA 13.0 是驱动能力提示；选能为 `sm_70` 构建的 CUDA 12.x 工具链，例如项目用过的 12.6。记录 `nvcc --version`、`nvcc --list-gpu-code` 及 CMakeCache。服务器构建参数用 `USE_CUDA=ON`、`BUILD_PROCESS_TP=ON`、`CUDA_ARCH=70`。准备同一提交的 worker、TP/MoE 生成器、初始化检测器、PD 扩展和线程 CUDA 推理库。检查线程测试的 Python 环境实际加载了这份库。[NVIDIA 计算能力表](https://developer.nvidia.com/cuda/gpus/legacy) · [NVIDIA 工具链说明](https://developer.nvidia.com/blog/navigating-gpu-architecture-support-a-guide-for-nvidia-cuda-developers/) · [NATIVE_MIGRATION.md:146](../pd_disaggregation/NATIVE_MIGRATION.md#L146) · [CMakeLists.txt:813](../../CMakeLists.txt#L813) · [CMakeLists.txt:944](../../CMakeLists.txt#L944)
+3. 记录容器的 cgroup 内存上限及当前用量、主机可用内存、`ulimit -l` 和模型/缓存所在盘的可用空间。普通预算按 rank 计，DP4 有四份独立权重。小模型用例里的 20 GiB 只是选取上限，实际锁页量由选中张量决定。UVA 正向用例须在目标卡成功映射锁页主机内存。[INITIALIZATION_AND_TEST_CASES.md:24](INITIALIZATION_AND_TEST_CASES.md#budget) · [weight_offload.cpp:158](../../src/weight_offload.cpp#L158) · [weight_offload.cpp:181](../../src/weight_offload.cpp#L181)
+
+## 现有脚本与执行顺序
+
+下表列出脚本参数；`BUILD` 表示服务器已构建的目录，`MODEL` 表示真实稠密 Qwen3 的本地目录。各次运行独占所选 GPU，顺序执行。按此排程共 91 个 case 实例，分 7 次运行，每次最多 25 个，基线已计入。真实容量故障与补充取证另列在下一节。
+
+| 顺序 | 入口与参数 | GPU / case 数 | 验收时看什么 |
+| --- | --- | --- | --- |
+| 1. 参数 | [run_weight_offload_cli.py:27](../../test/distributed/run_weight_offload_cli.py#L27) | 无 GPU、无模型 / 23 | 默认关闭、显式 0 缺总开关、三类模式互斥、非法组大小/步长和分页拓扑。记录具体拒绝原因。 |
+| 2. 初始化 | [run_weight_offload_placement.py:47](../../test/distributed/run_weight_offload_placement.py#L47)，`--build "$BUILD"`，先 `--devices 0`，再 `--devices 0,1,2,3` | 单卡 / 9；TP4 / 9 | 比对每个 rank 的参数名、分片字节、CPU/GPU 位置。测预算恰好用完、被完整张量跨过和候选耗尽；核对分组尾部、筛选，以及跨分片读取时间是否重叠。 |
+| 3. 单卡、TP 和 EP 推理 | [run_weight_offload.py:165](../../test/distributed/run_weight_offload.py#L165)，`--build "$BUILD" --devices 0,1,2,3` | 单卡 + 四卡 / 25 | 一次覆盖单卡及 TP4 稠密基线、copy、UVA、分组步长 1/2；EP4 核对复制权重、本地专家和其余 rank 零匹配。单卡 MoE 另比 GPU 命中零搬运、CPU 命中零补读、双未命中、LRU、超过槽数分轮、重启复用及更换源权重后失效。 |
+| 4. DP 推理 | [run_weight_offload_dp.py:38](../../test/distributed/run_weight_offload_dp.py#L38)，四卡可见，`--build "$BUILD"` | DP4、DP2×TP2 / 8 | 两种拓扑各自建立全显存基线，再测 copy、UVA、预取。每副本至少实际服务一个请求；混合拓扑收齐两组各两个 TP rank 的证据。 |
+| 5. 单卡批内复用 | [run_weight_offload_batch.py:121](../../test/distributed/run_weight_offload_batch.py#L121)，仅 GPU0 可见，`--model "$MODEL"` | 线程 Eager / 12 | baseline、copy、分组各测 4 种输入。对同一权重 W，8 个 Decode 请求合批与逐个执行应搬 1W / 8W；1024-token Prefill 整块与四个 256-token 块应搬 1W / 4W。按消费 W 的实际前向归账。[搬运计数 run_weight_offload_batch.py:111](../../test/distributed/run_weight_offload_batch.py#L111) |
+| 6. PD 启动隔离 | [run_weight_offload_pd.py:127](../../test/distributed/run_weight_offload_pd.py#L127)，`--build "$BUILD" --devices 0,1,2` | P=0，D=1 或 1/2 / 5 | P 单卡分页、D TP2 默认；仅 D 分组；P/D 不同模式；D 缺总开关；D 在 TP2 开分页。核对两端就绪/拒绝、目标 rank 的权重和内容摘要。现有脚本检查两处代表权重；完整 P→D 请求另行取证。[run_weight_offload_pd.py:35](../../test/distributed/run_weight_offload_pd.py#L35) · [run_weight_offload_pd.py:145](../../test/distributed/run_weight_offload_pd.py#L145) |
+
+每次用 `nohup` 或独立 tmux 会话运行，保存顶层 PID、完整命令、stdout、stderr、退出码及子报告。以下是第 1 项的服务器示例，在仓库根目录执行。后续各项可替换阶段名与 `cmd` 参数数组，等上一次结束后再启动。
+
+```bash
+stage=offload_cli
+run_dir="$PWD/test/distributed/results/$(date -u +%Y%m%dT%H%M%SZ)_${stage}_$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
+mkdir -p "$run_dir"
+cmd=(python3 test/distributed/run_weight_offload_cli.py --output "$run_dir")
+printf '%q ' "${cmd[@]}" > "$run_dir/command.txt"
+nohup bash -c 'dir=$1; shift; "$@"; rc=$?; echo "$rc" > "$dir/exit_code"; exit "$rc"' \
+  bash "$run_dir" "${cmd[@]}" > "$run_dir/stdout.log" 2> "$run_dir/stderr.log" < /dev/null &
+echo "$!" > "$run_dir/pid"
+```
+
+## 需要单独安排的验收
+
+| 对象 | 额外的实验条件与判据 |
+| --- | --- |
+| LOAD-01、14、20～22 初始化和读取细节 | 用真正多分片且 CPU/GPU 各放一部分的 checkpoint 做 1/4 线程对照，逐张量比位置、内容及跨分片读区间。补源 F16/BF16/F32 转 FP16、显式 `--offload-backend copy` 与默认 copy 对照；分组用至少 12 层覆盖 3、7、11 及跨轮预取。PD 成功配置通过正式服务提交同一组 token，保留两端前向读取证据与同拓扑全显存生成基线。[IMPLEMENTATION_CHECKLIST.md:58](IMPLEMENTATION_CHECKLIST.md#load-01) · [IMPLEMENTATION_CHECKLIST.md:137](IMPLEMENTATION_CHECKLIST.md#group-prefetch) · [IMPLEMENTATION_CHECKLIST.md:173](IMPLEMENTATION_CHECKLIST.md#budget-copy) |
+| LOAD-21、26～29 真实显存压力与 UVA 拒绝 | 空闲卡先取全显存基线，再只限制一个实际会分配的 rank。普通 copy 在模块分配副本时报 OOM；同一权重以 UVA 运行，须映射成功、整块副本分配为零、输出合格。分组步长 2 在建池时报 OOM，步长 1 用同一地址完成跨层跨轮读取。记录进入阶段前的可分配显存、失败 rank、模块、退出及通信组回收；按清单推广至五种拓扑。显式 UVA 映射失败需独立的可复现条件。[IMPLEMENTATION_CHECKLIST.md:117](IMPLEMENTATION_CHECKLIST.md#L117) · [预取池边界 IMPLEMENTATION_CHECKLIST.md:156](IMPLEMENTATION_CHECKLIST.md#group-prefetch-pool) · [copy/UVA 容量边界 IMPLEMENTATION_CHECKLIST.md:196](IMPLEMENTATION_CHECKLIST.md#L196) |
+| LOAD-09～13、23～25、30～34 专家容量与内容 | 单卡按 `top_k` 检查手动 K 下界和默认/显式 auto 的 KV 预留顺序；打乱分片内专家顺序后逐层核对初始编号和内容。控制主机预算为刚好容纳全部专家、少一个专家和部分驻留，记录磁盘开/关结果。另用容器限额低于宿主可用内存验证自动预算。前置哈希路由模型待实现，本轮只验已接入的普通打分路由。[INITIALIZATION_AND_TEST_CASES.md:85](INITIALIZATION_AND_TEST_CASES.md#paged-gpu-capacity) · [INITIALIZATION_AND_TEST_CASES.md:104](INITIALIZATION_AND_TEST_CASES.md#paged-host-budget) · [IMPLEMENTATION_CHECKLIST.md:205](IMPLEMENTATION_CHECKLIST.md#paged-gpu-replacement) |
+
+容量专项可使用独立构造的大张量和受控显存占用。原清单的例子是 6 GiB 副本对 4 GiB 可分配显存，以及两个 3 GiB 预取槽对 4 GiB 空间。先确认权重、激活、KV 与工作区各自的实际大小。缩小张量复现相同关系时，单独记录实测字节和已覆盖的范围。[IMPLEMENTATION_PLAN.md:25](IMPLEMENTATION_PLAN.md#L25)
+
+## 判定与报告
+
+- 正向生成按同模型、同拓扑、同后端的全显存 Eager 对照。固定输入 token、输出长度、EOS、采样、KV 类型、前缀缓存和 Graph 关闭状态。逐请求按 `exact → top5 → top5_near_tie` 比较，保留已失败等级的 WARNING，首次通过后的等级记 SKIP。[IMPLEMENTATION_CHECKLIST.md:111](IMPLEMENTATION_CHECKLIST.md#L111)
+- 打开 `FASTLLM_WEIGHT_OFFLOAD_TRACE=1`，保存各 rank 的权重名、字节数、地址、读取/搬运或专家换入事件。所有请求通过、每个预期 rank 证据完整且路径正确，正向 case 才通过。负向 case 须在指定阶段按预期原因拒绝并正常收尾。崩溃、超时、错路由、证据缺失和非预期 OOM 均计 FAIL。
+- 每次记录 GPU/驱动、CUDA、编译架构、Git 提交、模型版本或夹具参数、完整命令、预热/迭代/重复次数、原始输出。保留 Markdown、CSV、JSON、XLSX 汇总及退出码。将证据关联到已覆盖的 LOAD 条目；性能比较另立实验。[IMPLEMENTATION_PLAN.md:45](IMPLEMENTATION_PLAN.md#L45) · [run_process_tp.py:36](../../test/distributed/run_process_tp.py#L36)

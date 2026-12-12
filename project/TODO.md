@@ -325,7 +325,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 
 ### 模型初始化与权重加载
 
-功能总入口见 [CPU 权重卸载功能清单](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md)。[第一部分](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md)记录初始化策略与用例，[第二部分](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#runtime)记录推理时的权重读取策略、Eager 基线与验收用例。
+功能总入口见 [CPU 权重卸载功能清单](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md)。[第一部分](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md)记录初始化策略与用例，[第二部分](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#runtime)记录推理时的权重读取策略、Eager 基线与验收用例。4 × V100 16 GB 的模型准备、服务器执行顺序和容量专项见 [V100 功能测试计划](../docs/cpu_offload/V100_TEST_PLAN.md)。
 
 | 编号 | 事项 | 实现状态 | 验证状态 | 验收状态 | 下一步 |
 | --- | --- | --- | --- | --- | --- |
