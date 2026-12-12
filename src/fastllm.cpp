@@ -659,6 +659,7 @@ namespace fastllm {
     std::string GetDataTypeName(DataType type) {
         // This is a resident CUDA layout, so omit it from checkpoint dtype overrides.
         if (type == NVFP4_BLOCK_16_S884) return "nvfp4_block_16_s884";
+        if (type == NVFP4_BLOCK_16_S884_E4M3) return "nvfp4_block_16_s884_e4m3";
         if (dataTypeNames.find(type) != dataTypeNames.end()) {
             return dataTypeNames[type][0];
         } else if (type >= DataType::DATA_GGUF_FORMAT && type < DataType::DATA_GGUF_FORMAT_END) {
@@ -866,6 +867,8 @@ namespace fastllm {
             return rows * blocks * (8 + sizeof(float));
         } else if (type == DataType::NVFP4_BLOCK_16_S884) {
             return rows * (columns / 16) * (8 + sizeof(uint16_t));
+        } else if (type == DataType::NVFP4_BLOCK_16_S884_E4M3) {
+            return rows * (columns / 16) * (8 + sizeof(uint8_t)) + (rows / 32) * sizeof(float);
         } else if (type == DataType::NVFP4_BLOCK_16_E8M0) {
             int blocks = (columns - 1) / 16 + 1;
             return rows * blocks * (8 + sizeof(uint8_t));
@@ -2084,6 +2087,7 @@ namespace fastllm {
                    this->dataType == DataType::NVFP4_BLOCK_16_E4M3_PACKED ||
                    this->dataType == DataType::NVFP4_BLOCK_16_E8M0 ||
                    this->dataType == DataType::NVFP4_BLOCK_16_E4M3 ||
+                   this->dataType == DataType::NVFP4_BLOCK_16_S884_E4M3 ||
                    this->dataType == DataType::NVFP4_BLOCK_32_E8M0 ||
                    this->dataType == DataType::INT4_GROUP32) {
             this->unitSize = 1;
@@ -2116,6 +2120,7 @@ namespace fastllm {
              this->dataType == DataType::NVFP4_BLOCK_16_E4M3_PACKED ||
              this->dataType == DataType::NVFP4_BLOCK_16_E8M0 ||
              this->dataType == DataType::NVFP4_BLOCK_16_E4M3 ||
+             this->dataType == DataType::NVFP4_BLOCK_16_S884_E4M3 ||
              this->dataType == DataType::NVFP4_BLOCK_32_E8M0 ||
              this->dataType == DataType::INT4_GROUP32) && this->dims.size() >= 2) {
             size_t rows = 0, columns = 0;
@@ -2355,6 +2360,7 @@ namespace fastllm {
              this->dataType == DataType::NVFP4_BLOCK_16_E4M3_PACKED ||
              this->dataType == DataType::NVFP4_BLOCK_16_E8M0 ||
              this->dataType == DataType::NVFP4_BLOCK_16_E4M3 ||
+             this->dataType == DataType::NVFP4_BLOCK_16_S884_E4M3 ||
              this->dataType == DataType::NVFP4_BLOCK_32_E8M0 ||
              this->dataType == DataType::INT4_GROUP32) && this->dims.size() >= 2) {
             size_t rows = 0, columns = 0;
@@ -2379,6 +2385,7 @@ namespace fastllm {
              this->dataType == DataType::NVFP4_BLOCK_16_E4M3_PACKED ||
              this->dataType == DataType::NVFP4_BLOCK_16_E8M0 ||
              this->dataType == DataType::NVFP4_BLOCK_16_E4M3 ||
+             this->dataType == DataType::NVFP4_BLOCK_16_S884_E4M3 ||
              this->dataType == DataType::NVFP4_BLOCK_32_E8M0 ||
              this->dataType == DataType::INT4_GROUP32) && this->dims.size() >= 2) {
             size_t rows = 0, columns = 0;

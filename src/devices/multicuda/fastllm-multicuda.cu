@@ -1189,6 +1189,64 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                 // handled by the common error path below
             } else if (emptyShard) {
                 // This can happen when the number of GPUs is larger than the number of aligned TP blocks.
+            } else if (weight.dataType == fastllm::NVFP4_BLOCK_16_S884) {
+                // Codes are contiguous in 32-output tiles. FP16 scales are [K/16, N].
+                auto *src = static_cast<const uint8_t*>(sourceWeightData);
+                auto *dst = static_cast<uint8_t*>(deviceWeightData);
+                const auto kind = GetCudaMemcpyType(mallocType, sourceWeightType);
+                for (auto range : div) {
+                    const int rows = range.second - range.first;
+                    if (rows == 0) continue;
+                    fastllm::AssertInFastLLM(range.first % 32 == 0 && rows % 32 == 0,
+                                             "S884 row split requires complete output tiles.");
+                    state = cudaMemcpy(dst + size_t(curLen) * m / 2, src + size_t(range.first) * m / 2,
+                                       size_t(rows) * m / 2, kind);
+                    if (state != cudaSuccess) break;
+                    state = FastllmCudaMemcpy2D(dst + size_t(len) * m / 2 + curLen * sizeof(uint16_t),
+                                                size_t(len) * sizeof(uint16_t),
+                                                src + kSize * m / 2 + range.first * sizeof(uint16_t),
+                                                kSize * sizeof(uint16_t), size_t(rows) * sizeof(uint16_t),
+                                                m / 16, kind, deviceId, rootDevice);
+                    if (state != cudaSuccess) break;
+                    if (hasBias) {
+                        state = cudaMemcpy(deviceBiasData + curLen, cudaBiasData + range.first,
+                                           size_t(rows) * sizeof(float), GetCudaMemcpyType(mallocType, 1));
+                        if (state != cudaSuccess) break;
+                    }
+                    curLen += rows;
+                }
+            } else if (weight.dataType == fastllm::NVFP4_BLOCK_16_S884_E4M3) {
+                // Codes, uint16 pair-scales, and float globalPerTile are all contiguous in 32-output tiles!
+                auto *src = static_cast<const uint8_t*>(sourceWeightData);
+                auto *dst = static_cast<uint8_t*>(deviceWeightData);
+                const auto kind = GetCudaMemcpyType(mallocType, sourceWeightType);
+                const size_t srcScalesOff = kSize * m / 2;
+                const size_t dstScalesOff = size_t(len) * m / 2;
+                const size_t srcGlobalOff = srcScalesOff + kSize * (m / 16);
+                const size_t dstGlobalOff = dstScalesOff + size_t(len) * (m / 16);
+                for (auto range : div) {
+                    const int rows = range.second - range.first;
+                    if (rows == 0) continue;
+                    fastllm::AssertInFastLLM(range.first % 32 == 0 && rows % 32 == 0,
+                                             "S884_E4M3 row split requires complete 32-row output tiles.");
+                    state = cudaMemcpy(dst + size_t(curLen) * m / 2, src + size_t(range.first) * m / 2,
+                                       size_t(rows) * m / 2, kind);
+                    if (state != cudaSuccess) break;
+                    state = cudaMemcpy(dst + dstScalesOff + size_t(curLen) * (m / 16),
+                                       src + srcScalesOff + size_t(range.first) * (m / 16),
+                                       size_t(rows) * (m / 16), kind);
+                    if (state != cudaSuccess) break;
+                    state = cudaMemcpy(dst + dstGlobalOff + size_t(curLen / 32) * sizeof(float),
+                                       src + srcGlobalOff + size_t(range.first / 32) * sizeof(float),
+                                       size_t(rows / 32) * sizeof(float), kind);
+                    if (state != cudaSuccess) break;
+                    if (hasBias) {
+                        state = cudaMemcpy(deviceBiasData + curLen, cudaBiasData + range.first,
+                                           size_t(rows) * sizeof(float), GetCudaMemcpyType(mallocType, 1));
+                        if (state != cudaSuccess) break;
+                    }
+                    curLen += rows;
+                }
             } else if (sourceCrossGateUp) {
                 int mid = k / 2;
                 size_t rowBytes = GetRowContiguousNumaGateUpRowBytes(weight, m);
@@ -1402,6 +1460,53 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                 // handled by the common error path below
             } else if (emptyShard) {
                 // This can happen when the number of GPUs is larger than the number of aligned TP blocks.
+            } else if (weight.dataType == fastllm::NVFP4_BLOCK_16_S884) {
+                auto *src = static_cast<const uint8_t*>(sourceWeightData);
+                auto *dst = static_cast<uint8_t*>(deviceWeightData);
+                const auto kind = GetCudaMemcpyType(mallocType, sourceWeightType);
+                for (auto range : div) {
+                    const int cols = range.second - range.first;
+                    if (cols == 0) continue;
+                    fastllm::AssertInFastLLM(range.first % 16 == 0 && cols % 16 == 0,
+                                             "S884 column split requires complete scale groups.");
+                    // Each tile stores 32 outputs * 4 bits per input column.
+                    state = FastllmCudaMemcpy2D(dst + size_t(curLen) * 16, size_t(len) * 16,
+                                                src + size_t(range.first) * 16, mSize * 16,
+                                                size_t(cols) * 16, k / 32, kind, deviceId, rootDevice);
+                    if (state != cudaSuccess) break;
+                    const size_t groupBytes = kSize * sizeof(uint16_t);
+                    state = cudaMemcpy(dst + kSize * len / 2 + (curLen / 16) * groupBytes,
+                                       src + kSize * m / 2 + (range.first / 16) * groupBytes,
+                                       (cols / 16) * groupBytes, kind);
+                    if (state != cudaSuccess) break;
+                    curLen += cols;
+                }
+            } else if (weight.dataType == fastllm::NVFP4_BLOCK_16_S884_E4M3) {
+                auto *src = static_cast<const uint8_t*>(sourceWeightData);
+                auto *dst = static_cast<uint8_t*>(deviceWeightData);
+                const auto kind = GetCudaMemcpyType(mallocType, sourceWeightType);
+                const size_t srcScalesOff = kSize * mSize / 2;
+                const size_t dstScalesOff = kSize * size_t(len) / 2;
+                for (auto range : div) {
+                    const int cols = range.second - range.first;
+                    if (cols == 0) continue;
+                    fastllm::AssertInFastLLM(range.first % 32 == 0 && cols % 32 == 0,
+                                             "S884_E4M3 column split requires complete pair-group (32-col) slices.");
+                    state = FastllmCudaMemcpy2D(dst + size_t(curLen) * 16, size_t(len) * 16,
+                                                src + size_t(range.first) * 16, mSize * 16,
+                                                size_t(cols) * 16, k / 32, kind, deviceId, rootDevice);
+                    if (state != cudaSuccess) break;
+                    state = FastllmCudaMemcpy2D(dst + dstScalesOff + size_t(curLen) * 2, size_t(len) * 2,
+                                                src + srcScalesOff + size_t(range.first) * 2, mSize * 2,
+                                                size_t(cols) * 2, k / 32, kind, deviceId, rootDevice);
+                    if (state != cudaSuccess) break;
+                    curLen += cols;
+                }
+                if (state == cudaSuccess) {
+                    state = cudaMemcpy(dst + dstScalesOff + kSize * (size_t(len) / 16),
+                                       src + srcScalesOff + kSize * (mSize / 16),
+                                       size_t(k / 32) * sizeof(float), kind);
+                }
             } else if (IsGGUFTensor(weight)) {
                 size_t srcRowBytes = GetGGUFRowBytes(weight, m);
                 size_t dstRowBytes = GetGGUFRowBytes(*weight.multiDeviceDatas[deviceId], len);

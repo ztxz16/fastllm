@@ -381,6 +381,8 @@ namespace fastllm {
         // Resident Volta expert matrix: TurboMind s884 E2M1 stripes followed by FP16 scales.
         NVFP4_BLOCK_16_S884 = 1013,
         FP8_E4M3_MARLIN = 1014, // Resident 128x128 block-scaled expert, Marlin byte order.
+        // Resident Volta expert matrix: pair-group uint4 s884 E2M1 + tile-contiguous uint16 E4M3 scales + per-tile FP32 global scales.
+        NVFP4_BLOCK_16_S884_E4M3 = 1015,
         INF_INT8_PERCHANNEL = 2000, // 推理用的int8, per channel量化
         INF_INT8_GROUP128 = 2001, // 推理用的int8, per group量化，group = 128
         INF_INT8_GROUP32 = 2002, // 推理用的int8, per group量化，group = 32

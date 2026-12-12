@@ -2322,6 +2322,22 @@ bool FastllmCudaTryMarlinPrefillAddSharedTyped(const fastllm::Data &input, const
         const fastllm::Data &score, const fastllm::Data &shared, fastllm::Data &output,
         fastllm::Data &gateUp, fastllm::Data &middle, fastllm::Data **weights, int count, fastllm::DataType outputType,
         const fastllm::Data *sharedGate);
+inline bool FastllmCudaCanShareSm70PrefillInput(fastllm::Data *const *weights, int count, uint64_t routes) {
+    return weights && count >= 4 && count % 2 == 0 && !weights[0] && !weights[1] && weights[2] && weights[3] &&
+        ((weights[2]->dataType == fastllm::NVFP4_BLOCK_16_S884 && weights[3]->dataType == fastllm::NVFP4_BLOCK_16_S884) ||
+         (weights[2]->dataType == fastllm::NVFP4_BLOCK_16_S884_E4M3 && weights[3]->dataType == fastllm::NVFP4_BLOCK_16_S884_E4M3)) &&
+        routes > 256;
+}
+bool FastllmCudaTrySm70PrefillAddSharedTyped(const fastllm::Data &input, const fastllm::Data &index,
+        const fastllm::Data &score, const fastllm::Data &shared, fastllm::Data &output,
+        fastllm::Data &gateUp, fastllm::Data &middle, fastllm::Data **weights, int count, fastllm::DataType outputType,
+        const fastllm::Data *sharedGate);
+bool FastllmCudaTrySm70DecodeAddShared(
+        const fastllm::Data &input, const fastllm::Data &index,
+        const fastllm::Data &score, const fastllm::Data &shared,
+        fastllm::Data &output, fastllm::Data &gateUp, fastllm::Data &middle,
+        fastllm::Data &metadata, fastllm::Data **weights, int count,
+        int parallelJoinLayer, bool fp16Output);
 bool FastllmCudaTryMarlinPrefillCombineRows(const fastllm::Data &input, const fastllm::Data &index,
         const fastllm::Data &score, const fastllm::Data &shared, fastllm::Data &output,
         fastllm::Data &gateUp, fastllm::Data &middle, fastllm::Data **weights, int count, fastllm::DataType outputType,

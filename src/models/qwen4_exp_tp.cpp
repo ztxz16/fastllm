@@ -13,6 +13,7 @@
 #include "fastllm-multicuda.cuh"
 #include "../devices/cuda/linear/packed-half-weights.h"
 #include "devices/cuda/fastllm-prefill-workspace.h"
+#include "devices/cuda/fastllm-nvfp4-prefill.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "devices/cuda/fastllm-cuda-moe-activation.h"
 #endif
@@ -133,6 +134,25 @@ namespace fastllm {
             offset = end;
         }
         return scheme;
+    }
+
+    static void Qwen4SplitTpExpert(const std::string &name, Data &source, const Data &down,
+                                   std::vector<int> &devices, int axis, int layer, bool directMemory,
+                                   int expert, bool useEp2) {
+#ifndef USE_ROCM
+        // Pack once on the host, before splitting the output tiles and their scales.
+        if (!useEp2)
+            FastllmCudaPackSm70Nvfp4Expert(source, "qwen4_exp", name, devices);
+#endif
+        // Marlin retires its streamed source shards one layer at a time.
+        if (!directMemory && source.dataType == DataType::NVFP4_BLOCK_16_E4M3)
+            source.cudaRepackSource = true;
+        auto scheme = Qwen4ExpertTpDivision(source, down, devices, axis, layer, expert, useEp2);
+        Data bias;
+        if (source.dims.size() != 2)
+            source.Reshape({source.dims[0], (int)source.Count(1)});
+        AssertInFastLLM(SplitMultiCudaWeight(source, bias, devices, scheme, axis, true, directMemory),
+                        "Qwen4 TP failed to split " + name);
     }
 #endif
 
@@ -399,16 +419,9 @@ namespace fastllm {
                             "Qwen4 TP streaming expert has an invalid shape.");
             for (int axis : {0, 1}) {
                 Data &source = axis == 0 ? gate : down;
-                // Marlin replaces these shards one layer at a time. Keep their
-                // allocations separate from other layers and permanent weights.
-                if (source.dataType == DataType::NVFP4_BLOCK_16_E4M3)
-                    source.cudaRepackSource = true;
-                auto scheme = Qwen4ExpertTpDivision(source, down, devices, axis,
-                                                    std::min(layer, block_cnt - 1), expert,
-                                                    layer < block_cnt && threadTpState->routedExpertEp2);
-                Data bias;
-                AssertInFastLLM(SplitMultiCudaWeight(source, bias, devices, scheme, axis, true),
-                                "Qwen4 TP failed to stream " + source.name);
+                Qwen4SplitTpExpert(prefix + (axis == 0 ? "gateup_proj.weight" : "down_proj.weight"),
+                                   source, down, devices, axis, std::min(layer, block_cnt - 1), false, expert,
+                                   layer < block_cnt && threadTpState->routedExpertEp2);
             }
         }
         for (const std::string &name : replicas) {
@@ -618,9 +631,10 @@ namespace fastllm {
                                                    std::string("gateup_proj.weight").size()) +
                                     "down_proj.weight";
                 const int expertId = std::atoi(name.c_str() + expertPos + sizeof(expertTag) - 1);
-                scheme = Qwen4ExpertTpDivision(source, weight.weight.at(downName), devices,
-                                               axis, expertLayer, expertId,
-                                               !mtpExpert && tp.routedExpertEp2);
+                Qwen4SplitTpExpert(name, source, weight.weight.at(downName), devices, axis,
+                                   expertLayer, source.dataType == DataType::NVFP4_BLOCK_16_E4M3, expertId,
+                                   !mtpExpert && tp.routedExpertEp2);
+                return axis;
             } else if (axis >= 0) {
                 scheme = axis == 0 ? equalScheme(source.dims[0] / 2, 2)
                                    : equalScheme(source.dims[1]);

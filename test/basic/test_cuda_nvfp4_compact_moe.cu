@@ -3,7 +3,11 @@
 #include "devices/cuda/cudadevice.h"
 #include "devices/cuda/fastllm-cuda-moe-activation.h"
 #include "devices/cuda/fastllm-nvfp4-prefill.h"
-#include "devices/cuda/fastllm-cuda-moe-activation.h"
+#ifndef USE_ROCM
+#include "devices/cuda/fastllm-awq-sm70.cuh"
+#include "devices/cuda/qwen4-fusion-backend.h"
+#include "devices/multicuda/fastllm-multicuda.cuh"
+#endif
 #include "devices/cuda/fastllm-cuda.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -15,6 +19,7 @@
 #include <initializer_list>
 #include <memory>
 #include <random>
+#include <type_traits>
 #include <set>
 #include <stdexcept>
 #include <vector>
@@ -139,6 +144,32 @@ static void CheckFloatDecode(std::vector<fastllm::Data *> &weights,
 }
 #endif
 
+static void CheckSm70CompactLayout(const fastllm::Data &weight, const OracleWeight &reference) {
+    const size_t groups = reference.cols / 16;
+    const size_t payloadBytes = size_t(reference.rows) * reference.cols / 2;
+    const size_t scaleBytes = size_t(reference.rows) * groups;
+    Require(weight.GetBytes() == payloadBytes + scaleBytes + reference.rows / 32 * sizeof(float),
+            "S884 E4M3 allocation size");
+    for (int row = 0; row < reference.rows; ++row) {
+        float global;
+        memcpy(&global, weight.cpuData + payloadBytes + scaleBytes + row / 32 * sizeof(float), sizeof(global));
+        Require(global == reference.globals[size_t(row) * reference.globals.size() / reference.rows],
+                "S884 E4M3 tile global scale");
+        for (size_t group = 0; group < groups; ++group) {
+            const size_t pair = (row / 32 * (groups / 2) + group / 2) * 32 + row % 32;
+            Require(weight.cpuData[payloadBytes + pair * 2 + group % 2] == reference.scales[row * groups + group],
+                    "S884 E4M3 group scale");
+            for (int byte = 0; byte < 8; ++byte) {
+                uint32_t word;
+                memcpy(&word, weight.cpuData + pair * 16 + group % 2 * 8 + byte / 4 * 4, sizeof(word));
+                const int shift = byte % 4 * 4;
+                const int original = (word >> shift & 15) | ((word >> (16 + shift) & 15) << 4);
+                Require(original == reference.packed[(row * groups + group) * 8 + byte], "S884 FP4 codes");
+            }
+        }
+    }
+}
+
 static std::vector<std::unique_ptr<fastllm::Data>> MakeExpertWeights(int hidden, int inter, std::mt19937 &rng,
         std::vector<fastllm::Data*> &canonical, std::vector<fastllm::Data*> *packed = nullptr,
         std::vector<OracleWeight> *original = nullptr, bool s884 = false) {
@@ -187,10 +218,13 @@ static std::vector<std::unique_ptr<fastllm::Data>> MakeExpertWeights(int hidden,
                     checkpoint.scales = w.globals;
                     memcpy(checkpoint.cpuData, w.packed.data(), w.packed.size());
                     memcpy(GetNVFP4ScaleData(checkpoint), w.scales.data(), w.scales.size());
-                    Require(FastllmCudaPackSm70Nvfp4Expert(checkpoint, "qwen4_exp", name, 0) &&
-                            checkpoint.GetBytes() == data->GetBytes() &&
-                            !memcmp(checkpoint.cpuData, data->cpuData, data->GetBytes()),
-                            "direct E4M3 to S884 conversion differs from block-16");
+                    Require(FastllmCudaPackSm70Nvfp4Expert(checkpoint, "qwen4_exp", name, 0), "checkpoint S884 pack");
+                    if (checkpoint.dataType == NVFP4_BLOCK_16_S884_E4M3) {
+                        CheckSm70CompactLayout(checkpoint, w);
+                    } else {
+                        Require(checkpoint.dataType == NVFP4_BLOCK_16_S884 && checkpoint.GetBytes() == data->GetBytes() &&
+                                !memcmp(checkpoint.cpuData, data->cpuData, data->GetBytes()), "S884 FP16 fallback layout");
+                    }
                     Require(data->GetBytes() == size_t(w.rows) * w.cols / 16 * 10 &&
                             data->expansionBytes == data->GetBytes(), "S884 allocation size");
                 }
@@ -206,6 +240,71 @@ static std::vector<std::unique_ptr<fastllm::Data>> MakeExpertWeights(int hidden,
 
 // Change the route in place between replays. The host-index path runs the original
 // expert linears and provides an independent reference for the captured result.
+#ifndef USE_ROCM
+static void CheckSm70TpShards() {
+    using namespace fastllm;
+    std::vector<int> devices{0, 1};
+    // Unequal slices exercise both offsets and pitches. Gate/up owns two disjoint row ranges.
+    for (int axis : {0, 1}) {
+        DivisionScheme ranges = axis == 0
+            ? DivisionScheme{{0, {{0, 64}, {192, 256}}}, {1, {{64, 192}, {256, 384}}}}
+            : DivisionScheme{{0, {{0, 128}}}, {1, {{128, 384}}}};
+        const std::string name = axis == 0 ? "model.mlp.experts.0.gateup_proj.weight"
+                                           : "model.mlp.experts.0.down_proj.weight";
+        auto fill = [&](Data &w, int rank) {
+            std::vector<int> selected;
+            if (rank >= 0)
+                for (auto [begin, end] : ranges.at(rank))
+                    for (int i = begin; i < end; ++i) selected.push_back(i);
+            const int rows = rank >= 0 && axis == 0 ? int(selected.size()) : 384;
+            const int cols = rank >= 0 && axis == 1 ? int(selected.size()) : 384;
+            w.blockK = 1;
+            w.blockM = 16;
+            w.scales = axis == 0 ? std::vector<float>{0.5f, 2.f} : std::vector<float>{0.25f};
+            w.Resize({rows, cols});
+            w.Allocate(false);
+            auto *scales = GetNVFP4ScaleData(w);
+            for (int r = 0; r < rows; ++r) {
+                const int sr = rank >= 0 && axis == 0 ? selected[r] : r;
+                for (int c = 0; c < cols; c += 2) {
+                    const int sc = rank >= 0 && axis == 1 ? selected[c] : c;
+                    w.cpuData[size_t(r) * cols / 2 + c / 2] = uint8_t(sr * 17 + sc / 2 + sc / 16);
+                    if (c % 16 == 0)
+                        scales[size_t(r) * (cols / 16) + c / 16] = 32 + (sr * 7 + sc / 16) % 64;
+                }
+            }
+        };
+        Data full(NVFP4_BLOCK_16_E4M3), bias;
+        fill(full, -1);
+        Require(FastllmCudaPackSm70Nvfp4Expert(full, "qwen4_exp", name, devices), "TP S884 host pack");
+        Require(SplitMultiCudaWeight(full, bias, devices, ranges, axis, true), "split S884");
+        for (int device : devices) {
+            FastllmCudaSetDevice(device);
+            Data reference(NVFP4_BLOCK_16_E4M3);
+            fill(reference, device);
+            Require(FastllmCudaPackSm70Nvfp4Expert(reference, "qwen4_exp", name, device), "reference S884 pack");
+            const Data &shard = *full.multiDeviceDatas.at(device);
+            Require(shard.dataType == reference.dataType && shard.dims == reference.dims, "S884 shard shape/type");
+            std::vector<uint8_t> bytes(reference.GetBytes());
+            Check(cudaMemcpy(bytes.data(), shard.cudaData, bytes.size(), cudaMemcpyDeviceToHost));
+            Require(!memcmp(bytes.data(), reference.cpuData, bytes.size()), "S884 shard codes or FP16 scales");
+            // Tune on both devices from the same host thread, as in layer-partitioned decode.
+            Data x(FLOAT16, {1, shard.dims[1]}), y(FLOAT16, {1, shard.dims[0]});
+            for (Data *d : {&x, &y}) {
+                d->ToDevice(CUDA, std::vector<int>{device}, false);
+                d->Allocate(false);
+            }
+            Check(cudaMemset(x.cudaData, 0, x.GetBytes()));
+            Require(awq_sm70::GemmNvfp4(static_cast<const uint8_t *>(shard.cudaData),
+                        static_cast<const half *>(x.cudaData), static_cast<half *>(y.cudaData),
+                        1, shard.dims[1], shard.dims[0], cudaStreamPerThread), "S884 rank GEMM");
+            Check(cudaDeviceSynchronize());
+        }
+    }
+    FastllmCudaSetDevice(0);
+}
+#endif
+
 static void CheckSm70Fp32Graph() {
     using namespace fastllm;
     constexpr int hidden = 2048, inter = 512, top = 8, experts = 11;
@@ -341,6 +440,25 @@ static void CheckSm70ResidentShape(fastllm::DataType type, int rows, std::mt1993
                 "S884 activation dtype mismatch");
         std::vector<T> actual(rows * hidden);
         Check(cudaMemcpy(actual.data(), out.cudaData, out.GetBytes(), cudaMemcpyDeviceToHost));
+        if constexpr (std::is_same_v<T, half>) {
+            if (pass == 0 && rows * top > 256) {
+                Data shared(FLOAT32, {rows, hidden}), fused, fusedGate, fusedMiddle;
+                shared.Allocate(false);
+                std::vector<half> expected(rows * hidden), got(expected.size());
+                auto *values = reinterpret_cast<float *>(shared.cpuData);
+                for (size_t i = 0; i < expected.size(); ++i) {
+                    values[i] = (int(i % 1021) - 510) * 0.001337f;
+                    expected[i] = __float2half_rn(float(actual[i]) + float(__float2half_rz(values[i])));
+                }
+                shared.ToDevice(CUDA, std::vector<int>{0});
+                qwen4::ResidentExpertPrefill prefill;
+                Require(prefill.TryMerge(x, ids, scores, shared, weights, FLOAT32, fused, fusedGate, fusedMiddle),
+                        "SM70 native-half prefill fusion was skipped");
+                Require(fused.dataType == FLOAT16, "SM70 fused prefill changed the MoE output dtype");
+                Check(cudaMemcpy(got.data(), fused.cudaData, fused.GetBytes(), cudaMemcpyDeviceToHost));
+                Require(!memcmp(got.data(), expected.data(), fused.GetBytes()), "SM70 fused FP16 shared sum changed rounding");
+            }
+        }
         double squared = 0., norm = 0.;
         for (int row : std::set<int>{0, rows / 2, rows - 1}) {
             std::vector<double> expected(hidden), activated(inter);
@@ -717,6 +835,13 @@ int main(int argc,char**argv) {
         }
         if (properties.major == 7 && properties.minor == 0) {
             FastllmCudaSetDevice(0);
+#ifndef USE_ROCM
+            if (devices >= 2) {
+                cudaDeviceProp peer;
+                Check(cudaGetDeviceProperties(&peer, 1));
+                if (peer.major == 7 && peer.minor == 0) CheckSm70TpShards();
+            }
+#endif
             CheckSm70Fp32Graph();
             CheckSm70Fp16PrefillThenDecode();
             CheckSm70ResidentExperts();

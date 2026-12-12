@@ -70,9 +70,11 @@ size_t ResidentNvfp4WorkspaceBytes(int experts);
 bool PrepareResidentNvfp4Operands(uint8_t *const *weights, int experts, int K, int N,
                                   void *operands, cudaStream_t stream);
 bool GroupedResidentNvfp4Prepared(void *operands, int experts, int *offsets, int rows,
-                                  int K, int N, const half *input, half *output, cudaStream_t stream);
+                                  int K, int N, const half *input, half *output, cudaStream_t stream,
+                                  int *inputIdxs = nullptr);
 bool GroupedResidentNvfp4(uint8_t *const *weights, int experts, int *offsets, int rows,
-                          int K, int N, const half *input, half *output, void *workspace, cudaStream_t stream);
+                          int K, int N, const half *input, half *output, void *workspace, cudaStream_t stream,
+                          int *inputIdxs = nullptr);
 bool GroupedNvfp4(const uint8_t *const *weights, int experts, const int *offsets,
                   int firstRow, int rows, int K, int N, const half *input,
                   half *output, void *workspace, cudaStream_t stream, bool measureTiles = false);
