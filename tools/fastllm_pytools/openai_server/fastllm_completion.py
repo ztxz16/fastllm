@@ -3373,9 +3373,8 @@ class FastLLmCompletion:
       top_k = request.top_k if request.top_k is not None else default_gen['top_k']
       temperature = request.temperature if request.temperature is not None else default_gen['temperature']
       do_sample, top_p, top_k, temperature = self._normalize_sampling_args(top_p, top_k, temperature)
-      frequency_penalty = default_gen['repetition_penalty']
-      if request.frequency_penalty and request.frequency_penalty != 0.0:
-        frequency_penalty = request.frequency_penalty
+      repeat_penalty = (request.repetition_penalty if request.repetition_penalty is not None
+                        else default_gen['repetition_penalty'])
 
       clover_options = None
       if getattr(self.model, "config", {}).get("model_type") == "clover_moe":
@@ -3388,12 +3387,28 @@ class FastLLmCompletion:
                   clover_options[key] = value
               else:
                   clover_options.setdefault(key, default_gen[key])
-          frequency_penalty = (request.repetition_penalty if request.repetition_penalty is not None
-                               else default_gen['repetition_penalty'])
           if request.do_sample is not None:
               do_sample = request.do_sample and request.temperature != 0
           elif not any(getattr(request, key) is not None for key in ("temperature", "top_p", "top_k")):
               do_sample = default_gen.get("do_sample", False)
+      else:
+          # Never map OpenAI additive frequency_penalty/presence_penalty to multiplicative repeat_penalty.
+          ignored_params = []
+          if request.frequency_penalty is not None and request.frequency_penalty != 0.0:
+              ignored_params.append(f"frequency_penalty={request.frequency_penalty}")
+          if request.presence_penalty is not None and request.presence_penalty != 0.0:
+              ignored_params.append(f"presence_penalty={request.presence_penalty}")
+          if request.min_p is not None:
+              ignored_params.append(f"min_p={request.min_p}")
+          if request.logit_bias:
+              ignored_params.append("logit_bias")
+          if ignored_params:
+              logging.warning(
+                  "Ignoring unsupported OpenAI sampling parameters for model '%s' (%s): %s. "
+                  "Use repetition_penalty for multiplicative repeat_penalty.",
+                  self.model_name,
+                  getattr(self.model, "config", {}).get("model_type", "unknown"),
+                  ", ".join(ignored_params))
 
       max_length = request.max_tokens or -1
       min_length = request.min_tokens if request.min_tokens else 0
@@ -3468,7 +3483,7 @@ class FastLLmCompletion:
           "top_p": top_p,
           "top_k": top_k,
           "temperature": temperature,
-          "repeat_penalty": frequency_penalty,
+          "repeat_penalty": repeat_penalty,
           "tools": tools,
           "one_by_one": True,
           "enable_thinking": enable_thinking,
