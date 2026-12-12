@@ -177,14 +177,16 @@ struct DeviceRuntime {
         fastllm::distributed::Qwen3ShardLoader loader(directory, rank, world,
             moe ? fastllm::distributed::ShardModel::Qwen2Moe : fastllm::distributed::ShardModel::DenseQwen3);
         weights = std::make_unique<fastllm::distributed::Qwen3DeviceWeights>(
-            loader, stream, Get64(payload, 0), Get64(payload, 8));
+            loader, stream, Get64(payload, 0), Get64(payload, 8), fastllm::GetPageLen());
         std::vector<uint8_t> result;
         Put32(result, weights->TensorCount());
         Put64(result, weights->DeviceBytes());
         Put64(result, weights->SourceBytesRead());
-        if (batchInvariant) {
+        if (batchInvariant || weights->Paging()) {
             layerExecutor = std::make_unique<fastllm::distributed::Qwen3LayerExecutor>(
-                *weights, stream, comm, *allReduce, cudaGraph, prefixCache, true);
+                *weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant);
+        }
+        if (batchInvariant) {
             Put32(result, 1);
             for (auto value : fastllm::distributed::MoeBatchInvariantConfig()) Put32(result, value);
         }

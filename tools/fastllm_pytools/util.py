@@ -471,6 +471,8 @@ def _prefers_laguna_hybrid_tp(architecture: str, model_type: str = "") -> bool:
 
 def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description = des, add_help = add_help)
+    from .weight_offload import add_arguments
+    add_arguments(parser)
     parser.add_argument('model', nargs='?', help = '模型路径，fastllm模型文件或HF模型文件夹或配置文件')
     parser.add_argument('-p', '--path', type = str, required = False, default = '', help = '模型路径，fastllm模型文件或HF模型文件夹')
     parser.add_argument('-t', '--threads', type = int, default = -1,  help = '线程数量')
@@ -512,7 +514,8 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     parser.add_argument('--parallel-plan', action='store_true',
                         help='仅输出DP/TP或Attention DP/EP的CUDA设备分配JSON，不加载模型或启动worker')
     parser.add_argument('--tp', type = str, default = "", help = '张量并行设备；裸数字X表示使用前X张卡，0表示0号卡，也可写 0,1 或 auto')
-    parser.add_argument('--tp_backend', '--tp-backend', choices = ['thread', 'process'], default = 'thread',
+    from .weight_offload import ParallelBackendAction
+    parser.add_argument('--tp_backend', '--tp-backend', action=ParallelBackendAction, choices = ['thread', 'process'], default = 'thread',
                         help = 'TP后端；默认thread。process支持Linux CUDA上的稠密Qwen3 FP16推理')
     parser.add_argument('--custom-allreduce', action='store_true', help='process TP2 CUDA IPC FP32 AllReduce')
     parser.add_argument('--cuda-graph', action='store_true', help='进程TP使用Decode CUDA Graph；失败直接报错')
@@ -629,12 +632,15 @@ def load_model_args(args):
                     raise ValueError('model options must be a JSON object without private keys')
                 if set(args_config) & {'command', 'version'}:
                     raise ValueError('model options cannot override the CLI command or version flag')
-                for alias in ('parallel-plan', 'attention-dp', 'moe-parallel-mode'):
+                from .weight_offload import OPTIONS
+                for alias in ('tp-backend', 'parallel-plan', 'attention-dp', 'moe-parallel-mode', *(k.replace('_', '-') for k in OPTIONS)):
                     canonical = alias.replace('-', '_')
                     if alias in args_config:
                         if canonical in args_config:
                             raise ValueError(f'model options cannot contain both {alias} and {canonical}')
                         args_config[canonical] = args_config.pop(alias)
+                if 'tp_backend' in args_config:
+                    args._explicit_tp_backend = True
                 for it in args_config.keys():
                     if (it == "FASTLLM_ACTIVATE_NUMA" or it == "FASTLLM_NUMA_THREADS"):
                         os.environ[it] = str(args_config[it])
@@ -647,6 +653,8 @@ def make_normal_llm_model(args, startup_progress = None):
         startup_progress.progress("initializing", 0, 1)
     load_model_args(args)
 
+    from .weight_offload import resolve_backend
+    resolve_backend(args)
     from .parallel_config import prepare_parallel_entry
     prepare_parallel_entry(args)
 
@@ -1124,6 +1132,14 @@ def make_normal_llm_model(args, startup_progress = None):
         if (args.enable_thinking.lower() in ["", "false", "0", "off"]):
             model.enable_thinking = False
         model.set_atype(args.atype)
+        from .weight_offload import configuration
+        offload_config = configuration(args)
+        if offload_config:
+            try:
+                model.configure_weight_offload(offload_config, int(args.device.split(':')[1]))
+            except Exception:
+                model.release_memory()
+                raise
         if (args.moe_atype != ""):
             model.set_moe_atype(args.moe_atype)
         if (args.cache_history.lower() not in ["", "false", "0", "off"]):

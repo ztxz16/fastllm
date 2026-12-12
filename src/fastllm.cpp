@@ -5,6 +5,9 @@
 #include "utils.h"
 
 #include "fastllm.h"
+#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+#include "weight_offload.h"
+#endif
 #include <memory>
 
 #include "executor.h"
@@ -2274,6 +2277,8 @@ namespace fastllm {
     }
 
     void Data::FreeSpace() {
+        if (cpuWeightStore)
+            throw std::logic_error("cannot free model-owned CPU weight while offload is active: " + name);
 #ifdef USE_CUDA
         FastllmCudaReleaseNvfp4W4A4Cache(this);
         FastllmCudaReleaseFp8W8A8BackendState(this);
@@ -2531,6 +2536,10 @@ namespace fastllm {
     }
 
     Data::~Data() {
+        if (cpuWeightStore) {
+            cpuData = nullptr;
+            cudaData = nullptr;
+        }
 #ifdef USE_CUDA
         FastllmCudaReleaseNvfp4W4A4Cache(this);
         FastllmCudaReleaseFp8W8A8BackendState(this);
@@ -2910,6 +2919,17 @@ namespace fastllm {
 #ifndef USE_CUDA
         // TODO: 这里先直接跳过了
         return;
+#endif
+#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+        if (cpuWeightStore) {
+            if (device != DataDevice::CUDA ||
+                (!deviceIds.empty() && deviceIds != dataDeviceIds))
+                throw std::runtime_error("offloaded weight requested on a different device: " + name);
+            if (!cudaData) cudaData = cpuWeightStore->Acquire(name);
+            cudaDataBorrowed = true;
+            dataDevice = DataDevice::CUDA;
+            return;
+        }
 #endif
         bool alreadyOnTarget = this->dataDevice == device &&
             (this->dataDevice == DataDevice::CPU || deviceIds.size() == 0 || this->dataDeviceIds == deviceIds);

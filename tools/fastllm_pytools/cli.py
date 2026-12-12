@@ -16,7 +16,7 @@ def save_defaults_to_json(parser, filename):
         defaults["model"] = "Qwen/Qwen2-0.5B-Instruct"
     for action in parser._actions:
         # 跳过位置参数（没有option_strings的）
-        if not action.option_strings:
+        if not action.option_strings or action.default == argparse.SUPPRESS:
             continue
             
         # 获取参数名（选择最长的选项名，去掉前面的--或-）
@@ -119,6 +119,8 @@ def main():
     if hasattr(args, 'tp_backend'):
         from .util import load_model_args
         load_model_args(args)
+        from .weight_offload import resolve_backend
+        resolve_backend(args)
         from .parallel_config import prepare_parallel_entry
         parallel_plan = prepare_parallel_entry(args, allow_preview=True)
         if parallel_plan is not None:

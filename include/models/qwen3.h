@@ -6,6 +6,9 @@
 #define FASTLLM_QWEN3_H
 
 #include "basellm.h"
+#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+#include "thread_weight_offload.h"
+#endif
 #include "cmath"
 #include "utils/persistent_worker_group.h"
 
@@ -21,6 +24,10 @@ namespace fastllm {
         Qwen3Model (); // 构造函数
 
         virtual ~Qwen3Model() override;
+#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+        /** HF 权重整理及计算类型确定后，在第一次 warmup 前安装单卡 Eager 卸载器。 */
+        void ConfigureWeightOffload(const std::string &config, int device);
+#endif
 
         virtual void InitParams(); // 初始化参数信息
 
@@ -107,6 +114,9 @@ namespace fastllm {
         std::pair<std::vector<float>, std::vector<float>> UpdateRotaryPosEmb(float base, float factor, int seqLen = 0); // 更新位置编码
 
     protected:
+#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+        std::unique_ptr<ThreadWeightOffload> threadOffload; // 在调度线程停止后、模型参数销毁前释放。
+#endif
         bool IsThreadTensorParallelEnabled() const;
 
         std::vector <int> ForwardV2ThreadTensorParallel(

@@ -3,6 +3,9 @@
 //
 
 #include "model.h"
+#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+#include "models/qwen3.h"
+#endif
 
 #include <cstring>
 #include <csignal>
@@ -522,6 +525,27 @@ extern "C" {
         auto model = models.GetModel(modelId);
         model->DisableAdapter();
         return;
+    }
+
+    /** 配置当前模型的单卡权重卸载。返回线程局部错误消息，成功时返回空指针。 */
+    DLL_EXPORT const char *configure_cpu_weight_offload(int id, const char *config, int device) {
+        try {
+#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+            auto *model = dynamic_cast<fastllm::Qwen3Model*>(models.GetModel(id));
+            if (!model) throw std::invalid_argument("thread CPU weight offload requires dense Qwen3");
+            model->ConfigureWeightOffload(config, device);
+            return nullptr;
+#else
+            throw std::runtime_error("CPU weight offload requires a CUDA build");
+#endif
+        } catch (const std::exception &error) {
+            fastllmPytoolsWarmupError = error.what();
+        } catch (const char *error) {
+            fastllmPytoolsWarmupError = error ? error : "CPU weight offload initialization failed";
+        } catch (...) {
+            fastllmPytoolsWarmupError = "unknown CPU weight offload initialization error";
+        }
+        return fastllmPytoolsWarmupError.c_str();
     }
 
     DLL_EXPORT void release_memory(int modelId) {

@@ -3,6 +3,7 @@
 #include "json11.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -75,11 +76,14 @@ Json Dump(ProcessGroup &group, const std::string &model, const std::vector<Proce
             entries.push_back(Json::object{{"name", tensor.name}, {"shape", shape}, {"dtype", "F16"},
                 {"source_dtype", tensor.dtype}, {"bytes", static_cast<double>(bytes)}, {"file", filename}});
         }
-        if (infos[rank].deviceBytes != expectedBytes || infos[rank].sourceBytesRead != expectedRead) {
+        // 开启卸载时，设备槽容量和实际读盘量由外部独立预期核对。
+        // 关闭卸载继续对全部显存字节和 checkpoint 读取量执行原检查。
+        if (!std::getenv("FASTLLM_WORKER_WEIGHT_OFFLOAD") &&
+            (infos[rank].deviceBytes != expectedBytes || infos[rank].sourceBytesRead != expectedRead)) {
             throw std::runtime_error("worker weight byte accounting differs from plan");
         }
-        ranks.push_back(Json::object{{"rank", int(rank)}, {"device_bytes", static_cast<double>(expectedBytes)},
-            {"source_bytes_read", static_cast<double>(expectedRead)}, {"tensors", entries}});
+        ranks.push_back(Json::object{{"rank", int(rank)}, {"device_bytes", static_cast<double>(infos[rank].deviceBytes)},
+            {"source_bytes_read", static_cast<double>(infos[rank].sourceBytesRead)}, {"tensors", entries}});
     }
     return ranks;
 }

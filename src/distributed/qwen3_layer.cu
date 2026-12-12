@@ -351,7 +351,7 @@ struct Qwen3LayerExecutor::Impl {
         return pool.back();
     }
 
-    const half *Weight(const std::string &name, const std::vector<uint64_t> &shape, bool optional = false) {
+    const Qwen3DeviceTensor *ValidateWeight(const std::string &name, const std::vector<uint64_t> &shape, bool optional = false) {
         auto tensor = weights.Find(name);
         if (!tensor && optional) {
             return nullptr;
@@ -359,7 +359,12 @@ struct Qwen3LayerExecutor::Impl {
         if (!tensor || tensor->shape != shape) {
             throw std::runtime_error("Qwen3 layer missing/mismatched weight: " + name);
         }
-        return static_cast<const half*>(tensor->data);
+        return tensor;
+    }
+
+    const half *Weight(const std::string &name, const std::vector<uint64_t> &shape, bool optional = false) {
+        auto tensor = ValidateWeight(name, shape, optional);
+        return tensor ? static_cast<const half*>(weights.ExecutionPointer(*tensor)) : nullptr;
     }
 
     /**
@@ -751,8 +756,9 @@ struct Qwen3LayerExecutor::Impl {
         moe::Index<<<(e+255)/256,256,0,stream>>>(allIds, map, counts, rows, k, e);
 
         std::vector<int> hostCounts(e);
-        if (capacity > 1) {
-            // Prefill 压紧后以实际 Token 数调用 GEMM；Decode 不读取 CPU 路由。
+        auto *paging = weights.Paging();
+        if (capacity > 1 || paging) {
+            // Prefill 按实际 Token 数调用 GEMM；分页 Decode 也读取计数以选择驻留槽。
             Cuda(cudaMemcpyAsync(hostCounts.data(), counts, e * sizeof(int), cudaMemcpyDeviceToHost, stream));
             Synchronize();
         }
@@ -775,10 +781,20 @@ struct Qwen3LayerExecutor::Impl {
             trace->Capture("expert_counts", counts, stream);
         }
 
-        for (int expert = tensorParallel ? 0 : p.rank; expert < e; expert += tensorParallel ? 1 : p.worldSize) {
+        const auto order = paging ? paging->Order(layer, hostCounts) : std::vector<int>{};
+        size_t width = paging ? paging->Capacity(layer) : 0;
+        for (int index = tensorParallel ? 0 : p.rank; index < (paging ? int(order.size()) : e);
+             index += tensorParallel ? 1 : p.worldSize) {
+            if (paging && size_t(index) % width == 0)
+                paging->Prepare(layer, order, index, std::min(order.size(), size_t(index) + width));
+            int expert = paging ? order[index] : index;
+            if (capacity > 1 && !hostCounts[expert]) continue;
             std::string name = prefix + "mlp.experts." + std::to_string(expert) + ".";
             auto gate = Weight(name + "gateup_proj.weight", {uint64_t(2*m), p.hiddenSize});
             auto down = Weight(name + "down_proj.weight", {p.hiddenSize, uint64_t(m)});
+            if (batchInvariant && weights.Offloaded() &&
+                (reinterpret_cast<uintptr_t>(gate) % 16 || reinterpret_cast<uintptr_t>(down) % 16))
+                throw std::runtime_error("batch-invariant expert weights require 16-byte alignment: " + name);
             if (batchInvariant && capacity == 1) {
                 // 只替换专家计算节点；沿用 Index、工作区、stream 及既有捕获/回放生命周期。
                 const int *indices = map + expert * rows;
@@ -954,10 +970,13 @@ struct Qwen3LayerExecutor::Impl {
         if (t) Embed<<<(t*h+255)/256,256,0,stream>>>(ids,
             Weight("model.embed_tokens.weight", {p.vocabSize, p.hiddenSize}), x, t*h, h);
         if (trace) trace->Capture(x, size_t(t)*h, stream);
+        weights.FinishLayer(-1);
         for (uint32_t layer = 0; layer < p.layerCount; ++layer) {
+            weights.BeginLayer(layer);
             if (t) RunLayer(layer, t, position, Qwen3LayerStage::Attention, x, attention, true, meta);
             if (trace) trace->Capture(x, size_t(t)*h, stream);
             RunMoe(layer, t, capacity, x, &experts, meta, layer == 0 && !blockTraceDirectory.empty());
+            weights.FinishLayer(layer);
             if (trace) trace->Capture(x, size_t(t)*h, stream);
             if (pdNotifyFd >= 0 && t) {
                 pdContinuous->Copy(pdPrefillKey, layer, kvCache.at(layer), pdReceiveTokens, true, stream);
@@ -974,6 +993,7 @@ struct Qwen3LayerExecutor::Impl {
             Linear(attention.norm, Weight("lm_head.weight", {p.vocabSize, p.hiddenSize}),
                    logits, 1, p.vocabSize, h, true);
         }
+        weights.FinishLayer(-1);
         Cuda(cudaGetLastError());
     }
 
@@ -981,7 +1001,7 @@ struct Qwen3LayerExecutor::Impl {
     void ReserveMoeKV() {
         if (!kvCache.empty()) return;
         const auto &p = weights.Plan();
-        const uint64_t bytes = kQwen3MaxContextTokens * KVTokenBytes();
+        const uint64_t bytes = weights.ContinuousKVTokens() * KVTokenBytes();
         if (!bytes || bytes > 512ULL*1024*1024 || p.layerCount > (512ULL*1024*1024)/bytes) {
             throw std::runtime_error("MoE reserved KV exceeds 512 MiB");
         }
@@ -1010,21 +1030,25 @@ struct Qwen3LayerExecutor::Impl {
         const auto &p = weights.Plan();
         const int h = p.hiddenSize;
         auto embedding = Weight("model.embed_tokens.weight", {p.vocabSize, p.hiddenSize});
-        auto finalNorm = Weight("model.norm.weight", {p.hiddenSize});
-        auto lmHead = Weight("lm_head.weight", {p.vocabCount, p.hiddenSize});
         Embed<<<(t*h+255)/256,256,0,stream>>>(ids, embedding, x, t*h, h);
         Cuda(cudaGetLastError());
+        weights.FinishLayer(-1);
         for (uint32_t layer = 0; layer < p.layerCount; ++layer) {
+            weights.BeginLayer(layer);
             RunLayer(layer, t, positionBegin, Qwen3LayerStage::Full, x, workspace, cached, decodeMeta, experts);
+            weights.FinishLayer(layer);
             if (pdNotifyFd >= 0) {
                 auto notice = new PDLayerNotice{pdNotifyFd, pdNotifyAddress, pdPrefillKey, uint32_t(p.rank), layer};
                 auto error = cudaLaunchHostFunc(stream, PDNotify, notice);
                 if (error != cudaSuccess) { delete notice; Cuda(error); }
             }
         }
+        auto finalNorm = Weight("model.norm.weight", {p.hiddenSize});
+        auto lmHead = Weight("lm_head.weight", {p.vocabCount, p.hiddenSize});
         Norm<<<1,256,0,stream>>>(x + size_t(t - 1) * h, finalNorm, workspace.norm,
                                 h, h, 1, 0, p.rmsNormEps);
         Linear(workspace.norm, lmHead, logits, 1, p.vocabCount, h, true);
+        weights.FinishLayer(-1);
         Cuda(cudaGetLastError());
     }
 
@@ -1083,12 +1107,13 @@ Qwen3LayerExecutor::Qwen3LayerExecutor(const Qwen3DeviceWeights &weights, cudaSt
     if (!stream || !comm) {
         throw std::runtime_error("Qwen3 layer requires initialized stream/NCCL");
     }
+    if (cudaGraph && weights.Offloaded()) throw std::runtime_error("CPU weight offload requires Eager execution");
     if (batchInvariant) {
         const auto &p = weights.Plan();
         if (p.model != ShardModel::Qwen2Moe || p.hiddenSize % 8 || p.intermediateCount % 8)
             throw std::runtime_error("batch-invariant requires Qwen2 MoE FP16 with 8-aligned expert K dimensions");
         ValidateSm70ExpertGemmDevice();
-        for (uint32_t layer = 0; layer < p.layerCount; ++layer) {
+        for (uint32_t layer = 0; !weights.Offloaded() && layer < p.layerCount; ++layer) {
             for (uint32_t expert = p.rank; expert < p.expertCount; expert += p.worldSize) {
                 const auto prefix = "model.layers." + std::to_string(layer) + ".mlp.experts." + std::to_string(expert) + ".";
                 const auto gate = impl->Weight(prefix + "gateup_proj.weight", {2 * p.intermediateCount, p.hiddenSize});
@@ -1104,10 +1129,11 @@ Qwen3LayerExecutor::Qwen3LayerExecutor(const Qwen3DeviceWeights &weights, cudaSt
     if (weights.Plan().model != ShardModel::Qwen2Moe) {
         if (stream != cudaStreamPerThread) throw std::runtime_error("FT paged TP requires the worker thread default CUDA stream");
         const auto &p = weights.Plan();
-        impl->paged.reset(new detail::ProcessPagedKV(p.layerCount, p.queryHeadCount, p.kvHeadCount, p.headDim));
+        impl->paged.reset(new detail::ProcessPagedKV(p.layerCount, p.queryHeadCount, p.kvHeadCount, p.headDim, weights.PagedKVPages()));
         impl->prefixInfo.directoryVersion = 2;
     } else {
         const auto &p = weights.Plan();
+        if (weights.Paging()) impl->ReserveMoeKV();
         impl->pdContinuous.reset(new detail::PDContiguous(p.layerCount, p.kvHeadCount, p.headDim));
     }
     if (const char *trace = std::getenv("FASTLLM_MOE_TRACE_DIR")) {
@@ -1160,12 +1186,14 @@ std::vector<float> Qwen3LayerExecutor::Forward(uint32_t layer, uint32_t tokens, 
         }
         host[i] = __float2half_rn(input[i]);
     }
+    r.weights.BeginLayer(layer);
     // Find 会检查设备绑定；任何算子开始前先验证当前设备与权重一致。
-    r.Weight("model.layers." + std::to_string(layer) + ".input_layernorm.weight", {hidden});
+    r.ValidateWeight("model.layers." + std::to_string(layer) + ".input_layernorm.weight", {hidden});
     auto x = static_cast<half*>(r.Allocate(input.size() * 2));
     auto workspace = r.Prepare(tokens, hidden, stage);
     Cuda(cudaMemcpyAsync(x, host.data(), host.size() * 2, cudaMemcpyHostToDevice, r.stream));
     r.RunLayer(layer, tokens, positionBegin, stage, x, workspace);
+    r.weights.FinishLayer(layer);
     Cuda(cudaMemcpyAsync(host.data(), x, host.size() * 2, cudaMemcpyDeviceToHost, r.stream));
     r.Synchronize();
     std::vector<float> result(host.size());
@@ -1189,8 +1217,9 @@ QwenMoeLayerResult Qwen3LayerExecutor::ForwardMoe(uint32_t layer, uint32_t token
     }
     r.Validate(layer, capacity, p.hiddenSize, positionBegin, stage);
     const uint64_t responseElements = uint64_t(tokens) * (3*p.hiddenSize + p.expertCount + 2*p.expertsPerToken) + p.expertCount;
+    r.weights.BeginLayer(layer);
     if (responseElements > (protocol::kMaxPayload - 40) / 4) throw std::runtime_error("MoE diagnostic response exceeds protocol limit");
-    r.Weight("model.layers." + std::to_string(layer) + ".input_layernorm.weight", {p.hiddenSize});
+    r.ValidateWeight("model.layers." + std::to_string(layer) + ".input_layernorm.weight", {p.hiddenSize});
     std::vector<half> host(input.size());
     for (size_t i = 0; i < input.size(); ++i) {
         if (!std::isfinite(input[i]) || std::fabs(input[i]) > 65504) throw std::runtime_error("invalid MoE FP16 input");
@@ -1212,6 +1241,7 @@ QwenMoeLayerResult Qwen3LayerExecutor::ForwardMoe(uint32_t layer, uint32_t token
         result.indexedDecode = capacity == 1;
     }
 
+    r.weights.FinishLayer(layer);
     // 所有诊断读回在同一计算流完成后进行，不参与后端选择或路由决策。
     auto readHalf = [&](const half *device, size_t count) {
         std::vector<half> values(count);
@@ -1279,7 +1309,7 @@ std::vector<float> Qwen3LayerExecutor::RunTokens(const std::vector<uint32_t> &to
     }
 
     // 在分配前验证权重绑定设备；共享提交路径内继续核对全部布局。
-    r.Weight("model.embed_tokens.weight", {p.vocabSize, p.hiddenSize});
+    r.ValidateWeight("model.embed_tokens.weight", {p.vocabSize, p.hiddenSize});
     const int t = tokenIds.size(), h = p.hiddenSize;
     auto ids = static_cast<uint32_t*>(r.Allocate(tokenIds.size() * sizeof(uint32_t)));
     auto x = static_cast<half*>(r.Allocate(size_t(t) * h * 2));
@@ -1314,12 +1344,12 @@ std::vector<float> Qwen3LayerExecutor::BeginRequest(const std::vector<uint32_t> 
     if (r.request.active) {
         throw std::runtime_error("Qwen3 request already active");
     }
-    if (!capacity || capacity > kQwen3MaxContextTokens || tokenIds.empty() || tokenIds.size() > kQwen3MaxPromptTokens ||
+    if (!capacity || capacity > r.weights.ContextLimit() || tokenIds.empty() || tokenIds.size() > kQwen3MaxPromptTokens ||
         tokenIds.size() > capacity || positionBegin > 1048576 || capacity - 1 > 1048576 - positionBegin) {
         throw std::runtime_error("invalid Qwen3 request capacity/position");
     }
     r.Validate(0, tokenIds.size(), p.hiddenSize, positionBegin, Qwen3LayerStage::Full);
-    r.Weight("model.embed_tokens.weight", {p.vocabSize, p.hiddenSize});
+    r.ValidateWeight("model.embed_tokens.weight", {p.vocabSize, p.hiddenSize});
     for (auto id : tokenIds) {
         if (id >= p.vocabSize) {
             throw std::runtime_error("Qwen3 prefill token ID outside vocabulary");
@@ -1375,7 +1405,7 @@ std::vector<float> Qwen3LayerExecutor::DecodeGraph(uint32_t tokenId) {
     const uint32_t meta[] = {r.request.tokens, r.request.positionBegin + r.request.tokens};
     if (r.paged) r.paged->PrepareDecode(r.request.tokens);
     r.Validate(0, 1, p.hiddenSize, meta[1], Qwen3LayerStage::Full);
-    r.Weight("model.embed_tokens.weight", {p.vocabSize, p.hiddenSize});
+    r.ValidateWeight("model.embed_tokens.weight", {p.vocabSize, p.hiddenSize});
 
     if (!r.graphExec) {
         r.graphIds = static_cast<uint32_t*>(r.Allocate(sizeof(uint32_t), true));
@@ -1451,7 +1481,7 @@ std::vector<float> Qwen3LayerExecutor::StepMoe(const QwenMoeStep &step, bool gra
 
     if (begin) {
         if (r.request.active || ids.empty() || ids.size() > kQwen3MaxPromptTokens ||
-            !step.capacity || step.capacity > kQwen3MaxContextTokens || ids.size() > step.capacity ||
+            !step.capacity || step.capacity > r.weights.ContextLimit() || ids.size() > step.capacity ||
             step.positionBegin > 1048576 || step.capacity - 1 > 1048576 - step.positionBegin) {
             throw std::runtime_error("invalid MoE request admission");
         }
@@ -1627,7 +1657,7 @@ std::vector<PDRegion> Qwen3LayerExecutor::PDStorage(const PDCommand &command) {
         }
         if (command.action == PDAction::Prepare) {
             if (r.request.active || !command.tokens || command.tokens > command.capacity ||
-                command.capacity > kQwen3MaxContextTokens || command.position > 1048576 ||
+                command.capacity > r.weights.ContextLimit() || command.position > 1048576 ||
                 command.capacity - 1 > 1048576 - command.position)
                 throw std::runtime_error("invalid contiguous PD admission");
             r.ReserveMoeKV();
@@ -1668,7 +1698,7 @@ std::vector<PDRegion> Qwen3LayerExecutor::PDStorage(const PDCommand &command) {
     switch (command.action) {
         case PDAction::Prepare:
             if (r.request.active || !command.tokens || command.tokens > command.capacity ||
-                command.capacity > kQwen3MaxContextTokens || command.position > 1048576 ||
+                command.capacity > r.weights.ContextLimit() || command.position > 1048576 ||
                 command.capacity - 1 > 1048576 - command.position)
                 throw std::runtime_error("invalid PD receive capacity/state");
             if (!r.paged->PrepareReceive(command.tokens)) return {};

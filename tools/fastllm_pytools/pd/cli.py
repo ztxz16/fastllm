@@ -71,13 +71,18 @@ def fingerprint(path, override=""):
 
 def run_service(args):
     from ..process_tp import native_binary, validate_options, process_termination_scope
+    from ..weight_offload import resolve_backend, worker_environment
     from ..util import load_model_args
     from ..qwen3_process_session import Qwen3ProcessSession
     from .native import NativeReplica
     from .service import Service, serve
     from .protocol import integer
     load_model_args(args)
-    validate_options(args, allow_dp=True, allow_pd=True)
+    try:
+        resolve_backend(args)
+        validate_options(args, allow_dp=True, allow_pd=True)
+    except ValueError as error:
+        raise ValueError(f'{args.role.upper()} service configuration: {error}') from error
     integer(args.pd_growth_budget, "decode growth budget")
     integer(args.pd_long_threshold, "long Prompt threshold", 1)
     if args.tp_backend != "process":
@@ -108,7 +113,7 @@ def run_service(args):
             from .moe import MoePDGroup
             group = stack.enter_context(MoePDGroup(binary, worker, path,
                 ",".join(map(str, assignments[0])), directory / "ep",
-                timeout=args.tp_timeout, cuda_graph=args.cuda_graph,
+                timeout=args.tp_timeout, cuda_graph=args.cuda_graph, environment=worker_environment(args),
                 prefix_cache=getattr(args, "prefix_cache", "false") == "true",
                 batch_invariant=getattr(args, "batch_invariant", False)))
             replicas = [NativeReplica(view, peer, config, model_id, growth=args.pd_growth_budget)
@@ -118,7 +123,7 @@ def run_service(args):
                 break
             session = stack.enter_context(Qwen3ProcessSession(binary, worker, path,
                 ",".join(map(str, devices)), directory / str(rank),
-                timeout=args.tp_timeout, cuda_graph=args.cuda_graph,
+                timeout=args.tp_timeout, cuda_graph=args.cuda_graph, environment=worker_environment(args),
                 custom_allreduce=args.custom_allreduce,
                 prefix_cache=getattr(args, "prefix_cache", "false") == "true",
                 page_size=args.page_size if args.page_size > 0 else 128,

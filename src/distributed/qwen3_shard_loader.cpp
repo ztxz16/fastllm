@@ -3,6 +3,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <thread>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -270,6 +275,8 @@ struct Qwen3ShardLoader::Impl {
         plan.worldSize = world;
         plan.hiddenSize = hidden;
         plan.layerCount = layers;
+        if (config["max_position_embeddings"].is_number() && config["max_position_embeddings"].number_value() > 0)
+            plan.modelContext = Integer(config["max_position_embeddings"], "max_position_embeddings");
         plan.headDim = headDim;
         plan.queryHeads = qHeads;
         plan.kvHeads = kvHeads;
@@ -446,6 +453,9 @@ struct Qwen3ShardLoader::Impl {
                             {name + "up_proj.weight", channels.first, channels.second, 0, hidden}});
                         add(name + "down_proj.weight", {hidden, count}, {
                             {name + "down_proj.weight", 0, hidden, channels.first, channels.second}});
+                    } else if (std::getenv("FASTLLM_WORKER_WEIGHT_OFFLOAD")) {
+                        plan.remoteExpertNames.push_back(name + "gateup_proj.weight");
+                        plan.remoteExpertNames.push_back(name + "down_proj.weight");
                     }
                 }
                 if (sources.count(attn + "o_proj.bias")) {
@@ -513,6 +523,10 @@ LoadedShardTensor Qwen3ShardLoader::LoadTensor(const std::string &name, uint64_t
     for (const auto &slice : tensor.slices) {
         const auto &source = impl->sources.at(slice.source);
         Require(fs::file_size(source.file) == source.fileSize, "source file size changed: " + source.file.string());
+        const char *trace = std::getenv("FASTLLM_WEIGHT_OFFLOAD_TRACE");
+        bool traceReads = trace && std::string(trace) == "1";
+        using Clock = std::chrono::steady_clock;
+        auto started = traceReads ? Clock::now() : Clock::time_point{};
         std::ifstream stream(source.file, std::ios::binary);
         uint64_t columns = source.shape.size() == 2 ? source.shape[1] : 1;
         uint64_t rowBytes = (slice.columnEnd - slice.columnBegin) * itemSize;
@@ -529,6 +543,15 @@ LoadedShardTensor Qwen3ShardLoader::LoadTensor(const std::string &name, uint64_t
                 destination += rowBytes;
                 result.bytesRead += rowBytes;
             }
+        }
+        if (traceReads) {
+            auto ns = [](Clock::time_point at) {
+                return static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    at.time_since_epoch()).count());
+            };
+            std::fprintf(stderr, "[weight-read] rank=%d thread=%zu start_ns=%lld end_ns=%lld file=%s name=%s\n",
+                         impl->plan.rank, std::hash<std::thread::id>{}(std::this_thread::get_id()),
+                         ns(started), ns(Clock::now()), source.file.c_str(), name.c_str());
         }
     }
     Require(destination == tensor.bytes, "internal output size mismatch: " + name);
