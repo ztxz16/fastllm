@@ -2265,6 +2265,12 @@ bool LaunchRegisteredCustomAr(CustomArState &state, CustomArPointers rankData,
     const size_t bytes = (size_t)count * CustomArTypeBytes(dataType);
     const size_t policyBytes = rowElements
         ? (size_t)rowElements * CustomArTypeBytes(dataType) : bytes;
+    if (dataType == fastllm::DataType::FLOAT16 && state.taggedPeer &&
+        state.taggedPeer->TryLaunchVoltaHalf(data, dest, count, rank)) {
+        if (cudaGetLastError() == cudaSuccess) return true;
+        FastllmCudaSetThreadError();
+        return false;
+    }
     if ((dataType == fastllm::DataType::BFLOAT16 || dataType == fastllm::DataType::FLOAT32) &&
         state.taggedPeer && state.taggedPeer->CanUse(count, dataType == fastllm::DataType::FLOAT32)) {
         const bool launched = state.taggedPeer->Launch(
@@ -6204,4 +6210,30 @@ bool FastllmCudaCustomMarkovWinner(void *value, int device, int *tokens, const v
 bool FastllmCudaCustomMarkovWinners(void *values, int device, int *tokens, const void *embed,
                                      float *context, int batch, int steps) {
     return CustomScalarMax<true>(values, device, tokens, embed, context, batch, steps);
+}
+
+bool FastllmGetVoltaTaggedPeerTransport(int deviceId, FastllmVoltaTaggedPeerTransport &out) {
+    CustomArState &state = GetCustomArState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    const int world = static_cast<int>(state.devices.size());
+    if (!state.initialized || !state.taggedPeer || !state.taggedPeer->IsVoltaReady() ||
+        (world != 2 && world != 4)) {
+        return false;
+    }
+    auto it = state.rankByDevice.find(deviceId);
+    if (it == state.rankByDevice.end() || it->second < 0 || it->second >= world) {
+        return false;
+    }
+    const int rank = it->second;
+    const TaggedPeerView view = state.taggedPeer->View(rank);
+    for (int p = 0; p < 4; ++p) {
+        out.peerData[p] = (p < world) ? view.peers.data[p] : nullptr;
+        out.devices[p] = (p < world) ? state.devices[p] : -1;
+    }
+    out.epochs = view.epochs;
+    out.slotBytes = view.slotBytes;
+    out.frameBytes = view.frameBytes;
+    out.rank = rank;
+    out.worldSize = world;
+    return true;
 }

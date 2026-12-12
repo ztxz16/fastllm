@@ -2807,21 +2807,24 @@ constexpr size_t FASTLLM_TP2_P2P_MAX_BYTES =
 constexpr int FASTLLM_TP2_P2P_MAX_BLOCKS = 36;
 
 struct alignas(128) FastllmTP2P2PSignal {
-    // Two synchronization points and two alternating slots prevent a faster
-    // rank from overwriting a flag before its peer has observed it.
-    uint32_t flags[2][2][FASTLLM_TP2_P2P_MAX_BLOCKS][2];
+    // Three synchronization points (entry, reduce-scatter, all-gather) and two
+    // alternating slots prevent a faster rank from overwriting a flag before
+    // its peer has observed it.
+    uint32_t flags[3][2][FASTLLM_TP2_P2P_MAX_BLOCKS][2];
 };
 
 struct FastllmTP2P2PState {
     struct HostPointerSlot {
         std::atomic<uint32_t> sequences[2];
         std::atomic<uintptr_t> inputPointers[2];
+        std::atomic<uintptr_t> destPointers[2];
         std::atomic<bool> eligible[2];
 
         HostPointerSlot() {
             for (int rank = 0; rank < 2; rank++) {
                 sequences[rank].store(0, std::memory_order_relaxed);
                 inputPointers[rank].store(0, std::memory_order_relaxed);
+                destPointers[rank].store(0, std::memory_order_relaxed);
                 eligible[rank].store(true, std::memory_order_relaxed);
             }
         }
@@ -2835,6 +2838,7 @@ struct FastllmTP2P2PState {
     void *sumInputs[2] = {nullptr, nullptr};
     int maxSumBlocks = FASTLLM_TP2_P2P_MAX_BLOCKS;
     bool twoSliceFp32 = true;
+    bool sm70InPlace = true;
     std::atomic<uint32_t> sequence[2];
     HostPointerSlot hostPointerSlots[2];
 
@@ -3020,8 +3024,9 @@ bool FastllmInitTP2P2PState(FastllmTP2P2PState &state) {
         }
         state.maxSumBlocks = std::min(state.maxSumBlocks, multiprocessors);
         cudaDeviceProp prop{};
-        state.twoSliceFp32 &= cudaGetDeviceProperties(&prop, state.devices[rank]) == cudaSuccess &&
-                              prop.major == 12 && prop.minor == 0;
+        const bool gotProp = cudaGetDeviceProperties(&prop, state.devices[rank]) == cudaSuccess;
+        state.twoSliceFp32 &= gotProp && prop.major == 12 && prop.minor == 0;
+        state.sm70InPlace &= gotProp && prop.major == 7 && prop.minor == 0;
         cudaError_t peerState = cudaDeviceEnablePeerAccess(state.devices[1 - rank], 0);
         if (peerState == cudaErrorPeerAccessAlreadyEnabled) {
             cudaGetLastError();
@@ -3091,12 +3096,15 @@ void FastllmLaunchTP2P2PReduceAddKnownPeer(
 const void *FastllmTP2P2PExchangeHostPointer(
         FastllmTP2P2PState &state, int rank, uint32_t sequence,
         const void *localInput, bool locallyEligible = true,
-        bool *bothEligible = nullptr) {
+        bool *bothEligible = nullptr,
+        void *localDest = nullptr, void **peerDestOut = nullptr) {
     const int slot = sequence & 1;
     const int peerRank = 1 - rank;
     auto &hostSlot = state.hostPointerSlots[slot];
     hostSlot.inputPointers[rank].store(
         (uintptr_t)localInput, std::memory_order_relaxed);
+    hostSlot.destPointers[rank].store(
+        (uintptr_t)localDest, std::memory_order_relaxed);
     hostSlot.eligible[rank].store(locallyEligible, std::memory_order_relaxed);
     hostSlot.sequences[rank].store(sequence, std::memory_order_release);
 
@@ -3120,6 +3128,10 @@ const void *FastllmTP2P2PExchangeHostPointer(
     if (bothEligible != nullptr) {
         *bothEligible = locallyEligible &&
             hostSlot.eligible[peerRank].load(std::memory_order_relaxed);
+    }
+    if (peerDestOut != nullptr) {
+        *peerDestOut = (void*)hostSlot.destPointers[peerRank].load(
+            std::memory_order_relaxed);
     }
     return (const void*)hostSlot.inputPointers[peerRank].load(
         std::memory_order_relaxed);
@@ -3176,6 +3188,162 @@ __global__ __launch_bounds__(512, 1) void FastllmTP2P2PReduceKnownPeerKernel(
     if constexpr (!Staged) if (valid) ((Packed*)dst)[index] = sum;
 }
 
+__device__ __forceinline__ FastllmTP2Packed<half> FastllmTP2AddPackedHalf(
+        FastllmTP2Packed<half> local, FastllmTP2Packed<half> peer, int rank) {
+    const auto *a = reinterpret_cast<const half2 *>(rank == 0 ? &local : &peer);
+    const auto *b = reinterpret_cast<const half2 *>(rank == 0 ? &peer : &local);
+    FastllmTP2Packed<half> sum;
+    auto *out = reinterpret_cast<half2 *>(&sum);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) out[i] = __hadd2(a[i], b[i]);
+    return sum;
+}
+
+// Each block reads one wave into registers before letting its peer overwrite the same range.
+constexpr int FastllmTP2PacksPerThread = 4;
+__global__ __launch_bounds__(512, 1) void FastllmTP2P2PReduceInPlaceKernel(
+        half *dst, const half *localInput, const half *peerInput, int count,
+        FastllmTP2P2PSignal *selfSignal, FastllmTP2P2PSignal *peerSignal,
+        int rank, uint32_t sequence) {
+    const int peerRank = 1 - rank;
+    const int tid = threadIdx.x;
+    if (tid == 0) {
+        FastllmTP2StoreReleaseSystem(
+            &peerSignal->flags[0][sequence & 1][blockIdx.x][rank], sequence);
+        while (FastllmTP2LoadAcquireSystem(
+                   &selfSignal->flags[0][sequence & 1][blockIdx.x][peerRank]) != sequence) {}
+    }
+    __syncthreads();
+
+    using Packed = FastllmTP2Packed<half>;
+    const int packedCount = count / (16 / sizeof(half));
+    const int blockSpan = blockDim.x * FastllmTP2PacksPerThread;
+    const int gridSpan = gridDim.x * blockSpan;
+    const Packed *localP = reinterpret_cast<const Packed *>(localInput);
+    const Packed *peerP = reinterpret_cast<const Packed *>(peerInput);
+    Packed *dstP = reinterpret_cast<Packed *>(dst);
+
+    uint32_t wave = 0;
+    for (int base = blockIdx.x * blockSpan; base < packedCount; base += gridSpan) {
+        Packed acc[FastllmTP2PacksPerThread];
+#pragma unroll
+        for (int u = 0; u < FastllmTP2PacksPerThread; ++u) {
+            const int o = base + u * blockDim.x + tid;
+            if (o < packedCount) {
+                acc[u] = FastllmTP2AddPackedHalf(localP[o], peerP[o], rank);
+            }
+        }
+        asm volatile("" ::: "memory");
+        __syncthreads();
+        const uint32_t tag = (sequence << 4) | ((wave + 1) & 15u);
+        if (tid == 0) {
+            FastllmTP2StoreRelease(&peerSignal->flags[1][wave & 1][blockIdx.x][rank], tag);
+            while (FastllmTP2LoadAcquire(&selfSignal->flags[1][wave & 1][blockIdx.x][peerRank]) != tag) {}
+        }
+        __syncthreads();
+#pragma unroll
+        for (int u = 0; u < FastllmTP2PacksPerThread; ++u) {
+            const int o = base + u * blockDim.x + tid;
+            if (o < packedCount) dstP[o] = acc[u];
+        }
+        ++wave;
+    }
+}
+
+__device__ __forceinline__ FastllmTP2Packed<half> FastllmTP2LoadStreamingHalf(const FastllmTP2Packed<half> *p) {
+#ifdef USE_ROCM
+    return *p;
+#else
+    FastllmTP2Packed<half> v;
+    auto *u = reinterpret_cast<uint4 *>(&v);
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(u->x), "=r"(u->y), "=r"(u->z), "=r"(u->w) : "l"(p));
+    return v;
+#endif
+}
+
+__device__ __forceinline__ void FastllmTP2StoreStreamingHalf(FastllmTP2Packed<half> *p,
+                                                             FastllmTP2Packed<half> v) {
+#ifdef USE_ROCM
+    *p = v;
+#else
+    const auto *u = reinterpret_cast<const uint4 *>(&v);
+    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                 :: "l"(p), "r"(u->x), "r"(u->y), "r"(u->z), "r"(u->w));
+#endif
+}
+
+// SM70 NV1 posted-write Reduce-Scatter + All-Gather for large FP16 collectives.
+// Avoids NVLink read round-trips by pushing non-owned halves into peer staging,
+// then reducing owned halves locally and pushing the bit-exact sum to both ranks.
+__global__ __launch_bounds__(512, 1) void FastllmTP2P2PReducePushKernel(
+        half *localDst, half *peerDst, const half *localInput,
+        half *selfStage, half *peerStage, int count,
+        FastllmTP2P2PSignal *selfSignal, FastllmTP2P2PSignal *peerSignal,
+        int rank, uint32_t sequence) {
+    const int peerRank = 1 - rank;
+    const int tid = threadIdx.x;
+    const int slot = sequence & 1;
+    const int packedCount = count / (16 / sizeof(half));
+    const int halfPacked = packedCount >> 1;
+    const int sendStart = (rank == 0) ? halfPacked : 0;
+    const int sendLen   = (rank == 0) ? (packedCount - halfPacked) : halfPacked;
+    const int ownStart  = (rank == 0) ? 0 : halfPacked;
+    const int ownLen    = (rank == 0) ? halfPacked : (packedCount - halfPacked);
+
+    if (tid == 0) {
+        FastllmTP2StoreReleaseSystem(&peerSignal->flags[0][slot][blockIdx.x][rank], sequence);
+        while (FastllmTP2LoadAcquireSystem(&selfSignal->flags[0][slot][blockIdx.x][peerRank]) != sequence) {}
+    }
+    __syncthreads();
+
+    using Packed = FastllmTP2Packed<half>;
+    const auto *localInP = reinterpret_cast<const Packed *>(localInput);
+    auto *localDstP = reinterpret_cast<Packed *>(localDst);
+    auto *peerDstP = reinterpret_cast<Packed *>(peerDst);
+    auto *selfStageP = reinterpret_cast<Packed *>(selfStage);
+    auto *peerStageP = reinterpret_cast<Packed *>(peerStage);
+
+    constexpr int UNROLL = 4;
+    const int stride = gridDim.x * blockDim.x;
+    for (int base = blockIdx.x * blockDim.x * UNROLL; base < sendLen; base += stride * UNROLL) {
+#pragma unroll
+        for (int u = 0; u < UNROLL; ++u) {
+            const int o = base + u * blockDim.x + tid;
+            if (o < sendLen) {
+                FastllmTP2StoreStreamingHalf(peerStageP + o, FastllmTP2LoadStreamingHalf(localInP + sendStart + o));
+            }
+        }
+    }
+    asm volatile("" ::: "memory");
+    __syncthreads();
+    if (tid == 0) {
+        FastllmTP2StoreReleaseSystem(&peerSignal->flags[1][slot][blockIdx.x][rank], sequence);
+        while (FastllmTP2LoadAcquireSystem(&selfSignal->flags[1][slot][blockIdx.x][peerRank]) != sequence) {}
+    }
+    __syncthreads();
+
+    for (int base = blockIdx.x * blockDim.x * UNROLL; base < ownLen; base += stride * UNROLL) {
+#pragma unroll
+        for (int u = 0; u < UNROLL; ++u) {
+            const int o = base + u * blockDim.x + tid;
+            if (o < ownLen) {
+                const Packed a = FastllmTP2LoadStreamingHalf(localInP + ownStart + o);
+                const Packed b = FastllmTP2LoadStreamingHalf(selfStageP + o);
+                const Packed s = FastllmTP2AddPackedHalf(a, b, rank);
+                FastllmTP2StoreStreamingHalf(localDstP + ownStart + o, s);
+                FastllmTP2StoreStreamingHalf(peerDstP + ownStart + o, s);
+            }
+        }
+    }
+    asm volatile("" ::: "memory");
+    __syncthreads();
+    if (tid == 0) {
+        FastllmTP2StoreReleaseSystem(&peerSignal->flags[2][slot][blockIdx.x][rank], sequence);
+        while (FastllmTP2LoadAcquireSystem(&selfSignal->flags[2][slot][blockIdx.x][peerRank]) != sequence) {}
+    }
+}
+
 template <typename T>
 void FastllmLaunchTP2P2PReduce(
         void *dst, const void *data, const void *peerData, int count,
@@ -3198,7 +3366,22 @@ static bool FastllmSubmitTP2P2PSumSlice(void *data, void *dest, int count, size_
         int dataType, int deviceId, FastllmTP2P2PState &state, int rank) {
     bool eligible = (uintptr_t)data % 16 == 0 && (uintptr_t)dest % 16 == 0;
     const void *input = data;
-    if (eligible && bytes > state.maxSumBlocks * 512ULL * 16) {
+    const size_t singleWaveBytes = state.maxSumBlocks * 512ULL * 16;
+    // The wave tag reserves four bits, with zero used before the first wave.
+    const size_t inPlaceMaxBytes = singleWaveBytes * FastllmTP2PacksPerThread * 15;
+    const bool inPlaceShape = state.sm70InPlace &&
+        dataType == fastllm::DataType::FLOAT16 &&
+        bytes > singleWaveBytes && bytes <= inPlaceMaxBytes;
+    const uintptr_t dataAddr = reinterpret_cast<uintptr_t>(data);
+    const uintptr_t destAddr = reinterpret_cast<uintptr_t>(dest);
+    const bool safeInPlaceAlias = (data == dest) ||
+        (dataAddr + bytes <= destAddr) || (destAddr + bytes <= dataAddr);
+    if (inPlaceShape && !safeInPlaceAlias) {
+        eligible = false;
+    }
+    const bool usePushRsAg = eligible && inPlaceShape && bytes <= FASTLLM_TP2_P2P_MAX_BYTES &&
+        (bytes & 31) == 0 && state.sumInputs[0] != nullptr && state.sumInputs[1] != nullptr;
+    if (eligible && bytes > singleWaveBytes && !inPlaceShape) {
         input = state.sumInputs[rank];
         eligible = cudaMemcpyAsync(state.sumInputs[rank], data, bytes,
             cudaMemcpyDeviceToDevice, cudaStreamPerThread) == cudaSuccess;
@@ -3206,14 +3389,29 @@ static bool FastllmSubmitTP2P2PSumSlice(void *data, void *dest, int count, size_
     }
     const uint32_t sequence = state.sequence[rank].fetch_add(1, std::memory_order_relaxed) + 1;
     bool bothEligible = false;
+    void *peerDest = nullptr;
     const void *peerData = FastllmTP2P2PExchangeHostPointer(
-        state, rank, sequence, input, eligible, &bothEligible);
+        state, rank, sequence, input, eligible, &bothEligible, dest, &peerDest);
     if (!bothEligible) return false;
-    if (dataType == fastllm::DataType::FLOAT16)
+    if (usePushRsAg && peerDest != nullptr) {
+        const int pushBlocks = std::min(16, state.maxSumBlocks);
+        FastllmTP2P2PReducePushKernel<<<pushBlocks, 512, 0, cudaStreamPerThread>>>(
+            static_cast<half *>(dest), static_cast<half *>(peerDest),
+            static_cast<const half *>(input),
+            static_cast<half *>(state.sumInputs[rank]),
+            static_cast<half *>(state.sumInputs[1 - rank]),
+            count, state.signals[rank], state.signals[1 - rank], rank, sequence);
+    } else if (inPlaceShape) {
+        FastllmTP2P2PReduceInPlaceKernel<<<state.maxSumBlocks, 512, 0, cudaStreamPerThread>>>(
+            static_cast<half *>(dest), static_cast<const half *>(input), static_cast<const half *>(peerData),
+            count, state.signals[rank], state.signals[1 - rank], rank, sequence);
+    } else if (dataType == fastllm::DataType::FLOAT16) {
         FastllmLaunchTP2P2PReduce<half>(dest, input, peerData, count, state, rank, sequence);
-    else if (dataType == fastllm::DataType::BFLOAT16)
+    } else if (dataType == fastllm::DataType::BFLOAT16) {
         FastllmLaunchTP2P2PReduce<__nv_bfloat16>(dest, input, peerData, count, state, rank, sequence);
-    else FastllmLaunchTP2P2PReduce<float>(dest, input, peerData, count, state, rank, sequence);
+    } else {
+        FastllmLaunchTP2P2PReduce<float>(dest, input, peerData, count, state, rank, sequence);
+    }
     const cudaError_t error = cudaGetLastError();
     if (error != cudaSuccess) {
         printf("[Fastllm] TP2 P2P sum launch failed on cuda:%d (%s).\n",

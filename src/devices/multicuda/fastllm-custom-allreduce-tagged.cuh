@@ -1,12 +1,14 @@
 #pragma once
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <type_traits>
 #include <vector>
 #include "fastllm-custom-allreduce-multicast.cuh"
 
@@ -20,6 +22,7 @@ namespace {
 // call has consumed every rank's publication, bounding producer lead to one
 // call. Three rotating frames prevent reuse while a slower peer is reading.
 constexpr int kTaggedPeerMaxElements = 40960;
+constexpr int kVoltaTaggedMaxElements = 65536;
 constexpr int kTaggedPeerBlocks = 32;
 constexpr int kTaggedPeerThreads = 256;
 constexpr int kTaggedPeerBuffers = 3;
@@ -98,7 +101,7 @@ struct TaggedPeerView {
     }
 };
 
-template <int Ranks, bool Float32 = false, bool Multicast = false>
+template <int Ranks, typename T = __nv_bfloat16, bool Multicast = false>
 __global__ void FastllmCustomTaggedAllReduceKernel(
         const void *input, void *output,
         char *local, uint64_t *epochs,
@@ -115,8 +118,9 @@ __global__ void FastllmCustomTaggedAllReduceKernel(
     const size_t base = (step % kTaggedPeerBuffers) * frameBytes;
     const int first = blockIdx.x * blockDim.x + threadIdx.x;
     const int stride = gridDim.x * blockDim.x;
-    const int payloadWords = Float32 ? count : count / 2;
-    const int words = clearUnused ? kTaggedPeerMaxElements * 3 / 2 : payloadWords;
+    const int payloadWords = std::is_same_v<T, float> ? count : count / 2;
+    constexpr int sweepWords = std::is_same_v<T, half> ? kVoltaTaggedMaxElements / 2 : kTaggedPeerMaxElements * 3 / 2;
+    const int words = clearUnused ? sweepWords : payloadWords;
     for (int i = first; i < words; i += stride) {
         uint64_t word = i < payloadWords
             ? (uint64_t(reinterpret_cast<const uint32_t *>(input)[i]) << 32) | tag : 0;
@@ -134,12 +138,22 @@ __global__ void FastllmCustomTaggedAllReduceKernel(
                 ready = ready && uint32_t(values[peer]) == tag;
             }
         } while (!ready);
-        if constexpr (Float32) {
+        if constexpr (std::is_same_v<T, float>) {
             float sum = __uint_as_float(uint32_t(values[0] >> 32));
 #pragma unroll
             for (int peer = 1; peer < Ranks; ++peer)
                 sum += __uint_as_float(uint32_t(values[peer] >> 32));
             static_cast<float *>(output)[i] = sum;
+        } else if constexpr (std::is_same_v<T, half>) {
+            float2 sum;
+#pragma unroll
+            for (int peer = 0; peer < Ranks; ++peer) {
+                const uint32_t bits = uint32_t(values[peer] >> 32);
+                const float2 value = __half22float2(*reinterpret_cast<const half2 *>(&bits));
+                if (peer == 0) sum = value;
+                else { sum.x += value.x; sum.y += value.y; }
+            }
+            static_cast<half2 *>(output)[i] = __float22half2_rn(sum);
         } else {
             float a, b;
 #pragma unroll
@@ -329,13 +343,13 @@ public:
 
     bool CanUse(int count, bool fp32 = false) const {
         if (verifySm103 && (fp32 || count != 6 * 5120)) return false;
-        return ready && count > 0 && count <= kTaggedPeerMaxElements && count % 64 == 0;
+        return ready && devices.size() == 8 && count > 0 && count <= kTaggedPeerMaxElements && count % 64 == 0;
     }
 
     // Direct BF16 publications use one tagged word per pair and no gather
     // workspace. The rollover sweep covers all payload words in the frame.
     bool CanUseBf16Publish(int elements) const {
-        return ready && elements > 0 && elements % 64 == 0 && elements / 2 <= kTaggedPeerMaxElements * 3 / 2;
+        return ready && devices.size() == 8 && elements > 0 && elements % 64 == 0 && elements / 2 <= kTaggedPeerMaxElements * 3 / 2;
     }
 
     TaggedPeerView View(int rank) const {
@@ -350,7 +364,7 @@ public:
         if (!fp32 && multicast) {
             TaggedPeerPointers mapped = peers;
             mapped.multicast = multicast->Broadcast(rank);
-            FastllmCustomTaggedAllReduceKernel<8, false, true>
+            FastllmCustomTaggedAllReduceKernel<8, __nv_bfloat16, true>
                 <<<kTaggedPeerBlocks, kTaggedPeerThreads, 0, cudaStreamPerThread>>>(
                     input, output, peers.data[rank], epochs[rank], count, rank, slotBytes, frameBytes, mapped);
             return true;
@@ -372,7 +386,7 @@ public:
             return true;
         }
         if (fp32) {
-            FastllmCustomTaggedAllReduceKernel<8, true>
+            FastllmCustomTaggedAllReduceKernel<8, float>
                 <<<kTaggedPeerBlocks, kTaggedPeerThreads, 0, cudaStreamPerThread>>>(
                     input, output, peers.data[rank], epochs[rank],
                     count, rank, slotBytes, frameBytes, peers);
@@ -383,6 +397,23 @@ public:
                 static_cast<const __nv_bfloat16 *>(input),
                 static_cast<__nv_bfloat16 *>(output), peers.data[rank], epochs[rank],
                 count, rank, slotBytes, frameBytes, peers);
+        return true;
+    }
+
+    bool IsVoltaReady() const { return ready && (devices.size() == 2 || devices.size() == 4); }
+
+    bool TryLaunchVoltaHalf(const void *input, void *output, int count, int rank) const {
+        if (!ready || (devices.size() != 2 && devices.size() != 4) ||
+            count < 16384 || count > kVoltaTaggedMaxElements || count % 64) return false;
+        if (devices.size() == 2) {
+            FastllmCustomTaggedAllReduceKernel<2, half>
+                <<<kTaggedPeerBlocks, kTaggedPeerThreads, 0, cudaStreamPerThread>>>(
+                    input, output, peers.data[rank], epochs[rank], count, rank, slotBytes, frameBytes, peers);
+        } else {
+            FastllmCustomTaggedAllReduceKernel<4, half>
+                <<<kTaggedPeerBlocks, kTaggedPeerThreads, 0, cudaStreamPerThread>>>(
+                    input, output, peers.data[rank], epochs[rank], count, rank, slotBytes, frameBytes, peers);
+        }
         return true;
     }
 
@@ -409,24 +440,30 @@ private:
     std::unique_ptr<TaggedMulticastMemory> multicast;
     std::array<uint64_t *, 8> epochs{};
     std::vector<int> devices;
-    static constexpr size_t slotBytes = kTaggedPeerMaxElements * 12 + 128;
-    static constexpr size_t frameBytes = slotBytes * 8;
+    size_t slotBytes = kTaggedPeerMaxElements * 12 + 128;
+    size_t frameBytes = slotBytes * 8;
 
     bool Initialize(const std::vector<int> &requested) {
         // SM103 uses the measured BF16 six-row unicast reduction. Hopper also
         // supports multicast, FP32 and joint collectives.
-        if (requested.size() != 8) return false;
+        const bool volta = (requested.size() == 2 || requested.size() == 4);
+        if (!volta && requested.size() != 8) return false;
         const char *setting = std::getenv("FASTLLM_DSV41_VERIFY_PEER_AR");
         const bool enableVerify = setting && setting[0] == '1' && setting[1] == '\0';
         for (int device : requested) {
             int major = 0, minor = 0, multiprocessors = 0;
             if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess)
                 return false;
-            if (major != 9 && !(major == 10 && enableVerify &&
-                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess &&
-                minor == 3)) return false;
-            if (device == requested.front()) verifySm103 = major == 10;
-            if (verifySm103 != (major == 10)) return false;
+            if (volta) {
+                if (major != 7 || cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess ||
+                    minor != 0) return false;
+            } else {
+                if (major != 9 && !(major == 10 && enableVerify &&
+                    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess &&
+                    minor == 3)) return false;
+                if (device == requested.front()) verifySm103 = major == 10;
+                if (verifySm103 != (major == 10)) return false;
+            }
             // FP32 scatter/reduce/gather has dependencies between CTAs. Keep
             // the bounded grid resident even on devices with reduced SM counts.
             if (cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount,
@@ -447,15 +484,24 @@ private:
             ~RestoreDevice() { cudaSetDevice(device); }
         } restore{original};
         devices = requested;
-        if (!verifySm103) multicast = TaggedMulticastMemory::Create(devices, frameBytes * kTaggedPeerBuffers);
+        if (volta) {
+            slotBytes = kVoltaTaggedMaxElements / 2 * sizeof(uint64_t);
+            frameBytes = slotBytes * devices.size();
+        } else if (!verifySm103) {
+            multicast = TaggedMulticastMemory::Create(devices, frameBytes * kTaggedPeerBuffers);
+        }
         for (size_t rank = 0; rank < devices.size(); ++rank) {
             if (cudaSetDevice(devices[rank]) != cudaSuccess) return false;
             // A build targeting pre-Volta PTX can run on Hopper via JIT, but
             // cannot contain the system-scope load/store instructions.
             // Runtime GPU capability alone would incorrectly enable it.
             cudaFuncAttributes attributes{};
-            if (cudaFuncGetAttributes(&attributes,
-                    FastllmCustomTaggedAllReduceKernel<8>) != cudaSuccess ||
+            const void *probeFn = volta
+                ? (devices.size() == 2
+                       ? reinterpret_cast<const void *>(FastllmCustomTaggedAllReduceKernel<2, half>)
+                       : reinterpret_cast<const void *>(FastllmCustomTaggedAllReduceKernel<4, half>))
+                : reinterpret_cast<const void *>(FastllmCustomTaggedAllReduceKernel<8>);
+            if (cudaFuncGetAttributes(&attributes, probeFn) != cudaSuccess ||
                 attributes.ptxVersion < 70) return false;
             if (multicast) peers.data[rank] = multicast->Local(rank);
             else if (cudaMalloc(&peers.data[rank], frameBytes * kTaggedPeerBuffers) != cudaSuccess) return false;

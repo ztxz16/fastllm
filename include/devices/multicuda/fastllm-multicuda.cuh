@@ -237,6 +237,18 @@ bool FastllmTryTP2P2PAllReduceAdd(void* data, void* dest, int count, int dataTyp
 // submit matching tensors. Unsupported configurations leave the tensors alone.
 void FastllmWarmTP2P2PAllReduce();
 bool FastllmTryTP2P2PAllReduce(void* data, void* dest, int count, int dataType, int deviceId);
+// Exposes the SM70 TP2/TP4 1-hop tagged peer transport initialized by CustomArTaggedPeer
+// so fused Volta HC+AllReduce kernels can share the exact same peer buffers and epochs.
+struct FastllmVoltaTaggedPeerTransport {
+    char *peerData[4];
+    uint64_t *epochs;
+    size_t slotBytes;
+    size_t frameBytes;
+    int rank;
+    int worldSize;
+    int devices[4];
+};
+bool FastllmGetVoltaTaggedPeerTransport(int deviceId, FastllmVoltaTaggedPeerTransport &out);
 // Multi-SM TP=2 direct P2P NVLink/PCIe collectives for prefill (no staging buffer).
 // Return false without mutating buffers if P2P or shape is ineligible.
 bool FastllmTryTP2DirectP2PExchangeSlices(void *fullBuf, size_t rank0OffsetBytes, size_t rank0Bytes,
