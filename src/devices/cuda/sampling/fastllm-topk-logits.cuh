@@ -418,7 +418,7 @@ static bool SelectLogitsTopK(const FastllmCudaTopKRow *rows, int batch, int voca
         if (!rows[i].logits || !std::isfinite(rows[i].inverseTemperature) || rows[i].inverseTemperature <= 0.f) return false;
     Operation op{rows,batch,vocab,output,Workspace(workspace,batch,vocab),
         stream ? static_cast<cudaStream_t>(stream) : cudaStreamPerThread, sharded};
-    int selected = ((vocab >= 32768 && batch >= 8) ? 2 : ((vocab >= 16384 && batch >= 4) ? 1 : 0));
+    int selected = ((vocab >= 32768 && batch >= 1) ? 2 : ((vocab >= 16384 && batch >= 4) ? 1 : 0));
     if (fastllm::kernels::Enabled()) {
         fastllm::kernels::Signature sig;
         sig.fields={9,FastllmCudaRuntimeArch(),FastllmCudaGetDevice(),batch,vocab,1,Capacity};

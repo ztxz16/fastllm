@@ -3720,16 +3720,12 @@ namespace fastllm {
             float *base = ((float*)logits.cpuData) + outerOffset * vocabSize;
 
             if (fabs(config.repeat_penalty - 1.0) > 1e-6) {
-                std::multiset<int>::iterator begin = tokens.tokenSet.begin();
-                std::multiset<int>::iterator end = tokens.tokenSet.end();
+                // Deduplicate tokens in the repeat window (matches HuggingFace RepetitionPenaltyLogitsProcessor).
                 std::set<int> unique(tokens.tokenSet.begin(), tokens.tokenSet.end());
-                if (config.last_n <= 0) {
-                    begin = unique.begin();
-                    end = unique.end();
-                }
-                for (std::multiset<int>::iterator iter = begin; iter != end; ++iter) {
-                    int id = *iter;
-                    base[id] = (base[id] < 0 ? base[id] * config.repeat_penalty : base[id] / config.repeat_penalty);
+                for (int id : unique) {
+                    if (id >= 0 && id < vocabSize) {
+                        base[id] = (base[id] < 0 ? base[id] * config.repeat_penalty : base[id] / config.repeat_penalty);
+                    }
                 }
             }
             float invTemp = 1.0f / config.temperature;
@@ -3797,14 +3793,23 @@ namespace fastllm {
             ps.push_back(expf(v[i].first - maxValue));
             psum += ps.back();
         }
-        float curSum = 0.0;
         for (int i = 0; i < topk; i++) {
             ps[i] /= psum;
-            curSum += ps[i];
-            if (curSum > topP) {
-                topk = i + 1;
-                break;
+        }
+        float curSum = 0.0f;
+        if (topP < 1.0f) {
+            int keep = 0;
+            do {
+                curSum += ps[keep++];
+            } while (keep < topk && curSum < topP);
+            // Match FilterTopP / GPU TopPRenormProb: retain ties at the top-p probability boundary.
+            const float boundary = ps[keep - 1];
+            while (keep < topk && ps[keep] == boundary) {
+                curSum += ps[keep++];
             }
+            topk = keep;
+        } else {
+            curSum = 1.0f;
         }
         float rnd = fastllmRandom.randP() * curSum;
         curSum = 0.0;
