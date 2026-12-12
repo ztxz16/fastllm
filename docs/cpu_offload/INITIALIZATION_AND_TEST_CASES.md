@@ -121,7 +121,7 @@ EP 单独验证 `--cpu-offload-params experts.0`。只有持有 E0 的 rank 卸�
 
 自动估算用例省略 G 并开启磁盘层，固定路由 `top_k=1`，保持宿主机内存充足。按估算时刻的容器可用量测试：16 GiB 时每层应放 4 个。14 GiB 时预留 10 GiB 后每层只够 1 个，固定 2 个 GPU 槽位应拒绝启动，改为 1 个应成功。每次均核对实际采用的预算。
 
-**留给第二部分验证的分页行为**　CPU 能放下全部专家时，初始化后 GPU 缺某个专家，应该从 CPU 取，该次请求的专家磁盘补读次数应为 0。GPU、CPU 都未命中时，开启磁盘层的路径为磁盘 → CPU → GPU。GPU 槽满时按已确认的 [LOAD-30](IMPLEMENTATION_CHECKLIST.md#paged-gpu-replacement) 在原槽换入。CPU 缓存的候选策略是启动时优先缓存 GPU 未驻留的专家，运行时优先用空位，满时再按 LRU 选择可替换项。
+**与推理用例的衔接**　启动时 CPU 优先缓存 GPU 未驻留专家仍是候选策略。推理时 GPU 槽满会原址换入。启用磁盘层后，CPU 命中则免读盘；GPU、CPU 双未命中时从磁盘读入 CPU 再复制到 GPU。CPU 缓存有空位时优先使用空位，满时在可替换的槽中按 LRU 选择。[GPU 槽位用例](IMPLEMENTATION_CHECKLIST.md#paged-gpu-replacement) · [CPU 命中](IMPLEMENTATION_CHECKLIST.md#paged-host-hit) · [CPU 满槽换入](IMPLEMENTATION_CHECKLIST.md#paged-host-replace)
 
 <a id="pd-offload"></a>
 
