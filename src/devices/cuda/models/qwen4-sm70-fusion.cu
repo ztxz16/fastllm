@@ -58,16 +58,6 @@ __device__ __forceinline__ void project32(float *d, const uint4 *w, uint4 x) {
 namespace fastllm::qwen4 {
 namespace {
 
-// The flag is process-wide: graph capture and the cached per-device workspaces
-// must agree on the reduction policy for their entire lifetime.
-static bool Sm70StrictReduction() {
-    static const bool enabled = [] {
-        const char *value = std::getenv("FASTLLM_SM70_STRICT_REDUCTION");
-        return value && std::strcmp(value, "1") == 0;
-    }();
-    return enabled;
-}
-
 // Keep older allocations alive for captured shapes until the inference
 // worker exits. Growth is geometric and only permitted before capture.
 struct VerifyTileDeleter {

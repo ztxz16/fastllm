@@ -678,6 +678,40 @@ void Sm70GroupedE4M3Kernel(
 }
 }
 
+// The resident decode layout interleaves four words for each channel and
+// stores two E4M3 scales per 32 K values. TurboMind's Volta GEMM consumes
+// four channel stripes and a [K/16, N] FP16 scale matrix. Reuse one scratch
+// region for both projections, never a second persistent set of experts.
+__global__ void PrepareSm70PrefillExperts(uint8_t *const *src, const int *offsets,
+                                         uint8_t **table, uint8_t *scratch, int k, int n) {
+    const int expert = blockIdx.y;
+    const int elements = k * n;
+    auto *dst = scratch + size_t(expert) * (elements / 2 + elements / 8);
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx == 0) table[expert] = dst;
+    if (idx >= elements / 32 || offsets[expert] == offsets[expert + 1]) return;
+
+    const int col = idx & 31;
+    const int tile = idx / k;
+    const int pair = (idx % k) / 32;
+    const uint8_t *base = src[expert];
+    const uint4 w = __ldg(reinterpret_cast<const uint4 *>(base) + idx);
+    const auto *scales = reinterpret_cast<const uint16_t *>(base + elements / 2);
+    const auto *global = reinterpret_cast<const float *>(base + elements / 2 + elements / 16);
+    const uint16_t scale = __ldg(scales + idx);
+    const float factor = __ldg(global + tile) * 256.f;
+
+    auto *codes = reinterpret_cast<uint32_t *>(dst) + (idx - col) * 4 + col;
+    codes[0] = w.x;
+    codes[32] = w.y;
+    codes[64] = w.z;
+    codes[96] = w.w;
+    auto *out = reinterpret_cast<half *>(dst + elements / 2) + (2 * pair) * n + tile * 32 + col;
+    // Positive finite E4M3 reinterpreted as half has a bias difference of 8.
+    out[0] = __float2half_rn(__half2float(__ushort_as_half((scale & 255) << 7)) * factor);
+    out[n] = __float2half_rn(__half2float(__ushort_as_half((scale >> 8) << 7)) * factor);
+}
+
 static bool TryRunCudaSm70PackedMoe(const Data &input, const Data &indices, const Data &scores, Data &output,
                                      Data &activation, Data &projected, Data &metadata, Data **weights, int count,
                                      DataType outputType, const Data *shared, const Data *sharedGate,
@@ -810,13 +844,54 @@ static bool TryRunCudaSm70PackedMoe(const Data &input, const Data &indices, cons
             else if (input.dataType == FLOAT32) gather(static_cast<const float *>(input.cudaData));
             else gather(static_cast<const __nv_bfloat16 *>(input.cudaData));
         }
+        // Reuse one optional staging buffer for W13 and W2. Its size does not
+        // depend on the prompt length. A pool miss must not break prefill.
+        void *storage = nullptr;
+        if (isE4M3 && indexedGate && routes >= 4096 && experts == 256 && hidden == 2048 &&
+            (inter == 128 || inter == 256 || inter == 512) && FastllmCudaRuntimeArch() == 70 &&
+            !qwen4::Sm70StrictReduction() && !FastllmCudaGraphIsCapturingFast()) {
+            const size_t bytes = experts * (sizeof(uint8_t *) + GetDataBytes(NVFP4_BLOCK_16_S884, 2 * inter, hidden));
+            if (FastllmCudaTryMalloc(&storage, bytes) == FASTLLM_CUDA_TRY_MALLOC_ERROR)
+                throw std::runtime_error("SM70 NVFP4 prefill workspace allocation failed");
+        }
+        std::unique_ptr<void, decltype(&FastllmCudaFree)> staging(storage, FastllmCudaFree);
+        auto project = [&](bool gate) {
+            const int k = gate ? hidden : inter;
+            const int n = gate ? 2 * inter : hidden;
+            auto *src = gate ? table->gateWeights : table->downWeights;
+            auto *operands = gate ? table->gateOperands : table->downOperands;
+            const auto *x = gate ? gateInput : a;
+            auto *idx = gate ? gateIdxs : nullptr;
+            if (staging) {
+                auto **ptrs = static_cast<uint8_t **>(staging.get());
+                auto *scratch = reinterpret_cast<uint8_t *>(ptrs + experts);
+                PrepareSm70PrefillExperts<<<dim3((k * n / 32 + 255) / 256, experts), 256, 0, stream>>>(
+                    src, offsets, ptrs, scratch, k, n);
+                legacy_experts::check(cudaGetLastError());
+                src = ptrs;
+                operands = nullptr;
+            }
+            return operands
+                ? awq_sm70::GroupedResidentNvfp4Prepared(operands, experts, offsets, routes, k, n, x, p, stream, idx)
+                : awq_sm70::GroupedResidentNvfp4(src, experts, offsets, routes, k, n, x, p, descriptors, stream, idx);
+        };
+        auto tryGrouped = [&]() {
+            if (!project(true)) return false;
+            projected.Resize({routes, 2 * inter});
+            activation.Resize({routes, inter});
+            if (!FastllmCudaSwiglu(projected, activation))
+                throw std::runtime_error("SM70 NVFP4 grouped swiglu failed");
+            return project(false);
+        };
+        const bool grouped = !sm75Prefill && (!isE4M3 || staging) && tryGrouped();
         if (sm75Prefill) {
             const auto *tiles = static_cast<const Sm75RouteTile *>(descriptors);
             Sm75S884Prefill<true><<<dim3(4, tileCapacity), 128, 0, stream>>>(
                 gateInput, a, table->gateWeights, tiles, gateIdxs);
             Sm75S884Prefill<false><<<dim3(16, tileCapacity), 128, 0, stream>>>(
                 a, p, table->downWeights, tiles, nullptr);
-        } else if (isE4M3) {
+        } else if (!grouped) {
+            if (!isE4M3) throw std::runtime_error("SM70 NVFP4 grouped projection failed");
             // Compact tiles already encode their row range. Otherwise stripe
             // long lists over CTAs without changing the reduction along K.
             const bool stripe = !compact && FastllmCudaRuntimeArch() == 120;
@@ -839,21 +914,6 @@ static bool TryRunCudaSm70PackedMoe(const Data &input, const Data &indices, cons
             else if (paired) launch(std::integral_constant<int, 16>{}, std::false_type{});
             else launch(std::integral_constant<int, 8>{}, std::false_type{});
             p = downDst;
-        } else {
-            const bool gateOk = table->gateOperands
-                ? awq_sm70::GroupedResidentNvfp4Prepared(table->gateOperands, experts, offsets, routes, hidden, 2 * inter, gateInput, p, stream, gateIdxs)
-                : awq_sm70::GroupedResidentNvfp4(table->gateWeights, experts, offsets, routes, hidden, 2 * inter, gateInput, p, descriptors, stream, gateIdxs);
-            if (!gateOk)
-                throw std::runtime_error("SM70 NVFP4 grouped gate/up projection failed");
-            projected.Resize({routes, 2 * inter});
-            activation.Resize({routes, inter});
-            if (!FastllmCudaSwiglu(projected, activation))
-                throw std::runtime_error("SM70 NVFP4 grouped swiglu failed");
-            const bool downOk = table->downOperands
-                ? awq_sm70::GroupedResidentNvfp4Prepared(table->downOperands, experts, offsets, routes, inter, hidden, a, p, stream)
-                : awq_sm70::GroupedResidentNvfp4(table->downWeights, experts, offsets, routes, inter, hidden, a, p, descriptors, stream);
-            if (!downOk)
-                throw std::runtime_error("SM70 NVFP4 grouped down projection failed");
         }
     }
     if (parallelJoinLayer >= 0) {
