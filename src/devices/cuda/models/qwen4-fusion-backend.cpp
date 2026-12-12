@@ -289,29 +289,6 @@ static bool TryMultiLinear(const Data &input, const Data *const *weights,
         input, weights, outputs, count);
 }
 
-bool TryGdnVerifyLinear(const Data &input, const Data &weight, Data &output) {
-#if defined(USE_ROCM) || defined(CUDA_NO_TENSOR_CORE)
-    return false;
-#else
-    const auto &devices = input.dataDeviceIds;
-    if (devices.size() != 1 || input.dataType != FLOAT16 || weight.dataType != FLOAT16 ||
-        weight.dims.size() != 2 || !DenseOn(input, devices) || !DenseOn(weight, devices) ||
-        input.dims.back() != weight.dims[1]) return false;
-    const int width = weight.dims[1], channels = weight.dims[0];
-    const auto rows = input.Count(0) / width;
-    // The narrow gate pair benefits from one shared reduction. Use GEMM for the
-    // bandwidth-heavy projections, without packing an extra copy of their weights.
-    if (rows < 4 || rows > 64 || width < 1024 || channels < 1024) return false;
-    CudaDeviceScope guard(devices);
-    if (FastllmCudaRuntimeArch() < 75) return false;
-    auto dims = input.dims;
-    dims.back() = channels;
-    return PrepareOutput(output, FLOAT16, dims, devices[0]) &&
-           FastllmCudaHalfMatMulFloat16Fp32(input.cudaData, weight.cudaData, output.cudaData,
-                                            int(rows), width, channels);
-#endif
-}
-
 void ProjectGdn(Data &input, Data &qkvWeight, Data &zWeight, Data &betaWeight, Data &alphaWeight,
                 Data &qkv, Data &z, Data &beta, Data &alpha, GdnProjectionPass pass, bool independentRegions,
                 const std::function<void()> &qkvReady,
@@ -495,6 +472,25 @@ bool TryHyperRead(const Data &input, const Data *block, const Data *previousInje
                   Data *injection, DataType mixedType, int groups, float eps, bool referenceMode,
                   const std::function<void()> &reference) {
 #if !defined(USE_ROCM)
+#ifndef CUDA_NO_TENSOR_CORE
+    // Retain just the residual, per-group RMS scales and half input to
+    // down/inject. The warp mix reconstructs the FP32 values in registers.
+    if (block && previousInjection && inject && injection && residual &&
+        &input != residual && input.cudaData != residual->cudaData &&
+        input.dataDevice == CUDA && input.dataType == FLOAT32 && !input.dims.empty() &&
+        groups == 4 && input.dims.back() == 8192 && down.dataType == FLOAT16 &&
+        up.dataType == FLOAT16 && inject->dataType == FLOAT16 && norm.dataType == FLOAT32 &&
+        down.dims.size() == 2 && down.dims[0] == 256 && down.dims[1] == 8192 &&
+        FastllmCudaRuntimeArch() == 120) {
+        const auto rows = input.Count(0) / 8192;
+        if (rows > 64 && rows <= 256) {
+            Data scales, projection;
+            if (TryFactoredNorm(input, *block, *previousInjection, norm, groups, eps, *residual, scales, projection) &&
+                TryFactoredHyperMix(*residual, projection, scales, norm, down, *inject, up, groups,
+                                    mixed, *injection, mixedType)) return true;
+        }
+    }
+#endif
     if (TryPackedHyperRead(input, block, previousInjection, norm, down, up, inject,
             residual, mixed, injection, mixedType, groups, eps)) return true;
     if (groups == 4 && input.dataDevice == CUDA && input.dataType == FLOAT32 &&
@@ -691,7 +687,8 @@ bool TryProjectGdnFusedConvSeq(const Data &input, Data &qkvWeight, Data &zWeight
                                Data &convolved, Data &z, Data &beta, Data &alpha,
                                int taps, const void *deviceSpec) {
     if (taps != 4 || input.dataDevice != CUDA || input.dataType != FLOAT16 ||
-        input.dims.size() != 3 || input.dims[0] != 1 || input.dims[1] < 1 || input.dims[1] > 32 ||
+        input.dims.size() != 3 || input.dims[0] != 1 || input.dims[1] < 1 ||
+        input.dims[1] > 256 ||
         input.dims[2] < 128 || input.dims[2] % 128 != 0 || rows.empty()) {
         return false;
     }
@@ -722,14 +719,20 @@ bool TryProjectGdnFusedConvSeq(const Data &input, Data &qkvWeight, Data &zWeight
         endRow += row.seqLen;
     }
     if (endRow != input.dims[1]) return false;
-    if (allFp16 && deviceSpec && arch == 120 && input.dims[2] == 2048 &&
-        !rows.empty() && convWeight.Count(0) == uint64_t(qkvWeight.dims[0]) * 4 &&
-        std::all_of(rows.begin(), rows.end(), [](const auto &row) {return row.seqLen == 8;})) {
+    const int totalRows = input.dims[1];
+#if !defined(USE_ROCM)
+    const bool wide = allFp16 && deviceSpec && PreferWideVerifyGemm(totalRows);
+    if (!wide && allFp16 && deviceSpec && arch == 120 && input.dims[2] == 2048 &&
+        convWeight.Count(0) == uint64_t(qkvWeight.dims[0]) * 4 &&
+        std::all_of(rows.begin(), rows.end(), [](const auto &row) { return row.seqLen == 8; })) {
         Data *outs[4] = {&convolved, &z, &beta, &alpha};
         if (TrySm70MultiLinear4(input, weights, outs, 4, deviceSpec,
                 static_cast<const float *>(convWeight.cudaData), 8)) return true;
     }
-    if (input.dims[1] > (allFp16 ? 8 : 32)) return false;
+#else
+    constexpr bool wide = false;
+#endif
+    if (!wide && totalRows > (allFp16 ? 8 : 32)) return false;
     const int device = FastllmCudaGetDevice();
     auto prep = [&](Data &out, DataType dt, int width) {
         auto dims = input.dims;

@@ -47,9 +47,12 @@ bool TrySm70FusedMoe3Kernel(
 void Sm70ArmW2DirectPush(bool enable);
 bool Sm70ConsumeW2Prepushed();
 
+bool PreferWideVerifyGemm(uint64_t rows);
+
 // Check the local or peer HyperMix path before deferring the output projection
 // and reduction to the fused residual, normalization and mixing kernel.
-bool CanSm70FusedHyperMix(int deviceId, int rows, int hcCount, int hidden, int rank, bool needsPeer);
+bool CanSm70FusedHyperMix(int deviceId, int rows, int hcCount, int hidden, int rank, bool needsPeer,
+                          const std::vector<Data *> *localWeights = nullptr);
 
 bool TrySm70FusedHyperMix(
     const Data &hyperInput,

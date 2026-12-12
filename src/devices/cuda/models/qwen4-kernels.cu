@@ -15634,8 +15634,9 @@ bool LaunchBatchGdnCaptureUpdatesFusedGateIndirect(
         Data &coreOut, int keyHeads, int valueHeads,
         float recurrentEps, float normEps, bool tiledOutput) {
     using namespace fastllm;
-    if (!deviceSpec || !SupportsIndirectGdnSequence(count) ||
-        FastllmCudaRuntimeArch() < 80 || count < 1 || count > 8 || valueHeads < 1 || valueHeads > 64) {
+    const int arch = FastllmCudaRuntimeArch();
+    if (!deviceSpec || !SupportsIndirectGdnSequence(count) || arch < 80 ||
+        (count > 8 && arch != 120) || valueHeads < 1 || valueHeads > 64) {
         return false;
     }
     const int device = FastllmCudaGetDevice();

@@ -6335,10 +6335,23 @@ void Qwen4Sm70FusedHyperMixLocalKernel(
 
 } // namespace
 
-bool CanSm70FusedHyperMix(int deviceId, int rows, int hcCount, int hidden, int rank, bool needsPeer) {
-    if (FastllmCudaRuntimeArch() == 120 && !CanRunVerifyCohort(deviceId)) return false;
-    if (FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 120) return false;
-    if (rows < 1 || (rows > 8 && (needsPeer || FastllmCudaRuntimeArch() != 120 || Sm70StrictReduction())) || hcCount != 4 || hidden != 2048 || rank != 256) return false;
+// At more than two 16-row tiles, GEMM reuses the same weights across
+// more queries than the small verification kernels. Hybrid keeps direct weights.
+bool PreferWideVerifyGemm(uint64_t rows) {
+    return rows > 32 && FastllmCudaRuntimeArch() == 120 && !DirectVerifyWeights::Enabled();
+}
+
+bool CanSm70FusedHyperMix(int deviceId, int rows, int hcCount, int hidden, int rank, bool needsPeer,
+                          const std::vector<Data *> *localWeights) {
+    const int arch = FastllmCudaRuntimeArch();
+    if (arch != 70 && arch != 120) return false;
+    if (arch == 120 && !CanRunVerifyCohort(deviceId)) return false;
+    // A wide S884 batch groups routes across all requests. The FP8 path
+    // still consumes the half output of the fused HyperMix directly.
+    if (PreferWideVerifyGemm(rows) && localWeights && localWeights->size() > 2 && (*localWeights)[2] &&
+        (*localWeights)[2]->dataType == NVFP4_BLOCK_16_S884_E4M3) return false;
+    if (rows < 1 || hcCount != 4 || hidden != 2048 || rank != 256) return false;
+    if (rows > 8 && (needsPeer || arch != 120 || Sm70StrictReduction())) return false;
     if (!GetSm70HyperMixWorkspace(deviceId)) return false;
     if (needsPeer) {
         FastllmVoltaTaggedPeerTransport peer{};
@@ -7809,6 +7822,7 @@ bool TrySm70MultiLinear4(
     const uint64_t totalElems = input.Count(0);
     const uint64_t rows64 = totalElems / K;
     if (convSpec && rows64 % width != 0) return false;
+    if (PreferWideVerifyGemm(rows64)) return false;
     if (rows64 < 1 || (rows64 > 8 && FastllmCudaRuntimeArch() != 120) || totalElems != rows64 * K) return false;
     const int rows = int(rows64);
     const int device = input.dataDeviceIds.empty() ? FastllmCudaGetDevice() : input.dataDeviceIds[0];

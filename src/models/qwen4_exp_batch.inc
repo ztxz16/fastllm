@@ -1187,6 +1187,10 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         auto &mlpInput = scratch ? scratch->input : localInput;
         auto &mlpInjection = scratch ? scratch->injection : localInjection;
         auto &mlpOutput = scratch ? scratch->output : localOutput;
+#ifndef USE_ROCM
+        auto *const localExperts = flatWholeGraph && threadTpRank < 0 && attentionDpRank < 0
+            ? targetMoePlans[layer].weights : nullptr;
+#endif
 #else
         auto &residual = hidden[current]; auto &next = hidden[1-current];
         auto &mlpInput = localInput; auto &mlpInjection = localInjection; auto &mlpOutput = localOutput;
@@ -1505,7 +1509,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
             : (residual.dataDeviceIds.empty() ? FastllmCudaGetDevice() : residual.dataDeviceIds.front());
         const bool canSm70HyperMixNoPeer = dataType == FLOAT16 &&
             (rows <= 8 || (graph && graph->indirectVerify && allVerifying && threadTpRank < 0)) &&
-            qwen4::CanSm70FusedHyperMix(hyperMixDev, rows, hcCount, embed_dim, hcLowRank, false);
+            qwen4::CanSm70FusedHyperMix(hyperMixDev, rows, hcCount, embed_dim, hcLowRank, false, localExperts);
         const bool canSm70HyperMixPeer = dataType == FLOAT16 && threadTpRank >= 0 && threadTpOwner &&
             !threadTpOwner->hybrid.hostMoe &&
             qwen4::CanSm70FusedHyperMix(hyperMixDev, rows, hcCount, embed_dim, hcLowRank, true);
@@ -1576,8 +1580,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         if (tryDeferAttnProj && deferredAttnCore.cudaData) {
             const bool halfExperts = graph && flatWholeGraph && dataType == FLOAT16 &&
                 executionMode == ExecutionMode::Gpu && embed_dim == 2048 &&
-                qwen4::CanUseHalfMoeInput(threadTpRank < 0 ? targetMoePlans[layer].weights : nullptr,
-                                         rows, allVerifying, hyperMixDev);
+                qwen4::CanUseHalfMoeInput(localExperts, rows, allVerifying, hyperMixDev);
             const DataType mlpHyperMixOutType = halfExperts ? FLOAT16 : FLOAT32;
             Data &hyperMixMixedDst = (mlpHyperMixOutType == FLOAT16) ? fusedMlpInput : mlpInput;
             fusedAttnHyperMix = qwen4::TrySm70FusedHyperMix(
@@ -1624,7 +1627,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
             (flatWholeGraph || (localHybridVerify && graph->indirectVerify)) && attentionDpRank < 0 &&
             threadTpRank < 0 &&
             layer + 1 != pleLayer && !(layer + 1 == endLayer && endLayer < block_cnt) &&
-            qwen4::CanSm70FusedHyperMix(tailHyperMixDev, rows, hcCount, embed_dim, hcLowRank, false);
+            qwen4::CanSm70FusedHyperMix(tailHyperMixDev, rows, hcCount, embed_dim, hcLowRank, false, localExperts);
 #else
         constexpr bool deferMoeReduce = false;
         constexpr bool fuseLocalMoeTailHyperMix = false;
