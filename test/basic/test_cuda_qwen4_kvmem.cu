@@ -34,11 +34,11 @@ static void ModelPolicy(DataType cacheType = FLOAT16) {
         bool accepted = false;
         try { base.ConfigureKvMem(cfg); accepted = true; }
         catch (const std::invalid_argument &) {}
-        Check(accepted == (placement == 1), "KVMem must only configure Hybrid Qwen4");
-        Check(model.SupportsKvMem() == (placement == 1), "KVMem capability disagrees with execution mode");
+        Check(accepted == (placement != 2), "KVMem requires CUDA Qwen4 attention");
+        Check(model.SupportsKvMem() == (placement != 2), "KVMem capability disagrees with execution mode");
         if (accepted) {
             Check(model.kvMemConfig.enabled && !model.saveHistoryChat && model.tokensLimit == 16384,
-                  "native QSA configuration did not reach Hybrid adapter");
+                  "native QSA configuration did not reach KVMem adapter");
             const int oldTokens = GetMaxTokens();
             model.maxBatch = 2;
             SetMaxTokens(24576);
@@ -73,7 +73,7 @@ static void ModelPolicy(DataType cacheType = FLOAT16) {
     }
     SetDeviceMap(oldDevices); SetMoeDeviceMap(oldMoe);
     unsetenv("FASTLLM_EXECUTION_MODE");
-    puts("PASS Qwen4 Hybrid-only KVMem configuration and lifecycle guard");
+    puts("PASS Qwen4 GPU/Hybrid KVMem configuration and lifecycle guard");
 }
 static void GPU(Data &d, int device) {
     d.dataDevice = CUDA; d.dataDeviceIds = {device}; d.Allocate(false);
@@ -83,6 +83,48 @@ static void Equal(Data &a, Data &b) {
     C(cudaMemcpy(x.data(), a.cudaData, x.size(), cudaMemcpyDeviceToHost));
     C(cudaMemcpy(y.data(), b.cudaData, y.size(), cudaMemcpyDeviceToHost));
     Check(x == y, "KVMem differs from full GPU reference");
+}
+
+static void PrefillAcrossHotWindow(DataType type) {
+    constexpr int rows = 64, heads = 2, dim = 256;
+    const std::vector<int> shape{heads, rows, dim};
+    Data q(FLOAT16, {1, rows, 4 * dim * 2}), k(FLOAT16, {1, rows, heads * dim}), v(FLOAT16, k.dims);
+    std::mt19937 rng(42);
+    for (auto *input : {&q, &k, &v}) {
+        GPU(*input, 0);
+        std::vector<half> data(input->Count(0));
+        for (auto &x : data) x = __float2half_rn(float(int(rng() % 1001) - 500) / 256);
+        C(cudaMemcpy(input->cudaData, data.data(), data.size() * sizeof(half), cudaMemcpyHostToDevice));
+    }
+    std::vector<float> pos(rows);
+    for (int i = 0; i < rows; ++i) pos[i] = float(i);
+    Data positions(FLOAT32, {1, rows}, pos), norm(FLOAT32, {dim}, std::vector<float>(dim, 1));
+    positions.ToDevice(CUDA, {0}); norm.ToDevice(CUDA, {0});
+    KvMemConfig cfg;
+    cfg.enabled = true; cfg.maxTokens = rows; cfg.residentTokens = rows / 2;
+    auto owner = std::make_shared<Qwen4KvMem>(cfg, type, heads, dim, 0);
+    Data hotK(type), hotV(type), fullK(type, shape), fullV(type, shape);
+    for (auto *cache : {&fullK, &fullV}) { GPU(*cache, 0); cache->expansionDims = shape; }
+    owner->Attach(hotK, hotV, owner);
+    Data query, gate, hotQuery, hotGate;
+    auto prepare = [&](Data &key, Data &value, Data &out, Data &side) {
+        Check(FastllmCudaQwen4AttentionPrepare(q, k, v, norm, norm, positions, out, side,
+              key, value, dim, 64, 0, 0, 1e-6f, 10000, 0, false), "QSA fused KV prefill");
+    };
+    prepare(fullK, fullV, query, gate);
+    prepare(hotK, hotV, hotQuery, hotGate);
+    Equal(query, hotQuery); Equal(gate, hotGate);
+    Qwen4ResizeKVCache(hotK, rows); Qwen4ResizeKVCache(hotV, rows);
+    Data indices(INT32, {1, rows});
+    GPU(indices, 0);
+    std::vector<int> ids(rows);
+    for (int i = 0; i < rows; ++i) ids[i] = i;
+    C(cudaMemcpy(indices.cudaData, ids.data(), rows * sizeof(int), cudaMemcpyHostToDevice));
+    Data a(FLOAT16, shape), b(FLOAT16, shape), c(FLOAT16, shape), d(FLOAT16, shape);
+    for (auto *data : {&a, &b, &c, &d}) GPU(*data, 0);
+    Check(FastllmCudaQwen4GatherKV(fullK, fullV, indices, a, b) &&
+          FastllmCudaQwen4GatherKV(hotK, hotV, indices, c, d), "QSA fused prefill KV gather");
+    Equal(a, c); Equal(b, d);
 }
 static void Run(int device, int heads, int dim, int rows, int resident, int group = 4, int length = 16384,
                 bool causal = false, DataType cacheType = FLOAT16) {
@@ -301,6 +343,8 @@ int main(int argc, char **argv) {
         }
         ModelPolicy();
         ModelPolicy(FP8_E4M3);
+        PrefillAcrossHotWindow(FLOAT16);
+        PrefillAcrossHotWindow(FP8_E4M3);
         fp4Tests();
         Run(0, 2, 256, 1, 4, 4, 16384, false, FP8_E4M3);
         Run(0, 2, 256, 32, 1024, 4, 16384, false, FP8_E4M3);

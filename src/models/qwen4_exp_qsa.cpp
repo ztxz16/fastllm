@@ -1478,8 +1478,8 @@ namespace fastllm {
             pastValue.dataType = keyCacheDesc.dataType;
             pastValue.UpdateUnitSize();
         }
-        if (executionMode == ExecutionMode::Hybrid && kvMemConfig.enabled && previousLength == 0)
-            PrepareHybridKvMemCache(stateLayer, key, keyCacheDesc.dims[0], state.kvMemTokens, pastKey, pastValue);
+        if (kvMemConfig.enabled && previousLength == 0)
+            PrepareQsaKvMemCache(stateLayer, key, keyCacheDesc.dims[0], state.kvMemTokens, pastKey, pastValue);
         const int unitLength = !GetKVCacheInCPU() &&
             keyCacheDesc.dataDevice == DataDevice::CUDA ? 128 : 64;
         const bool geometricGrowth =
@@ -1698,7 +1698,8 @@ namespace fastllm {
         Qwen4AttentionInput(input, typed, dataType);
         FullAttentionProjections projections{&qGate, &key, &value};
 #ifdef USE_CUDA
-        if (pagedMeta) {
+        if (pagedMeta || (kvMemConfig.enabled && executionMode == ExecutionMode::Gpu &&
+            std::all_of(batch.begin(), batch.end(), [](const auto &row) { return row.graph != nullptr; }))) {
             std::vector<FullAttentionGraphRequest> requests;
             requests.reserve(batch.size());
             for (const auto &row : batch) {

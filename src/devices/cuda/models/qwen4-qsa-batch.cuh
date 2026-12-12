@@ -1705,7 +1705,7 @@ __device__ __forceinline__ void WriteEmptyPartials(float *partials, int heads) {
 // Strata chunked attention, generalized to independent cache strides, ragged
 // rows and head groups. Each KV tile is reused across query heads. The merge
 // also applies the existing FastLLM FP16 output/sigmoid rounding boundaries.
-template<int D, int H, int Chunk, class Batch, bool UseFp8Lookup, bool Fp4 = false, typename T = half>
+template<int D, int H, int Chunk, class Batch, bool UseFp8Lookup, bool Fp4 = false, typename T = half, bool Tiered = false>
 __global__ __launch_bounds__(256) void AttentionReference(Batch batch, Geometry g,
         const T *query, const int32_t *indices, float *partials, int firstRow) {
     using E = QsaElem<T>;
@@ -1731,7 +1731,9 @@ __global__ __launch_bounds__(256) void AttentionReference(Batch batch, Geometry 
         fp8ToFloat[tid] = float(value);
     }
     auto loadKV = [&](const half *base, uint64_t offset) {
-        if constexpr (UseFp8Lookup) {
+        if constexpr (Tiered) {
+            return fp8ToFloat[*reinterpret_cast<const uint8_t *>(offset)];
+        } else if constexpr (UseFp8Lookup) {
             return fp8ToFloat[reinterpret_cast<const uint8_t *>(base)[offset]];
         } else {
             return r.address.LoadFloat(reinterpret_cast<const T *>(base), offset);
@@ -1747,8 +1749,15 @@ __global__ __launch_bounds__(256) void AttentionReference(Batch batch, Geometry 
         const int id = valid && chunk * Chunk + i < width ? indices[uint64_t(row) * width + chunk * Chunk + i] : -1;
         ids[i] = id >= 0 && id < length ? id : -1;
         if (ids[i] >= 0) {
-            keyOffsets[i] = r.address.Offset(false,kvh,id,r.keyStride);
-            valueOffsets[i] = r.address.Offset(true,kvh,id,r.valueStride);
+            if constexpr (Tiered) {
+                keyOffsets[i] = reinterpret_cast<uintptr_t>(r.address.Read(false,
+                    reinterpret_cast<const uint8_t *>(r.key), kvh, id, r.keyStride));
+                valueOffsets[i] = reinterpret_cast<uintptr_t>(r.address.Read(true,
+                    reinterpret_cast<const uint8_t *>(r.value), kvh, id, r.valueStride));
+            } else {
+                keyOffsets[i] = r.address.Offset(false,kvh,id,r.keyStride);
+                valueOffsets[i] = r.address.Offset(true,kvh,id,r.valueStride);
+            }
         }
     }
     __syncthreads();
@@ -2436,7 +2445,7 @@ struct AttentionCase {
     fastllm::DataType kvType = fastllm::FLOAT16;
     fastllm::DataType actType = fastllm::FLOAT16;
 };
-enum class SimtKernel { Chunked, Reference, Fp8Lookup, Fp4Lookup };
+enum class SimtKernel { Chunked, Reference, Fp8Lookup, Fp4Lookup, TieredFp8Lookup };
 
 constexpr int QsaTcHeadTile(int groups) {
     return groups <= 8 || (groups % 8 == 0 && groups != 16) ? 8 : 16;
@@ -2470,8 +2479,9 @@ void LaunchAttention(const AttentionCase &c) {
                     Attention<D,H,Chunk,PackT,T><<<grid,256,0,cudaStreamPerThread>>>(
                         pack,c.g,qPtr,c.indices,c.scratch,first);
                 } else if constexpr (std::is_same_v<T, half>) {
-                    AttentionReference<D,H,Chunk,PackT,kernel == SimtKernel::Fp8Lookup || kernel == SimtKernel::Fp4Lookup,
-                                       kernel == SimtKernel::Fp4Lookup,half><<<grid,256,0,cudaStreamPerThread>>>(
+                    AttentionReference<D,H,Chunk,PackT,kernel == SimtKernel::Fp8Lookup || kernel == SimtKernel::Fp4Lookup ||
+                                       kernel == SimtKernel::TieredFp8Lookup,
+                                       kernel == SimtKernel::Fp4Lookup,half,kernel == SimtKernel::TieredFp8Lookup><<<grid,256,0,cudaStreamPerThread>>>(
                         pack,c.g,qPtr,c.indices,c.scratch,first);
                 } else {
                     AttentionReference<D,H,Chunk,PackT,false,false,__nv_bfloat16><<<grid,256,0,cudaStreamPerThread>>>(
@@ -2637,11 +2647,11 @@ bool fastllm::qwen4::PreferIndexedQsaDecode(size_t requests, int headDim, int64_
 // Both inline graph arguments and indirect request packs use the same KV layout.
 template<class OnDevice>
 static bool Qwen4ValidBatchKV(const FastllmCudaQwen4QSARequest &request, fastllm::DataType type,
-                              int heads, int dim, const OnDevice &onDevice, std::set<const void *> &owners) {
+                              int heads, int dim, const OnDevice &onDevice, std::set<const void *> &owners, bool tiered = false) {
     using namespace fastllm;
     if (type != FLOAT16 && type != BFLOAT16 && !Qwen4IsQuantizedKV(type)) return false;
     for (const Data *kv : {request.key, request.value}) {
-        if (!onDevice(*kv, type) || Qwen4GetKvMem(*kv) || kv->dims.size() != 3 ||
+        if (!onDevice(*kv, type) || bool(Qwen4GetKvMem(*kv)) != tiered || kv->dims.size() != 3 ||
             kv->dims[0] != heads || kv->dims[1] < 0 || kv->dims[2] != dim ||
             kv->strides.size() != 3 || kv->strides[1] != dim || kv->strides[2] != 1 ||
             kv->strides[0] < uint64_t(kv->dims[1]) * dim || !owners.insert(kv->cudaData).second)
@@ -2839,13 +2849,16 @@ bool FastllmCudaQwen4QSABatchGraph(
     if (queryNorm.Count(0) != headDim || keyNorm.Count(0) != headDim ||
         indexQueryNorm.Count(0) != indexDim || indexKeyNorm.Count(0) != indexDim) return false;
     std::vector<Requests> packs;
+    const bool tiered = requests.front().key && Qwen4GetKvMem(*requests.front().key);
+    if (tiered && (pagedBatchMeta || FastllmCudaRuntimeArch() != 75 || headDim != 256 ||
+                   heads != 8 * keyHeads || requests.front().key->dataType != FP8_E4M3)) return false;
     int rows = 0, capacity = 0, cacheLayouts = 0, maxPageLength = 0, maxRequestRows = 0;
     std::set<const void*> owners, pagedBlockOwners;
     for (const auto &r : requests) {
         if (!r.key || !r.value || !r.tailKeys || !r.tailPositions || !r.blocks || !r.positions ||
             !r.meta || !r.scores || !r.selected || r.rows <= 0 || r.rows > INT_MAX - rows) return false;
         if (r.key == &output || r.value == &output ||
-            !Qwen4ValidBatchKV(r, requests.front().key->dataType, keyHeads, headDim, onDevice, owners)) return false;
+            !Qwen4ValidBatchKV(r, requests.front().key->dataType, keyHeads, headDim, onDevice, owners, tiered)) return false;
         for (const Data *d : std::vector<const Data*>{r.tailKeys,r.tailPositions,r.blocks,r.positions,r.scores})
             if (!onDevice(*d,FLOAT32)) return false;
         for (const Data *d : {r.tailKeys,r.tailPositions,r.blocks,r.scores,r.selected}) {
@@ -2908,7 +2921,7 @@ bool FastllmCudaQwen4QSABatchGraph(
         pagedBatchMeta->Count(0) < uint64_t(rows) * FastllmQwen4PagedDecodeMeta::batchStride)) return false;
     const int width = budget + ratio - 1;
     const auto kvType = requests.front().key->dataType;
-    const bool allowTC = !pagedDecode && SupportsSparseDecodeMma(headDim, width) &&
+    const bool allowTC = !tiered && !pagedDecode && SupportsSparseDecodeMma(headDim, width) &&
         (reinterpret_cast<uintptr_t>(queryGate.cudaData) % 16 == 0) &&
         std::all_of(requests.begin(), requests.end(), [](const auto &r) {
             return (reinterpret_cast<uintptr_t>(Qwen4CachePayload(*r.key)) % 16 == 0) &&
@@ -2982,6 +2995,17 @@ bool FastllmCudaQwen4QSABatchGraph(
     // once, while every candidate reads the same frozen state and selection.
     AttentionCase operation{&packs,g,query.cudaData,queryGate.cudaData,
         (const int32_t*)indices.cudaData,(float*)scratch.cudaData,output.cudaData,rows,allowTC,nullptr,kvType,actType};
+    if (tiered) {
+        int start = 0;
+        for (const auto &r : requests) {
+            Qwen4GetKvMem(*r.key)->Prepare(indices, start, r.rows, r.key->dims[1],
+                static_cast<const int32_t *>(r.meta->cudaData), r.rows);
+            start += r.rows;
+        }
+        LaunchAttention<256, 8, 64, SimtKernel::TieredFp8Lookup>(operation);
+        AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen tiered QSA graph launch failed");
+        return true;
+    }
     int selected = allowTC ? 3 : (Qwen4IsQuantizedKV(kvType) ? 2 : 0);
     if (tune) {
         kernels::Signature signature{{15,FastllmCudaRuntimeArch(),device,rows,heads,keyHeads,headDim,width,

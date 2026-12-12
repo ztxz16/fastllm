@@ -57,7 +57,7 @@ namespace fastllm {
         ExecutionMode GetExecutionMode() const { return executionMode; }
         void ConfigureKvMem(const KvMemConfig &config) override;
         bool SupportsKvMemBatch() const override { return SupportsKvMem() && maxBatch > 1; }
-        bool SupportsKvMem() const override { return executionMode == ExecutionMode::Hybrid; }
+        bool SupportsKvMem() const override { return executionMode == ExecutionMode::Gpu || executionMode == ExecutionMode::Hybrid; }
         void ValidateKvMemModel(const KvMemConfig &config) const override;
 
         std::map<std::string, std::vector<std::pair<std::string, DataType>>>
@@ -410,8 +410,7 @@ namespace fastllm {
             // Partial compressed group at a saved prefix. Its lifetime follows
             // the physical K page pinned by that prefix (including fork COW).
             std::vector<std::shared_ptr<Data>> prefixTails;
-            // KVMem admits one request. Retain its pinned backing and bounded
-            // device allocation after warmup; each new request resets the map.
+            // Single-request KVMem can retain the backing store after warmup.
             std::map<int, std::shared_ptr<KvMemCache>> kvMemStorage;
             // One idle pinned buffer pair per layer, exclusively owned by
             // its next request. The pool never retains logical history.
@@ -440,12 +439,12 @@ namespace fastllm {
         std::shared_ptr<CudaWorkspace> prefillReservation;
         void ClearWarmupCache(std::vector<std::pair<Data, Data>> &cache);
         void ReserveServingCache(std::vector<std::pair<Data, Data>> &warmupCache);
-        void PrepareHybridKvMemCache(int layer, const Data &key, int heads, int requestTokens,
+        void PrepareQsaKvMemCache(int layer, const Data &key, int heads, int requestTokens,
                                     Data &pastKey, Data &pastValue);
-        size_t RetainHybridKvMemStorage(const std::vector<std::pair<Data, Data>> &cache,
+        size_t RetainQsaKvMemStorage(const std::vector<std::pair<Data, Data>> &cache,
                                       const std::shared_ptr<KvMemCache> &mtp,
                                       ServingCache &reserved) const;
-        void FinishHybridKvMemWarmup();
+        void FinishQsaKvMemWarmup();
         void AcquireServingCache(std::vector<std::pair<Data, Data>> &cache,
                                  RequestState &state, int appendTokens = 1, Qwen4PagedAppendBatch *batch = nullptr);
 #ifdef USE_CUDA

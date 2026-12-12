@@ -13224,15 +13224,15 @@ namespace fastllm {
             (long long)std::numeric_limits<int>::max() - speculativeSlots);
         if (GetMaxTokens() > 0) capacity = std::min<long long>(capacity, GetMaxTokens());
         if (tokensLimit > 0) capacity = std::min<long long>(capacity, tokensLimit);
-        const bool hybridKvMem = executionMode == ExecutionMode::Hybrid && kvMemConfig.enabled;
-        if (hybridKvMem) capacity = tokensLimit;
+        const bool tieredKv = kvMemConfig.enabled;
+        if (tieredKv) capacity = tokensLimit;
         const long long fixedStateBytes = totalFixedBytes - speculativeSlots * totalBytesPerToken;
-        const long long pageLimit = kvCacheLimit > 0 && !hybridKvMem
+        const long long pageLimit = kvCacheLimit > 0 && !tieredKv
             ? std::max(0LL, kvCacheLimit - fixedStateBytes) / totalBytesPerToken / fullPageLen
             : std::numeric_limits<long long>::max();
         if (pageLimit != std::numeric_limits<long long>::max())
             capacity = std::min(capacity, pageLimit * fullPageLen);
-        const bool autoCapacity = GetMaxTokens() <= 0 && !hybridKvMem;
+        const bool autoCapacity = GetMaxTokens() <= 0 && !tieredKv;
         const int chunkRows = GetChunkedPrefillSize();
         if (executionMode == ExecutionMode::Gpu && !GetKVCacheInCPU() && PrefixCacheEnabled() &&
             chunkRows > 0 && std::min<long long>(capacity, max_positions) > chunkRows) {
@@ -13281,7 +13281,7 @@ namespace fastllm {
             auto state = model->requestStates.find(&targets[rank].second->front().first);
             if (state == model->requestStates.end()) continue;
             auto retain = [&](RequestState &source) {
-                if (source.causalServingCache && !hybridKvMem && pagedIndex) return;
+                if (source.causalServingCache && !tieredKv && pagedIndex) return;
                 for (auto &item : source.indexerHostMirrorTransfers) {
                     if (!item.second || item.second.use_count() != 1) continue;
                     // All warmup devices were synchronized above, including
@@ -13298,12 +13298,12 @@ namespace fastllm {
         std::vector<std::shared_ptr<ServingCache>> reservations;
         for (const auto &target : targets) {
             auto reserved = std::make_shared<ServingCache>();
-            if (target.first->executionMode == ExecutionMode::Hybrid && kvMemConfig.enabled) {
+            if (tieredKv) {
                 auto state = target.first->requestStates.find(&target.second->front().first);
                 std::shared_ptr<KvMemCache> mtp;
                 if (state != target.first->requestStates.end() && state->second.mtpState)
                     mtp = state->second.mtpState->key.kvMemCache;
-                allocatedBytes += target.first->RetainHybridKvMemStorage(*target.second, mtp, *reserved);
+                allocatedBytes += target.first->RetainQsaKvMemStorage(*target.second, mtp, *reserved);
             }
             reservations.push_back(std::move(reserved));
         }
@@ -13409,18 +13409,18 @@ namespace fastllm {
                 graphBytes += std::min<long long>(max_positions, std::max(0, chunkRows)) *
                               hcCount * embed_dim * 4 * sizeof(float);
             }
-            if (servingDraft && device == shapes.front().front().first.device && !hybridKvMem)
+            if (servingDraft && device == shapes.front().front().first.device && !tieredKv)
                 graphBytes += servingDraft->DFlashWindowReserveBytes(linearSlots, chunkRows);
             auto spareAfterKV = [&](long long tokens) {
-                const long long rows = hybridKvMem ? tokens + speculativeSlots : poolPages(tokens) * fullPageLen;
-                const long long indexRows = pagedIndex && !hybridKvMem ? rows : tokens;
+                const long long rows = tieredKv ? tokens + speculativeSlots : poolPages(tokens) * fullPageLen;
+                const long long indexRows = pagedIndex && !tieredKv ? rows : tokens;
                 return rawAvailable - budget.fixed - (rows - speculativeSlots) * budget.kv -
                        indexRows * budget.additional - graphBytes - sharedQsaBytes(tokens) -
                        std::max(runtimeHeadroom, qsaWorkspace(tokens));
             };
             // Check KV and scratch at the same candidate capacity. A short
             // request may fit even when a full chunk's workspace would not.
-            if (autoCapacity || (!hybridKvMem && poolPages(capacity) > pageLimit)) {
+            if (autoCapacity || (!tieredKv && poolPages(capacity) > pageLimit)) {
                 long long low = 0, high = capacity;
                 while (low < high) {
                     const long long tokens = low + (high - low + 1) / 2;
@@ -13462,7 +13462,7 @@ namespace fastllm {
                 auto &destination = layer < block_cnt ? reserved->layers[layer] : reserved->mtp;
                 // Full KV belongs to each tiered request, not a full-context
                 // global GPU page pool. Fixed linear states keep their pool.
-                if (hybridKvMem && !linear) continue;
+                if (tieredKv && !linear) continue;
                 for (int component = 0; component < 2; ++component) {
                     const Shape &shape = component == 0 ? source.first : source.second;
                     auto &manager = component == 0 ? destination.first : destination.second;
@@ -13542,7 +13542,7 @@ namespace fastllm {
 #endif
         admission->requestOwners.resize(linearSlots);
         maxBatch = linearSlots;
-        if (executionMode == ExecutionMode::Hybrid) FinishHybridKvMemWarmup();
+        FinishQsaKvMemWarmup();
         std::printf("[Fastllm] Qwen4-Exp startup KV capacity: %d tokens, %d fixed linear slots, page size %d, %.2f MiB CUDA storage.\n",
             tokensLimit, linearSlots, GetPageLen(), allocatedBytes / 1048576.0);
         std::fflush(stdout);

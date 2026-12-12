@@ -1293,6 +1293,24 @@ namespace {
             else StoreEncoded(value, base, head, token, stride, col, v);
         }
 
+        template<class Element, class Pack>
+        __device__ __forceinline__ void StorePrefillPack(bool value, void *base, int head,
+                int token, uint64_t stride, int col, Pack packed) const {
+            if (!residentSlots) {
+                const uint64_t offset = Offset(value, head, token, stride) + col;
+                *reinterpret_cast<Pack *>(static_cast<Element *>(base) + offset) = packed;
+                return;
+            }
+            const uint64_t row = (uint64_t(token) * heads + head) * headDim;
+            auto *host = static_cast<Element *>(value ? hostValue : hostKey);
+            *reinterpret_cast<Pack *>(host + row + col) = packed;
+            const int slot = residentSlots[token / 4];
+            if (slot >= 0) {
+                const uint64_t hot = ((uint64_t(slot) * 4 + token % 4) * heads + head) * headDim;
+                *reinterpret_cast<Pack *>(static_cast<Element *>(base) + hot + col) = packed;
+            }
+        }
+
         // Staged and physically resolved rows are token-major. Logical rows may
         // reside in a paged pool, a hot slot, or directly in mapped host memory.
         template<bool TokenMajor = false>
@@ -7457,11 +7475,11 @@ namespace {
                 }
             } else {
                 const uint64_t cacheHead = batch * kvHeads + h;
-                const uint64_t kOff = address.Offset(false, cacheHead, previous + token, keyStride);
-                const uint64_t vOff = address.Offset(true, cacheHead, previous + token, valueStride);
                 const uint4 vVec = *reinterpret_cast<const uint4 *>(value + (uint64_t(row) * kvHeads + h) * 256 + col);
                 if constexpr (Fp8KV) {
                     if (address.fp4Blocks) {
+                        const uint64_t kOff = address.Offset(false, cacheHead, previous + token, keyStride);
+                        const uint64_t vOff = address.Offset(true, cacheHead, previous + token, valueStride);
                         address.StoreFp4Vector<8>(keyCacheRaw, kOff + col, reinterpret_cast<const half *>(&outVec));
                         address.StoreFp4Vector<8>(valueCacheRaw, vOff + col, reinterpret_cast<const half *>(&vVec));
                         continue;
@@ -7478,11 +7496,11 @@ namespace {
                     uint2 kOut, vOut;
                     memcpy(&kOut, kPacked, 8);
                     memcpy(&vOut, vPacked, 8);
-                    *reinterpret_cast<uint2 *>(static_cast<uint8_t *>(keyCacheRaw) + kOff + col) = kOut;
-                    *reinterpret_cast<uint2 *>(static_cast<uint8_t *>(valueCacheRaw) + vOff + col) = vOut;
+                    address.StorePrefillPack<uint8_t>(false, keyCacheRaw, cacheHead, previous + token, keyStride, col, kOut);
+                    address.StorePrefillPack<uint8_t>(true, valueCacheRaw, cacheHead, previous + token, valueStride, col, vOut);
                 } else {
-                    *reinterpret_cast<uint4 *>(static_cast<half *>(keyCacheRaw) + kOff + col) = outVec;
-                    *reinterpret_cast<uint4 *>(static_cast<half *>(valueCacheRaw) + vOff + col) = vVec;
+                    address.StorePrefillPack<half>(false, keyCacheRaw, cacheHead, previous + token, keyStride, col, outVec);
+                    address.StorePrefillPack<half>(true, valueCacheRaw, cacheHead, previous + token, valueStride, col, vVec);
                 }
             }
         }
@@ -10057,7 +10075,7 @@ bool FastllmCudaQwen4AttentionPrepare(
     const bool fastPrefillVec =
         (keyCache.dataType == fastllm::FLOAT16 || packedCache) && qGate.dataType == fastllm::FLOAT16 &&
         sequence >= 32 && headDim == 256 && rotaryDim == 64 &&
-        !keyCache.kvMemCache && !valueCache.kvMemCache &&
+        (!keyCache.kvMemCache || keyCache.dataType != fastllm::FP4_E2M1) &&
         !(keyCache.strides[0] & 7) && !(valueCache.strides[0] & 7) &&
         !((uintptr_t(qGate.cudaData) | uintptr_t(key.cudaData) | uintptr_t(value.cudaData) | uintptr_t(query.cudaData)) & 15) &&
         !((uintptr_t(Qwen4CachePayload(keyCache)) | uintptr_t(Qwen4CachePayload(valueCache))) & (packedCache ? 7 : 15)) &&

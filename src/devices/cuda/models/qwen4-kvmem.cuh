@@ -219,7 +219,8 @@ namespace fastllm {
 
     void Qwen4KvMem::Prepare(const Data &indices, int rowStart, int rows, int length,
                              const int32_t *decodeMeta, int appended) {
-        if (!decodeMeta && HasResidentPrefix(length)) return;
+        // A fully resident request cannot evict a page, including on replay.
+        if (residentPages == logicalPages || (!decodeMeta && HasResidentPrefix(length))) return;
         // A captured call has a dynamic length. Conservatively retire this
         // host-side shortcut before capture; replay always resolves residency.
         prefixResident = false;

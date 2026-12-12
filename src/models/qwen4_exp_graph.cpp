@@ -137,7 +137,7 @@ namespace fastllm {
             const Data &input, const std::vector<FullAttentionGraphRequest> &requests,
             FullAttentionProjections projections, Data &unprojected, bool projectionsReady, Data *pagedBatchMeta,
             const void *indirectQsaPack, int indirectQsaMaxCap) {
-        if (requests.empty() || kvMemConfig.enabled || threadTpState ||
+        if (requests.empty() || (kvMemConfig.enabled && executionMode != ExecutionMode::Gpu) || threadTpState ||
             !qwen4::CanBatchQsa(input, dataType, indexerKvHeads, head_dim))
             return false;
         std::vector<FastllmCudaQwen4QSARequest> batch;
@@ -597,7 +597,9 @@ namespace fastllm {
             if (Qwen4IsPagedKV(pastKey) && max_positions > 0) {
                 kvCapacity = std::min(kvCapacity, std::max(max_positions, previousLength + graphSequence));
             }
-            const int blockCapacity = std::max(oldBlocks, kvCapacity / ratio + int(kvCapacity % ratio != 0));
+            // The fixed-width graph selector pads short KVMem requests up to TopK.
+            const int minBlocks = pastKey.kvMemCache ? std::max(oldBlocks, indexerBudget / ratio) : oldBlocks;
+            const int blockCapacity = std::max(minBlocks, kvCapacity / ratio + int(kvCapacity % ratio != 0));
             if (Qwen4AxisCapacity(*blockCache, 0) < blockCapacity) {
                 blockCache->Expansion({blockCapacity, this->indexerHeadDim});
             }
@@ -630,6 +632,12 @@ namespace fastllm {
                         pastKey.strides[0]);
         appendSignature(pastValue.cudaData, Qwen4AxisCapacity(pastValue, 1),
                         pastValue.strides[0]);
+        if (auto *tiered = Qwen4GetKvMem(pastKey)) {
+            // Direct graphs also capture mapped backing and the refill tables.
+            appendSignature(tiered->mappedKey, tiered->capacity, 0);
+            appendSignature(tiered->mappedValue, tiered->resident, 0);
+            appendSignature(tiered->pageSlots, 0, 0);
+        }
         if (Qwen4IsPagedKV(pastKey)) {
             appendSignature(pastKey.pagedKVCacheData->cudaData, pastKey.pageLen, 0);
             appendSignature(pastValue.pagedKVCacheData->cudaData, pastValue.pageLen, 0);

@@ -7,7 +7,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
         std::all_of(frames.begin(), frames.end(), [](auto *frame) { return frame->work->verificationCapture != nullptr; });
     if (!GetFastllmEnv().cudaGraph || GetKVCacheInCPU() || threadTpState || (attentionDpRank >= 0 && !dpVerify) ||
         (threadTpRank >= 0 && executionMode != ExecutionMode::Gpu && !(executionMode == ExecutionMode::Hybrid && hybridEpWorld > 1)) ||
-        kvMemConfig.enabled || !Qwen4CudaOnlyDeviceMap(deviceMap) || hidden.empty()) return false;
+        (kvMemConfig.enabled && executionMode != ExecutionMode::Gpu) || !Qwen4CudaOnlyDeviceMap(deviceMap) || hidden.empty()) return false;
     const bool localHybridVerify = indirectVerify && drafts.empty() && BatchGraph::LocalHybridTarget(*this);
     const bool fullHybridGraph = executionMode == ExecutionMode::Hybrid &&
         ((threadTpRank >= 0 && hybridEpWorld > 1) || Qwen4HasExchangeExperts(weights) || localHybridVerify);
@@ -37,6 +37,9 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
 #endif
     }
     const bool draft = !drafts.empty();
+    // KVMem changes QSA addressing only. Keep the GDN kernels and speculative
+    // state updates independent of the KV storage tier.
+    const bool indirectQsa = indirectVerify && !kvMemConfig.enabled;
     if (draft) { firstLayer = block_cnt; endLayer = block_cnt + 1; }
     else if (endLayer < 0) endLayer = block_cnt;
     const int device = FastllmCudaGetDevice();
@@ -203,7 +206,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
         a.rows = draft ? drafts[i]->DraftGraphRows(a.validRows) : a.validRows;
         a.previous = draft ? drafts[i]->state->mtpState->key.dims[1] : frames[i]->work->qsaPreviousLength;
         a.width = indexerBudget + indexerCompressRatio - 1;
-        if (!indirectVerify) address(&state);
+        if (!indirectQsa) address(&state);
         signature.push_back(a.rows);
         graph.verification.linearConvInputs.resize(block_cnt);
         graph.verification.linearAlphas.resize(block_cnt);
@@ -268,7 +271,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
                 continue;
             }
             discardSig.clear();
-            auto &layerSig = indirectVerify ? discardSig : signature;
+            auto &layerSig = indirectQsa ? discardSig : signature;
             if (g.reuseLayerScratch) {
                 auto &records = shareRecords ? g.targetWorkspace->records[layer] : g.layers[layer].records;
                 if (!TargetWorkspace::Bind(graph.verification.qsaRawKeys[layer], records.rawKeys, FLOAT32, device,
@@ -541,7 +544,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
             for (int layer = firstLayer; layer < endLayer; ++layer) {
                 if (IsLinearAttentionLayer(layer)) {
                     g.convSpecOffsets[layer] = off; off += convBytes;
-                } else {
+                } else if (indirectQsa) {
                     g.qsaPackOffsets[layer] = off; off += qsaBytes;
                 }
             }
@@ -607,7 +610,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
                             gdnKey.push_back(uint64_t(pendCnt));
                         }
                     }
-                } else {
+                } else if (indirectQsa) {
                     for (size_t i = 0; i < count; ++i) {
                         auto &a = *g.requests[i];
                         auto &state = *frames[i]->work->requestState;
@@ -748,7 +751,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
                             !qwen4::FillBatchGdnSeqSpec(hostBase + g.gdnSpecOffsets[layer],
                                 gdnRows, totalVerifyRows, gdnHeads, dataType, device)) return false;
                     }
-                } else {
+                } else if (indirectQsa) {
                     if (!fillQsaPack(layer, hostBase + g.qsaPackOffsets[layer], qsaSig)) return false;
                 }
             }

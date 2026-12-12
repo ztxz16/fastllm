@@ -298,7 +298,7 @@ void Qwen4ExpModel::SampleIndependentTpBatch(BatchGraph &graph,
 // Both ranks must use the same row ordering for reductions and vocabulary gather.
 bool Qwen4ExpModel::TryThreadTpDecodeBatch(const std::vector<BatchedRequest*> &requests) {
     if (!threadTpState || requests.empty() ||
-        !GetFastllmEnv().cudaGraph || GetKVCacheInCPU() || kvMemConfig.enabled ||
+        !GetFastllmEnv().cudaGraph || GetKVCacheInCPU() || (kvMemConfig.enabled && executionMode != ExecutionMode::Gpu) ||
         (dataType != FLOAT16 && dataType != BFLOAT16)) return false;
     if (!threadTpState->hasDFlash && Qwen4MtpDraftsPerStep() > 0 &&
         (threadTpState->ranks.empty() || !threadTpState->ranks.front()->UsesNativeMtpServingGraphs() ||
@@ -364,7 +364,7 @@ bool Qwen4ExpModel::TryForwardDecodeBatch(const Data &inputIds, const Data &atte
     return false;
 #else
     if (executionMode == ExecutionMode::Cpu || !GetFastllmEnv().cudaGraph ||
-        threadTpRank >= 0 || kvMemConfig.enabled ||
+        threadTpRank >= 0 || (kvMemConfig.enabled && executionMode != ExecutionMode::Gpu) ||
         state.UsesMediaPositions() || GetKVCacheInCPU() ||
         !Qwen4CudaOnlyDeviceMap(deviceMap) || inputIds.dims != std::vector<int>({1, 1}) ||
         cache.empty() || cache.front().first.dims.empty()) return false;
@@ -550,7 +550,7 @@ std::vector<int> Qwen4ExpModel::ForwardRequests(
         // accepted prefix lengths and sampling configurations in the same batch.
         if (seqLens[i] != 1 || threadTpRank >= 0 ||
             scalarTpMtp ||
-            r.state->UsesMediaPositions() || kvMemConfig.enabled || (usesMtp && !r.verify)) {
+            r.state->UsesMediaPositions() || (kvMemConfig.enabled && executionMode != ExecutionMode::Gpu) || (usesMtp && !r.verify)) {
             result[i] = ForwardBatchInternal(1, r.input, r.mask, r.position, *r.cache,
                 *r.config, r.lastTokens, r.logits.empty() ? nullptr : &r.logits)[0];
         } else {
@@ -659,7 +659,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     bool useIndirectVerifyGraph = (independentDecode ||
         (verifyShape && (decodeEmbedding.weight || dpVerify || stagedTpVerify || hybridVerify))) &&
         (executionMode == ExecutionMode::Gpu || tpHybridRankGraph || hybridVerify) &&
-        !GetKVCacheInCPU() && !kvMemConfig.enabled &&
+        !GetKVCacheInCPU() &&
         (dataType == FLOAT16 || (executionMode == ExecutionMode::Gpu && dataType == BFLOAT16)) &&
         linearConvKernel == 4 && head_k_dim == 128 && head_v_dim == 128 &&
         frames.size() <= 65535 && Qwen4CudaOnlyDeviceMap(deviceMap);
@@ -672,7 +672,9 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         }
     }
     RequestBatchState::Key graphKey;
-    if (useIndirectVerifyGraph) {
+    // Tiered QSA captures each request's refill buffers, even when GDN reads
+    // the same indirect descriptors as the all-device graph.
+    if (useIndirectVerifyGraph && !kvMemConfig.enabled) {
         graphKey = RequestBatchState::IndirectKey(frames.size(), uniformVerifyRows);
     } else {
         for (auto *frame : frames) {
@@ -1052,7 +1054,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     };
 #ifdef USE_CUDA
     const auto fusion = qwen4::DecodeFusion::Current();
-    const bool stagedVerifyGraph = graph && graph->indirectVerify && stagedTpVerify;
+    const bool stagedVerifyGraph = graph && (graph->indirectVerify || kvMemConfig.enabled) && stagedTpVerify;
     if (graph) {
 #if !defined(USE_ROCM)
         const bool allowPeerBcast =
