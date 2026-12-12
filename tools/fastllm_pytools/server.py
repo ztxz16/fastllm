@@ -9,7 +9,7 @@ import threading
 import time
 import uvicorn
 from fastapi import Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from .openai_server.protocal.openai_protocol import *
@@ -23,6 +23,7 @@ from .util import make_normal_parser
 from .util import add_server_args
 from .util import apply_page_size_default
 from .startup_progress import StartupProgressReporter
+from .pstate_controller import PStateAccessLogMiddleware, install_pstate_access_log_filter
 global fastllm_completion
 global fastllm_embed
 global fastllm_reranker
@@ -30,6 +31,7 @@ global fastllm_model
 global dev_mode_enabled
 global api_thread_pool_workers
 global request_executor
+global pstate_controller
 
 # Adapted from: https://github.com/sgl-project/sglang/blob/v0.4.1/python/sglang/srt/utils.py#L630
 def set_ulimit(target_soft_limit: int = 65535):
@@ -84,6 +86,67 @@ fastllm_model:FastLLmModel
 dev_mode_enabled:bool = False
 api_thread_pool_workers:int = 32
 request_executor = None
+pstate_controller = None
+
+_PSTATE_INFERENCE_PATHS = frozenset({
+    "/v1/chat/completions",
+    "/v1/completions",
+    "/v1/responses",
+    "/v1/response",
+    "/v1/messages",
+    "/v1/embed",
+    "/v1/rerank",
+})
+_request_activity = None
+
+
+def _get_request_activity():
+    global _request_activity
+    if _request_activity is None:
+        from .pstate_controller import RequestActivity
+        _request_activity = RequestActivity()
+    return _request_activity
+
+
+@app.middleware("http")
+async def pstate_activity_middleware(request: Request, call_next):
+    tracked = request.method == "POST" and request.url.path in _PSTATE_INFERENCE_PATHS
+    activity = _get_request_activity() if tracked else None
+    if activity is not None:
+        activity.begin()
+        controller = globals().get("pstate_controller")
+        if controller is not None:
+            controller.notify_request()
+    try:
+        response = await call_next(request)
+    except BaseException:
+        if activity is not None:
+            activity.end()
+        raise
+    if activity is None:
+        return response
+
+    # StreamingResponse returns before the body is drained. Keep the active
+    # count until the final chunk so a long stream cannot be classified idle.
+    body_iterator = getattr(response, "body_iterator", None)
+    if body_iterator is None:
+        activity.end()
+        return response
+
+    async def tracked_body():
+        try:
+            async for chunk in body_iterator:
+                yield chunk
+        finally:
+            activity.end()
+
+    response.body_iterator = tracked_body()
+    return response
+
+
+@app.get("/metrics")
+async def pstate_metrics():
+    return PlainTextResponse(_get_request_activity().render_prometheus())
 
 def _prewarm_request_executor(executor, workers: int) -> int:
     started = 0
@@ -275,6 +338,42 @@ def apply_default_generation_config_overrides(model, args):
     if overrides:
         logging.info("Override default generation config from cli: %s", overrides)
 
+def _reset_pstate_before_load():
+    """FASTLLM_PSTATE_RESET_AT_START=1 (default off): return GPUs to driver-auto
+    before loading so a prior process exiting in P8 does not stall model load."""
+    if os.environ.get("FASTLLM_PSTATE_RESET_AT_START", "") != "1":
+        return
+    from .pstate_controller import NvApiPStateBackend, PStateConfig
+
+    config = PStateConfig.from_env()
+    if config is None:
+        return
+    backend = NvApiPStateBackend(config.gpu_ids)
+    try:
+        backend.set_pstate(config.high)
+    finally:
+        backend.close()
+    logging.info("FastLLM P-State reset before model load: gpus=%s pstate=%d",
+                 config.gpu_ids, config.high)
+
+
+def _start_pstate_controller(port: int):
+    """Start the opt-in driver P-state controller after the model is ready."""
+    from .pstate_controller import PStateConfig, PStateController
+
+    config = PStateConfig.from_env(f"http://127.0.0.1:{port}/metrics")
+    if config is None:
+        return None
+    completion = globals().get("fastllm_completion")
+    native_model = getattr(completion, "model", None)
+    provider = getattr(native_model, "next_observation_sequence", None)
+    controller = PStateController(
+        config, sequence_provider=provider if callable(provider) else None)
+    if controller.start():
+        return controller
+    return None
+
+
 def _fastllm_server(args, startup_progress):
     if args.api_key:
         @app.middleware("http")
@@ -306,12 +405,16 @@ def _fastllm_server(args, startup_progress):
     
     apply_page_size_default(args)
     init_logging()
-    logging.info(args)
+    _logged_args = argparse.Namespace(**vars(args))
+    if getattr(_logged_args, "api_key", None):
+        _logged_args.api_key = "***REDACTED***"
+    logging.info(_logged_args)
     # Materialize API serving high-water scratch before automatic KV sizing.
     # Real CUDA allocations are frozen only when FASTLLM_CUDA_MEM_CHECK is
     # explicitly enabled; ordinary serving must not pay the fixed frozen-pool
     # reserve merely because it uses the API frontend.
     os.environ["FASTLLM_CUDA_SERVING_WARMUP"] = "1"
+    _reset_pstate_before_load()
     from .util import make_normal_llm_model
     model = make_normal_llm_model(args, startup_progress = startup_progress)
     apply_default_generation_config_overrides(model, args)
@@ -373,9 +476,25 @@ def _run_api_server(args, startup_progress):
         else:
             uvloop.install()
         return asyncio.run(serve())
-    config = uvicorn.Config(app, host = args.host, port = args.port)
+    try:
+        graceful_shutdown_timeout = int(os.getenv("FASTLLM_SHUTDOWN_GRACEFUL_TIMEOUT_S", "20"))
+    except ValueError:
+        graceful_shutdown_timeout = 20
+    # Wrap outside FastAPI's middleware stack so Uvicorn emits access logs synchronously.
+    config = uvicorn.Config(PStateAccessLogMiddleware(app), host = args.host, port = args.port,
+                            timeout_graceful_shutdown=max(1, graceful_shutdown_timeout))
+    install_pstate_access_log_filter()
     startup_progress.progress("server_starting", 1, 1)
-    FastLLMUvicornServer(config, startup_progress = startup_progress).run()
+    global pstate_controller
+    pstate_controller = None
+    try:
+        pstate_controller = _start_pstate_controller(args.port)
+        FastLLMUvicornServer(config, startup_progress = startup_progress).run()
+    finally:
+        controller = pstate_controller
+        pstate_controller = None
+        if controller is not None:
+            controller.stop()
 
 def fastllm_server(args):
     startup_progress = StartupProgressReporter(
