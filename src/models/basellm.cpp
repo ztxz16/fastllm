@@ -7,6 +7,7 @@
 #include "models/mimo_tool_grammar.h"
 #include "utils.h"
 #include "utils/cuda_cache_budget.h"
+#include "utils/prefix_cache_logging.h"
 #include "utils/inference_trace.h"
 #include "utils/dense_id_set.h"
 #include "utils/paged_prefix_preview.h"
@@ -28,6 +29,115 @@
 
 namespace fastllm {
     namespace {
+        // A-3: monotonic request-lease generation. Deliberately separate from
+        // page timestamps, recycle serials and copy generations.
+        std::atomic<uint64_t> gPagedPageOwnerGeneration{0};
+
+        // RECORDOPT (FASTLLM_QWEN35_RECORD_FAST=1, default off). Strict opt-in:
+        // any value other than "1" keeps the per-manager inline hash path.
+        bool RecordOptFastEnabled() {
+            static const bool enabled = [] {
+                const char *value = std::getenv("FASTLLM_QWEN35_RECORD_FAST");
+                return value != nullptr && std::strcmp(value, "1") == 0;
+            }();
+            return enabled;
+        }
+
+        // One checkpoint records the same text range into every (layer, K/V,
+        // rank) manager. Those managers share the token range and page length,
+        // so the page hashes are computed once and reused. Entries are keyed by
+        // (pageLen, prefix-callback set); a new key recomputes, never reuses.
+        struct SharedPageHashes {
+            PagedCacheManager::PageHashes hashes[2];
+            int pageLen[2] = {-1, -1};
+            bool withPrefix[2] = {false, false};
+            bool ready[2] = {false, false};
+            int next = 0;
+            const PagedCacheManager::PageHashes *Get(const std::vector<int> &tokens,
+                                                     int len, bool prefix) {
+                for (int slot = 0; slot < 2; slot++) {
+                    if (ready[slot] && pageLen[slot] == len && withPrefix[slot] == prefix) {
+                        return &hashes[slot];
+                    }
+                }
+                const int slot = next;
+                next = slot == 0 ? 1 : 0;
+                PagedCacheManager::PreparePageHashes(hashes[slot], tokens.data(),
+                                                    tokens.size(), len, nullptr, prefix);
+                ready[slot] = true;
+                pageLen[slot] = len;
+                withPrefix[slot] = prefix;
+                return &hashes[slot];
+            }
+        };
+    }
+
+
+    void RecordRequestPrefillProgress(ResponseContext *context, int tokens) {
+        if (context != nullptr && tokens > 0) {
+            context->progressPrefillTokens += tokens;
+        }
+    }
+
+    void RecordRequestDecodeProgress(ResponseContext *context, int tokens) {
+        if (context != nullptr && tokens > 0) {
+            context->progressDecodeTokens += tokens;
+        }
+    }
+
+    void ReportRequestProgress(ResponseContext *context, const char *phase,
+                               bool force) {
+        if (context == nullptr) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (context->progressLastReport == std::chrono::steady_clock::time_point()) {
+            context->progressLastReport = now;
+        }
+        const double elapsed = std::chrono::duration<double>(
+            now - context->progressLastReport).count();
+        if (!force && elapsed < 1.0) return;
+        const double safeElapsed = std::max(elapsed, 1e-9);
+        const char *effectivePhase = phase != nullptr ? phase : "unknown";
+        if (context->progressPrefillTokens > 0 && context->progressDecodeTokens > 0) {
+            effectivePhase = "mixed";
+        } else if (context->progressDecodeTokens > 0) {
+            effectivePhase = "decode";
+        } else if (context->progressPrefillTokens > 0) {
+            effectivePhase = "prefill";
+        }
+        int effectiveReused = 0;
+        for (const auto &segment : context->cacheSegments)
+            effectiveReused += std::max(0, segment.effectiveReusedTokens);
+        if (GetFastllmObservabilityMode() != FastllmObservabilityMode::Off) {
+            FastllmEvent(
+                "progress", context->requestId, "progress",
+                "phase=%s elapsed_s=%.3f prefill_interval_tokens_s=%.2f committed_interval_tokens_s=%.2f "
+                "l1_reused_tokens=%d l2_reused_tokens=%d l3_reused_tokens=%d "
+                "effective_reused_tokens=%d prefix_lookup_ms=%.1f prefix_restore_ms=%.1f "
+                "ssd_read_mib_s=%.2f ssd_restore_tokens_s=%.2f vision_ssd_load_mib_s=%.2f",
+                effectivePhase, safeElapsed,
+                context->progressPrefillTokens / safeElapsed,
+                context->progressDecodeTokens / safeElapsed,
+                context->progressL1Tokens, context->progressL2Tokens,
+                context->progressL3Tokens, effectiveReused,
+                context->progressPrefixLookupMs,
+                context->progressPrefixRestoreMs, context->progressSsdReadMiBS,
+                context->progressSsdRestoreTokensS,
+                context->progressVisionSsdMiBS);
+        } else {
+            FastllmEvent(
+                "progress", context->requestId, "progress",
+                "phase=%s elapsed_s=%.3f prefill_tokens_s=%.2f output_tokens_s=%.2f "
+                "effective_reused_tokens=%d",
+                effectivePhase, safeElapsed,
+                context->progressPrefillTokens / safeElapsed,
+                context->progressDecodeTokens / safeElapsed, effectiveReused);
+        }
+        context->progressPrefillTokens = 0;
+        context->progressDecodeTokens = 0;
+        context->progressLastReport = now;
+    }
+
+    namespace {
         // Only the single-request forward splits a long text input into chunks.
         // A restored prefix already owns a request slot and can enter the decode
         // pass with many prompt tokens still to consume.
@@ -36,7 +146,6 @@ namespace fastllm {
             return chunkSize <= 0 || selectedLens.empty() ||
                 (selectedLens.front() <= chunkSize && inputLength <= (size_t)chunkSize);
         }
-
         static void SplitPrefillInput(const Data &input, int start, int count, Data &output) {
             // Keep host token/position metadata on the host while chunking.
             // Dispatching Split to GPU0 makes TP workers clone and peer-copy
@@ -498,12 +607,27 @@ namespace fastllm {
         std::lock_guard<std::mutex> lock(locker);
         // Cancelled async fetches may outlive removal. Do not immediately
         // recycle their handle for the next request (the ABA problem).
+        // 0 means "no request" across the codebase (CommitIdentity::Valid()
+        // requires a non-zero requestId; qwen3_5.cpp treats <=0 as unset),
+        // so handles start at 1 and wrap back to 1.
         int newId;
         do {
+            if (nextHandle <= 0) nextHandle = 1;
             newId = nextHandle;
-            nextHandle = nextHandle == INT_MAX ? 0 : nextHandle + 1;
+            nextHandle = nextHandle == INT_MAX ? 1 : nextHandle + 1;
         } while (dicts.find(newId) != dicts.end());
         dicts[newId] = new ResponseContext();
+        dicts[newId]->requestId = (uint64_t)newId;
+        // A-3: stable per-request owner lease. ResponseContext is raw new/delete
+        // and cannot outlive itself, so background saves hold this lease.
+        dicts[newId]->pagedPageOwnerLease = std::make_shared<PagedPageOwnerLease>();
+        dicts[newId]->pagedPageOwnerLease->requestId = (uint64_t)newId;
+        dicts[newId]->pagedPageOwnerLease->generation =
+            gPagedPageOwnerGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (GetFastllmObservabilityMode() != FastllmObservabilityMode::Off) {
+            BeginFastllmNativeRequest((uint64_t)newId);
+        }
+        dicts[newId]->progressLastReport = std::chrono::steady_clock::now();
         dicts[newId]->generation = ++nextGeneration;
         return newId;
     }
@@ -518,8 +642,13 @@ namespace fastllm {
     void ResponseContextDict::RemoveHandle(int handleId) {
         locker.lock();
         if (dicts.find(handleId) != dicts.end()) {
+            if (GetFastllmObservabilityMode() != FastllmObservabilityMode::Off)
+                FastllmEvent("lifecycle", handleId, "native_context_cleanup_begin",
+                             "ending=%d abort_requested=%d", dicts[handleId]->isEnding, int(dicts[handleId]->isAbort.load(std::memory_order_acquire)));
             delete dicts[handleId];
             dicts.erase(handleId);
+            if (GetFastllmObservabilityMode() != FastllmObservabilityMode::Off)
+                EndFastllmNativeRequest(handleId);
         }
         locker.unlock();
     }
@@ -804,9 +933,84 @@ namespace fastllm {
     void basellm::RemoveResponseContext(int handleId) {
         ResponseContext *context = responseContextDict.GetHandle(handleId);
         if (context != nullptr) {
+            if (context->isAbort.load(std::memory_order_acquire) &&
+                context->pagedPageOwnerLease) {
+                context->pagedPageOwnerLease->cancelled.store(
+                    true, std::memory_order_release);
+            }
             this->OnResponseContextRemoved(context);
         }
         responseContextDict.RemoveHandle(handleId);
+    }
+
+    void basellm::RegisterPagedPageOwners(PagedCacheManager *manager,
+                                          const std::vector<int> &pages,
+                                          const PagedCacheManager::RecycleRequestIdentity &identity) {
+        if (manager == nullptr || pages.empty() || identity.requestGeneration == 0 ||
+            !identity.ownerLease) {
+            return;
+        }
+        std::vector<std::pair<int, long long>> timestampedPages;
+        {
+            std::lock_guard<std::mutex> managerLock(manager->pageIndexLocker);
+            timestampedPages.reserve(pages.size());
+            for (int page : pages) {
+                if (page >= 0 && page < (int)manager->pageTimestamp.size()) {
+                    timestampedPages.emplace_back(page, manager->pageTimestamp[page]);
+                }
+            }
+        }
+        std::lock_guard<std::mutex> lock(this->pagedPageOwnerMutex);
+        for (const auto &entry : timestampedPages) {
+            const auto key = std::make_pair(manager, entry.first);
+            auto found = this->pagedPageOwners.find(key);
+            if (found == this->pagedPageOwners.end() ||
+                found->second.pageTimestamp != entry.second) {
+                PagedPageOwnerRecord owner;
+                owner.identity = identity;
+                owner.pageTimestamp = entry.second;
+                this->pagedPageOwners[key] = std::move(owner);
+            }
+        }
+    }
+
+    bool basellm::PeekPagedPageOwner(
+            PagedCacheManager *manager, int pageIndex,
+            PagedCacheManager::RecycleRequestIdentity &identity) {
+        if (manager == nullptr || pageIndex < 0) return false;
+        std::lock_guard<std::mutex> lock(this->pagedPageOwnerMutex);
+        auto found = this->pagedPageOwners.find({manager, pageIndex});
+        if (found == this->pagedPageOwners.end()) return false;
+        identity = found->second.identity;
+        return true;
+    }
+
+    bool basellm::ErasePagedPageOwner(
+            PagedCacheManager *manager, int pageIndex,
+            const PagedCacheManager::RecycleRequestIdentity &expected) {
+        if (manager == nullptr || pageIndex < 0) return false;
+        std::lock_guard<std::mutex> lock(this->pagedPageOwnerMutex);
+        auto found = this->pagedPageOwners.find({manager, pageIndex});
+        if (found == this->pagedPageOwners.end()) return false;
+        const auto &actual = found->second.identity;
+        if (actual.requestId != expected.requestId ||
+            actual.requestGeneration != expected.requestGeneration ||
+            actual.ownerLease != expected.ownerLease) {
+            return false;
+        }
+        this->pagedPageOwners.erase(found);
+        return true;
+    }
+
+    bool basellm::TakePagedPageOwner(PagedCacheManager *manager, int pageIndex,
+                                     PagedCacheManager::RecycleRequestIdentity &identity) {
+        if (manager == nullptr || pageIndex < 0) return false;
+        std::lock_guard<std::mutex> lock(this->pagedPageOwnerMutex);
+        auto found = this->pagedPageOwners.find({manager, pageIndex});
+        if (found == this->pagedPageOwners.end()) return false;
+        identity = found->second.identity;
+        this->pagedPageOwners.erase(found);
+        return true;
     }
 
     void ResponseContext::TryRecordPagedCache(basellm *model) {
@@ -835,7 +1039,7 @@ namespace fastllm {
     void ResponseContext::PublishPagedCacheTables(basellm *model) {
         auto *detail = inference_trace::CurrentDetail();
         inference_trace::DetailSpan recordTrace("record.descriptor_scan", detail);
-        if (!multimodalInput.empty() && prefixImages.empty()) {
+        if (!CanUsePagedPrefixCache() && prefixImages.empty()) {
             return;
         }
         bool hasLinearAttentionCache = false;
@@ -909,6 +1113,11 @@ namespace fastllm {
             reusablePrefixLen = 0;
         }
 
+        // Record the ready event on the model's persistent producer streams,
+        // before any page is made recyclable in the trie.
+        model->RecordPagedPrefixProducerEvents();
+        const bool recordOptFast = RecordOptFastEnabled();
+        SharedPageHashes sharedPageHashes;
         recordTrace.Next("record.paged_publish");
         std::map<int, std::vector<uint64_t>> recordHashes;
         const bool reuseHashes = prefixImages.empty() && prefillPreview && !prefillPreview->pageHashes.empty() && prefillPreview->tokens == allTokens;
@@ -928,23 +1137,64 @@ namespace fastllm {
             }
             if (cache.pagedKVCacheData != nullptr && !cache.pageIndex.empty() &&
                 cache.pagedKVCacheData->type == PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE) {
-                inference_trace::DetailSpan descriptorTrace("record.page_copy_hash", detail);
-                const int pageLen = cache.pagedKVCacheData->pageLen;
-                const size_t pages = cache.pageIndex.size() - (cache.lastPageLen < cache.pageLen);
-                const std::vector<uint64_t> *hashes = nullptr;
-                if (reuseHashes) {
-                    auto cached = prefillPreview->pageHashes.find(pageLen);
-                    if (cached != prefillPreview->pageHashes.end()) hashes = &cached->second;
+                PagedCacheManager *recordManager = cache.pagedKVCacheData;
+                const bool ledgerManager = recordManager->onRecordPage || recordManager->onRecyclePage;
+                if (this->multimodalInput.empty() && !ledgerManager && !recordOptFast) {
+                    // Text pages of a manager without a page ledger: publish the same page
+                    // hashes in parallel after the scan (upstream batch path). A ledger needs
+                    // token-based records and owner registration, handled below.
+                    inference_trace::DetailSpan descriptorTrace("record.page_copy_hash", detail);
+                    const int pageLen = cache.pagedKVCacheData->pageLen;
+                    const size_t pages = cache.pageIndex.size() - (cache.lastPageLen < cache.pageLen);
+                    const std::vector<uint64_t> *hashes = nullptr;
+                    if (reuseHashes) {
+                        auto cached = prefillPreview->pageHashes.find(pageLen);
+                        if (cached != prefillPreview->pageHashes.end()) hashes = &cached->second;
+                    }
+                    if (!hashes) {
+                        auto &computed = recordHashes[pageLen];
+                        const size_t count = std::min(allTokens.size() / pageLen, pages);
+                        for (size_t i = computed.size(); i < count; ++i)
+                            computed.push_back(HashPrefixPage(allTokens, i * pageLen, pageLen));
+                        hashes = &computed;
+                    }
+                    if (detail) detail->Count("record.page_count", pages);
+                    publications.push_back({cache.pagedKVCacheData, hashes, &cache});
+                } else {
+                    if (this->multimodalInput.empty()) {
+                        if (recordOptFast) {
+                            // RECORDOPT: the text range is the same for every
+                            // manager of this checkpoint, so hash it once. The
+                            // manager validates the hashes and falls back to its
+                            // inline computation if anything differs.
+                            PagedCacheManager *manager = cache.pagedKVCacheData;
+                            const PagedCacheManager::PageHashes *hashes = sharedPageHashes.Get(
+                                this->allTokens, manager->pageLen,
+                                manager->onRecordPage || manager->onRecyclePage);
+                            manager->RecordRangePrehashed(this->allTokens.data(),
+                                                          this->allTokens.size(),
+                                                          cache.pageIndex, nullptr, *hashes);
+                        } else {
+                            cache.pagedKVCacheData->Record(this->allTokens, cache.pageIndex);
+                        }
+                    } else {
+                        // Do not publish uncomputed prompt tokens during a chunked prefill.
+                        const int length = std::min((int)this->allTokens.size(), pagedCacheTokenLen(cache));
+                        std::vector<int> committed(this->allTokens.begin(), this->allTokens.begin() + length);
+                        cache.pagedKVCacheData->Record(committed, cache.pageIndex, PrefixCachePageKeys());
+                    }
+                    // A-3: capture the owning request at the moment its pages are
+                    // published, never later at eviction time.
+                    if (model != nullptr && this->pagedPageOwnerLease &&
+                        this->pagedPageOwnerLease->generation != 0) {
+                        PagedCacheManager::RecycleRequestIdentity owner;
+                        owner.requestId = this->requestId;
+                        owner.requestGeneration = this->pagedPageOwnerLease->generation;
+                        owner.ownerLease = this->pagedPageOwnerLease;
+                        model->RegisterPagedPageOwners(cache.pagedKVCacheData,
+                                                       cache.pageIndex, owner);
+                    }
                 }
-                if (!hashes) {
-                    auto &computed = recordHashes[pageLen];
-                    const size_t count = std::min(allTokens.size() / pageLen, pages);
-                    for (size_t i = computed.size(); i < count; ++i)
-                        computed.push_back(HashPrefixPage(allTokens, i * pageLen, pageLen));
-                    hashes = &computed;
-                }
-                if (detail) detail->Count("record.page_count", pages);
-                publications.push_back({cache.pagedKVCacheData, hashes, &cache});
             }
         };
         for (int i = 0; i < (int)this->pastKeyValues.size(); i++) {
@@ -989,6 +1239,8 @@ namespace fastllm {
         (void)context;
         return false;
     }
+
+    void basellm::RecordPagedPrefixProducerEvents() {}
 
     int basellm::QueryPagedPrefixCacheExtra(ResponseContext *context, int maxCachedLen) const {
         (void)context;
@@ -1595,6 +1847,16 @@ namespace fastllm {
         return result;
     }
 
+    std::vector<int> basellm::ForwardMultimodalContext(
+            ResponseContext *context, const Data &inputIds,
+            const Data &attentionMask, const Data &positionIds,
+            const GenerationConfig &generationConfig,
+            const LastTokensManager &lastTokens,
+            std::vector<std::vector<float>*> *logits) {
+        return ForwardMultimodal(inputIds, attentionMask, positionIds,
+            context->pastKeyValues, context->multimodalInput,
+            generationConfig, lastTokens, logits);
+    }
     // Manager topology is stable while one scheduling pass holds dictLocker.
     // Enumerate/deduplicate it once for all waiting prompts in that pass.
     struct ResidentPrefixManagers {
@@ -1673,7 +1935,7 @@ namespace fastllm {
     // companion state. Called while scheduling is locked, between forwards.
     static PagedCacheManager *RestoreResidentPrefixImpl(basellm *model, ResponseContext *ctx, bool tryHost = true, int *fullMatch = nullptr, PDResidentPrefixHints *hints = nullptr) {
         if (fullMatch) *fullMatch = 0;
-        if ((model->kvMemConfig.enabled && !model->SupportsKvMemPrefixCache()) || !ctx->multimodalInput.empty() || ctx->cacheLen != 0 ||
+        if ((model->kvMemConfig.enabled && !model->SupportsKvMemPrefixCache()) || !ctx->CanUsePagedPrefixCache() || ctx->cacheLen != 0 ||
             ctx->intParams.count("paged_prefix_restore_disabled")) return nullptr;
         PagedCacheManager *probeManager = nullptr;
         bool queryUnboundedLayersOnly = false;
@@ -1711,18 +1973,34 @@ namespace fastllm {
                                        hints->tokens.begin()).first - preview.tokens.begin();
             }
             std::map<PagedCacheManager*, std::vector<int> > queriedPages;
+            // vLLM prepare_load / SGLang inc_lock_ref: lookup and protection are
+            // atomic with eviction (a background SSD promotion can allocate).
+            // The lookup references are dropped when this restore returns; the
+            // request takes its own references through Pick below.
+            struct QueryLeases {
+                decltype(queriedPages) &pages;
+                ~QueryLeases() {
+                    for (auto &entry : pages) entry.first->ReleasePageIndices(entry.second);
+                }
+            } queryLeases{queriedPages};
             auto queryManager = [&](PagedCacheManager *manager) -> std::vector<int>& {
                 auto it = queriedPages.find(manager);
                 if (it == queriedPages.end()) {
                     std::vector<int> pages;
-                    auto &match = preview.matches[manager];
-                    if (hints && common >= size_t(manager->pageLen)) {
-                        auto old = hints->matches.find(manager);
-                        if (old != hints->matches.end() && old->second.pages > match.pages &&
-                            size_t(old->second.pages) <= common / manager->pageLen)
-                            match = old->second;
+                    if (ctx->multimodalInput.empty()) {
+                        auto &match = preview.matches[manager];
+                        if (hints && common >= size_t(manager->pageLen)) {
+                            auto old = hints->matches.find(manager);
+                            if (old != hints->matches.end() && old->second.pages > match.pages &&
+                                size_t(old->second.pages) <= common / manager->pageLen)
+                                match = old->second;
+                        }
+                        manager->QueryPrefix(preview.Hashes(manager->pageLen), match, pages, true);
+                    } else {
+                        // Media pages carry position/identity keys that text-page
+                        // hashes cannot express; keep the keyed token lookup.
+                        manager->Query(ctx->currentTokens, pages, ctx->PrefixCachePageKeys(), nullptr, true);
                     }
-                    manager->QueryPrefix(preview.Hashes(manager->pageLen), match, pages);
                     it = queriedPages.insert(std::make_pair(manager, std::move(pages))).first;
                 }
                 return it->second;
@@ -1994,6 +2272,9 @@ namespace fastllm {
                         ctx->currentTokens.begin(),
                         ctx->currentTokens.begin() + cachedLen);
                     ctx->cacheLen = cachedLen;
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+                    model->OnPersistentPrefixRestored(ctx);
+#endif
                 } else {
                     // A prefix hit is useful only when its
                     // complete model state can be restored.
@@ -2156,6 +2437,7 @@ namespace fastllm {
 
         // 辅助lambda：释放一个请求占用的所有KV Cache分页，并以allTokens重新初始化为pending prefill状态
         auto releaseAndReinitRequest = [&](ResponseContext *ctx) {
+            model->ResetPersistentPrefixRestore(ctx);
             for (int i = 0; i < model->block_cnt; i++) {
                 auto &kvFirst = ctx->pastKeyValues[i].first;
                 auto &kvSecond = ctx->pastKeyValues[i].second;
@@ -2164,6 +2446,7 @@ namespace fastllm {
             }
             ctx->currentTokens = ctx->allTokens;
             ctx->preTokens = 0;
+            ctx->prefillRemain = (int)ctx->allTokens.size();
             ctx->cacheLen = 0;
             ctx->intParams.clear();
         };
@@ -2531,7 +2814,11 @@ namespace fastllm {
 
             for (auto &it: model->responseContextDict.dicts) {
                 if (it.second->isAbort) {
-                    it.second->TryRecordPagedCache(model);
+                    // Do not publish an aborted prefix here. This loop runs with
+                    // dictLocker held on the scheduler thread; for long contexts the
+                    // synchronous record/publish blocks every API thread and makes
+                    // later requests look permanently queued. Dropping the partial
+                    // prefix only costs one future cache miss.
                     abortHandles.push_back(it.first);
                     continue;
                 }
@@ -2726,6 +3013,14 @@ namespace fastllm {
                     }
 
                     if (isPrompt) {
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+                        // kvMemConfig owns KV management exclusively and never uses the
+                        // paged/persistent prefix cache (same gate as qwen3_5.cpp).
+                        if (!model->kvMemConfig.enabled) {
+                            model->PreparePersistentPrefixCache(ctx);
+                            if (model->PersistentPrefixRestorePending(ctx)) continue;
+                        }
+#endif
                         if (!model->CanAdmitResponseContext(ctx)) continue;
                         if (auto *manager = RestoreResidentPrefix(model, ctx)) {
                             std::lock_guard<std::mutex> guard(manager->pageIndexLocker);
@@ -3026,18 +3321,18 @@ namespace fastllm {
                 Data inputIds = Data(DataType::FLOAT32, {1, (int) ids.size()}, ids);
                 std::vector<int> ret;
                 int chunkedPrefillToken = -1;
+                const uint64_t nativeStepBeginNs = GetFastllmObservabilityMode() == FastllmObservabilityMode::Off ? 0 : FastllmObservationTimestampNs();
                 std::chrono::system_clock::time_point profileStartTime;
                 if (printProfile) {
                     profileStartTime = std::chrono::system_clock::now();
                     ClearProfiler();
                 }
                 if (isSingleMultimodal) {
-                    ret = model->ForwardMultimodal(
+                    ret = model->ForwardMultimodalContext(
+                        singleContext,
                         inputIds,
                         attentionMasks[0] == nullptr ? Data() : *attentionMasks[0],
                         positionIds[0] == nullptr ? Data() : *positionIds[0],
-                        singleContext->pastKeyValues,
-                        singleContext->multimodalInput,
                         generationConfigs[0],
                         tokensManager,
                         &logits
@@ -3166,15 +3461,30 @@ namespace fastllm {
                     PrintLoopProfile("new", seqLens, (int)ret.size(), profileStartTime);
                 }
 
+                const uint64_t nativeStepEndNs = nativeStepBeginNs ? FastllmObservationTimestampNs() : 0;
                 forwardLocker.unlock();
                 dictLocker.lock();
 
                 // Prefill完成后立即Record，使其他请求可以尽早命中Prefix Cache
                 for (int i = 0; i < (int)handles.size(); i++) {
+                    ResponseContext *ctx = model->responseContextDict.dicts[handles[i]];
                     if (seqLens[i] > 1) {
-                        auto &ctx = *model->responseContextDict.dicts[handles[i]];
-                        if ((int)ctx.allTokens.size() >= pageLen) {
-                            ctx.TryRecordPagedCache(model);
+                        RecordRequestPrefillProgress(ctx, seqLens[i]);
+                        if (ctx->intParams["event_prefill"] == 0) {
+                            FastllmEvent("prefill", ctx->requestId, "prefill",
+                                         "tokens=%d", seqLens[i]);
+                            ctx->intParams["event_prefill"] = 1;
+                        }
+                    } else {
+                        if (ctx->intParams["event_decode"] == 0) {
+                            FastllmEvent("decode", ctx->requestId, "decode",
+                                         "phase=output");
+                            ctx->intParams["event_decode"] = 1;
+                        }
+                    }
+                    if (seqLens[i] > 1) {
+                        if ((int)ctx->allTokens.size() >= pageLen) {
+                            ctx->TryRecordPagedCache(model);
                         }
                     }
                 }
@@ -3195,16 +3505,31 @@ namespace fastllm {
 
                 for (int i = 0; i < handles.size(); i++) {
                     ResponseContext *ctx = tokenContexts[i];
+                    const bool nativePrompt = ctx->curTokens == 0;
+                    if ((int)ret.size() != (int)handles.size()) {
+                        // The forward returned a short result because the request
+                        // was aborted mid-prefill. Never index past the vector;
+                        // mark the context ending and let the abort path release it.
+                        ctx->isEnding = true;
+                        continue;
+                    }
                     int curRet = ret[i];
+                    // The first committed token of a prompt step is the prompt
+                    // commit; pending speculative tokens popped below are decode.
+                    bool commitPrompt = nativePrompt;
                     do {
                         if (curRet == model->eos_token_id || model->eos_token_ids.find(curRet) != model->eos_token_ids.end()) {
                             ctx->isEnding = true;
                             ctx->TryRecordPagedCache(model);
+                            FastllmEvent("output", ctx->requestId, "native_generation_finished",
+                                         "reason=eos output_tokens=%d", ctx->curTokens);
                         } else {
                             auto itStopTk = ctx->generationConfig.stop_token_ids.find(curRet);
                             if (itStopTk != ctx->generationConfig.stop_token_ids.end()) {
                                 ctx->isEnding = true;
                                 ctx->TryRecordPagedCache(model);
+                                FastllmEvent("output", ctx->requestId, "native_generation_finished",
+                                             "reason=stop output_tokens=%d", ctx->curTokens);
                             }
                         }
                         if (ctx->isEnding == false) {
@@ -3221,13 +3546,18 @@ namespace fastllm {
                                 ctx->tokens.Push(curRet);
                             }
                             ctx->curTokens++;
+                            commitPrompt = false;
                             if (ctx->curTokens == ctx->generationConfig.output_token_limit) {
                                 ctx->isEnding = true;
                                 ctx->TryRecordPagedCache(model);
+                                FastllmEvent("output", ctx->requestId, "native_generation_finished",
+                                             "reason=output_limit output_tokens=%d", ctx->curTokens);
                             } else if ((maxTotalLens > 0 && (int)ctx->allTokens.size() >= maxTotalLens) ||
                                        ctx->allTokens.size() >= model->max_positions) {
                                 ctx->isEnding = true;
                                 ctx->TryRecordPagedCache(model);
+                                FastllmEvent("output", ctx->requestId, "native_generation_finished",
+                                             "reason=context_limit output_tokens=%d", ctx->curTokens);
                             }
                         }
                         if (ctx->isEnding || !model->PopPendingResponseToken(ctx, curRet, curRet)) break;
@@ -3235,6 +3565,7 @@ namespace fastllm {
                         ++ctx->preTokens;
                         if (model->verbose) ++genTokens;
                     } while (true);
+                    ReportRequestProgress(ctx, nativePrompt ? "prefill" : "decode", ctx->isEnding);
                 }
                 model->NotifyResponseReady();
                 ReleasePendingResultLogits(logits);
@@ -3686,6 +4017,7 @@ namespace fastllm {
                         std::vector<ResponseContext *> selectedContexts;
                         std::vector <GenerationConfig> generationConfigs;
                         std::vector <std::vector <float>* > logits;
+
                         attentionMasks.reserve(maxBatch);
                         positionIds.reserve(maxBatch);
                         ids.reserve(maxBatch);
@@ -3866,6 +4198,9 @@ namespace fastllm {
                             }
                         }
                         auto restartPrefill = [&](ResponseContext *ctx) {
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+                            model->ResetPersistentPrefixRestore(ctx);
+#endif
                             if (ctx->replayingKV) {
                                 model->ReleaseKVForReplay(ctx);
                             } else {
@@ -3976,6 +4311,7 @@ namespace fastllm {
                         std::set<int> plannedPrefills;
                         std::map<int, int> plannedTokens;
                         bool deferPrefill = false;
+                        bool hasPendingPersistentRestore = false;
                         if (batchPrefill) {
                             inference_trace::DetailRegion previewRegion("prefill_preview");
                             int pendingRequests = 0;
@@ -4014,6 +4350,15 @@ namespace fastllm {
                                     const int group = model->GetPrefillBatchGroup(ctx);
                                     if (ctx->cacheLen + ctx->currentTokens.size() > (size_t)maxTotalLens ||
                                         ctx->cacheLen + ctx->currentTokens.size() > (size_t)maxPromptTokens) continue;
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+                                    if (!ctx->prefillOffset && !model->kvMemConfig.enabled) {
+                                        model->PreparePersistentPrefixCache(ctx);
+                                        if (model->PersistentPrefixRestorePending(ctx)) {
+                                            hasPendingPersistentRestore = true;
+                                            continue;
+                                        }
+                                    }
+#endif
                                     if (!model->CanAdmitResponseContext(ctx)) continue;
                                     if (candidates >= requestLimit) { batchFull = capacityLimited = true; break; }
                                     if (!ctx->prefillOffset && newCandidates >= slots) {
@@ -4114,6 +4459,15 @@ namespace fastllm {
                                     auto *ctx = order.context;
                                     if (ctx->cacheLen + ctx->currentTokens.size() > (size_t)maxTotalLens ||
                                         ctx->cacheLen + ctx->currentTokens.size() > (size_t)maxPromptTokens) continue;
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+                                    if (!ctx->prefillOffset && !model->kvMemConfig.enabled) {
+                                        model->PreparePersistentPrefixCache(ctx);
+                                        if (model->PersistentPrefixRestorePending(ctx)) {
+                                            hasPendingPersistentRestore = true;
+                                            continue;
+                                        }
+                                    }
+#endif
                                     if (!ctx->prefillOffset && (admitted >= slots || !model->CanAdmitResponseContext(ctx))) continue;
                                     if (!ctx->prefillOffset && (modelPageAdmission || model->DeferHistoryCacheRestore()) &&
                                         !restoreSelectedPrefix(ctx)) continue;
@@ -4218,6 +4572,16 @@ namespace fastllm {
                                     it.second->error = ResponseContextErrorPromptTooLong;
                                     continue;
                                 }
+
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+                                if (isPrompt && !batchPrefill && !it.second->prefillOffset && !model->kvMemConfig.enabled) {
+                                    model->PreparePersistentPrefixCache(it.second);
+                                    if (model->PersistentPrefixRestorePending(it.second)) {
+                                        hasPendingPersistentRestore = true;
+                                        continue;
+                                    }
+                                }
+#endif
 
                                 // The reserve is an admission-control heuristic.  It must not
                                 // reject the only pending request forever when the configured
@@ -4440,6 +4804,13 @@ namespace fastllm {
                                 pastKeyValue1 = &singleContext->pastKeyValues;
                                 isSingleText = singleContext->multimodalInput.empty();
                             }
+                            if (prefillTokens > 0 && GetFastllmObservabilityMode() != FastllmObservabilityMode::Off) {
+                                for (int h : handles) {
+                                    auto itCtx = model->responseContextDict.dicts.find(h);
+                                    if (itCtx != model->responseContextDict.dicts.end() && itCtx->second->curTokens == 0) {
+                                    }
+                                }
+                            }
                             if (trace) trace->Mark("batch_finalize_ms");
                             dictLocker.unlock();
                             forwardLocker.lock();
@@ -4460,6 +4831,9 @@ namespace fastllm {
                                 ClearProfiler();
                             }
                             auto prefillStartTime = std::chrono::steady_clock::now();
+                            const uint64_t nativeStepBeginNs = GetFastllmObservabilityMode() == FastllmObservabilityMode::Off
+                                ? 0 : FastllmObservationTimestampNs();
+                            uint64_t nativeStepEndNs = 0;
                             if (trace) trace->Mark("pre_forward_ms");
 #ifdef USE_CUDA
                             try {
@@ -4523,6 +4897,7 @@ namespace fastllm {
                                     }
                                     for (int st = 0; st < len; ) {
                                         auto chunkStartTime = std::chrono::steady_clock::now();
+                                        const uint64_t chunkObsBeginNs = nativeStepBeginNs ? FastllmObservationTimestampNs() : 0;
                                         int curLen = std::min(st == 0 ? first : part, len - st);
                                         Data curInput, curPositionIds;
                                         SplitPrefillInput(inputIds, st, curLen, curInput);
@@ -4531,6 +4906,9 @@ namespace fastllm {
                                         ret = std::vector <int> {model->Forward(curInput, Data(), curPositionIds,
                                             *pastKeyValue1, generationConfigs[0], tokensManager, logits[0])};
                                         st += curLen;
+                                        if (chunkObsBeginNs && singleContext != nullptr) {
+                                            const uint64_t chunkObsEndNs = FastllmObservationTimestampNs();
+                                        }
                                         if (model->verbose) {
                                             double spend = std::chrono::duration<double>(
                                                 std::chrono::steady_clock::now() - chunkStartTime).count();
@@ -4541,10 +4919,27 @@ namespace fastllm {
                                     }
                                 } else {
                                     if (!mediaForward.empty()) {
+                                        const auto multimodalForwardBegin =
+                                            std::chrono::steady_clock::now();
+                                        if (prefillTokens > 0) {
+                                            FastllmEvent(
+                                                "prefill", singleContext->requestId,
+                                                "multimodal_forward_begin",
+                                                "input_tokens=%d", (int)inputIds.Count(0));
+                                        }
                                         ret = ForwardMediaRequest(model, *singleContext, inputIds,
                                                             attentionMasks[0] == nullptr ? Data() : *attentionMasks[0],
                                                             *positionIds[0],
                                                             generationConfigs[0], tokensManager, &logits);
+                                        if (prefillTokens > 0) {
+                                            FastllmEvent(
+                                                "prefill", singleContext->requestId,
+                                                "multimodal_forward_end",
+                                                "elapsed_ms=%.3f output_rows=%zu",
+                                                std::chrono::duration<double, std::milli>(
+                                                    std::chrono::steady_clock::now() - multimodalForwardBegin).count(),
+                                                ret.size());
+                                        }
                                     } else {
                                         if (isSingleText && seqLens[0] >= 64 && !pastKeyValue1->empty()) {
                                             model->HintPrefillTokens(&(*pastKeyValue1)[0].first, inputIds, part);
@@ -4556,6 +4951,7 @@ namespace fastllm {
                                     }
                                 }
                             }
+                            nativeStepEndNs = nativeStepBeginNs ? FastllmObservationTimestampNs() : 0;
                             decodeBudget.Update(prefillTokens > 0, std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - prefillStartTime).count(),
                                 activeDecode >= std::max(1, model->prefillBatchPolicy.minDecodeRequests), scheduling.fairnessMs);
@@ -4647,20 +5043,25 @@ namespace fastllm {
                             for (int i = 0; i < handles.size(); i++) {
                                 inference_trace::DetailSpan tokenTrace("lookup", detail);
                                 auto &it = *model->responseContextDict.dicts.find(handles[i]);
+                                const bool nativePrompt = it.second->curTokens == 0;
                                 tokenTrace.Next("stop_check_and_record");
                                 if (generationConfigs[i].prefill_chunk_remaining > 0) {
                                     it.second->prefillOffset += seqLens[i];
                                     it.second->prefillQueuedAt = PrefillBatchPolicy::Clock::now();
+                                    ReportRequestProgress(it.second, "prefill", false);
                                     continue; // No sampling, output, EOS, grammar or output-limit update.
                                 }
                                 it.second->prefillOffset = 0;
                                 it.second->replayingKV = false;
                                 int curRet = ret[i];
                                 size_t suffixIndex = 0;
+                                bool commitPrompt = nativePrompt;
                                 do {
                                     tokenTrace.Next("token_state_and_queue");
-                                    if (model->CommitGeneratedToken(*it.second, curRet, maxTotalLens))
+                                    if (model->CommitGeneratedToken(*it.second, curRet, maxTotalLens)) {
                                         QueueGeneratedResultLogits(it.second, logits, i);
+                                        commitPrompt = false;
+                                    }
                                     if (it.second->isEnding) break;
                                     if (haveSuffixes) {
                                         if (suffixIndex == verifiedSuffixes[i].size()) break;
@@ -4670,6 +5071,7 @@ namespace fastllm {
                                     ++it.second->preTokens;
                                     if (model->verbose) ++genTokens;
                                 } while (true);
+                                ReportRequestProgress(it.second, nativePrompt ? "prefill" : "decode", it.second->isEnding);
                             }
                             {
                                 inference_trace::DetailSpan notifyTrace("notify_consumers", detail);
@@ -4682,10 +5084,11 @@ namespace fastllm {
                             postRegion.Stop();
                             if (trace) trace->Mark("postprocess_ms");
                         } else {
-                            if (requestStorageBlocked) {
+                            if (requestStorageBlocked || hasPendingPersistentRestore) {
                                 // A retained slot may be released by an output
-                                // consumer or another owner. Retry without
-                                // terminating an unrelated active request.
+                                // consumer or another owner, or an async SSD
+                                // prefix restore may still be in flight. Retry
+                                // without terminating an unrelated active request.
                                 model->dictCV.wait_for(dictLocker, std::chrono::milliseconds(10));
                                 continue;
                             }
@@ -4727,7 +5130,7 @@ namespace fastllm {
                         if (trace) trace->Mark("cleanup_ms");
 
                         if (seqLens.size() == 0) {
-                            if (!waitingPD.empty() || pendingReceivers) model->dictCV.wait_for(dictLocker, std::chrono::milliseconds(10));
+                            if (!waitingPD.empty() || pendingReceivers || hasPendingPersistentRestore) model->dictCV.wait_for(dictLocker, std::chrono::milliseconds(10));
                             else model->dictCV.wait(dictLocker);
                         }
                     }
@@ -4746,6 +5149,7 @@ namespace fastllm {
         context->inputTokens = (int)inputTokens.size();
         context->currentTokens = inputTokens;
         context->allTokens = inputTokens;
+        context->prefillRemain = (int)inputTokens.size();
         context->generationConfig = generationConfig;
         context->multimodalInput = multimodalInput;
         context->tokens = LastTokensUnit(generationConfig.last_n);
@@ -4841,6 +5245,20 @@ namespace fastllm {
         return true;
     }
 
+    bool basellm::GetResponseObservation(int handleId, ResponseObservation &observation) {
+        std::unique_lock<std::mutex> dictLocker(this->dictLocker);
+        ResponseContext *context = responseContextDict.GetHandle(handleId);
+        observation = ResponseObservation{};
+        if (context == nullptr) return false;
+        observation.nativeHandle = context->requestId;
+        const int inputTokens = std::max(0, context->inputTokens);
+        observation.cachedInputTokens = std::min(inputTokens, std::max(0, context->cacheLen));
+        observation.missedInputTokens = inputTokens - observation.cachedInputTokens;
+        observation.outputTokens = std::max(0, context->curTokens);
+        observation.cacheSegments = context->cacheSegments;
+        return true;
+    }
+
     void basellm::AbortResponse(int handleId) {
         AbortResponse(handleId, 0);
     }
@@ -4850,7 +5268,11 @@ namespace fastllm {
             std::lock_guard<std::mutex> lock(dictLocker);
             ResponseContext *context = responseContextDict.GetHandle(handleId);
             if (!context || (generation && context->generation != generation)) return;
-            context->isAbort = true;
+            context->isAbort.store(true, std::memory_order_release);
+            if (context->pagedPageOwnerLease) {
+                context->pagedPageOwnerLease->cancelled.store(
+                    true, std::memory_order_release);
+            }
         }
         NotifyResponseReady();
     }
@@ -4903,7 +5325,8 @@ namespace fastllm {
                     if (context->resultTokenQueue.empty() && context->isEnding) {
                         const auto error = context->error;
                         status = error == ResponseContextErrorPromptTooLong ? -2 :
-                            error == ResponseContextErrorRuntime ? -3 : -1;
+                            error == ResponseContextErrorCapacityUnavailable ? -3 :
+                            error == ResponseContextErrorRuntime ? -5 : -1;
                         RemoveResponseContext(handles[i]);
                         retired = true;
                     }
@@ -4950,7 +5373,10 @@ namespace fastllm {
                         if (err == ResponseContextErrorPromptTooLong) {
                             return -2;
                         }
-                        if (err == ResponseContextErrorRuntime) return -3;
+                        if (err == ResponseContextErrorCapacityUnavailable) {
+                            return -3;
+                        }
+                        if (err == ResponseContextErrorRuntime) return -5;
                         return -1;
                     }
                 }
@@ -4999,8 +5425,10 @@ namespace fastllm {
                 RemoveResponseContext(handleId);
                 dictLocker.unlock();
                 NotifyResponseReady();
-                return err == ResponseContextErrorPromptTooLong ? -2 :
-                       err == ResponseContextErrorRuntime ? -3 : -1;
+                if (err == ResponseContextErrorPromptTooLong) return -2;
+                if (err == ResponseContextErrorCapacityUnavailable) return -3;
+                if (err == ResponseContextErrorRuntime) return -5;
+                return -1;
             }
             // The async Python server used to pair CanFetchResponse() with a
             // zero-sleep polling loop here.  During a long CUDA graph replay
@@ -5682,6 +6110,9 @@ namespace fastllm {
             if (contextPlan.requestedLength > 0) {
                 throw std::runtime_error("Explicit context length requires warmup to validate KV capacity.");
             }
+#if defined(FASTLLM_DISK_PREFIX_CACHE)
+            InitializePersistentPrefixCache();
+#endif
             ReportModelLoadProgress("warmup", 1, 1);
             return;
         }
@@ -5817,14 +6248,30 @@ namespace fastllm {
                                     std::vector <std::pair <Data*, Data*> > &warmupPastKeyValues,
                                     const std::vector <GenerationConfig> &warmupGenerationConfigs,
                                     const LastTokensManager &warmupLastTokens) -> std::vector<int> {
+            const bool timed = false;
+            const auto start = timed ? std::chrono::steady_clock::now()
+                                     : std::chrono::steady_clock::time_point{};
+            auto finish = [&]() {
+                if (timed) {
+                    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - start).count();
+                    printf("[Fastllm] AutoWarmup forward timing: batch=%d tokens=%llu time=%lld us.\n",
+                           batch, (unsigned long long)warmupInputIds.Count(0), (long long)us);
+                    fflush(stdout);
+                }
+            };
             if (useGPUForwardForWarmup) {
-                return ForwardGPU(batch, warmupInputIds, warmupAttentionMasks, warmupPositionIds,
-                                  warmupSeqLens, warmupPastKeyValues, warmupGenerationConfigs,
-                                  warmupLastTokens, nullptr);
+                auto result = ForwardGPU(batch, warmupInputIds, warmupAttentionMasks, warmupPositionIds,
+                                         warmupSeqLens, warmupPastKeyValues, warmupGenerationConfigs,
+                                         warmupLastTokens, nullptr);
+                finish();
+                return result;
             }
-            return ForwardV2(batch, warmupInputIds, warmupAttentionMasks, warmupPositionIds,
-                             warmupSeqLens, warmupPastKeyValues, warmupGenerationConfigs,
-                             warmupLastTokens, nullptr);
+            auto result = ForwardV2(batch, warmupInputIds, warmupAttentionMasks, warmupPositionIds,
+                                    warmupSeqLens, warmupPastKeyValues, warmupGenerationConfigs,
+                                    warmupLastTokens, nullptr);
+            finish();
+            return result;
         };
 
         auto captureWarmupPagedCacheManager = [&](std::vector <std::pair <Data, Data> > &storage) {

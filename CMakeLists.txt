@@ -42,6 +42,22 @@ option(BUILD_LINGBOT_WORLD "build native LingBot-World 2.0" OFF)
 option(BUILD_MINIMAX_H3 "build native MiniMax-H3" OFF)
 option(BUILD_DUO "build native Duo streaming realization backend" OFF)
 option(FASTLLM_MERGE_MEDIA "Link all media inference backends into the Linux CUDA wheel core" OFF)
+# ---- Persistent SSD prefix cache dependencies (enabled on Linux/Unix when OpenSSL + SQLite3 exist) ----
+find_package(OpenSSL QUIET)
+find_package(SQLite3 QUIET HINTS "$ENV{CONDA_PREFIX}")
+if (NOT SQLite3_FOUND)
+    find_path(SQLite3_INCLUDE_DIR sqlite3.h HINTS "$ENV{CONDA_PREFIX}/include")
+    find_library(SQLite3_LIBRARY sqlite3 HINTS "$ENV{CONDA_PREFIX}/lib")
+    find_package(SQLite3 QUIET)
+endif()
+if (OpenSSL_FOUND AND SQLite3_FOUND AND UNIX AND NOT APPLE)
+    message(STATUS "SSD prefix cache: OpenSSL + SQLite3 found -> disk_prefix_cache enabled")
+    add_compile_definitions(FASTLLM_DISK_PREFIX_CACHE)
+    list(APPEND FASTLLM_LINKED_LIBS OpenSSL::Crypto SQLite::SQLite3)
+else()
+    message(STATUS "SSD prefix cache: OpenSSL/SQLite3 unavailable or unsupported OS -> disk_prefix_cache disabled")
+endif()
+
 if(FASTLLM_MERGE_MEDIA)
     if(NOT (MAKE_WHL_X86 AND USE_CUDA AND CMAKE_SYSTEM_NAME STREQUAL "Linux"))
         message(FATAL_ERROR "FASTLLM_MERGE_MEDIA requires a Linux x86 CUDA wheel build")
@@ -296,6 +312,18 @@ set(FASTLLM_CXX_SOURCES src/exl3.cpp src/fastllm.cpp src/pd.cpp src/models/naive
         ${CPU_DEVICE_FILES}
         ${BLOCK_FILES}
         ${GRAPH_MODEL_FILES})
+
+if (OpenSSL_FOUND AND SQLite3_FOUND AND UNIX AND NOT APPLE)
+    list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_cache.cpp)
+    # SSD prefix cache V5 is the default store; FASTLLM_PREFIX_V5=0 selects V4.
+    list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_v5.cpp)
+    # Storage configuration and capability negotiation.
+    list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_storage_config.cpp)
+    # V4 record/object-table/manifest node encoding.
+    list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_format_v4.cpp)
+    # Non-blocking write coordinator with bounded budget and lifecycle control.
+    list(APPEND FASTLLM_CXX_SOURCES src/utils/disk_prefix_write_coordinator.cpp)
+endif()
 
 include_directories(include)
 include_directories(include/utils)
@@ -1425,7 +1453,7 @@ add_library(fastllm OBJECT
             )
 # Compile the core once for executables and the Python shared library.
 set_target_properties(fastllm PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_link_libraries(fastllm PUBLIC ${FASTLLM_LINKED_LIBS})
+target_link_libraries(fastllm PUBLIC ${FASTLLM_LINKED_LIBS} ${CMAKE_DL_LIBS})
 if (TARGET fastllm_naive_indexer_sm100)
     target_link_libraries(fastllm INTERFACE ${FASTLLM_NAIVE_INDEXER_OBJECTS})
 endif()
@@ -1566,6 +1594,19 @@ if (UNIT_TEST)
     add_executable(deepseekV41StubKVRegression test/ops/deepseekV41StubKVRegression.cpp)
     target_link_libraries(deepseekV41StubKVRegression PRIVATE fastllm)
     fastllm_add_checked_test(deepseekV41StubKV deepseekV41StubKVRegression "PASS [0-9]+ scheduler stub states" 60)
+
+    # Pure-CPU prefix-cache ownership/ledger & deferred KV recycle tests.
+    find_package(Threads REQUIRED)
+    add_executable(prefix_cache_page_ledger_test
+        test/basic/test_prefix_cache_page_ledger.cpp)
+    target_include_directories(prefix_cache_page_ledger_test PRIVATE include)
+    target_link_libraries(prefix_cache_page_ledger_test PRIVATE Threads::Threads)
+    add_test(NAME prefix_cache_page_ledger COMMAND prefix_cache_page_ledger_test)
+
+    add_executable(paged_cache_deferred_recycle_test
+        test/basic/test_paged_cache_deferred_recycle.cpp)
+    target_link_libraries(paged_cache_deferred_recycle_test PRIVATE fastllm)
+    add_test(NAME paged_cache_deferred_recycle COMMAND paged_cache_deferred_recycle_test)
     add_executable(kvmem_pages_test test/basic/test_kvmem_pages.cpp src/kvmem.cpp)
     if(UNIX)
         add_executable(pd_state_test test/basic/test_pd_state.cpp)
@@ -1976,6 +2017,70 @@ if (UNIT_TEST)
             set_tests_properties(disk_moe_cache_cuda disk_moe_cache_cuda_prefill disk_moe_cache_cuda_dual
                                  PROPERTIES LABELS cuda RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 180)
         endif()
+    endif()
+    # ---- Persistent SSD prefix cache unit tests (pure CPU) ----
+    if (OpenSSL_FOUND AND SQLite3_FOUND AND UNIX AND NOT APPLE)
+        add_executable(disk_prefix_coordinator_contract_test
+            test/basic/test_disk_prefix_coordinator_contract.cpp
+            src/utils/disk_prefix_write_coordinator.cpp)
+        target_include_directories(disk_prefix_coordinator_contract_test PRIVATE include)
+        target_link_libraries(disk_prefix_coordinator_contract_test PRIVATE OpenSSL::Crypto Threads::Threads)
+        add_test(NAME disk_prefix_coordinator_contract COMMAND disk_prefix_coordinator_contract_test)
+        set_tests_properties(disk_prefix_coordinator_contract PROPERTIES TIMEOUT 60)
+
+        add_executable(d2_copy_terminal_test
+            test/basic/test_d2_copy_terminal.cpp
+            src/utils/disk_prefix_write_coordinator.cpp)
+        target_include_directories(d2_copy_terminal_test PRIVATE include)
+        target_link_libraries(d2_copy_terminal_test PRIVATE OpenSSL::Crypto Threads::Threads)
+        add_test(NAME d2_copy_terminal COMMAND d2_copy_terminal_test)
+        set_tests_properties(d2_copy_terminal PROPERTIES TIMEOUT 60)
+
+        add_executable(disk_prefix_store_test test/basic/test_disk_prefix_store_v4.cpp
+            src/utils/disk_prefix_write_coordinator.cpp
+            src/utils/disk_prefix_cache.cpp
+            src/utils/disk_prefix_v5.cpp
+            src/utils/disk_prefix_format_v4.cpp
+            src/utils/disk_prefix_storage_config.cpp
+            third_party/json11/json11.cpp)
+        target_include_directories(disk_prefix_store_test PRIVATE include)
+        target_link_libraries(disk_prefix_store_test PRIVATE OpenSSL::Crypto SQLite::SQLite3 Threads::Threads)
+        target_compile_definitions(disk_prefix_store_test PRIVATE FASTLLM_DISK_PREFIX_CACHE_TESTING=1)
+        add_test(NAME disk_prefix_store COMMAND disk_prefix_store_test)
+        set_tests_properties(disk_prefix_store PROPERTIES TIMEOUT 120 ENVIRONMENT FASTLLM_PREFIX_V5=0)
+
+        add_executable(disk_prefix_store_v5_test test/basic/test_disk_prefix_store_v5.cpp
+            src/utils/disk_prefix_write_coordinator.cpp
+            src/utils/disk_prefix_cache.cpp
+            src/utils/disk_prefix_v5.cpp
+            src/utils/disk_prefix_format_v4.cpp
+            src/utils/disk_prefix_storage_config.cpp
+            third_party/json11/json11.cpp)
+        target_include_directories(disk_prefix_store_v5_test PRIVATE include)
+        target_link_libraries(disk_prefix_store_v5_test PRIVATE OpenSSL::Crypto SQLite::SQLite3 Threads::Threads)
+        target_compile_definitions(disk_prefix_store_v5_test PRIVATE FASTLLM_DISK_PREFIX_CACHE_TESTING=1)
+        add_test(NAME disk_prefix_store_v5 COMMAND disk_prefix_store_v5_test)
+        set_tests_properties(disk_prefix_store_v5 PROPERTIES TIMEOUT 120)
+
+        add_executable(disk_prefix_hostlimit_test test/basic/test_disk_prefix_hostlimit.cpp
+            src/utils/disk_prefix_write_coordinator.cpp
+            src/utils/disk_prefix_cache.cpp
+            src/utils/disk_prefix_v5.cpp
+            src/utils/disk_prefix_format_v4.cpp
+            src/utils/disk_prefix_storage_config.cpp
+            third_party/json11/json11.cpp)
+        target_include_directories(disk_prefix_hostlimit_test PRIVATE include)
+        target_link_libraries(disk_prefix_hostlimit_test PRIVATE OpenSSL::Crypto SQLite::SQLite3 Threads::Threads)
+        target_compile_definitions(disk_prefix_hostlimit_test PRIVATE FASTLLM_DISK_PREFIX_CACHE_TESTING=1)
+        add_test(NAME disk_prefix_hostlimit COMMAND disk_prefix_hostlimit_test)
+        set_tests_properties(disk_prefix_hostlimit PROPERTIES TIMEOUT 180 ENVIRONMENT FASTLLM_PREFIX_V5=0)
+
+        add_executable(disk_prefix_format_test test/basic/test_disk_prefix_format_v4.cpp
+            src/utils/disk_prefix_format_v4.cpp)
+        target_include_directories(disk_prefix_format_test PRIVATE include)
+        target_link_libraries(disk_prefix_format_test PRIVATE OpenSSL::Crypto Threads::Threads)
+        add_test(NAME disk_prefix_format COMMAND disk_prefix_format_test)
+        set_tests_properties(disk_prefix_format PROPERTIES TIMEOUT 60)
     endif()
     find_package(Threads REQUIRED)
     add_executable(ncclSubmitRendezvousRegression test/ops/ncclSubmitRendezvousRegression.cpp)
