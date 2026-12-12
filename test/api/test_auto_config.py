@@ -1193,7 +1193,7 @@ class AutoConfigTest(unittest.TestCase):
         self.resolve(c)
         self.assertEqual((c.max_context_length, c.tokens), (1048576, 1048576))
 
-    def test_kvmem_tp_uses_tiled_workspace_and_keeps_explicit_gpu_limits(self):
+    def kvmem_tp_fixture(self):
         self.streaming_fixture()
         self.g.context = 1048576
         self.g.kv, self.g.streamed_kv = [2176] * 4, [2048] * 4
@@ -1201,21 +1201,79 @@ class AutoConfigTest(unittest.TestCase):
         self.g.tp_kv_heads, self.g.qsa_budget = 2, 2048
         self.g.activation_width, self.g.prefill_retained_width = 114688, 65536
         self.gpu = {d: dict(total=3700 << 20, free=3700 << 20) for d in (0, 1)}
-        options = ('--tp', '2', '--kvmem', '4096', '--draft', 'draft',
-                   '--speculative_algorithm', 'dflash', '--max_batch', '4')
+        return ('--kvmem', '4096', '--draft', 'draft', '--speculative_algorithm', 'dflash')
+
+    def test_kvmem_tp_prefers_one_lane_only_under_pressure(self):
+        options = self.kvmem_tp_fixture()
+        roomy = self.args(*options)
+        self.resolve(roomy)
+        self.assertEqual((roomy.max_batch, roomy.gpu_mem_ratio), (4, .95))
+
+        self.gpu[0]['free'] = 3590 << 20
+        single = self.args(*options)
+        plan = self.resolve(single)
+        self.assertEqual((plan['mode'], plan['resident_layers'], single.chunked_prefill_size), ('tp', 4, 1024))
+        self.assertEqual((single.max_batch, plan['max_batch'], single.gpu_mem_ratio), (1, 1, .95))
+        self.assertEqual((single.tokens, single.max_context_length), (1048576, 1048576))
+        manual_one = self.args(*options, '--max_batch', '1')
+        self.resolve(manual_one)
+        self.assertEqual(manual_one.tokens, single.tokens)
+        for override in [('--max_batch', '4'), ('--gpu_mem_ratio', '.98')]:
+            manual = self.args(*options, *override)
+            self.resolve(manual)
+            self.assertEqual((manual.max_batch, manual.gpu_mem_ratio), (4, .98))
+
+    def test_kvmem_tp_uses_tiled_workspace_and_keeps_explicit_gpu_limits(self):
+        options = self.kvmem_tp_fixture() + ('--tp', '2', '--max_batch', '4')
         a = self.args(*options)
         plan = self.resolve(a)
         self.assertEqual((plan['resident_layers'], a.chunked_prefill_size), (4, 1024))
-        self.assertEqual((a.max_context_length, a.tokens), (262144, 262144))
-        # Include a complete staged layer even when CUDA supports mapped KV.
-        self.assertGreater(plan['workspace_bytes_per_device'], a.max_context_length * 1024)
-        b = self.args(*options, '--gpu_mem_ratio', '.95')
+        self.assertEqual((a.gpu_mem_ratio, a.max_context_length, a.tokens), (.95, 1048576, 1048576))
+        # Only the logical-to-physical row table grows past the tile limit.
+        half = self.args(*options, '--tokens', '524288', '--max_context_length', '524288')
+        smaller = self.resolve(half)
+        self.assertEqual(plan['workspace_bytes_per_device'] - smaller['workspace_bytes_per_device'],
+                         (a.tokens - half.tokens) * 4)
+        # Both TP ranks keep their own FP32 index. The host KV budget
+        # covers the shared pool once, even with four active requests.
+        delta = a.tokens - half.tokens
+        self.assertEqual(plan['kvmem']['host_mib'] - smaller['kvmem']['host_mib'],
+                         delta * 5 * 2048 >> 20)
+        self.assertGreaterEqual(plan['host_estimated_bytes'] - smaller['host_estimated_bytes'],
+                                delta * (5 * 2048 + 2 * 4 * (128 + 128 * 4 + 4)))
+        b = self.args(*options, '--gpu_mem_ratio', '.935')
         limited = self.resolve(b)
-        self.assertEqual((b.gpu_mem_ratio, b.max_batch), (.95, 4))
+        self.assertEqual((b.gpu_mem_ratio, b.max_batch), (.935, 4))
         self.assertLess(b.max_context_length, a.max_context_length)
-        for item in (plan, limited):
+        # An optional extension of a 95% plan must not silently select 98%.
+        self.gpu[0]['free'] = 3640 << 20
+        normal = self.args(*options)
+        self.resolve(normal)
+        self.assertEqual(normal.gpu_mem_ratio, .95)
+        self.assertGreater(normal.tokens, 131072)
+        self.assertLess(normal.tokens, self.g.context)
+        c = self.args(*options, '--gpu_mem_ratio', '.98')
+        larger = self.resolve(c)
+        self.assertEqual((c.gpu_mem_ratio, c.max_context_length, c.tokens), (.98, 1048576, 1048576))
+        for item in (plan, limited, larger):
             for dev, budget in item['gpu_budget_bytes'].items():
                 self.assertLessEqual(item['gpu_estimated_bytes'][dev], budget)
+        # If even the initial window needs 98%, retain TP and the expert
+        # placement. Only the optional growth should be declined.
+        self.gpu[0]['free'] = 3500 << 20
+        tight = self.args(*options)
+        baseline = self.resolve(tight)
+        self.assertEqual((baseline['mode'], baseline['resident_layers'], tight.max_batch), ('tp', 4, 4))
+        self.assertEqual((tight.gpu_mem_ratio, tight.tokens), (.98, 131072))
+
+    def test_kvmem_tp_limits_growth_by_host_ram_and_keeps_fp4_accounting(self):
+        options = self.kvmem_tp_fixture() + ('--tp', '2', '--max_batch', '4')
+        for flag, value in [('--auto_host_memory_limit', '10g'), ('--kv_cache_dtype', 'fp4')]:
+            a = self.args(*options, flag, value)
+            plan = self.resolve(a)
+            self.assertEqual((a.max_batch, plan['resident_layers'], a.chunked_prefill_size), (4, 4, 1024))
+            self.assertLess(a.tokens, self.g.context)
+            self.assertLessEqual(plan['host_estimated_bytes'], plan['host_budget_bytes'])
 
     def test_explicit_kvmem_rejects_conflicts_and_keeps_limits(self):
         self.streaming_fixture()

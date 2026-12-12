@@ -1590,8 +1590,7 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                 not 0 < kv_resident <= context or kv_resident % 4):
             raise ValueError("Hybrid auto: unsupported exact KV streaming configuration")
         # Match Qwen4's validation: include a possible draft layer even with
-        # MTP off, plus provisional tokens and page alignment. The compressed
-        # QSA index remains on the GPU for the entire logical context.
+        # MTP off, plus provisional tokens and page alignment.
         request_capacity = (context + speculative + 4) // 4 * 4
         # Each active request owns its rounded pages, hot slots and metadata.
         logical = ((tokens + batch * (speculative + 3) + 3) // 4) * 4
@@ -1603,13 +1602,25 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
         head_copies = ranks // kv_shards
         kv_host_bytes = math.ceil(logical * (target_bytes + layer_bytes) * head_copies / MiB) * MiB
         page_metadata = (3 * (logical // 4) + 2 * (resident_total // 4) + 3 * batch) * 4 + 16 * batch
-        # The GPU index stores one pooled key per compression group. Its pinned
-        # fallback mirror stores an FP32 key and position for every source row
-        # on every TP rank. ReserveForPrefill rounds each request to 4096 rows.
-        index_row = sum((kv - raw) * model.score_divisor + 4
-                        for kv, raw in zip(model.kv, model.streamed_kv) if raw)
+        # The fallback mirror keeps FP32 keys and positions on every rank.
+        # ReserveForPrefill rounds each request to 4096 rows.
+        index_sizes = [kv - raw for kv, raw in zip(model.kv, model.streamed_kv) if raw]
+        index_row = sum(size * model.score_divisor + 4 for size in index_sizes)
         mirror_rows = (tokens + batch * (speculative + 4095)) // 4096 * 4096
         mirror_bytes = ranks * mirror_rows * index_row
+        # Match Qwen4KvMem::stageTokens and deviceIndexTokens. A single
+        # prefill workspace is reused across layers and requests. Short
+        # requests keep their own GPU index, longer ones map a host index.
+        stage_rows, index_rows = request_capacity, logical
+        table_bytes = 0
+        if args.kv_cache_dtype != "fp4":
+            stage_rows = min(request_capacity, 131072)
+            if request_capacity > stage_rows:
+                table_bytes = request_capacity * 4
+            if context > 32768 and all(size % 4 == 0 for size in index_sizes):
+                index_rows = min(logical, batch * (32768 + speculative + 3))
+                mirror_bytes += ranks * logical * sum(index_sizes)
+        stage_bytes = stage_rows * layer_bytes // kv_shards + table_bytes
     ratio = float(args.gpu_mem_ratio)
     if not 0 < ratio <= 1:
         raise ValueError("Hybrid auto: gpu_mem_ratio must be in (0, 1]")
@@ -1691,9 +1702,7 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                 workspace = _workspace_bytes(args, model, rows, context, mode, resident, gguf_mmq=gguf_mmq,
                                              qsa_ranks=ranks if streaming and explicit_kvmem else 0)
             if streaming:
-                # Stage one complete layer. Mapped host reads are a last resort:
-                # even after staging succeeds, the next projection needs space.
-                workspace += request_capacity * layer_bytes // kv_shards
+                workspace += stage_bytes
             # GGUF host prefill retains raw/canonical upload rings and
             # 256 MiB lookahead, independently of activation scratch.
             # These packed-weight buffers coexist with activation scratch and
@@ -1789,7 +1798,10 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                         raw = model.streamed_kv[layer]
                         # TP splits KV heads. The QSA index and page tables
                         # are replicated on every rank.
-                        kv_bytes = logical * (model.kv[layer] - raw) + resident_total * raw // kv_shards + page_metadata
+                        kv_bytes = index_rows * (model.kv[layer] - raw) + resident_total * raw // kv_shards + page_metadata
+                        if explicit_kvmem:
+                            # Each verifier row scores every compressed block.
+                            kv_bytes += logical * (speculative + 1) * 4 // model.score_divisor
                     capacity_kv[d] += kv_bytes
                     dense_bytes = dense[layer]
                     if model.family == "qwen35" and mode == "tp" and layer < model.layers:

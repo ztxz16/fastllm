@@ -1949,7 +1949,7 @@ class HybridAutoTest(unittest.TestCase):
                         {"compress_ratios": [0, 0, 0, 8]}):
             self.assertEqual(auto.geometry({**md, **changes}, "float16", 0).streamed_kv, [])
 
-    def test_streaming_retains_index_and_counts_draft_host_budget_and_staging(self):
+    def test_streaming_counts_tiered_index_draft_host_budget_and_staging(self):
         g, costs, gpu, ram = fixture()
         g.family, g.context = "qwen4", 131072
         g.kv, g.streamed_kv = [2176] * 4, [2048] * 4
@@ -1959,26 +1959,28 @@ class HybridAutoTest(unittest.TestCase):
         streamed = auto.plan(a, g, costs, "pp", {0: 1, 1: 1}, gpu, ram, kv_resident=32768)
         self.assertGreater(streamed["kvmem"]["host_mib"], 1280)  # 4 target + possible draft + page
         self.assertEqual(streamed["workspace_bytes_per_device"] - full["workspace_bytes_per_device"],
-                         131076 * 2048)
+                         131072 * 2048 + 131076 * 4)
         for d in gpu:
-            # Two layers/card save 384 MiB; full-layer staging costs 256 MiB
-            # and page metadata/index alignment slightly reduce the net saving.
+            # Two layers save 384 MiB of KV and 24 MiB of GPU index,
+            # minus 256 MiB for staging and the page and token tables.
             saved = full["gpu_estimated_bytes"][d] - streamed["gpu_estimated_bytes"][d]
-            self.assertGreater(saved, 120 * MiB)
-            self.assertLess(saved, 128 * MiB)
+            self.assertGreater(saved, 150 * MiB)
+            self.assertLess(saved, 152 * MiB)
         a.max_batch = 2
         a.tokens += 8193  # The shared KVMem budget need not be a multiple of the GPU page.
         concurrent = auto.plan(a, g, costs, "pp", {0: 1, 1: 1}, gpu, ram, kv_resident=32768)
         self.assertEqual(concurrent["total_tokens"], a.tokens)
         self.assertEqual(concurrent["kvmem"]["max_tokens"], a.max_context_length)
-        # Doubling the index width adds an uncompressed FP32 key per token
-        # in each of four layers. The K/V-only host_mib stays the same.
+        # Count the original FP32 mirror and the compressed mapped index
+        # separately from the K/V-only host_mib.
         wide = copy.deepcopy(g)
         wide.kv = [2304] * 4
         wider = auto.plan(a, wide, costs, "pp", {0: 1, 1: 1}, gpu, ram, kv_resident=32768)
         self.assertEqual(wider["kvmem"], concurrent["kvmem"])
+        mirror_rows = (a.tokens + 2 * 4095) // 4096 * 4096
+        logical_rows = (a.tokens + 2 * 3 + 3) // 4 * 4
         self.assertEqual(wider["host_estimated_bytes"] - concurrent["host_estimated_bytes"],
-                         ((a.tokens + 2 * 4095) // 4096 * 4096) * 128 * 4 * 4)
+                         (mirror_rows * 4 + logical_rows) * 128 * 4)
         self.assertGreater(concurrent["kvmem"]["host_mib"], streamed["kvmem"]["host_mib"])
         self.assertGreater(concurrent["gpu_estimated_bytes"][0], streamed["gpu_estimated_bytes"][0])
         a.moe_device_layers = 0

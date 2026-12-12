@@ -323,6 +323,10 @@ def _grow_qsa_window(args, plan, native_context, solve):
     # experts, shrink the prefill chunk, or reduce the serving batch.
     trial.moe_device_layers = plan["moe_device_layers"]
     trial.chunked_prefill_size = plan["chunked_prefill_size"]
+    # Never go to 98% solely to grow the pool. If the initial batch
+    # needs it, leave a margin for late graph captures on every rank.
+    automatic_ratio = "gpu_mem_ratio" not in getattr(args, "_auto_explicit", ())
+    ratio_limit = max(.95, plan["gpu_mem_ratio"])
     step = 32768
     low, high = args.max_context_length // step, (limit + step - 1) // step
     while low < high:
@@ -335,6 +339,12 @@ def _grow_qsa_window(args, plan, native_context, solve):
         except ValueError:
             high = mid - 1
             continue
+        if automatic_ratio and candidate["gpu_mem_ratio"] > .95:
+            headroom = min(budget - candidate["gpu_estimated_bytes"][d]
+                           for d, budget in candidate["gpu_budget_bytes"].items())
+            if candidate["gpu_mem_ratio"] > ratio_limit or headroom < 256 * memory.MiB:
+                high = mid - 1
+                continue
         low, plan = mid, candidate
     args.max_context_length = plan["context_tokens"]
     args.tokens = plan["total_tokens"]
@@ -837,6 +847,8 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
     rejection = "no supported CUDA topology"
     requested_pool = _requested_qsa_pool(base, model)
     grow_qsa = requested_pool and args.max_context_length <= 0 and args.tokens <= 0
+    auto_qsa_batch = (grow_qsa and model.dflash and args.max_batch <= 0 and
+                      "gpu_mem_ratio" not in explicit)
     kv_options = [requested_pool] if requested_pool else kv_residencies(base, model)
     # Try full expert residency before reserving long-context KV. The native
     # warmup measures usable capacity; hybrid and streaming keep their budgets.
@@ -1008,6 +1020,21 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
                         result, prepared, _ = max(planned, key=lambda item: (
                             bool(requested_pool and item[0]["resident_layers"] == model.layers),
                             item[0]["max_batch"], rank(item[0])[0], item[2], rank(item[0])[1:]))
+                        if (auto_qsa_batch and mode == "tp" and result["resident_layers"] == model.layers
+                                and result["max_batch"] > 1 and result["gpu_mem_ratio"] > .95):
+                            # Keep the chunk and leave room for late graph captures.
+                            single = copy.copy(prepared)
+                            single.max_batch = 1
+                            single.tokens = single.max_context_length
+                            single.moe_device_layers = 0
+                            single.chunked_prefill_size = result["chunked_prefill_size"]
+                            try:
+                                safer = solve(single)
+                            except ValueError:
+                                safer = None
+                            if safer and safer["gpu_mem_ratio"] <= .95:
+                                result, prepared = safer, single
+                                notes.append("KVMem uses max_batch=1 for GPU headroom")
                         if grow_qsa:
                             result = _grow_qsa_window(prepared, result, model.context, solve)
                         if prepared.low_gpu_mem and (model.family == "deepseek_v41" or native_hybrid_embedding):
@@ -1036,7 +1063,7 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
     if not choices:
         raise ValueError("--auto could not find a safe configuration: " + rejection)
     eligible = choices
-    if resident_window:
+    if resident_window or auto_qsa_batch:
         eligible = [item for item in eligible if item[2]["resident_layers"] == model.layers] or eligible
     if model.dflash:
         largest_batch = max(item[2]["max_batch"] for item in eligible)
