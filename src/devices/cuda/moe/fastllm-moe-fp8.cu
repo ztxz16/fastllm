@@ -1,3 +1,4 @@
+#include "devices/cuda/qwen4-sm70-fusion.h"
 //
 // FP8 MoE CUDA kernels and runtime helpers.
 //
@@ -5241,7 +5242,9 @@ static bool FastllmGetMoeNVFP4ExpertTable(fastllm::Data **weights, int weightsBa
     fastllm::Data *firstGate = weights[2];
     fastllm::Data *firstDown = weights[3];
     if (firstGate == nullptr || firstDown == nullptr ||
-        (s884 ? firstGate->dataType != fastllm::NVFP4_BLOCK_16_S884 : !FastllmMoeNVFP4IsWeightType(firstGate->dataType)) ||
+        (s884 ? (firstGate->dataType != fastllm::NVFP4_BLOCK_16_S884 &&
+                 firstGate->dataType != fastllm::NVFP4_BLOCK_16_S884_E4M3)
+              : !FastllmMoeNVFP4IsWeightType(firstGate->dataType)) ||
         firstGate->dataType != firstDown->dataType ||
         (firstGate->dataType == fastllm::NVFP4_BLOCK_16 && (firstGate->IsRepacked || firstDown->IsRepacked))) {
         return false;
@@ -5318,7 +5321,7 @@ static bool FastllmGetMoeNVFP4ExpertTable(fastllm::Data **weights, int weightsBa
     cached.gateWeights = static_cast<uint8_t **>(devicePointers.release());
     cached.downWeights = cached.gateWeights + experts;
 #ifndef USE_ROCM
-    if (s884) {
+    if (s884 && weightType == fastllm::NVFP4_BLOCK_16_S884) {
         const size_t opBytes = fastllm::awq_sm70::ResidentNvfp4WorkspaceBytes(experts);
         void *ops = FastllmCudaMalloc(opBytes * 2);
         if (ops != nullptr) {
@@ -6650,6 +6653,11 @@ void ReleaseCudaNvfp4ExpertTables(const Data *weight, int device) {
         }
         const int previous = FastllmCudaGetDevice();
         if (previous != device) FastllmCudaSetDevice(device);
+#ifndef USE_ROCM
+        if (it->second.weightType == NVFP4_BLOCK_16_S884) {
+            qwen4::RetireSm70ScaleTables(it->second.gateWeights, it->second.downWeights);
+        }
+#endif
         FastllmCudaFree(it->second.gateWeights);
         if (it->second.gateOperands) FastllmCudaFree(it->second.gateOperands);
         if (previous != device) FastllmCudaSetDevice(previous);

@@ -3637,7 +3637,8 @@ namespace fastllm {
                     // preallocated position views without changing pipeline admission.
                     const char *scalarDecode = std::getenv("FASTLLM_DSV41_SCALAR_DECODE");
                     const bool ernieDecode = model->model_struct == "ernie5_5_moe";
-                    const bool scalarPosition = fastDecodeInput || ernieDecode || (model->model_struct == "deepseek_v41" &&
+                    const bool qwen4Decode = model->model_struct == "qwen4_exp";
+                    const bool scalarPosition = fastDecodeInput || ernieDecode || qwen4Decode || (model->model_struct == "deepseek_v41" &&
                         scalarDecode && std::string(scalarDecode) == "1");
                     std::vector<std::vector<int>> verifiedSuffixes;
                     std::vector<float> decodePositions(scalarPosition ? maxBatch : 0);
@@ -3670,29 +3671,40 @@ namespace fastllm {
                     bool replanEager = false;
                     std::vector<std::pair<Data *, Data *>> pastKeyValues;
                     std::vector<uint64_t> bindingGenerations;
-                    const bool reuseBindings = ernieDecode || (fastDecodeInput && model->IsPDDecode());
+                    const bool reuseBindings = ernieDecode || qwen4Decode || (fastDecodeInput && model->IsPDDecode());
                     if (reuseBindings) bindingGenerations.resize(maxBatch);
                     pastKeyValues.reserve(size_t(maxBatch) * model->block_cnt);
+                    std::vector <Data*> attentionMasks;
+                    std::vector <Data*> positionIds;
+                    std::vector <Data*> ownedPositionIds;
+                    std::vector <float> ids;
+                    std::vector <int> seqLens;
+                    std::vector <int> handles;
+                    std::vector<ResponseContext *> selectedContexts;
+                    std::vector <GenerationConfig> generationConfigs;
+                    std::vector <std::vector <float>* > logits;
+                    attentionMasks.reserve(maxBatch);
+                    positionIds.reserve(maxBatch);
+                    ownedPositionIds.reserve(maxBatch);
+                    ids.reserve(maxBatch);
+                    seqLens.reserve(maxBatch);
+                    handles.reserve(maxBatch);
+                    selectedContexts.reserve(maxBatch);
+                    generationConfigs.reserve(maxBatch);
+                    logits.reserve(maxBatch);
                     while (true) {
                         std::unique_ptr<inference_trace::Step> trace;
                         if (traceInference) trace.reset(new inference_trace::Step());
-                        std::vector <Data*> attentionMasks;
-                        std::vector <Data*> positionIds;
-                        std::vector <Data*> ownedPositionIds;
-                        std::vector <float> ids;
-                        std::vector <int> seqLens;
+                        attentionMasks.clear();
+                        positionIds.clear();
+                        ownedPositionIds.clear();
+                        ids.clear();
+                        seqLens.clear();
                         int prefillTokens = 0;
-                        std::vector <int> handles;
-                        std::vector<ResponseContext *> selectedContexts;
-                        std::vector <GenerationConfig> generationConfigs;
-                        std::vector <std::vector <float>* > logits;
-                        attentionMasks.reserve(maxBatch);
-                        positionIds.reserve(maxBatch);
-                        ids.reserve(maxBatch);
-                        seqLens.reserve(maxBatch);
-                        handles.reserve(maxBatch);
-                        generationConfigs.reserve(maxBatch);
-                        logits.reserve(maxBatch);
+                        handles.clear();
+                        selectedContexts.clear();
+                        generationConfigs.clear();
+                        logits.clear();
 
                         if (trace) trace->Mark("allocation_ms");
                         std::unique_lock<std::mutex> dictLocker(model->dictLocker);
@@ -4546,8 +4558,18 @@ namespace fastllm {
                                                             *positionIds[0],
                                                             generationConfigs[0], tokensManager, &logits);
                                     } else {
-                                        if (isSingleText && seqLens[0] >= 64 && !pastKeyValue1->empty()) {
-                                            model->HintPrefillTokens(&(*pastKeyValue1)[0].first, inputIds, part);
+                                        if (isSingleText && !pastKeyValue1->empty()) {
+                                            const bool diskNgram = model->ngramDevice == "disk";
+                                            const auto &tokens = singleContext->currentTokens;
+                                            if (diskNgram && singleContext->prefillOffset == 0 &&
+                                                seqLens[0] > 1 && tokens.size() > (size_t)seqLens[0]) {
+                                                Data fullInputIds(DataType::FLOAT32, {1, (int)tokens.size()});
+                                                fullInputIds.Allocate(false);
+                                                std::copy(tokens.begin(), tokens.end(), reinterpret_cast<float *>(fullInputIds.cpuData));
+                                                model->HintPrefillTokens(&(*pastKeyValue1)[0].first, fullInputIds, part);
+                                            } else if (seqLens[0] >= 64 && (!diskNgram || singleContext->prefillOffset == 0)) {
+                                                model->HintPrefillTokens(&(*pastKeyValue1)[0].first, inputIds, part);
+                                            }
                                         }
                                         ret = std::vector <int> {model->Forward(inputIds,
                                                                         attentionMasks[0] == nullptr ? Data() : *attentionMasks[0],

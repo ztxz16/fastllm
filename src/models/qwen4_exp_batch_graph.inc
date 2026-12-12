@@ -3,10 +3,51 @@
 // The stage cache retains bounded shape/slot combinations across Forward calls.
 // Slot release invalidates compositions before captured storage is destroyed.
 struct Qwen4ExpModel::BatchGraph {
+    static bool HybridGraphEnabled() {
+        const char *value = std::getenv("FASTLLM_QWEN38_HYBRID_GRAPH");
+        return !value || std::strcmp(value, "1") == 0;
+    }
+    // Only the dense backbone is resident. Keep the native expert graphs
+    // between dense segments so the host dispatcher still owns each route.
+    static bool LocalHybridTarget(const Qwen4ExpModel &m) {
+#if defined(USE_NUMAS) && !defined(USE_ROCM)
+        if (m.executionMode != ExecutionMode::Hybrid || m.threadTpState || m.threadTpRank >= 0 ||
+            m.hybridOwnedPp || m.autoWarmupRunning.load() || !m.dflash || !m.MoeCudaCacheRequested() ||
+            m.dataType != FLOAT16 || m.kvMemConfig.enabled ||
+            !GetFastllmEnv().cudaGraph || GetKVCacheInCPU() || m.deviceMap.size() != 1 ||
+            !Qwen4CudaOnlyDeviceMap(m.deviceMap) || m.targetMoePlans.size() != size_t(m.block_cnt))
+            return false;
+        if (!HybridGraphEnabled()) return false;
+        return std::all_of(m.targetMoePlans.begin(), m.targetMoePlans.end(), [](const auto &p) {
+            return p.backend == ExecutionMode::Hybrid && p.weights && p.weights->size() > 2 &&
+                (*p.weights)[2] && ((*p.weights)[2]->dataType == NVFP4_BLOCK_16_E4M3 ||
+                                    (*p.weights)[2]->dataType == NVFP4_BLOCK_16_E4M3_PACKED);
+        });
+#else
+        return false;
+#endif
+    }
     // Per-rank target batches execute serially. Verification records have
     // additional asynchronous readers; DFlash features remain graph-owned.
     struct Records { Data conv, alpha, beta, rawKeys; };
-    struct SamplerWorkspace { Data scratch, candidates; };
+    struct SamplerWorkspace {
+        Data scratch, candidates;
+        int reservedRows = 0;
+        void *pinnedHost = nullptr;
+        size_t pinnedBytes = 0;
+        ~SamplerWorkspace() {
+            if (pinnedHost) { FastllmCudaHostFree(pinnedHost); pinnedHost = nullptr; }
+        }
+        void *EnsurePinnedHost(size_t bytes) {
+            if (bytes > pinnedBytes) {
+                if (FastllmCudaGraphIsCapturingFast()) return nullptr;
+                if (pinnedHost) { FastllmCudaHostFree(pinnedHost); pinnedHost = nullptr; pinnedBytes = 0; }
+                pinnedHost = FastllmCudaTryHostMalloc(bytes);
+                if (pinnedHost) pinnedBytes = bytes;
+            }
+            return pinnedHost;
+        }
+    };
     struct TargetWorkspace {
         Data logits, hidden, afterAttention, residual, input, injection, readInjection;
         Data readInput, finalRead;
@@ -86,6 +127,7 @@ struct Qwen4ExpModel::BatchGraph {
     bool usePackedDiskPle = false;
     bool capturedPackedDiskPle = false;
     bool indirectVerify = false;
+    Data fusedPleInput, fusedPleNorm;
     bool pleHistoryInPlace = false;
     bool indirectSpecIsDecode = false;
     size_t indirectSpecCount = 0;
@@ -101,6 +143,14 @@ struct Qwen4ExpModel::BatchGraph {
     std::vector<uint64_t> indirectGdnCacheKey, indirectGdnTmpKey;
     std::vector<int> indirectSpecQsaCaps;
     bool indirectSpecValid = false;
+    bool inGraphTopKValid = false;
+    bool inGraphTopKBounded = false;
+    int inGraphTopKCertK = 0;
+    bool inGraphTopKEventValid = false;
+    void *inGraphTopKReadyEvent = nullptr;
+    float inGraphTopKInv = 0.0f;
+    int inGraphTopKRows = 0;
+    int inGraphTopKWidth = 0;
     const void *ConvSpecDevice(int layer) const {
         if (!indirectVerify || layer < 0 || layer >= int(convSpecOffsets.size()) ||
             convSpecOffsets[layer] == SIZE_MAX || !indirectSpecUpload.storage.cudaData) return nullptr;
@@ -259,6 +309,15 @@ struct Qwen4ExpModel::BatchGraph {
         for (void *h : handles) FastllmCudaReleaseNativeMoeFullGraph(h);
         handles.clear(); children.clear();
         recorder.Reset(device);
+        inGraphTopKValid = false;
+        inGraphTopKBounded = false;
+        inGraphTopKCertK = 0;
+        inGraphTopKEventValid = false;
+        if (inGraphTopKReadyEvent) {
+            Qwen4CudaDeviceGuard g({device});
+            FastllmCudaEventDestroy(inGraphTopKReadyEvent);
+            inGraphTopKReadyEvent = nullptr;
+        }
     }
     void Begin(int warmups = 1) { children.clear(); ready = true; minWarmups = std::max(1, warmups); }
     template<class F> void Dense(int key, F &&body) {
@@ -266,7 +325,11 @@ struct Qwen4ExpModel::BatchGraph {
         // Rank zero pins scratch on behalf of all TP participants.
         const void *family = tpModel && tpModel->threadTpOwner
             ? static_cast<const void *>(tpModel->threadTpOwner) : targetWorkspace.get();
-        recorder.RunPrefix(segment, body, true, tpModel, minWarmups, reuseLayerScratch ? family : nullptr);
+        // Local verification has different live temporaries for each captured shape.
+        // Keep the explicit target slabs shared, and pin transient buffers to their own graph.
+        const bool privateTemps = indirectVerify && (!tpModel || !tpModel->threadTpOwner) && qwen4::DecodeFusion::Current().privateGraphTemps();
+        recorder.RunPrefix(segment, body, true, tpModel, minWarmups,
+                           reuseLayerScratch && !privateTemps ? family : nullptr);
         ready &= segment.captured;
         if (segment.captured) children.push_back(segment.graph);
     }

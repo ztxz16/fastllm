@@ -179,6 +179,8 @@ These are CLI defaults; `--auto` chooses model-specific values for options you l
 
 Qwen4 CUDA inference keeps MTP draft experts on the GPU: on the single device, on the final CUDA stage for PP, or as resident shards on each TP rank. Draft experts require additional VRAM outside the target expert-cache budget set by `--moe_cuda_cache`. CPU inference retains the configured MoE placement.
 
+Qwen4 on SM70 (V100) uses fast reductions by default. To investigate greedy output differences between ordinary decoding and DFlash2 verification, set `FASTLLM_SM70_STRICT_REDUCTION=1` before starting the process. This fixes the floating-point reduction order for supported MoE W2, local and two-GPU HyperMix, and sharded PLE kernels. It uses additional workspace memory and can slow decoding. Random samples, draft acceptance lengths, and results across different hardware may still vary. Unset the variable or set it to `0` and restart to restore the default.
+
 Qwen3.5 MTP and DFlash drafts support the following settings. Compatible paths use NVFP4 by default once the corresponding draft algorithm is enabled. Environment variables can override these defaults before startup:
 
 | Environment variable | Default | Description |

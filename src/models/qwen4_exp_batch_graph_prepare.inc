@@ -8,15 +8,23 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
     if (!GetFastllmEnv().cudaGraph || GetKVCacheInCPU() || threadTpState || (attentionDpRank >= 0 && !dpVerify) ||
         (threadTpRank >= 0 && executionMode != ExecutionMode::Gpu && !(executionMode == ExecutionMode::Hybrid && hybridEpWorld > 1)) ||
         kvMemConfig.enabled || !Qwen4CudaOnlyDeviceMap(deviceMap) || hidden.empty()) return false;
+    const bool localHybridVerify = indirectVerify && drafts.empty() && BatchGraph::LocalHybridTarget(*this);
     const bool fullHybridGraph = executionMode == ExecutionMode::Hybrid &&
-        ((threadTpRank >= 0 && hybridEpWorld > 1) || Qwen4HasExchangeExperts(weights));
+        ((threadTpRank >= 0 && hybridEpWorld > 1) || Qwen4HasExchangeExperts(weights) || localHybridVerify);
     if (executionMode == ExecutionMode::Hybrid) {
 #ifdef USE_ROCM
         // Batched hybrid graphs require the CUDA native expert child graph.
         return false;
 #else
-        const char *hybridGraph = std::getenv("FASTLLM_QWEN38_HYBRID_GRAPH");
-        if (hybridGraph && std::strcmp(hybridGraph, "1") != 0) return false;
+        if (!BatchGraph::HybridGraphEnabled()) return false;
+        if (localHybridVerify) {
+            if (!hidden.front() || hidden.front()->dims.size() != 3 || hidden.front()->dims[1] <= 0 ||
+                hidden.size() > size_t(INT_MAX / hidden.front()->dims[1])) return false;
+            const int rows = int(hidden.size()) * hidden.front()->dims[1];
+            for (const auto &plan : targetMoePlans) {
+                if (!FastllmCudaNativeMoeGraphOwner(plan.weights->data(), plan.weights->size(), rows)) return false;
+            }
+        }
         if (drafts.empty() && !fullHybridGraph) {
             int totalRows = 0;
             for (const Data *part : hidden) {
@@ -99,7 +107,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
     g.device = device; g.recorder.device = device;
     const int64_t plannedRows = servingCache ? int64_t(maxBatch) * (1LL + servingCache->verifyLookahead) : 0;
     const bool stagedVerify = attentionDpRank < 0 && packedVerify && (threadTpRank >= 0 || fullHybridGraph);
-    g.reuseLayerScratch = indirectVerify && (embedTokens || stagedVerify) && !draft && hasDFlash &&
+    g.reuseLayerScratch = indirectVerify && (embedTokens || localHybridVerify || stagedVerify) && !draft && hasDFlash &&
         plannedRows > 0 && plannedRows <= INT_MAX && count * hidden.front()->dims[1] <= size_t(plannedRows);
     g.firstLayer = firstLayer; g.endLayer = endLayer;
     std::vector<uint64_t> signature;
@@ -152,6 +160,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
         auto &ws = frames.front()->work->requestState->batchState->targetWorkspaces[device];
         if (!ws) ws = std::make_shared<TargetWorkspace>();
         g.targetWorkspace = ws;
+        ws->sampler.reservedRows = int(plannedRows);
         if (shareRecords) ws->WaitForRecords(device);
         pleHistoryCurrent = ws->pleHistoryOwner == &g;
         ws->pleHistoryOwner = &g;
@@ -172,8 +181,10 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
             if (next == pleLayer || (next == endLayer && endLayer < block_cnt)) continue;
             auto &out = g.layers[layer];
             const bool last = next == block_cnt;
-            // DFlash reads selected hidden states after the last layer.
-            if ((last || !dflash || !dflash->Captures(next)) &&
+            // DFlash reads selected hidden states after the last layer (on all TP ranks when TP4 FC is active).
+            const QwenDFlashRuntime *capDflash = dflash ? dflash.get()
+                : (threadTpOwner && !threadTpOwner->ranks.empty() ? threadTpOwner->ranks[0]->dflash.get() : nullptr);
+            if ((last || !capDflash || !capDflash->Captures(next)) &&
                 !TargetWorkspace::Bind(out.readInput, last ? ws->finalRead : ws->readInput,
                     last ? FLOAT32 : dataType, device, maxRows, 0, {1, rows, embed_dim})) return false;
             if (!last && !TargetWorkspace::Bind(out.readInjection, ws->readInjection, FLOAT32,
@@ -796,6 +807,25 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
     return true;
 }
 
+struct Qwen4DeferredPleCommitState {
+    bool deferRequested = false;
+    int device = -1;
+    std::vector<void*> dests;
+    std::vector<const void*> srcs;
+    std::vector<size_t> sizes;
+    void Flush() {
+        if (!dests.empty()) {
+            if (device >= 0) FastllmCudaSetDevice(device);
+            AssertInFastLLM(FastllmCudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(
+                dests.data(), srcs.data(), sizes.data(), int(dests.size())),
+                "Qwen deferred indirect PLE history commit failed");
+            dests.clear(); srcs.clear(); sizes.clear();
+        }
+        deferRequested = false;
+    }
+};
+static thread_local Qwen4DeferredPleCommitState qwen4DeferredPleCommit;
+
 void Qwen4ExpModel::FinishBatchGraph(BatchGraph &g, const std::vector<ForwardState*> &frames,
                                     const std::vector<BatchedRequest*> &drafts) {
     const bool draft = !drafts.empty();
@@ -832,9 +862,16 @@ void Qwen4ExpModel::FinishBatchGraph(BatchGraph &g, const std::vector<ForwardSta
             }
         }
         if (!pleDests.empty()) {
-            AssertInFastLLM(FastllmCudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(
-                pleDests.data(), pleSrcs.data(), pleSizes.data(), int(pleDests.size())),
-                "Qwen indirect PLE history commit failed");
+            if (qwen4DeferredPleCommit.deferRequested) {
+                qwen4DeferredPleCommit.device = g.device;
+                qwen4DeferredPleCommit.dests = std::move(pleDests);
+                qwen4DeferredPleCommit.srcs = std::move(pleSrcs);
+                qwen4DeferredPleCommit.sizes = std::move(pleSizes);
+            } else {
+                AssertInFastLLM(FastllmCudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(
+                    pleDests.data(), pleSrcs.data(), pleSizes.data(), int(pleDests.size())),
+                    "Qwen indirect PLE history commit failed");
+            }
         }
     }
     QsaHostMirrorTransfer::Batch mirrorBatch;

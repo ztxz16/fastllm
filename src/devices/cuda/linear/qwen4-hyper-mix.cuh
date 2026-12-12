@@ -38,7 +38,7 @@ static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data
     // Let a configured kernel policy evaluate its FP32 projection candidates.
     if (!halfNormalized && kernels::Enabled()) return false;
     const uint64_t tcMaxN = (arch == 75) ? 32ULL : (uint64_t)HyperProjectTcMaxN();
-    if (count <= tcMaxN) {
+    if (count <= tcMaxN && !(arch == 70 && halfNormalized && count >= 8)) {
         const bool tcReady = arch >= 75 && count >= 2 && (width & 7) == 0 && (rank & 7) == 0 &&
                              ((rank + 15) / 16 + (groups + 15) / 16) <= 64;
         if (scales || count == 0 || groups != 4 ||
@@ -93,7 +93,7 @@ bool TryHyperMix(bool independentDecode, const Data &normalized, const Data *hal
     const auto rows = normalized.Count(0) / normalized.dims.back();
     const int arch = FastllmCudaRuntimeArch();
     const uint64_t tcMaxN = (arch == 75) ? 32ULL : (uint64_t)HyperProjectTcMaxN();
-    return (independentDecode || (halfNormalized ? (arch >= 80 ? (rows >= 2) : (rows >= 32)) : (rows <= tcMaxN))) &&
+    return (independentDecode || (halfNormalized ? (arch >= 80 ? (rows >= 2) : (arch == 70 ? (rows >= 8) : (rows >= 32))) : (rows <= tcMaxN))) &&
         RunHyperMix(normalized, halfNormalized, down, inject, up, groups, mixedType, mixed, injection, nullptr, nullptr);
 }
 

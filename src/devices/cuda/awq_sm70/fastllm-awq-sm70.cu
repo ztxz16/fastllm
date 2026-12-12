@@ -27,6 +27,8 @@
 #include "src/turbomind/kernels/gemm/cast.h"
 #include "src/turbomind/kernels/gemm/convert.h"
 #include "src/turbomind/kernels/gemm/gemm.h"
+#include "src/turbomind/kernels/gemm/arch/config_sm70_s884.h"
+#include "src/turbomind/kernels/gemm/kernel_impl.h"
 #include "src/turbomind/kernels/gemm/matrix_ptr.h"
 #include "src/turbomind/kernels/gemm/types.h"
 #include "src/turbomind/kernels/gemm/utils.h"
@@ -1087,11 +1089,12 @@ static __global__ void groupedOperands(tm::StridedPtr *weights, tm::StridedPtr *
 
 static bool RunGroupedNvfp4(PackedLayouts layouts, int experts, int *local, int rows, int K, int N,
                             const half *input, half *output, tm::StridedPtr *w, tm::StridedPtr *v,
-                            cudaStream_t stream, bool measureTiles) {
+                            cudaStream_t stream, bool measureTiles, int *inputIdxs = nullptr) {
     tm::MatrixLayout a{turbomind::kHalf, tm::kRowMajor, rows, K, K};
     tm::MatrixLayout d{turbomind::kHalf, tm::kRowMajor, rows, N, N};
     a.num = d.num = layouts.packedWeight.num = layouts.packedScale.num = experts;
     a.offsets = d.offsets = local;
+    a.idxs = inputIdxs;
     layouts.packedWeight.ld = layouts.packedScale.ld = 0;
     tm::Operation op{};
     op.quant_b = {tm::QuantType::kK, kNvfp4GroupSize};
@@ -1102,6 +1105,41 @@ static bool RunGroupedNvfp4(PackedLayouts layouts, int experts, int *local, int 
         cudaStreamCaptureStatus capture;
         if (cudaStreamIsCapturing(stream, &capture) == cudaSuccess && capture == cudaStreamCaptureStatusNone)
             op.dispatch = tm::DispatchPolicy::kMeasure;
+    }
+    // A 32-wide K tile improves SM70 occupancy for sparse decode.
+    if (FastllmCudaRuntimeArch() == 70 && experts >= 64 && rows > 0 && rows <= 256 && (K & 31) == 0 &&
+        layouts.packedWeight.pack == (tm::HMMA_884 | tm::OPERAND_B | 1) &&
+        layouts.packedScale.pack == (tm::HMMA_884 | tm::OPERAND_V | 1)) {
+        using C = tm::sm70_s884::Config_NVF4<tm::kColMajor, 0>;
+        using DPol = turbomind::cache_policy::Default;
+        using SPol = turbomind::cache_policy::Stream;
+        auto launch = [&](auto &kernel, int swizzle = 1) {
+            tm::Workspace workspace{};
+            return kernel.Launch(op, 1.f, input, a, nullptr, {}, w, layouts.packedWeight,
+                                 v, layouts.packedScale, 0.f, output, d, output, d,
+                                 swizzle, 1, workspace, stream) == 0;
+        };
+        if (K == 2048 && N == 256 && experts == 256) {
+            // A TP4 gate/up shard has only 256 output columns. A deeper K
+            // tile suits sparse routes; with more routes a full-width tile
+            // reads the activation once. Both retain one warp along K.
+            if (rows <= 128) {
+                static tm::KernelImpl<typename C::Type<8, 128, 128, 1, 4, 1, DPol, SPol, 2, true, 1, 16>::Kernel> narrow;
+                if (launch(narrow, 0)) return true;
+            } else {
+                static tm::KernelImpl<typename C::Type<8, 256, 64, 1, 4, 1, DPol, SPol, 2, true, 1, 16>::Kernel> wide;
+                if (launch(wide, 0)) return true;
+            }
+        } else if (rows <= 64 && N == 512 && K >= 1024 && (K & 63) == 0) {
+            static tm::KernelImpl<typename C::Type<8, 128, 32, 1, 4, 2, DPol, SPol, 2, true, 1, 16>::Kernel> kC1Gate;
+            if (launch(kC1Gate)) return true;
+        } else if (N >= 2048 && (N & 255) == 0 && K <= 512) {
+            static tm::KernelImpl<typename C::Type<8, 256, 32, 1, 4, 1, DPol, SPol, 2, true, 1, 16>::Kernel> kDown;
+            if (launch(kDown)) return true;
+        } else if (N >= 512 && (N & 127) == 0 && K >= 1024) {
+            static tm::KernelImpl<typename C::Type<8, 128, 32, 1, 4, 1, DPol, SPol, 2, true, 1, 16>::Kernel> kGate;
+            if (launch(kGate)) return true;
+        }
     }
     // A no-split launch needs no shared reduction workspace across streams.
     return runtime.gemm->Run(op, 1.f, input, a, nullptr, {}, w, layouts.packedWeight,
@@ -1133,23 +1171,25 @@ bool PrepareResidentNvfp4Operands(uint8_t *const *weights, int experts, int K, i
 }
 
 bool GroupedResidentNvfp4Prepared(void *operands, int experts, int *offsets, int rows,
-                                  int K, int N, const half *input, half *output, cudaStream_t stream) {
+                                  int K, int N, const half *input, half *output, cudaStream_t stream,
+                                  int *inputIdxs) {
     PackedLayouts layouts;
     if (!operands || !MakeNvfp4Layouts(K, N, layouts)) return false;
     auto *w = static_cast<tm::StridedPtr *>(operands);
     auto *v = w + experts;
-    return RunGroupedNvfp4(layouts, experts, offsets, rows, K, N, input, output, w, v, stream, false);
+    return RunGroupedNvfp4(layouts, experts, offsets, rows, K, N, input, output, w, v, stream, false, inputIdxs);
 }
 
 bool GroupedResidentNvfp4(uint8_t *const *weights, int experts, int *offsets, int rows,
-                          int K, int N, const half *input, half *output, void *workspace, cudaStream_t stream) {
+                          int K, int N, const half *input, half *output, void *workspace, cudaStream_t stream,
+                          int *inputIdxs) {
     PackedLayouts layouts;
     if (!MakeNvfp4Layouts(K, N, layouts)) return false;
     auto *w = static_cast<tm::StridedPtr *>(workspace);
     auto *v = w + experts;
     residentOperands<<<(experts + 255) / 256, 256, 0, stream>>>(
         weights, w, v, experts, size_t(K) * N / 2, layouts.packedWeight.ld, layouts.packedScale.ld);
-    return RunGroupedNvfp4(layouts, experts, offsets, rows, K, N, input, output, w, v, stream, false);
+    return RunGroupedNvfp4(layouts, experts, offsets, rows, K, N, input, output, w, v, stream, false, inputIdxs);
 }
 
 bool GroupedNvfp4(const uint8_t *const *weights, int experts, const int *offsets,
@@ -1179,6 +1219,11 @@ bool GroupedNvfp4(const uint8_t *const *weights, int experts, const int *offsets
 
 bool FastllmCudaPackSm70Nvfp4Expert(fastllm::Data &weight, const std::string &modelType,
                                    const std::string &name, int device) {
+    return FastllmCudaPackSm70Nvfp4Expert(weight, modelType, name, std::vector<int>{device});
+}
+
+bool FastllmCudaPackSm70Nvfp4Expert(fastllm::Data &weight, const std::string &modelType,
+                                   const std::string &name, const std::vector<int> &devices) {
     using namespace fastllm;
     const bool compact = weight.dataType == NVFP4_BLOCK_16_E4M3;
     if ((!compact && weight.dataType != NVFP4_BLOCK_16) || weight.dataDevice != CPU || !weight.cpuData ||
@@ -1190,16 +1235,122 @@ bool FastllmCudaPackSm70Nvfp4Expert(fastllm::Data &weight, const std::string &mo
         !(StringEndWith(name, ".down_proj.weight") ||
           (StringEndWith(name, ".gateup_proj.weight") && weight.dims[0] % 64 == 0))) return false;
     int previous = -1;
-    if (cudaGetDevice(&previous) != cudaSuccess ||
-        (device != previous && cudaSetDevice(device) != cudaSuccess)) return false;
-    const bool supported = awq_sm70::Nvfp4Supported();
-    if (previous != device) cudaSetDevice(previous);
-    if (!supported) return false;
+    if (devices.empty() || cudaGetDevice(&previous) != cudaSuccess) return false;
+    // The SM120 warp layout is local to a single device. Never share
+    // a packed buffer between Volta and Blackwell or infer its layout
+    // from the caller's current device after restoring it.
+    bool blackwell = false;
+    int current = previous;
+    for (int device : devices) {
+        if (device != current && cudaSetDevice(device) != cudaSuccess) {
+            cudaSetDevice(previous);
+            return false;
+        }
+        current = device;
+        blackwell = FastllmCudaRuntimeArch() == 120;
+        if (blackwell ? (devices.size() != 1 || !compact) : !awq_sm70::Nvfp4Supported()) {
+            cudaSetDevice(previous);
+            return false;
+        }
+    }
+    if (current != previous) cudaSetDevice(previous);
     const int N = weight.dims[0], groups = weight.dims[1] / 16;
     const uint8_t *rawScales = compact ? GetNVFP4ScaleData(weight) : nullptr;
     if (compact && (!rawScales || weight.scales.empty())) return false;
     static const FP8E4M3ToFP32Manager e4m3;
     const int scaleRows = (N - 1) / weight.blockK + 1;
+
+    // Native FP8 E4M3 + 128-bit pair-group layout when safe (preserves exact values).
+    bool canPackE4M3 = compact && (groups % 2 == 0) && (N % 32 == 0);
+    if (canPackE4M3) {
+        const int tiles = N / 32;
+        for (int t = 0; t < tiles && canPackE4M3; ++t) {
+            const int sr0 = (t * 32) / weight.blockK;
+            const float g0 = weight.scales[size_t(sr0) * weight.scales.size() / scaleRows];
+            if (!std::isfinite(g0) || fabsf(g0) * 256.0f > 65504.0f) {
+                canPackE4M3 = false;
+                break;
+            }
+            for (int c = 0; c < 32 && canPackE4M3; ++c) {
+                const int n = t * 32 + c;
+                const int sr = n / weight.blockK;
+                const float g = weight.scales[size_t(sr) * weight.scales.size() / scaleRows];
+                if (g != g0) { canPackE4M3 = false; break; }
+                const uint8_t *rsRow = rawScales + size_t(sr) * groups;
+                for (int gi = 0; gi < groups; ++gi) {
+                    const uint8_t s = rsRow[gi];
+                    if ((s & 0x80u) != 0u || s == 0x7fu || e4m3.dict[s] * fabsf(g0) > 3.99f) {
+                        canPackE4M3 = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (blackwell && !canPackE4M3) return false;
+    if (canPackE4M3) {
+        const int tiles = N / 32;
+        const int pairGroups = groups / 2;
+        const size_t bytes = GetDataBytes(NVFP4_BLOCK_16_S884_E4M3, N, weight.dims[1]);
+        std::unique_ptr<uint8_t[]> packed(new uint8_t[bytes]);
+        auto *words128 = reinterpret_cast<uint4 *>(packed.get());
+        auto *scales16 = reinterpret_cast<uint16_t *>(packed.get() + size_t(N) * weight.dims[1] / 2);
+        auto *globalPerTile = reinterpret_cast<float *>(
+            packed.get() + size_t(N) * weight.dims[1] / 2 + size_t(N) * groups);
+        auto encodeBlock = [](const uint8_t *block, uint32_t &outLo, uint32_t &outHi) {
+            uint32_t w[2];
+            for (int i = 0; i < 2; ++i) {
+                const uint8_t *x = block + i * 4;
+                uint32_t lo = 0, hi = 0;
+                for (int j = 0; j < 4; ++j) {
+                    lo |= uint32_t(x[j] & 15) << (4 * j);
+                    hi |= uint32_t(x[j] >> 4) << (4 * j);
+                }
+                w[i] = lo | (hi << 16);
+            }
+            outLo = w[0];
+            outHi = w[1];
+        };
+        for (int t = 0; t < tiles; ++t) {
+            const int sr0 = (t * 32) / weight.blockK;
+            globalPerTile[t] = weight.scales[size_t(sr0) * weight.scales.size() / scaleRows];
+            for (int c = 0; c < 32; ++c) {
+                const int n = t * 32 + c;
+                const int sr = n / weight.blockK;
+                const uint8_t *rsRow = rawScales + size_t(sr) * groups;
+                for (int pg = 0; pg < pairGroups; ++pg) {
+                    const int g0 = pg * 2, g1 = pg * 2 + 1;
+                    uint32_t lo0, hi0, lo1, hi1;
+                    encodeBlock(weight.cpuData + (size_t(n) * groups + g0) * 8, lo0, hi0);
+                    encodeBlock(weight.cpuData + (size_t(n) * groups + g1) * 8, lo1, hi1);
+                    const size_t idx = (size_t(t) * pairGroups + pg) * 32 + c;
+                    if (blackwell) {
+                        const size_t group = idx - c;
+                        const int row = c & 7, sub = c >> 3;
+                        auto *d = reinterpret_cast<uint32_t *>(words128 + group + row * 4) + sub;
+                        d[0] = lo0; d[4] = hi0; d[8] = lo1; d[12] = hi1;
+                        auto *sc = reinterpret_cast<uint8_t *>(scales16 + group) + row * 8 + sub;
+                        sc[0] = rsRow[g0]; sc[4] = rsRow[g1];
+                        continue;
+                    }
+                    words128[idx] = make_uint4(lo0, hi0, lo1, hi1);
+                    scales16[idx] = uint16_t(rsRow[g0]) | (uint16_t(rsRow[g1]) << 8);
+                }
+            }
+        }
+        weight.FreeSpace();
+        weight.mapFile.reset();
+        weight.dataType = NVFP4_BLOCK_16_S884_E4M3;
+        weight.blockK = 1;
+        weight.scales.clear();
+        weight.cpuNVFP4Scales.clear();
+        weight.UpdateUnitSize();
+        weight.cpuData = packed.release();
+        weight.expansionSize = weight.Count(0);
+        weight.expansionBytes = bytes;
+        return true;
+    }
+
     const size_t bytes = GetDataBytes(NVFP4_BLOCK_16_S884, N, weight.dims[1]);
     std::unique_ptr<uint8_t[]> packed(new uint8_t[bytes]);
     auto *words = reinterpret_cast<uint32_t *>(packed.get());

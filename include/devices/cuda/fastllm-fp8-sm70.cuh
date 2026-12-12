@@ -22,7 +22,7 @@ struct Output {
         data[(int64_t)row * cols + col] = __float2half_rn(value);
     }
 };
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 700
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
 __device__ __forceinline__ void Mma(float (&d)[8], unsigned a0, unsigned a1,
                                                unsigned b0, unsigned b1) {
     asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "

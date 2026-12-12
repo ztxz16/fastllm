@@ -484,6 +484,12 @@ namespace fastllm {
         struct DFlashPeerHeadCache;
         std::shared_ptr<DFlashPeerHeadCache> dflashPeerHeadCache;
         bool dflashTpPeerHeadActive = false;
+        bool dflashSplitPeerReady = false;
+        bool dflashSplitPeersLaunched = false;
+        void *dflashSplitPeerExecs[8] = {};
+        void *dflashSplitPeerStreams[8] = {};
+        void *dflashSplitPeerStartEvs[8] = {};
+        void *dflashSplitPeerL0DoneEvs[8] = {};
         // Logical IDs only: aligned duplicate rows are removed before top-k.
         std::unordered_map<int, std::vector<int>> dflashDraftTokenIds;
         std::unordered_map<std::string, Data> dflashNvfp4ViewWeights;
@@ -580,11 +586,13 @@ namespace fastllm {
                                             Data &scComb, Data &scProj, Data &scProjBf16,
                                             Data &scCtx, Data &scHalf, Data &scAllKvFp16,
                                             Data &outAllKv);
+        bool PrepareDFlashSm70Tp4Fc(int device, const void **peerShards);
         bool PrecomputeDFlashTargetAllKv(int device, int rows,
                                          std::vector<Data> &features,
                                          Data &scComb, Data &scProj, Data &scProjBf16,
                                          Data &scCtx, Data &scHalf, Data &scAllKvFp16,
-                                         Data &outAllKv);
+                                         Data &outAllKv,
+                                         bool tp4FcSharded = false);
         bool HasDFlashWeights() const;
         int DFlashDraftsPerStep() const;
         void PrepareDFlashWeightsForDevice(int device);
@@ -649,6 +657,11 @@ namespace fastllm {
                 const std::vector<Data*> &lmHeadShards);
         int DFlashTp2HeadRows(int device) const;
         void LaunchDFlashTp2PeerDraftHead(int peerDevice, int rows);
+        bool HasDFlashSplitPeerDraftReady() const { return dflashSplitPeerReady; }
+        void LaunchDFlashSplitPeerDraftRank(int peerDevice);
+        void *GetDFlashSplitPeerL0DoneEvent(int peerDevice) const {
+            return (peerDevice >= 0 && peerDevice < 8) ? dflashSplitPeerL0DoneEvs[peerDevice] : nullptr;
+        }
         void RunDFlashTp2HostDraftHead(
                 int device, Data &slotHidden, int rows, bool inGraph, bool peerActive,
                 Data &candidateTopK, const std::function<void()> &onRank0AfterHead);

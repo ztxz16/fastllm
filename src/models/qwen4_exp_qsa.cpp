@@ -1608,8 +1608,7 @@ namespace fastllm {
                     }
                 }
                 if (!fusedOutput) {
-                    // Only the SM75 fallback retains the larger packed buffer during attention.
-                    if (packedGate && FastllmCudaRuntimeArch() != 75) unpackGate();
+                    if (packedGate && !qwen4::KeepPackedQsaGate()) unpackGate();
                     splitCausalAttention = FastllmCudaQwen4CausalPrefill(
                         query, pastKey, pastValue, qsaIndices, context, attentionGroup,
                         attentionScale, previousLength,
@@ -1691,9 +1690,11 @@ namespace fastllm {
 
     void Qwen4ExpModel::RunBatchQsa(int layer, Data &input, const std::vector<AttentionBatchRow> &batch,
                                     Data *pagedMeta, Data &output,
-                                    const void *indirectQsaPack, int indirectQsaMaxCap) {
+                                    const void *indirectQsaPack, int indirectQsaMaxCap,
+                                    Data *deferredOutProjInput) {
         const auto prefix = languagePrefix + "layers." + std::to_string(layer) + ".self_attn.";
-        Data typed, qGate, key, value, unprojected;
+        Data typed, qGate, key, value, localUnprojected;
+        Data &unprojected = deferredOutProjInput ? *deferredOutProjInput : localUnprojected;
         Qwen4AttentionInput(input, typed, dataType);
         FullAttentionProjections projections{&qGate, &key, &value};
 #ifdef USE_CUDA
@@ -1707,6 +1708,11 @@ namespace fastllm {
             }
             if (RunFullAttentionBatchGraph(layer, prefix, typed, requests, projections, unprojected,
                                            false, pagedMeta, indirectQsaPack, indirectQsaMaxCap)) {
+                if (deferredOutProjInput && unprojected.dataType == FLOAT16 &&
+                    weight[prefix + "o_proj.weight"].dataType == FLOAT16 &&
+                    unprojected.dataDevice == CUDA && unprojected.cudaData) {
+                    return;
+                }
                 if (!qwen4MtpDecodeEquivalentTarget ||
                     !qwen4::TryGdnVerifyLinear(unprojected, weight[prefix + "o_proj.weight"], output)) {
                     Linear(unprojected, weight[prefix + "o_proj.weight"], Data(), output);
@@ -1753,6 +1759,11 @@ namespace fastllm {
             parts.push_back(&contexts[i]);
         }
         Qwen4BatchPack(parts, unprojected);
+        if (deferredOutProjInput && unprojected.dataType == FLOAT16 &&
+            weight[prefix + "o_proj.weight"].dataType == FLOAT16 &&
+            unprojected.dataDevice == CUDA && unprojected.cudaData) {
+            return;
+        }
         Linear(unprojected, weight[prefix + "o_proj.weight"], Data(), output);
         ThreadTpAllReduce(output);
     }

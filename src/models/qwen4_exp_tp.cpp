@@ -13,8 +13,10 @@
 #include "fastllm-multicuda.cuh"
 #include "../devices/cuda/linear/packed-half-weights.h"
 #include "devices/cuda/fastllm-prefill-workspace.h"
+#include "devices/cuda/fastllm-nvfp4-prefill.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "devices/cuda/fastllm-cuda-moe-activation.h"
+#include "devices/cuda/qwen4-decode-fusion.h"
 #endif
 #include <algorithm>
 #include <chrono>
@@ -67,7 +69,7 @@ namespace fastllm {
             // apart. Avoid a scheduler round trip while retaining the
             // blocking wait for long prefill and host-expert work.
             lock.unlock();
-            for (int spin = 0; spin < 2048; ++spin) {
+            for (int spin = 0; spin < 65536; ++spin) {
                 if (generation.load(std::memory_order_acquire) != previous)
                     return;
 #if defined(__x86_64__) || defined(__i386__)
@@ -133,6 +135,18 @@ namespace fastllm {
             offset = end;
         }
         return scheme;
+    }
+
+    static void Qwen4SplitTpExpert(const std::string &name, Data &source, const Data &down,
+                                   std::vector<int> &devices, int axis, int layer, bool directMemory,
+                                   int expert, bool useEp2) {
+        qwen4::PrepareTpExpert(source, name, devices, useEp2, directMemory);
+        auto scheme = Qwen4ExpertTpDivision(source, down, devices, axis, layer, expert, useEp2);
+        Data bias;
+        if (source.dims.size() != 2)
+            source.Reshape({source.dims[0], (int)source.Count(1)});
+        AssertInFastLLM(SplitMultiCudaWeight(source, bias, devices, scheme, axis, true, directMemory),
+                        "Qwen4 TP failed to split " + name);
     }
 #endif
 
@@ -399,16 +413,9 @@ namespace fastllm {
                             "Qwen4 TP streaming expert has an invalid shape.");
             for (int axis : {0, 1}) {
                 Data &source = axis == 0 ? gate : down;
-                // Marlin replaces these shards one layer at a time. Keep their
-                // allocations separate from other layers and permanent weights.
-                if (source.dataType == DataType::NVFP4_BLOCK_16_E4M3)
-                    source.cudaRepackSource = true;
-                auto scheme = Qwen4ExpertTpDivision(source, down, devices, axis,
-                                                    std::min(layer, block_cnt - 1), expert,
-                                                    layer < block_cnt && threadTpState->routedExpertEp2);
-                Data bias;
-                AssertInFastLLM(SplitMultiCudaWeight(source, bias, devices, scheme, axis, true),
-                                "Qwen4 TP failed to stream " + source.name);
+                Qwen4SplitTpExpert(prefix + (axis == 0 ? "gateup_proj.weight" : "down_proj.weight"),
+                                   source, down, devices, axis, std::min(layer, block_cnt - 1), false, expert,
+                                   layer < block_cnt && threadTpState->routedExpertEp2);
             }
         }
         for (const std::string &name : replicas) {
@@ -467,6 +474,7 @@ namespace fastllm {
         AssertInFastLLM(!GetKVCacheInCPU(), "Qwen4 TP requires CUDA KV caches.");
         threadTpState.reset(new ThreadTpState());
         threadTpState->devices = std::move(devices);
+        threadTpState->prefillPleUpload.resize(threadTpState->devices.size());
         threadTpState->hybrid.Init(*this, threadTpState->devices);
         if (ep2 && (threadTpState->hybrid.hostMoe || num_experts % 2))
             throw std::invalid_argument("Qwen4 --ep 2 requires an even number of routed experts, all on GPU");
@@ -618,9 +626,10 @@ namespace fastllm {
                                                    std::string("gateup_proj.weight").size()) +
                                     "down_proj.weight";
                 const int expertId = std::atoi(name.c_str() + expertPos + sizeof(expertTag) - 1);
-                scheme = Qwen4ExpertTpDivision(source, weight.weight.at(downName), devices,
-                                               axis, expertLayer, expertId,
-                                               !mtpExpert && tp.routedExpertEp2);
+                Qwen4SplitTpExpert(name, source, weight.weight.at(downName), devices, axis,
+                                   expertLayer, source.dataType == DataType::NVFP4_BLOCK_16_E4M3, expertId,
+                                   !mtpExpert && tp.routedExpertEp2);
+                return axis;
             } else if (axis >= 0) {
                 scheme = axis == 0 ? equalScheme(source.dims[0] / 2, 2)
                                    : equalScheme(source.dims[1]);
@@ -679,7 +688,7 @@ namespace fastllm {
 #endif
         for (int device : devices) {
             FastllmCudaSetDevice(device);
-            canReduceBF16 = canReduceBF16 && FastllmCudaRuntimeArch() >= 80;
+            canReduceBF16 = canReduceBF16 && qwen4::SupportsBFloat16Reduction();
             AssertInFastLLM(FastllmCudaGraphPrepareCaptureDevice(),
                             "Qwen4 TP could not prepare CUDA graph device storage.");
         }
@@ -788,11 +797,19 @@ namespace fastllm {
                 tp.ranks[0]->dflash = std::move(this->dflash);
             }
             const size_t draftRows = size_t(std::max(1, maxBatch)) * tp.dflashLookahead;
-            tp2DraftHead = devices.size() == 2 && FastllmInitTP2DraftHead(
-                devices[0], devices[1], draftRows, embed_dim, tp.ranks[0]->dflash->SelectorTopK());
-            tp.ranks[0]->dflash->BindForTpRank0(*this, devices[0], tp2DraftHead);
-            std::printf("[Qwen4 TP] DFlash2 bound on rank 0 (cuda:%d, lookahead=%d, tp2_head=%d).\n",
-                        devices[0], tp.dflashLookahead, tp2DraftHead ? 1 : 0);
+#ifndef USE_ROCM
+            if ((devices.size() == 2 || devices.size() == 4) && qwen4::DecodeFusion::Current().peerTransport()) {
+                tp2DraftHead = qwen4::TryInitPeerDraftHead(
+                    devices, draftRows, embed_dim, tp.ranks[0]->dflash->SelectorTopK());
+            }
+#endif
+            if (!tp2DraftHead && devices.size() == 2) {
+                tp2DraftHead = FastllmInitTP2DraftHead(
+                    devices[0], devices[1], draftRows, embed_dim, tp.ranks[0]->dflash->SelectorTopK());
+            }
+            tp.ranks[0]->dflash->BindForTpRank0(*this, devices[0], tp2DraftHead, devices);
+            std::printf("[Qwen4 TP] DFlash2 bound on rank 0 (cuda:%d, lookahead=%d, tp_head=%d, world=%zu).\n",
+                        devices[0], tp.dflashLookahead, tp2DraftHead ? 1 : 0, devices.size());
             std::fflush(stdout);
         }
         std::map<int, int> compactLayerCounts;
@@ -970,8 +987,12 @@ namespace fastllm {
         } else if (tp.hasDFlash && tp.ranks[0]->dflash) {
             tp.ranks[0]->dflash->BindEmbedding(*tp.ranks[0], devices[0]);
             if (tp2DraftHead) {
-                tp.ranks[0]->dflash->BindTp2DraftHeads(
-                    devices, {&tp.ranks[0]->weight["lm_head.weight"], &tp.ranks[1]->weight["lm_head.weight"]});
+                std::vector<Data*> headShards;
+                headShards.reserve(devices.size());
+                for (size_t r = 0; r < devices.size(); ++r) {
+                    headShards.push_back(&tp.ranks[r]->weight["lm_head.weight"]);
+                }
+                tp.ranks[0]->dflash->BindTp2DraftHeads(devices, headShards);
             }
         }
         for (auto &rank : tp.ranks) {
@@ -1642,6 +1663,18 @@ namespace fastllm {
                 if (kvMemTokens) model.requestStates[&cache.front().first].kvMemTokens = kvMemTokens;
                 if (generationConfig.causalServingCache)
                     model.requestStates[&cache.front().first].prefixSessionKey = prefixSessionKey;
+                if (r == 0 && pleDiskReader && inputIds.Count(0) > 1) {
+                    std::scoped_lock lock(stateMutex, model.stateMutex);
+                    auto it = requestStates.find(key);
+                    if (it != requestStates.end() && !it->second.prefillHintTokens.empty()) {
+                        auto &src = it->second;
+                        auto &dst = model.requestStates[&cache.front().first];
+                        dst.prefillHintTokens = std::move(src.prefillHintTokens);
+                        dst.prefillHintChunkSize = src.prefillHintChunkSize;
+                        dst.prefillHintCursor = src.prefillHintCursor;
+                        dst.nextChunkPlePrefetch = std::move(src.nextChunkPlePrefetch);
+                    }
+                }
                 if (entry->reuseMtpGraphs) {
                     model.requestStates[&cache.front().first].reusableGraphRequest = true;
                 }

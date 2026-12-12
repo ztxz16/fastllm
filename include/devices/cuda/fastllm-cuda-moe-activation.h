@@ -102,7 +102,8 @@ void ReleaseCudaNvfp4ExpertTables(const Data *weight, int device);
 // A pointer table becomes invalid when any of its expert weights moves.
 inline void RetireCudaNvfp4ExpertTable(const Data &owner) {
     if (owner.dataDevice == CUDA && owner.cudaData && !owner.isFake &&
-        (owner.dataType == NVFP4_BLOCK_16_S884 || owner.dataType == NVFP4_BLOCK_16 ||
+        (owner.dataType == NVFP4_BLOCK_16_S884 || owner.dataType == NVFP4_BLOCK_16_S884_E4M3 ||
+         owner.dataType == NVFP4_BLOCK_16 ||
          owner.dataType == NVFP4_BLOCK_16_E4M3_PACKED || owner.dataType == NVFP4_BLOCK_16_E8M0 ||
          owner.dataType == NVFP4)) {
         ReleaseCudaNvfp4ExpertTables(&owner, owner.dataDeviceIds.empty() ? -1 : owner.dataDeviceIds.front());

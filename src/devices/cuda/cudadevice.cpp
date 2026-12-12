@@ -11039,7 +11039,8 @@ namespace fastllm {
                 "Unsupported packed block FP8 MoE activation.");
             return;
         }
-        if (weightsBatch >= 4 && weights[2] && weights[2]->dataType == NVFP4_BLOCK_16_S884) {
+        if (weightsBatch >= 4 && weights[2] &&
+            (weights[2]->dataType == NVFP4_BLOCK_16_S884 || weights[2]->dataType == NVFP4_BLOCK_16_S884_E4M3)) {
             AssertInFastLLM(gateType == MoeGateSwiglu && swigluLimit == 0.f && !deepSeekV41 &&
                             (!weights[0] || sharedScale == 0.f), "Unsupported Volta packed MoE activation.");
             RunCudaSm70PackedMoe(input, index, score, output, w1, w2, w3, weights, weightsBatch);

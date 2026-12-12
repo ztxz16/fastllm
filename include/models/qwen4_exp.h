@@ -210,6 +210,7 @@ namespace fastllm {
                 PrefillStageContext *prefill = nullptr, const Data *precomputedEmbedding = nullptr);
         std::unique_ptr<ThreadTpState> threadTpState;
         ThreadTpState *threadTpOwner = nullptr;
+        std::map<std::pair<int, int>, uint32_t> prepackedPeerLayerRanges;
         int threadTpRank = -1;
         int hybridEpRank = -1;
         int hybridEpWorld = 0;
@@ -355,6 +356,8 @@ namespace fastllm {
             size_t prefillHintCursor = 0;
             DiskEmbeddingRowReader::Ticket nextChunkPlePrefetch;
             std::shared_ptr<PinnedInputStaging> pleRawFp8Staging;
+            // Peer convolution history is valid across consecutive parallel prefill chunks.
+            size_t parallelPlePrefillLength = 0;
         };
 
         struct PrefillStageContext {
@@ -788,6 +791,9 @@ namespace fastllm {
         void PreparePLEEmbedding(const Data &hyperInput, const Data &inputIds,
             RequestState &state, Data &embedding, const std::vector<int> *hostInputTokens,
             const DiskEmbeddingRowReader::Ticket *prefetched);
+        bool TryPrepareDiskPrefillPLE(const Data &hyperInput, const Data &inputIds,
+            RequestState &state, Data &embedding, const std::vector<int> *hostInputTokens,
+            const DiskEmbeddingRowReader::Ticket *prefetched, bool parallel);
         std::vector<float> PLEEmbeddingRows(const Data &inputIds, RequestState &state,
             const std::vector<int> *tokens, const DiskEmbeddingRowReader::Ticket *prefetched);
         void ProjectPLEInputs(const std::string &prefix, Data &embedding, const Data &residual,
@@ -914,10 +920,12 @@ namespace fastllm {
         };
         void RunBatchGdn(int layer, Data &input, const std::vector<AttentionBatchRow> &batch,
                          bool independentDecode, Data &output,
-                         const void *indirectConvSpec = nullptr, const void *indirectGdnSpec = nullptr);
+                         const void *indirectConvSpec = nullptr, const void *indirectGdnSpec = nullptr,
+                         Data *deferredOutProjInput = nullptr);
         void RunBatchQsa(int layer, Data &input, const std::vector<AttentionBatchRow> &batch,
                          Data *pagedMeta, Data &output,
-                         const void *indirectQsaPack = nullptr, int indirectQsaMaxCap = 0);
+                         const void *indirectQsaPack = nullptr, int indirectQsaMaxCap = 0,
+                         Data *deferredOutProjInput = nullptr);
         struct MoEExecutionPlan {
             ExecutionMode backend = ExecutionMode::Cpu;
             int deviceLayer = 0;

@@ -70,10 +70,12 @@ template <typename T> static bool Run(int type) {
                           std::min(81920, 36 * 512 * 16 / int(sizeof(T))),
                           36 * 512 * 16 / int(sizeof(T))};
     bool twoSlice = type == fastllm::FLOAT32;
+    bool sm70Half = type == fastllm::FLOAT16;
     for (int rank : {0, 1}) {
         cudaDeviceProp prop{};
         Check(cudaGetDeviceProperties(&prop, rank));
         twoSlice &= prop.major == 12 && prop.minor == 0;
+        sm70Half &= prop.major == 7 && prop.minor == 0;
     }
     const int maxBytes = (twoSlice ? 16 : 8) * 1024 * 1024;
     constexpr int iterations = 300;
@@ -114,6 +116,13 @@ template <typename T> static bool Run(int type) {
         // then resume the sequence with a valid reduction.
         bool rejected = !FastllmTryTP2P2PAllReduce(inputs[0], rank ? output + 1 : output,
                                                  2560, type, rank);
+        if (sm70Half) {
+            // An aligned partial overlap on just one rank must make both ranks decline.
+            // The following valid reduction checks that their sequence numbers still agree.
+            T *dest = rank ? inputs[0] + 16 / sizeof(T) : output;
+            if (FastllmTryTP2P2PAllReduce(inputs[0], dest, 4 * 1024 * 1024 / sizeof(T), type, rank))
+                passed.store(false);
+        }
         Fill<T><<<64, 256, 0, cudaStreamPerThread>>>(inputs[0], 2560, rank, iterations);
         bool resumed = FastllmTryTP2P2PAllReduce(inputs[0], inputs[0], 2560, type, rank);
         Verify<T><<<64, 256, 0, cudaStreamPerThread>>>(inputs[0], 2560, iterations, errors);

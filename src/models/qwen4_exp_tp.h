@@ -36,6 +36,19 @@ namespace fastllm {
         std::vector<std::vector<int>> sharedVerifiedTokens;
         std::vector<std::vector<unsigned char>> sharedAcceptedFlags;
         std::vector<std::vector<int>> sharedBatchProposals;
+        struct SharedAsyncProposal {
+            bool pending = false;
+            int slots = 0;
+            const void *tokensCuda = nullptr;
+            void *readyEvent = nullptr;
+        };
+        std::vector<SharedAsyncProposal> sharedAsyncProposals;
+        std::vector<std::vector<int>> sharedMaterializedProposals;
+        bool sharedAsyncActive = false;
+        bool sharedProposalsSynced = false;
+        bool sharedSplitPeerDraftReady = false;
+        std::atomic<uint64_t> draftLaunchEpoch{0};
+        uint64_t rankDraftEpoch[16] = {};
 #ifdef USE_CUDA
         std::vector<const FastllmCudaTopKCandidate *> verifyTopKHostPtrs;
         std::vector<int> verifyTopKBaseOffsets;
@@ -96,7 +109,9 @@ namespace fastllm {
 
         void Barrier();
         bool AllTrue(int rank, bool value);
-        std::shared_ptr<PinnedInputStaging> prefillPleUpload;
+        std::vector<std::shared_ptr<PinnedInputStaging>> prefillPleUpload;
+        const uint8_t *sharedPleRawPtr = nullptr;
+        float sharedPleScale = 1.0f;
         uint64_t dpGraphClock = 0, dpGraphIds[2] = {};
         bool dpVerifyWave = false;
 #if defined(USE_CUDA) && !defined(USE_ROCM)

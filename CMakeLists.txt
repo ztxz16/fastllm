@@ -590,7 +590,8 @@ if (USE_CUDA)
         src/devices/cuda/models/clover-kernels.cu
         src/devices/cuda/models/clover-attention.cu
         src/devices/cuda/models/qwen4-hc-q8.cu
-        src/devices/cuda/models/qwen4-kernels.cu)
+        src/devices/cuda/models/qwen4-kernels.cu
+        src/devices/cuda/models/qwen4-sm70-fusion.cu)
 
     # The published E4M3 checkpoint uses cuda_fp8.h from CUDA 11.8.
     if (NOT USE_ROCM AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 11.8)
@@ -745,9 +746,9 @@ if (USE_CUDA)
                 src/devices/cuda/moe/fastllm-nvfp4-tma-moe-sm120.cu
                 src/devices/cuda/gguf_mmq/fastllm-gguf-moe-w8a8-sm120.cu
                 src/devices/cuda/gguf_mmq/fastllm-gguf-linear-w8a8-sm120.cu)
-            set_property(SOURCE src/models/qwen4_exp_gdn.cpp
+            set_property(SOURCE src/devices/cuda/models/qwen4-fusion-backend.cpp
                 APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_QWEN4_GDN_SM120)
-            set_property(SOURCE src/models/qwen4_exp.cpp src/devices/cuda/models/qwen4-hc-q8.cu
+            set_property(SOURCE src/devices/cuda/models/qwen4-fusion-backend.cpp src/devices/cuda/models/qwen4-hc-q8.cu
                 APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_QWEN4_HC_SM120)
             set_property(SOURCE src/devices/cuda/linear/fastllm-linear-fp16.cu src/devices/cuda/models/qwen4-fusion-backend.cpp
                 APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_QWEN4_W8A16_SM120)
@@ -759,7 +760,7 @@ if (USE_CUDA)
             set_property(SOURCE src/devices/cuda/gguf_mmq/fastllm-gguf-moe-grouped.cu
                 src/devices/cuda/gguf_mmq/fastllm-gguf-mmq.cu
                 APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_HAS_GGUF_W8A8_SM120)
-            set_property(SOURCE src/fastllm.cpp src/model.cpp src/models/qwen4_exp.cpp third_party/gguf/basalt.cpp
+            set_property(SOURCE src/fastllm.cpp src/model.cpp src/devices/cuda/models/qwen4-fusion-backend.cpp third_party/gguf/basalt.cpp
                 src/devices/cuda/fastllm-ggml-cuda.cu src/devices/cuda/linear/fastllm-linear-fp16.cu
                 APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_BASALT_I8_SM120)
         endif()
@@ -1657,6 +1658,10 @@ if (UNIT_TEST)
         target_link_libraries(cuda_tp2_reduce_test PRIVATE fastllm)
         fastllm_add_checked_test(cuda_tp2_reduce cuda_tp2_reduce_test "PASS: TP2 in-place peer sum" 60)
         set_tests_properties(cuda_tp2_reduce PROPERTIES LABELS "cuda;tp" RUN_SERIAL TRUE)
+        add_executable(cuda_sm70_weight_reload_test test/basic/test_cuda_sm70_weight_reload.cu)
+        target_link_libraries(cuda_sm70_weight_reload_test PRIVATE fastllm)
+        add_test(NAME cuda_sm70_weight_reload COMMAND cuda_sm70_weight_reload_test)
+        set_tests_properties(cuda_sm70_weight_reload PROPERTIES LABELS cuda SKIP_RETURN_CODE 77 TIMEOUT 60)
         add_executable(cuda_data_device_test test/basic/test_cuda_data_device.cu)
         target_include_directories(cuda_data_device_test PRIVATE include/devices/cuda ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
         target_link_libraries(cuda_data_device_test PRIVATE fastllm)

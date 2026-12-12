@@ -35,7 +35,29 @@ __device__ __forceinline__ float SiluPromoted(float x) {
 // The FP32 denominator and correctly rounded division differ from the
 // promoted result by at most a few FP32 ulps for normal finite values.
 // At FP16 truncation boundaries, use the original promoted division.
+#if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+static __device__ __noinline__ half SiluHalfRZ_Slow(float x) {
+    const float e = expf(-x);
+    const float y = __fdiv_rn(x, __fadd_rn(1.f, e));
+    const unsigned bits = __float_as_uint(y) & 0x7fffffffU;
+    const unsigned tail = bits & 8191U;
+    if (bits >= 0x38800000U && bits < 0x477fe000U && tail > 4 && tail < 8192 - 4)
+        return __float2half_rz(y);
+    return __float2half_rz(float(double(x) / (1.0 + double(e))));
+}
+#endif
 __device__ __forceinline__ half SiluHalfRZ(float x) {
+#if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    const float e = __expf(-x);
+    const float y = __fdividef(x, 1.0f + e);
+    const unsigned bits = __float_as_uint(y) & 0x7fffffffU;
+    const unsigned tail = bits & 8191U;
+    if (__builtin_expect(
+            bits >= 0x38800000U && bits < 0x477fe000U &&
+            tail > 12 && tail < 8192 - 12 && fabsf(x) < 16.0f, 1))
+        return __float2half_rz(y);
+    return SiluHalfRZ_Slow(x);
+#else
 #ifndef USE_ROCM
     // Exhaustively verified 0 / 2^32 bit-exact fast path on SM120:
     // uses 4-cycle MUFU __expf + __fdividef with proven safe rounding margins
@@ -71,6 +93,7 @@ __device__ __forceinline__ half SiluHalfRZ(float x) {
         return __float2half_rz(y);
 #endif
     return __float2half_rz(float(double(x) / (1.0 + double(e))));
+#endif
 }
 
 // Precision is independent of state layout: some checkpoints round products

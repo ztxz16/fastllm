@@ -150,9 +150,16 @@ struct Transform_HMMA_SIMT_B {
 
     __device__ static void dequant(Array<half, 2>& x, Array<uint16_t, 1> s)
     {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+        const half2 pair = __halves2half2(x[0], x[1]);
+        const half2 scaled = __hmul2(pair, __half2half2(__ushort_as_half(s[0])));
+        x[0] = __low2half(scaled);
+        x[1] = __high2half(scaled);
+#else
         auto s1 = __ushort_as_half(s[0]);
         x[0]    = __hmul(x[0], s1);
         x[1]    = __hmul(x[1], s1);
+#endif
     }
 };
 

@@ -1,7 +1,6 @@
 // Copyright (c) OpenMMLab. All rights reserved.
 
 #include "src/turbomind/kernels/gemm/kernel.h"
-#include "src/turbomind/kernels/gemm/tuner/cache_utils.h"
 #include "src/turbomind/kernels/gemm/tuner/measurer.h"
 #include <iostream>
 
@@ -62,7 +61,7 @@ Measurement Measurer::MeasureOne(LaunchSpec spec, const Launcher& launcher, cuda
 
 std::pair<float, cudaError_t> Measurer::ColdRun(LaunchSpec spec, const Launcher& launcher, cudaStream_t stream)
 {
-    CacheFlushing::flush(stream);
+    cache_.flush(stream);
 
     cudaEventRecord(ev_beg_, stream);
 

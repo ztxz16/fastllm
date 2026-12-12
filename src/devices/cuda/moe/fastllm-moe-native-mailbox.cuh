@@ -83,6 +83,15 @@ __global__ void PublishNativeMoe(NativeMoeControl *box, float *hostInput,
     }
 }
 
+// A single CTA underutilizes PCIe when publishing a batch of activations.
+// The following control kernel signals the host only after this grid completes.
+template <typename T>
+__global__ void CopyStandardMoeInput(float *host, float *device, const T *input, int count) {
+    for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < count; c += blockDim.x * gridDim.x)
+        host[c] = device[c] = ActivationTraits<T>::ToFloat(input[c]);
+    __threadfence_system();
+}
+
 // Standard MoE publishes FP32 activations and retains unweighted expert
 // outputs. Scheduling/control ownership is shared with the V4.1 mailbox.
 template <typename T>
@@ -92,8 +101,10 @@ __global__ void PublishStandardMoe(NativeMoeControl *box, float *hostInput, floa
         unsigned long long *hits, unsigned long long *misses,
         int base, int experts, int hidden, int rows, int topk,
         const int32_t *exchangeHomes = nullptr) {
-    for (int c = threadIdx.x; c < rows * hidden; c += blockDim.x)
-        hostInput[c] = deviceInput[c] = ActivationTraits<T>::ToFloat(input[c]);
+    if (input) {
+        for (int c = threadIdx.x; c < rows * hidden; c += blockDim.x)
+            hostInput[c] = deviceInput[c] = ActivationTraits<T>::ToFloat(input[c]);
+    }
     if (rows == 1) {
         if (threadIdx.x < 32) {
             const int r = threadIdx.x, e = r < topk ? indices[r] : -1, key = base + e;
@@ -683,25 +694,29 @@ struct NativeMoeMailbox {
     }
     void RunBatch(Layer &w, FastllmMoeRoutePhase phase, const OffloadLayout &layout) {
         auto &box = *w.host;
-        std::vector<int> missed, reuse;
+        static thread_local std::vector<int> missed, reuse, position;
+        missed.clear();
+        reuse.clear();
+        position.assign(layout.experts, -1);
         w.hits = 0;
         int activeRoutes = 0;
         for (int r = 0; r < w.routes; ++r) {
             const int e = box.ids()[r];
-            fastllm::AssertInFastLLM(e >= -1 && e < layout.experts,
-                                   "Native verifier mailbox invalid expert ID.");
+            if (e < -1 || e >= layout.experts)
+                fastllm::ErrorInFastLLM("Native verifier mailbox invalid expert ID.");
             box.staged()[r] = -1;
             if (e < 0) { box.gpu()[r] = -1; continue; }
             ++activeRoutes;
             box.gpu()[r] = box.resident()[r] >= 0 ? e : -1;
             if (box.resident()[r] >= 0) { ++w.hits; continue; }
-            auto found = std::find(missed.begin(), missed.end(), e);
-            if (found == missed.end()) { missed.push_back(e); reuse.push_back(1); }
-            else ++reuse[found - missed.begin()];
+            if (position[e] < 0) {
+                position[e] = int(missed.size());
+                missed.push_back(e);
+                reuse.push_back(1);
+            } else ++reuse[position[e]];
         }
         for (size_t i = 0; i < missed.size(); ++i) for (size_t j = i + 1; j < missed.size(); ++j)
             if (reuse[j] > reuse[i]) { std::swap(reuse[i], reuse[j]); std::swap(missed[i], missed[j]); }
-        cache.frequency->Observe(w.table * layout.experts, box.ids(), w.routes);
         w.staged = std::min(kMaxTopK, w.cost.SelectMisses(missed.size(), w.hits, reuse.data()));
         w.stagedRoutes = 0;
         for (int i = 0; i < w.staged; ++i) {
@@ -714,6 +729,7 @@ struct NativeMoeMailbox {
         // The CPU producer publishes a complete immutable plan and submits no
         // CUDA work. The graph can already execute shared and resident experts.
         __atomic_store_n(&box.planned, 1u, __ATOMIC_RELEASE);
+        cache.frequency->Observe(w.table * layout.experts, box.ids(), w.routes);
         const int cpuRoutes = activeRoutes - w.hits - w.stagedRoutes;
         if (group.exchange) {
             const double cpuUs = RunExchangeCpu(w, layout, cpuRoutes);
@@ -832,8 +848,15 @@ struct NativeMoeMailbox {
     bool PublishStandard(Layer &w, const OffloadLayout &layout, const fastllm::Data &input,
             const fastllm::Data &index, const fastllm::Data &score) {
         auto launch = [&](auto *typed) {
+            float *deviceInput = static_cast<float *>(w.compute->quantized.cudaData);
+            const int count = w.rows * w.hidden;
+            if (w.rows > 1 && count > 4096) {
+                CopyStandardMoeInput<<<std::min(64, (count + 255) / 256), 256, 0, cudaStreamPerThread>>>(
+                    w.mappedData, deviceInput, typed, count);
+                typed = nullptr;
+            }
             PublishStandardMoe<<<1, 256, 0, cudaStreamPerThread>>>(w.mapped, w.mappedData,
-                static_cast<float *>(w.compute->quantized.cudaData), typed,
+                deviceInput, typed,
                 static_cast<const int32_t *>(index.cudaData), static_cast<const float *>(score.cudaData),
                 cache.keyToSlot, cache.slotKeys, w.slots, cache.hitCount, cache.totalMissCount,
                 w.table * layout.experts, layout.experts, w.hidden, w.rows, w.topk,
