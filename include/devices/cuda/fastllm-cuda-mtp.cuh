@@ -71,6 +71,25 @@ struct FastllmMtpDraftOutput {
     float *peakProbability = nullptr;
 };
 
+// A contiguous vocabulary slice and optional graph inputs for its next proposal.
+struct FastllmMtpDraftShard {
+    const float *logits;
+    int start;
+    float *token = nullptr;
+    float *position = nullptr;
+    int *length = nullptr;
+};
+
+struct FastllmMtpDraftStep {
+    int position;
+    int length;
+};
+
+// Without a host token the caller orders shard reuse after the sampling stream.
+bool FastllmCudaMtpSampleDraftShards(const FastllmMtpDraftShard *shards, int count, const FastllmMtpDraftOutput &out,
+                                    float temperature, int vocab, int *hostToken,
+                                    const FastllmMtpDraftStep *next = nullptr);
+
 // Proposal logits are cached AFTER temperature, before normalization. All
 // outputs stay on the current CUDA stream; the caller owns their lifetime.
 // Warm the maximum batch/vocabulary before capturing this primitive in a graph;

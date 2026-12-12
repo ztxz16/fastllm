@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <map>
 #include <tuple>
+#include <type_traits>
 #include <climits>
 #include <memory>
 #include <random>
@@ -129,8 +130,23 @@ __device__ Partial Reduce(Partial v, Partial *shared) {
     }
     return shared[0];
 }
-template<bool Indirect = false>
-__global__ void DraftKernel(const float *logits, float *saved, Partial *partials,
+struct DraftTp4Feedback {
+    float *tokens[4];
+    float *positions[4];
+    int *lengths[4];
+    int position;
+    int length;
+};
+struct DraftTp4Row {
+    const float *shards[4];
+    int start[4];
+    __device__ __forceinline__ float operator[](size_t id) const {
+        const int rank = (int(id) >= start[1]) + (int(id) >= start[2]) + (int(id) >= start[3]);
+        return shards[rank][int(id) - start[rank]];
+    }
+};
+template<bool Indirect = false, class Source = const float *>
+__global__ void DraftKernel(Source logits, float *saved, Partial *partials,
         const float *temperatures, float temperature, int vocab, int blocks,
         unsigned long long seed, const unsigned long long *counter,
         const FastllmMtpDraftOutput *outputs = nullptr) {
@@ -165,10 +181,11 @@ __global__ void DraftKernel(const float *logits, float *saved, Partial *partials
     Partial reduced = Reduce(local, shared);
     if (tid == 0) partials[(size_t)row * blocks + tile] = reduced;
 }
-template<bool Indirect = false>
+template<bool Indirect = false, class Feedback = std::nullptr_t>
 __global__ void FinishDraftKernel(const Partial *partials, float *lse, int *output,
         float *floatOutput, int blocks, unsigned long long *counter,
-        const FastllmMtpDraftOutput *outputs = nullptr, float *peakProbability = nullptr) {
+        const FastllmMtpDraftOutput *outputs = nullptr, float *peakProbability = nullptr,
+        Feedback next = {}) {
     int row = blockIdx.x, tid = threadIdx.x;
     Partial v{-INFINITY, 0, -INFINITY, 0x7fffffff};
     for (int b = tid; b < blocks; b += Threads) {
@@ -194,6 +211,14 @@ __global__ void FinishDraftKernel(const Partial *partials, float *lse, int *outp
             lse[row] = normalizer;
             output[row] = token;
             if (floatOutput) floatOutput[row] = (float)token;
+            if constexpr (std::is_same_v<Feedback, DraftTp4Feedback>) {
+#pragma unroll
+                for (int rank = 0; rank < 4; ++rank) {
+                    *next.tokens[rank] = float(token);
+                    *next.positions[rank] = float(next.position);
+                    *next.lengths[rank] = next.length;
+                }
+            }
         }
         // Increment on device so graph replays never repeat the same noise.
         if (row == 0) ++*counter;
@@ -627,6 +652,47 @@ bool FastllmCudaMtpSampleDraftLogits(const float *logits, float *saved, float *l
     FinishDraftKernel<false><<<batch, Threads, 0, cudaStreamPerThread>>>(
         ws.partials, lse, output, floatOutput, blocks, ws.counter, nullptr, peakProbability);
     return cudaGetLastError() == cudaSuccess;
+}
+
+bool FastllmCudaMtpSampleDraftShards(const FastllmMtpDraftShard *shards, int count, const FastllmMtpDraftOutput &out,
+                                    float temperature, int vocab, int *hostToken, const FastllmMtpDraftStep *next) {
+    if (count != 4 || !shards || shards[0].start || !out.logits || !out.logsumexp || !out.token ||
+        !(temperature > 0.f) || !std::isfinite(temperature) || vocab <= 0) return false;
+    DraftTp4Row row{};
+    DraftTp4Feedback feedback{};
+    for (int r = 0; r < count; ++r) {
+        const auto &s = shards[r];
+        if (!s.logits || s.start >= (r + 1 == count ? vocab : shards[r + 1].start)) return false;
+        row.shards[r] = s.logits;
+        row.start[r] = s.start;
+        if (next) {
+            if (!s.token || !s.position || !s.length) return false;
+            feedback.tokens[r] = s.token;
+            feedback.positions[r] = s.position;
+            feedback.lengths[r] = s.length;
+        }
+    }
+    auto &ws = GetWorkspace();
+    const int blocks = (vocab + Tile - 1) / Tile;
+    if (!ws.Prepare(blocks, 1)) return false;
+    // Keep the global token IDs and Philox sequence of the contiguous sampler.
+    DraftKernel<false><<<blocks, Threads, 0, cudaStreamPerThread>>>(
+        row, out.logits, ws.partials, nullptr, temperature, vocab, blocks, ws.seed, ws.counter);
+    if (next) {
+        feedback.position = next->position;
+        feedback.length = next->length;
+        FinishDraftKernel<false><<<1, Threads, 0, cudaStreamPerThread>>>(
+            ws.partials, out.logsumexp, out.token, out.floatToken, blocks, ws.counter, nullptr, out.peakProbability, feedback);
+    } else {
+        FinishDraftKernel<false><<<1, Threads, 0, cudaStreamPerThread>>>(
+            ws.partials, out.logsumexp, out.token, out.floatToken, blocks, ws.counter, nullptr, out.peakProbability);
+    }
+    if (cudaGetLastError() != cudaSuccess) return false;
+    if (!hostToken) return true;
+    if (cudaMemcpyAsync(ws.hostResults, out.token, sizeof(int), cudaMemcpyDeviceToHost, cudaStreamPerThread) != cudaSuccess ||
+        cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess) return false;
+    *hostToken = ws.hostResults[0];
+    return true;
 }
 
 bool FastllmCudaMtpReserveSmallRejection(int vocab) {

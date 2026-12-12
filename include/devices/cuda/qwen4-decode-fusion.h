@@ -93,6 +93,11 @@ public:
 DataType SelectMoeInput(std::vector<Data *> *localWeights, DataType activation, int hidden,
                         int rows, bool verifying, int device);
 
+bool CanSampleMtpShards(const std::vector<int> &devices, int rank);
+bool TryFusedMtpInput(const Data &token, const Data &table, const Data &hidden,
+                      const Data &embedNorm, const Data &hiddenNorm, const Data &embedW,
+                      const Data &hiddenW, float eps, Data &workspace, Data &output);
+
 // Three kernels for Qwen4 decode/verify: router + shared gate/up, grouped
 // expert gate/up + SwiGLU, and expert down + weighted and shared reduction.
 bool TryFusedDecodeMoe(

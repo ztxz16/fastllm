@@ -3780,6 +3780,317 @@ DataType SelectMoeInput(std::vector<Data *> *localWeights, DataType activation, 
     return FLOAT32;
 }
 
+// Native MTP uses FP32 activations with FP16 projections and BF16 routed
+// experts. Match the separate GEMVs, including their compensated sum order.
+namespace mtp {
+
+template<class T>
+__device__ __forceinline__ float Dot4(const float *a, const T *b, float sum = 0.f) {
+    const float4 x = *reinterpret_cast<const float4 *>(a);
+    const uint2 bits = *reinterpret_cast<const uint2 *>(b);
+    if constexpr (std::is_same_v<T, half>) {
+        const auto *h = reinterpret_cast<const half2 *>(&bits);
+        const float2 y = __half22float2(h[0]), z = __half22float2(h[1]);
+        sum = fmaf(x.x, y.x, sum);
+        sum = fmaf(x.y, y.y, sum);
+        sum = fmaf(x.z, z.x, sum);
+        return fmaf(x.w, z.y, sum);
+    } else {
+        sum = fmaf(x.x, __uint_as_float(bits.x << 16), sum);
+        sum = fmaf(x.y, __uint_as_float(bits.x & 0xffff0000u), sum);
+        sum = fmaf(x.z, __uint_as_float(bits.y << 16), sum);
+        return fmaf(x.w, __uint_as_float(bits.y & 0xffff0000u), sum);
+    }
+}
+
+template<int Width, int Lanes>
+__device__ __forceinline__ float HalfDot(const float *x, const half *w) {
+    float sum = 0.f;
+#pragma unroll
+    for (int i = 0; i < Width; i += Lanes * 8) {
+        const int k = i + (threadIdx.x % Lanes) * 8;
+        sum = Dot4(x + k, w + k, sum);
+        sum = Dot4(x + k + 4, w + k + 4, sum);
+    }
+#pragma unroll
+    for (int s = Lanes / 2; s; s >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, s, Lanes);
+    return sum;
+}
+
+__device__ __forceinline__ void Add(float &sum, float &error, float value) {
+    const float other = value - error;
+    const float next = sum + other;
+    error = (next - sum) - other;
+    sum = next;
+}
+
+template<int N>
+__device__ __forceinline__ void Reduce(float (&sum)[N], float (&scratch)[N][256]) {
+    const int t = threadIdx.x;
+    float error[N] = {};
+#pragma unroll
+    for (int s = 128; s >= 32; s >>= 1) {
+#pragma unroll
+        for (int j = 0; j < N; ++j)
+            if (t >= s && t < 2 * s) scratch[j][t] = sum[j];
+        __syncthreads();
+        if (t < s) {
+#pragma unroll
+            for (int j = 0; j < N; ++j) Add(sum[j], error[j], scratch[j][t + s]);
+        }
+    }
+    if (t < 32) {
+#pragma unroll
+        for (int s = 16; s; s >>= 1) {
+#pragma unroll
+            for (int j = 0; j < N; ++j)
+                Add(sum[j], error[j], __shfl_down_sync(0xffffffffu, sum[j], s));
+        }
+    }
+}
+
+// Two 2048-wide expert logits per CTA. Preserve the four 512-wide
+// partials of the FP32 router, then select top-8 in the last CTA.
+__global__ void RouterKernel(const float *x, const half *w, float *logits, int *counter,
+                             int *ids, float *scores, float scale) {
+    __shared__ float partials[8];
+    __shared__ Sm70Top8Scratch scratch;
+    __shared__ int last;
+    const int t = threadIdx.x, warp = t >> 5, col = blockIdx.x * 2 + (t >> 7);
+    const int offset = (warp & 3) * 512;
+    const float v = HalfDot<512, 32>(x + offset, w + col * 2048 + offset);
+    if (!(t & 31)) partials[warp] = v;
+    __syncthreads();
+    if (!t) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            float sum = 0.f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) sum += partials[4 * j + k];
+            __stcg(logits + blockIdx.x * 2 + j, sum);
+        }
+        __threadfence();
+        last = atomicInc(reinterpret_cast<unsigned *>(counter), 127u) == 127u;
+        scratch.sCandCnt = 0;
+    }
+    __syncthreads();
+    if (!last) return;
+    float value;
+    int id;
+    SelectSm70Top8(PackRouterValU32Sm70(__ldcg(logits + t)), scratch, value, id);
+    if (t < 8) {
+        const float peak = __shfl_sync(0xff, value, 0);
+        const float prob = expf(value - peak);
+        float sum = prob;
+        sum += __shfl_xor_sync(0xff, sum, 1);
+        sum += __shfl_xor_sync(0xff, sum, 2);
+        sum += __shfl_xor_sync(0xff, sum, 4);
+        ids[t] = id;
+        scores[t] = prob / sum * scale;
+    }
+}
+
+// By-value tables are captured with each graph node. No device registry or
+// extra copy of the weights is required.
+struct Experts {
+    const __nv_bfloat16 *ptr[256];
+};
+
+template<class T>
+__device__ __forceinline__ float Partial(const float *x, const T *w) {
+    const int k = threadIdx.x * 4;
+    return Dot4(x + k, w + k) + Dot4(x + k + 1024, w + k + 1024);
+}
+
+__global__ void GateUpKernel(const float *x, Experts table, const int *ids,
+                             const half *shared, const half *gate, float *act) {
+    __shared__ float scratch[2][256];
+    const int route = blockIdx.x / 128, col = blockIdx.x % 128;
+    float sum[2];
+    if (route < 8) {
+        const auto *w = table.ptr[ids[route]] + col * 2048;
+        sum[0] = Partial(x, w);
+        sum[1] = Partial(x, w + 128 * 2048);
+    } else {
+        sum[0] = Partial(x, route == 8 ? shared + col * 2048 : gate);
+        sum[1] = route == 8 ? Partial(x, shared + (col + 128) * 2048) : 0.f;
+    }
+    Reduce(sum, scratch);
+    if (threadIdx.x == 0) {
+        if (route == 9) act[blockIdx.x] = 1.0 / (1.0 + expf(-sum[0]));
+        else act[blockIdx.x] = (sum[0] / (1.f + expf(-sum[0]))) * sum[1];
+    }
+}
+
+__global__ void DownKernel(const float *act, Experts table, const int *ids, const float *scores,
+                           const half *shared, float *output) {
+    __shared__ float parts[9];
+    const int t = threadIdx.x, route = t >> 5, lane = t & 31, col = blockIdx.x;
+    const auto *w = table.ptr[ids[route]] + col * 128;
+    float sum = Dot4(act + route * 128 + lane * 4, w + lane * 4), error = 0.f;
+#pragma unroll
+    for (int s = 16; s; s >>= 1) Add(sum, error, __shfl_down_sync(0xffffffffu, sum, s));
+    if (!lane) parts[route] = sum;
+    if (!route) {
+        const float z = HalfDot<128, 8>(act + 8 * 128, shared + col * 128);
+        if (!lane) parts[8] = __fmul_rn(z, act[9 * 128]);
+    }
+    __syncthreads();
+    if (!t) {
+        float result = parts[0] * scores[0];
+#pragma unroll
+        for (int i = 1; i < 8; ++i) result = fmaf(parts[i], scores[i], result);
+        output[col] = result + parts[8];
+    }
+}
+
+bool RunExperts(const Data &input, const Data &router, const Data &sharedUp, const Data &sharedDown,
+                const Data &gate, Data **weights, float scale, Data &index, Data &score, Data &output,
+                Data &activation, Data &meta) {
+    Experts up{}, down{};
+    const int device = input.dataDeviceIds.front();
+    for (int e = 0; e < 256; ++e) {
+        auto get = [&](int off, int rows, int cols) -> const __nv_bfloat16 * {
+            const Data *w = weights[2 + e * 2 + off];
+            if (!w || w->dataType != BFLOAT16 || w->dataDevice != CUDA || !w->cudaData ||
+                w->multiDeviceData || w->isDiskWeight || w->lockInCPU || w->dims.size() != 2 ||
+                w->dims[0] != rows || w->dims[1] != cols || (uintptr_t(w->cudaData) & 7) ||
+                (!w->dataDeviceIds.empty() && w->dataDeviceIds != input.dataDeviceIds)) return nullptr;
+            return static_cast<const __nv_bfloat16 *>(w->cudaData);
+        };
+        up.ptr[e] = get(0, 256, 2048);
+        down.ptr[e] = get(1, 2048, 128);
+        if (!up.ptr[e] || !down.ptr[e]) return false;
+    }
+    if (!PrepareOutput(index, INT32, {1, 8}, device) || !PrepareOutput(score, FLOAT32, {1, 8}, device) ||
+        !PrepareOutput(output, FLOAT32, {1, 2048}, device) ||
+        !PrepareOutput(activation, FLOAT32, {9 * 128 + 1}, device) ||
+        !PrepareOutput(meta, FLOAT32, {257}, device)) return false;
+    auto *logits = static_cast<float *>(meta.cudaData);
+    int *counter = FastllmCudaSplitKGraphCounters::Scope::Take(1);
+    if (!counter) {
+        counter = reinterpret_cast<int *>(logits + 256);
+        if (cudaMemsetAsync(counter, 0, sizeof(int), cudaStreamPerThread) != cudaSuccess) return false;
+    }
+    auto *ids = static_cast<int *>(index.cudaData);
+    auto *scores = static_cast<float *>(score.cudaData);
+    auto *act = static_cast<float *>(activation.cudaData);
+    const auto *x = static_cast<const float *>(input.cudaData);
+    RouterKernel<<<128, 256, 0, cudaStreamPerThread>>>(x, static_cast<const half *>(router.cudaData),
+        logits, counter, ids, scores, scale);
+    GateUpKernel<<<9 * 128 + 1, 256, 0, cudaStreamPerThread>>>(x, up, ids,
+        static_cast<const half *>(sharedUp.cudaData), static_cast<const half *>(gate.cudaData), act);
+    DownKernel<<<2048, 256, 0, cudaStreamPerThread>>>(act, down, ids, scores,
+        static_cast<const half *>(sharedDown.cudaData), static_cast<float *>(output.cudaData));
+    return cudaGetLastError() == cudaSuccess;
+}
+
+
+// Read the token embedding and normalize both operands concurrently. Keep
+// the same 512/1024-lane trees as the two FP32 RMSNorm launches.
+__global__ void InputNormKernel(const float *token, const uint16_t *table, int vocab,
+                                const float4 *hidden, const float4 *embedNorm, const float4 *hiddenNorm,
+                                float4 *out, float eps) {
+    __shared__ float warps[32];
+    __shared__ float scale;
+    const int t = threadIdx.x;
+    const bool embed = blockIdx.x == 0;
+    float4 a, b;
+    if (embed) {
+        const int id = int(*token + 1e-5f);
+        const auto *row = reinterpret_cast<const uint2 *>(table) + size_t(unsigned(id) < unsigned(vocab) ? id : 0) * 512;
+        const uint2 v = row[t & 511];
+        a = make_float4(__uint_as_float(v.x << 16), __uint_as_float(v.x & 0xffff0000u),
+                        __uint_as_float(v.y << 16), __uint_as_float(v.y & 0xffff0000u));
+    } else {
+        a = hidden[t];
+        b = hidden[t + 1024];
+    }
+    // Keep the generic RMSNorm's y*y rounding point in both float4 chunks.
+    auto square = [](float4 v) {
+        float s = fmaf(v.x, v.x, __fmul_rn(v.y, v.y));
+        return fmaf(v.w, v.w, fmaf(v.z, v.z, s));
+    };
+    float sum = square(a);
+    if (!embed) sum += square(b);
+    if (embed && t >= 512) sum = 0.f;
+#pragma unroll
+    for (int s = 16; s; s >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, s);
+    if (!(t & 31)) warps[t >> 5] = sum;
+    __syncthreads();
+    if (t < 32) {
+        sum = warps[t];
+#pragma unroll
+        for (int s = 16; s; s >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, s);
+        if (!t) scale = rsqrtf(sum / (embed ? 2048.f : 8192.f) + eps);
+    }
+    __syncthreads();
+    auto norm = [&](float4 x, float4 w) {
+        return make_float4(x.x * scale * w.x, x.y * scale * w.y, x.z * scale * w.z, x.w * scale * w.w);
+    };
+    if (embed) {
+        if (t < 512) out[t] = norm(a, embedNorm[t]);
+    } else {
+        out[512 + t] = norm(a, hiddenNorm[t]);
+        out[512 + 1024 + t] = norm(b, hiddenNorm[t + 1024]);
+    }
+}
+
+__global__ void InputProjectKernel(const float *x, const half *embedW, const half *hiddenW, float *output) {
+    __shared__ float scratch[4][256], embedding;
+    const int col = blockIdx.x, t = threadIdx.x;
+    float sum[4] = {};
+    if (t >= 256) {
+        const float e = HalfDot<2048, 32>(x, embedW + col * 2048);
+        if (t == 256) embedding = e;
+    } else {
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            sum[i] = Partial(x + (i + 1) * 2048, hiddenW + col * 2048);
+    }
+    Reduce(sum, scratch);
+    if (t == 0) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) output[i * 2048 + col] = sum[i] + embedding;
+    }
+}
+
+} // namespace mtp
+
+bool CanSampleMtpShards(const std::vector<int> &devices, int rank) {
+    FastllmVoltaTaggedPeerTransport peer{};
+    return DecodeFusion::Current().peerMtpSampling(int(devices.size())) && unsigned(rank) < devices.size() &&
+           FastllmGetVoltaTaggedPeerTransport(devices[rank], peer) && peer.rank == rank &&
+           peer.worldSize == 4 && std::equal(devices.begin(), devices.end(), peer.devices);
+}
+
+bool TryFusedMtpInput(const Data &token, const Data &table, const Data &hidden,
+                      const Data &embedNorm, const Data &hiddenNorm, const Data &embedW,
+                      const Data &hiddenW, float eps, Data &workspace, Data &output) {
+    const int device = FastllmCudaGetDevice();
+    auto valid = [&](const Data &v, DataType dtype) {
+        return v.dataDevice == CUDA && v.cudaData && !v.multiDeviceData && v.dataType == dtype &&
+               v.dataDeviceIds == std::vector<int>{device} && !(uintptr_t(v.cudaData) & 15);
+    };
+    if (FastllmCudaRuntimeArch() != 70 || !valid(token, FLOAT32) || token.Count(0) != 1 ||
+        !valid(table, BFLOAT16) || table.dims.size() != 2 || table.dims[1] != 2048 || table.dims[0] <= 0 ||
+        !valid(hidden, FLOAT32) || hidden.dims != std::vector<int>{1, 1, 8192} ||
+        !valid(embedNorm, FLOAT32) || embedNorm.Count(0) != 2048 ||
+        !valid(hiddenNorm, FLOAT32) || hiddenNorm.Count(0) != 8192 ||
+        !valid(embedW, FLOAT16) || embedW.dims != std::vector<int>{2048, 2048} ||
+        !valid(hiddenW, FLOAT16) || hiddenW.dims != embedW.dims ||
+        !PrepareOutput(workspace, FLOAT32, {5, 2048}, device) ||
+        !PrepareOutput(output, FLOAT32, hidden.dims, device)) return false;
+    mtp::InputNormKernel<<<2, 1024, 0, cudaStreamPerThread>>>(static_cast<const float *>(token.cudaData),
+        static_cast<const uint16_t *>(table.cudaData), table.dims[0], static_cast<const float4 *>(hidden.cudaData),
+        static_cast<const float4 *>(embedNorm.cudaData), static_cast<const float4 *>(hiddenNorm.cudaData),
+        static_cast<float4 *>(workspace.cudaData), eps);
+    mtp::InputProjectKernel<<<2048, 288, 0, cudaStreamPerThread>>>(static_cast<const float *>(workspace.cudaData),
+        static_cast<const half *>(embedW.cudaData), static_cast<const half *>(hiddenW.cudaData),
+        static_cast<float *>(output.cudaData));
+    return cudaGetLastError() == cudaSuccess;
+}
+
 bool TryFusedDecodeMoe(
         const Data &input,
         const Data &routerWeight,
@@ -3808,7 +4119,8 @@ bool TryFusedDecodeMoe(
         (expertWeights[2]->dataType != NVFP4_BLOCK_16_S884 &&
          expertWeights[2]->dataType != NVFP4_BLOCK_16_S884_E4M3 &&
          expertWeights[2]->dataType != FP8_E4M3 &&
-         expertWeights[2]->dataType != FP8_E4M3_MARLIN) ||
+         expertWeights[2]->dataType != FP8_E4M3_MARLIN &&
+         expertWeights[2]->dataType != BFLOAT16) ||
         expertWeights[3]->dims.size() != 2) {
         return false;
     }
@@ -3817,6 +4129,13 @@ bool TryFusedDecodeMoe(
     const bool blockFp8 = expertWeights[2]->dataType == FP8_E4M3_MARLIN;
     const int experts = expertWeightCount / 2 - 1;
     if (experts != 256) return false;
+    const bool bf16Draft = expertWeights[2]->dataType == BFLOAT16;
+    if (bf16Draft) {
+        FastllmVoltaTaggedPeerTransport peer{};
+        if (arch != 70 || fp16Output || expertWeightCount != 2 * (experts + 1) ||
+            !FastllmGetVoltaTaggedPeerTransport(FastllmCudaGetDevice(), peer) || peer.worldSize != 4)
+            return false;
+    }
     const bool inputIsHalf = (input.dataType == FLOAT16);
     if (input.dataDevice != CUDA || (input.dataType != FLOAT32 && !inputIsHalf) || input.dims.size() != 2 ||
         !input.cudaData || input.dataDeviceIds.size() != 1 ||
@@ -3862,6 +4181,11 @@ bool TryFusedDecodeMoe(
         !checkMoeWeight(sharedDownWeight, hidden, inter) ||
         !checkMoeWeight(sharedGateWeight, 1, hidden)) {
         return false;
+    }
+    if (bf16Draft) {
+        return !inputIsHalf && rows == 1 && hidden == 2048 && inter == 128 && !expertWeights[1] &&
+            mtp::RunExperts(input, routerWeight, sharedGateUpWeight, sharedDownWeight, sharedGateWeight,
+                expertWeights, routeScale, indexOut, scoreOut, output, activationWorkspace, metaWorkspace);
     }
     const auto *sharedW = static_cast<const half *>(sharedGateUpWeight.cudaData);
     const auto *gateW = static_cast<const half *>(sharedGateWeight.cudaData);
