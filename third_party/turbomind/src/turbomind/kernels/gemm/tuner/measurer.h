@@ -1,6 +1,7 @@
 // Copyright (c) OpenMMLab. All rights reserved.
 
 #include "src/turbomind/kernels/gemm/desc.h"
+#include "src/turbomind/kernels/gemm/tuner/cache_utils.h"
 #include "src/turbomind/kernels/gemm/tuner/stopping_criterion.h"
 #include <climits>
 #include <functional>
@@ -33,6 +34,7 @@ private:
     std::pair<float, cudaError_t> ColdRun(LaunchSpec spec, const Launcher& launcher, cudaStream_t stream);
 
 private:
+    CacheFlushing                      cache_;
     cudaEvent_t                        ev_beg_;
     cudaEvent_t                        ev_end_;
     std::unique_ptr<StoppingCriterion> stop_criterion_;

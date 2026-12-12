@@ -55,9 +55,9 @@ struct Gemm::Impl {
             tuning_.swizzle    = {0, 1, 2, 3, 4};
             tuning_.top_k      = 0;
             tuning_.clusters   = 0;
-            tuning_.min_iter   = 2;
+            tuning_.min_iter   = 4;
             tuning_.max_iter   = 20;
-            tuning_.max_time   = 2.f;
+            tuning_.max_time   = 5.f;
         }
         if (auto str = std::getenv("TM_GEMM_TUNE")) {
             try {

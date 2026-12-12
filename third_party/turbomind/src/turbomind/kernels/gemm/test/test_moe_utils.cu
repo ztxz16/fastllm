@@ -214,8 +214,9 @@ bool test_moe_gate(int                     tokens,  //
         softmax = false;
     }
 
+    gemm::CacheFlushing cache;
     for (int i = 0; i < 1; ++i) {
-        gemm::CacheFlushing::flush();
+        cache.flush();
         cudaMemset(accum.data().get(), 0, sizeof(int) * accum.size());
         cudaMemset(masks.data().get(), -1, sizeof(int8_t) * masks.size());
         invokeMoeGate_V2(f2n.data().get(),
