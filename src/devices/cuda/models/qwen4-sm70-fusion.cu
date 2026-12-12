@@ -34,6 +34,29 @@ bool FastllmCudaGetSm70Nvfp4ExpertTables(fastllm::Data **weights, int count, int
                                          uint8_t **&gateWeights, uint8_t **&downWeights);
 
 namespace fastllm::q4sm120 {
+// The dense checkpoint supplies independent, row-major [N,K] expert matrices.
+// Load a quad's 32 K elements directly, with the same K permutation for W and X.
+template<int K, int Splits>
+__device__ __forceinline__ void halfExpert(float *acc, const uint8_t *weights, int tile,
+                                           const half *x, int split) {
+    static_assert(K % (32 * Splits) == 0);
+    const int lane = threadIdx.x & 31;
+    const half *w = reinterpret_cast<const half *>(weights) + (tile * 32 + (lane >> 2)) * K;
+#pragma unroll 2
+    for (int k = split * 32 + (lane & 3) * 8; k < K; k += Splits * 32) {
+        const uint4 a = x ? __ldg(reinterpret_cast<const uint4 *>(x + k)) : make_uint4(0, 0, 0, 0);
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const half *p = w + j * 16 * K + k;
+            const uint4 lo = __ldg(reinterpret_cast<const uint4 *>(p));
+            const uint4 hi = __ldg(reinterpret_cast<const uint4 *>(p + 8 * K));
+            mma(acc + 4 * j, lo.x, hi.x, lo.y, hi.y, a.x, a.y);
+            mma(acc + 4 * j, lo.z, hi.z, lo.w, hi.w, a.z, a.w);
+        }
+    }
+}
+
+
 // [32 output channels, 8 positions] tile. All four K segments are
 // cooperatively consumed by the warp, so no post-MMA shuffle is needed.
 __device__ __forceinline__ void project32(float *d, const uint4 *w, uint4 x) {
@@ -1611,11 +1634,23 @@ void Qwen4Sm70SkinnyW13RoutedOnlyKernel(
 #endif
 }
 
-// Grouped gate/up with NVFP4 (E4M3 scales) or block-scaled FP8 weights.
-template <int kInter = 128, int kSplitWarps = 8, bool Fp8 = false>
+// Capture expert addresses by value. Each node owns its 2 KiB table, so eager
+// and graph execution need neither a device-side mirror nor a host route read.
+struct HalfExpertTable {
+    const uint8_t *ptrs[256];
+    __device__ const uint8_t *operator[](int id) const { return ptrs[id]; }
+};
+
+#if CUDART_VERSION >= 12000 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+#define Q4_GRID_CONSTANT __grid_constant__
+#else
+#define Q4_GRID_CONSTANT
+#endif
+
+template <int kInter = 128, int kSplitWarps = 8, bool Fp8 = false, typename Table = uint8_t **>
 __global__ __launch_bounds__(64 * kSplitWarps, 2)
 void Qwen4Sm70SkinnyW13RoutedOnlyE4M3Kernel(
-        uint8_t *const * __restrict__ gateTable,
+        const Q4_GRID_CONSTANT Table gateTable,
         const half * __restrict__ xHalfBase,
         const half * __restrict__ zeroRow,
         const Sm70MoeRouteMeta * __restrict__ meta,
@@ -1680,7 +1715,9 @@ void Qwen4Sm70SkinnyW13RoutedOnlyE4M3Kernel(
     }
     const half *x = token < cnt ? xHalfBase + size_t(src) * kHidden : nullptr;
     float acc[8]={};
-    if constexpr (Fp8) {
+    if constexpr (std::is_same_v<Table, HalfExpertTable>) {
+        q4sm120::halfExpert<kHidden, kSplitWarps>(acc, basePtr, tile, x, split);
+    } else if constexpr (Fp8) {
         q4sm120::fp8Expert<kHidden, kSplitWarps>(acc, basePtr, blockScales[expertId], tile, x, split);
     } else {
         q4sm120::expert<kHidden,kN,kSplitWarps>(acc,basePtr,tile,x,split);
@@ -2409,6 +2446,17 @@ static void *GetSm70WeightPack(const Sm70WeightPackKey &key, size_t bytes, const
     int previous = -1;
     if (cudaGetDevice(&previous) != cudaSuccess ||
         (previous != key.device && cudaSetDevice(key.device) != cudaSuccess)) return nullptr;
+    // Optional, duplicate layouts must leave space for graph workspaces and
+    // the output head. Only check on cache miss, never during graph replay.
+    if ((key.kind == Sm70PackKind::Projection ||
+         (key.kind == Sm70PackKind::HcDown && key.layout[0] == 1)) && FastllmCudaRuntimeArch() == 120) {
+        constexpr size_t layoutHeadroom = size_t(2) << 30;
+        size_t free = 0, total = 0;
+        if (cudaMemGetInfo(&free, &total) != cudaSuccess || free < bytes + layoutHeadroom) {
+            if (previous != key.device) cudaSetDevice(previous);
+            return nullptr;
+        }
+    }
     cudaStream_t stream = GetSm70PackStream(key.device);
     void *buffer = nullptr;
     if (stream && cudaMalloc(&buffer, bytes) == cudaSuccess) {
@@ -2558,12 +2606,13 @@ void PackSm70SharedDown64Kernel(const half * __restrict__ src, uint4 * __restric
 
 // LDG.E.128 (.cs streaming!) + Native FP8 E4M3 scales + software prefetch + 4KB sOut (ZERO __syncthreads() in expert loop!).
 // ArDirectPush=true: producer directly pushes 16B uint4 Ex1 vectors to peers' 4-page sentinel ring in sIsLastSlice!
-template <typename OutT, int kInter, bool ArDirectPush, int kWorldSize, bool Ordered, bool Fp8 = false>
+template <typename OutT, int kInter, bool ArDirectPush, int kWorldSize, bool Ordered, bool Fp8 = false,
+          typename Table = uint8_t **>
 __global__ __launch_bounds__(128, Fp8 ? 5 : 8)
 void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
         const half * __restrict__ routedAct,
         const half * __restrict__ sharedAct,
-        uint8_t *const * __restrict__ downTable,
+        const Q4_GRID_CONSTANT Table downTable,
         const half * __restrict__ sharedDownW,
         const uint4 * __restrict__ sharedDownPacked,
         const Sm70MoeRouteMeta * __restrict__ meta,
@@ -2571,7 +2620,7 @@ void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
         OutT * __restrict__ output,
         Sm70HyperMixPeerBuffers sent,
         int rows, float *const *blockScales = nullptr) {
-    static_assert(!Fp8 || (kInter == 512 && !Ordered && !ArDirectPush));
+    static_assert((!Fp8 && !std::is_same_v<Table, HalfExpertTable>) || (kInter == 512 && !Ordered && !ArDirectPush));
 #if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
     const int kSlices = Ordered ? 5 : int(gridDim.z);
     constexpr int kHidden = 2048;
@@ -2652,7 +2701,9 @@ void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
         int start=sUniqueOffsets[u], count=(Ordered?orderedEnds[u]:sUniqueOffsets[u+1])-start;
         const half *x=ch<count ? routedAct+size_t(start+ch)*kInter : nullptr;
         float frag[8]={};
-        if constexpr (Fp8) {
+        if constexpr (std::is_same_v<Table, HalfExpertTable>) {
+            q4sm120::halfExpert<kInter, 4>(frag, sDownPtrs[u], colTile, x, split);
+        } else if constexpr (Fp8) {
             q4sm120::fp8Expert<kInter, 4>(frag, sDownPtrs[u], sScales[u], colTile, x, split);
         } else {
             q4sm120::expert<kInter,kHidden,4>(frag,sDownPtrs[u],colTile,x,split);
@@ -2994,6 +3045,8 @@ void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
 #endif
 }
 
+#undef Q4_GRID_CONSTANT
+
 // Kernel 3: Zero-Spill 16-Warp (1,024 warps/GPU!) Grouped Skinny SM70 NVFP4 W2 + Reduce + Shared Down.
 // Grid: dim3(hidden / 32, 1, 1) = 64 CTAs, Block: 512 threads (2 expert-halves x 8 K-warps).
 // ZERO local memory stack spills! Each warp accumulates directly into its own shared sOut[warp][tok][col]
@@ -3250,6 +3303,28 @@ static bool FitsMoeTiles(int rows) {
     return rows > 0 && rows <= 8 * 65535 && size_t((rows + 7) / 8) <= INT_MAX / bytesPerTile;
 }
 
+static bool IsLocalHalfMatrix(const Data &w, int rows, int cols, int device) {
+    return w.dataDevice == CUDA && w.dataType == FLOAT16 && w.cudaData && !w.multiDeviceData &&
+           w.dims.size() == 2 && w.dims[0] == rows && w.dims[1] == cols &&
+           w.dataDeviceIds.size() == 1 && w.dataDeviceIds.front() == device &&
+           (reinterpret_cast<uintptr_t>(w.cudaData) & 15) == 0;
+}
+
+static bool GetLocalHalfSlots(Data **weights, int count, int device,
+                              HalfExpertTable *gate = nullptr, HalfExpertTable *down = nullptr) {
+    if (count != 2 * (256 + 1) || weights[0] || weights[1] ||
+        Sm70StrictReduction() || !CanRunVerifyCohort(device)) return false;
+    for (int i = 0; i < 256; ++i) {
+        const Data *gu = weights[2 + 2 * i], *d = weights[3 + 2 * i];
+        if (!gu || !d || gu->IsRepacked || d->IsRepacked ||
+            !IsLocalHalfMatrix(*gu, 1024, 2048, device) || !IsLocalHalfMatrix(*d, 2048, 512, device))
+            return false;
+        if (gate) gate->ptrs[i] = static_cast<const uint8_t *>(gu->cudaData);
+        if (down) down->ptrs[i] = static_cast<const uint8_t *>(d->cudaData);
+    }
+    return true;
+}
+
 static bool GetLocalFp8Slots(Data **weights, int count, int device, CudaIndexedMoeSlots &slots) {
     // One reserved pair followed by 256 routed gate/up and down pairs.
     if (count != 2 * (256 + 1) || weights[0] || !weights[2] || weights[2]->dataType != FP8_E4M3 ||
@@ -3268,6 +3343,8 @@ static bool CanUseHalfMoeInput(std::vector<Data *> *localWeights, int rows, bool
     if (arch != 120 || !localWeights || localWeights->size() <= 2 || !(*localWeights)[2] ||
         (rows > 8 && !verifying) || !FitsMoeTiles(rows)) return false;
     if ((*localWeights)[2]->dataType == NVFP4_BLOCK_16_S884_E4M3) return true;
+    if ((*localWeights)[2]->dataType == FLOAT16)
+        return GetLocalHalfSlots(localWeights->data(), int(localWeights->size()), device);
     CudaIndexedMoeSlots slots{};
     return GetLocalFp8Slots(localWeights->data(), int(localWeights->size()), device, slots);
 }
@@ -3306,12 +3383,13 @@ bool TryFusedDecodeMoe(
         expertWeights[0] != nullptr || !expertWeights[2] || !expertWeights[3] ||
         (expertWeights[2]->dataType != NVFP4_BLOCK_16_S884 &&
          expertWeights[2]->dataType != NVFP4_BLOCK_16_S884_E4M3 &&
-         expertWeights[2]->dataType != FP8_E4M3) ||
+         expertWeights[2]->dataType != FP8_E4M3 && expertWeights[2]->dataType != FLOAT16) ||
         expertWeights[3]->dims.size() != 2) {
         return false;
     }
     const bool fp8 = expertWeights[2]->dataType == FP8_E4M3;
-    const bool isE4M3 = fp8 || expertWeights[2]->dataType == NVFP4_BLOCK_16_S884_E4M3;
+    const bool dense = expertWeights[2]->dataType == FLOAT16;
+    const bool grouped = dense || fp8 || expertWeights[2]->dataType == NVFP4_BLOCK_16_S884_E4M3;
     const int experts = expertWeightCount / 2 - 1;
     if (experts != 256) return false;
     const bool inputIsHalf = (input.dataType == FLOAT16);
@@ -3323,36 +3401,35 @@ bool TryFusedDecodeMoe(
     const int rows = input.dims[0];
     const int hidden = input.dims[1];
     const int inter = expertWeights[3]->dims[1];
-    const bool fastInterOk = (hidden == 2048 && (inter == 128 || (isE4M3 && (inter == 256 || inter == 512))));
-    if (fp8 && (arch != 120 || !inputIsHalf || wantDirectPush ||
+    const bool fastInterOk = (hidden == 2048 && (inter == 128 || (grouped && (inter == 256 || inter == 512))));
+    if ((dense || fp8) && (arch != 120 || !inputIsHalf || wantDirectPush ||
                 hidden != 2048 || inter != 512)) return false;
     if (!FitsMoeTiles(rows)) return false;
     const int tiles = (rows + 7) / 8;
-    if (tiles > 1 && (wantDirectPush || !inputIsHalf || !fastInterOk || !isE4M3 ||
+    if (tiles > 1 && (wantDirectPush || !inputIsHalf || !fastInterOk || !grouped ||
                       arch != 120 || Sm70StrictReduction())) return false;
     if (hidden < 256 || (hidden % 256) != 0 ||
         inter < 32 || (inter % 32) != 0 ||
         (inputIsHalf && !fastInterOk)) {
         return false;
     }
-    auto checkHalfW = [&](const Data &w, int r0, int r1) {
-        return w.dataDevice == CUDA && w.dataType == FLOAT16 && w.cudaData &&
-               !w.multiDeviceData && w.dims.size() == 2 && w.dims[0] == r0 && w.dims[1] == r1 &&
-               w.dataDeviceIds == input.dataDeviceIds &&
-               (reinterpret_cast<uintptr_t>(w.cudaData) & 15) == 0;
-    };
+    const int device = input.dataDeviceIds.front();
     if ((reinterpret_cast<uintptr_t>(input.cudaData) & 15) != 0 ||
-        !checkHalfW(routerWeight, 256, hidden) ||
-        !checkHalfW(sharedGateUpWeight, 2 * inter, hidden) ||
-        !checkHalfW(sharedDownWeight, hidden, inter) ||
-        !checkHalfW(sharedGateWeight, 1, hidden)) {
+        !IsLocalHalfMatrix(routerWeight, 256, hidden, device) ||
+        !IsLocalHalfMatrix(sharedGateUpWeight, 2 * inter, hidden, device) ||
+        !IsLocalHalfMatrix(sharedDownWeight, hidden, inter, device) ||
+        !IsLocalHalfMatrix(sharedGateWeight, 1, hidden, device)) {
         return false;
     }
     uint8_t **gateWeights = nullptr;
     uint8_t **downWeights = nullptr;
     CudaIndexedMoeSlots slots{};
-    if (fp8) {
-        if (!GetLocalFp8Slots(expertWeights, expertWeightCount, input.dataDeviceIds.front(), slots))
+    HalfExpertTable gateHalf, downHalf;
+    if (dense) {
+        if (!GetLocalHalfSlots(expertWeights, expertWeightCount, device, &gateHalf, &downHalf))
+            return false;
+    } else if (fp8) {
+        if (!GetLocalFp8Slots(expertWeights, expertWeightCount, device, slots))
             return false;
         gateWeights = slots.gate;
         downWeights = slots.down;
@@ -3360,7 +3437,6 @@ bool TryFusedDecodeMoe(
         return false;
     }
 
-    const int device = input.dataDeviceIds.front();
     const auto stream = cudaStreamPerThread;
     if (!PrepareOutput(indexOut, INT32, {rows, topK}, device) ||
         !PrepareOutput(scoreOut, FLOAT32, {rows, topK}, device) ||
@@ -3387,7 +3463,7 @@ bool TryFusedDecodeMoe(
     Sm70W2Scratch *w2Ws = tiles > 1 ? VerifyTiles<Sm70W2Scratch>(device, tiles) :
                                  fastInterOk ? GetSm70W2Scratch(device) : nullptr;
     const bool fuseSharedInRouter = (fastInterOk && w2Ws != nullptr);
-    if ((inputIsHalf || isE4M3) && !fuseSharedInRouter) return false;
+    if ((inputIsHalf || grouped) && !fuseSharedInRouter) return false;
 
     // Kernel 1: (64 + inter/8)-CTA Router + Top8 + Parallel SharedExpert W13+SwiGLU + SharedGate + Grouping!
     if (inputIsHalf) {
@@ -3454,10 +3530,13 @@ bool TryFusedDecodeMoe(
     if (fuseSharedInRouter) {
         const half *xHalfPtr = inputIsHalf ? static_cast<const half *>(input.cudaData) : &meta->inputHalf[0][0];
         const dim3 w13Grid(inter / 32, tiles, 64);
-        if (fp8) {
+        if (dense) {
+            Qwen4Sm70SkinnyW13RoutedOnlyE4M3Kernel<512, 4><<<w13Grid, 256, 0, stream>>>(
+                gateHalf, xHalfPtr, w2Ws->zeroRow2048, meta, routedAct);
+        } else if (fp8) {
             Qwen4Sm70SkinnyW13RoutedOnlyE4M3Kernel<512, 4, true><<<w13Grid, 256, 0, stream>>>(
                 gateWeights, xHalfPtr, w2Ws->zeroRow2048, meta, routedAct, slots.gateScales);
-        } else if (isE4M3) {
+        } else if (grouped) {
             if (inter == 128) {
                 Qwen4Sm70SkinnyW13RoutedOnlyE4M3Kernel<128><<<w13Grid, 512, 0, stream>>>(
                     gateWeights, xHalfPtr, w2Ws->zeroRow2048, meta, routedAct);
@@ -3496,18 +3575,18 @@ bool TryFusedDecodeMoe(
     // Grouped down with weighted reduction and gated shared expert output.
     if (w2Ws) {
         const dim3 w2Grid(64, 5, 1);
-        if (isE4M3) {
+        if (grouped) {
             const half *sdOrig = static_cast<const half *>(sharedDownWeight.cudaData);
             const uint4 *sdPacked = arch == 120 ? nullptr : GetOrPackSm70SharedDown(device, inter, sharedDownWeight);
             Sm70HyperMixPeerBuffers sentPeers{};
-            auto launchW2E4M3 = [&](auto interTag, auto policy, auto fp8Tag) {
+            auto launchW2E4M3 = [&](auto interTag, auto policy, auto fp8Tag, const auto &table) {
                 // Adjacent request tiles read the same expert intervals while they are hot in L2.
                 const dim3 groupedGrid(64, tiles, tiles > 1 ? 8 : 5);
                 constexpr bool Fp8 = decltype(fp8Tag)::value;
                 constexpr bool Ordered = decltype(policy)::value;
                 constexpr int kI = decltype(interTag)::value;
                 if (fp16Output) {
-                    if (!Fp8 && wantDirectPush && (reinterpret_cast<uintptr_t>(output.cudaData) & 15) == 0 &&
+                    if (!dense && !Fp8 && wantDirectPush && (reinterpret_cast<uintptr_t>(output.cudaData) & 15) == 0 &&
                         GetSm70HyperMixPeerBuffers(device, sentPeers)) {
                         if (sentPeers.worldSize == 2) {
                             Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel<half, kI, true, 2, Ordered><<<groupedGrid, 128, 0, stream>>>(
@@ -3522,22 +3601,24 @@ bool TryFusedDecodeMoe(
                         gSm70W2PrepushedRows = rows;
                     } else {
                         Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel<half, kI, false, 4, Ordered, Fp8><<<groupedGrid, 128, 0, stream>>>(
-                            routedAct, sharedAct, downWeights, sdOrig, sdPacked,
+                            routedAct, sharedAct, table, sdOrig, sdPacked,
                             meta, w2Ws, static_cast<half *>(output.cudaData), sentPeers, rows, slots.downScales);
                     }
                 } else {
                     Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel<float, kI, false, 4, Ordered, Fp8><<<groupedGrid, 128, 0, stream>>>(
-                        routedAct, sharedAct, downWeights, sdOrig, sdPacked,
+                        routedAct, sharedAct, table, sdOrig, sdPacked,
                         meta, w2Ws, static_cast<float *>(output.cudaData), sentPeers, rows, slots.downScales);
                 }
             };
-            if (fp8) {
-                launchW2E4M3(std::integral_constant<int, 512>{}, std::false_type{}, std::true_type{});
+            if (dense) {
+                launchW2E4M3(std::integral_constant<int, 512>{}, std::false_type{}, std::false_type{}, downHalf);
+            } else if (fp8) {
+                launchW2E4M3(std::integral_constant<int, 512>{}, std::false_type{}, std::true_type{}, downWeights);
             } else {
                 DispatchSm70Reduction([&](auto policy) {
-                    if (inter == 128) launchW2E4M3(std::integral_constant<int, 128>{}, policy, std::false_type{});
-                    else if (inter == 256) launchW2E4M3(std::integral_constant<int, 256>{}, policy, std::false_type{});
-                    else launchW2E4M3(std::integral_constant<int, 512>{}, policy, std::false_type{});
+                    if (inter == 128) launchW2E4M3(std::integral_constant<int, 128>{}, policy, std::false_type{}, downWeights);
+                    else if (inter == 256) launchW2E4M3(std::integral_constant<int, 256>{}, policy, std::false_type{}, downWeights);
+                    else launchW2E4M3(std::integral_constant<int, 512>{}, policy, std::false_type{}, downWeights);
                 });
             }
         } else {
@@ -6440,7 +6521,7 @@ bool TryFusedDecodeHyperMix(
     // weight packing. Both FP8 and hybrid experts can produce FP32 here.
     const bool local = !allowPeerShard && !arPrepushed && FastllmCudaRuntimeArch() == 120 &&
         !Sm70StrictReduction();
-    const bool direct = local && DirectVerifyWeights::Enabled();
+    bool direct = local && DirectVerifyWeights::Enabled();
     const bool floatBlock = local && blockInput && !outProjWeight && blockInput->dataType == FLOAT32;
     if (sharedBlock && (!floatBlock || sharedBlock->dataDevice != CUDA || sharedBlock->dataType != FLOAT32 ||
         !sharedBlock->cudaData || sharedBlock->Count(0) != uint64_t(rows) * 2048 ||
@@ -6577,6 +6658,10 @@ bool TryFusedDecodeHyperMix(
         }
     } else if (!usePeer && !allowPeerShard && (reinterpret_cast<uintptr_t>(mixedOut.cudaData) & 15) == 0) {
         const uint4 *wdP = direct ? reinterpret_cast<const uint4 *>(dW) : GetOrPackSm70HyperMixDown(deviceId, 0, 1, downWeight);
+        if (local && !wdP) {
+            direct = true;
+            wdP = reinterpret_cast<const uint4 *>(dW);
+        }
         const uint4 *wuP = direct ? reinterpret_cast<const uint4 *>(uW) : GetOrPackSm70HyperMixUp(deviceId, 0, 1, upWeight);
         const half *injP = direct ? iW : iW ? GetOrPackSm70HyperMixInject(deviceId, 0, 1, *injectWeight) : nullptr;
         const uint4 *opP = direct ? reinterpret_cast<const uint4 *>(opW) :
@@ -7864,7 +7949,10 @@ bool TryFusedDecodeProjections(
         oPtrs[i] = static_cast<half *>(outputs[i]->cudaData);
     }
     if (K == 2048 && (colOffset % 16) == 0 && device >= 0 && device < 8) {
-        if (DirectVerifyWeights::Enabled() && FastllmCudaRuntimeArch() == 120) {
+        const bool localDirect = FastllmCudaRuntimeArch() == 120;
+        const uint4 *packedW = localDirect && DirectVerifyWeights::Enabled() ? nullptr :
+            GetOrPackSm70MultiLinear4(device, weights, count, widths, colOffsets, colOffset);
+        if (localDirect && !packedW) {
             const Qwen4ProjectionWeights direct{{wPtrs[0], wPtrs[1], wPtrs[2], wPtrs[3]}};
             auto launch = [&](auto conv) {
                 Qwen4Sm70MultiLinear4Packed8ContigKernel<false, decltype(conv)::value, true>
@@ -7878,7 +7966,6 @@ bool TryFusedDecodeProjections(
             else launch(std::false_type{});
             return cudaGetLastError() == cudaSuccess;
         }
-        const uint4 *packedW = GetOrPackSm70MultiLinear4(device, weights, count, widths, colOffsets, colOffset);
         if (packedW) {
             if (convSpec) {
                 Qwen4Sm70MultiLinear4Packed8ContigKernel<false, true>

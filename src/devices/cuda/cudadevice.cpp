@@ -11089,7 +11089,14 @@ namespace fastllm {
                 if (batch == 1 &&
                     (sharedScale == 0.f || (weights && weightsBatch >= 2 && !weights[0] && !weights[1])) &&
                     RunCudaPackedNvfp4Decode(input, index, score, w1, output, weights, weightsBatch)) return;
-                if (batch <= 4 && FastllmCudaFloat32MergeMOEBFloat16Indexed(
+                // With sparse routes the device-side indexed path avoids one
+                // host synchronization and two launches per selected expert.
+                // Keep large prefills on the grouped path, but never split a
+                // capture into data-dependent expert launches.
+                if (weightsBatch >= 4 && weights && weights[2] && weights[2]->dataType == BFLOAT16 &&
+                    (batch <= 4 || int64_t(batch) * marlinTopk <= weightsBatch / 2 - 1 ||
+                     FastllmCudaGraphIsCapturingFast()) &&
+                    FastllmCudaFloat32MergeMOEBFloat16Indexed(
                         input, index, score, w3, w1, w2, output, weights, weightsBatch)) return;
                 if (TryCudaSm70Nvfp4Decode(input, index, score, w1, output, weights, weightsBatch, sharedScale)) return;
             }

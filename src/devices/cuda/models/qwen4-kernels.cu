@@ -2926,9 +2926,9 @@ namespace {
         }
     }
 
-    template <bool PDL = false, class SpecArg = Qwen4BatchConv1DSpecVal>
+    template <bool PDL = false, class SpecArg = Qwen4BatchConv1DSpecVal, typename T = half>
     __global__ void CausalDepthwiseConv1DPrefillBatchSingleTileKernel(
-            const half * __restrict__ input, const float * __restrict__ weight,
+            const T * __restrict__ input, const float * __restrict__ weight,
             SpecArg specArg, float * __restrict__ output, int channels) {
         const int channel = blockIdx.x * blockDim.x + threadIdx.x;
         const int req = blockIdx.y;
@@ -2946,10 +2946,10 @@ namespace {
             return;
         }
         const int rowBase = specArg.StartRow(req);
-        const half *x = input + uint64_t(rowBase) * channels + channel;
+        const T *x = input + uint64_t(rowBase) * channels + channel;
         float4 *history4 = reinterpret_cast<float4 *>(specArg.State(req)) + channel;
-        half *capBase = specArg.CaptureOut(req);
-        half *cap = capBase ? (capBase + channel) : nullptr;
+        T *capBase = reinterpret_cast<T *>(specArg.CaptureOut(req));
+        T *cap = capBase ? (capBase + channel) : nullptr;
         const float4 wv = reinterpret_cast<const float4 *>(weight)[channel];
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
         if constexpr (PDL) {
@@ -2961,13 +2961,13 @@ namespace {
         float s0 = hv.x, s1 = hv.y, s2 = hv.z, s3 = hv.w;
         float *outBase = output + uint64_t(rowBase) * channels + channel;
         for (int token = 0; token < sequence; ++token) {
-            const half raw = x[uint64_t(token) * channels];
+            const T raw = x[uint64_t(token) * channels];
             if (cap) cap[uint64_t(token) * channels] = raw;
             const float d = Qwen4CudaToFloat(raw);
-            float value = fastllm::cuda_conv::Accumulate<half, false>(0.f, s1, wv.x);
-            value = fastllm::cuda_conv::Accumulate<half, false>(value, s2, wv.y);
-            value = fastllm::cuda_conv::Accumulate<half, false>(value, s3, wv.z);
-            value = fastllm::cuda_conv::Accumulate<half, false>(value, d, wv.w);
+            float value = fastllm::cuda_conv::Accumulate<T, false>(0.f, s1, wv.x);
+            value = fastllm::cuda_conv::Accumulate<T, false>(value, s2, wv.y);
+            value = fastllm::cuda_conv::Accumulate<T, false>(value, s3, wv.z);
+            value = fastllm::cuda_conv::Accumulate<T, false>(value, d, wv.w);
             outBase[uint64_t(token) * channels] = fastllm::cuda_conv::SiluPromoted(value);
             s0 = s1; s1 = s2; s2 = s3; s3 = d;
         }
@@ -15445,7 +15445,7 @@ bool FillBatchConv1DSpec(void *hostOut, const std::vector<GdnSeqConvRow> &rows,
             return false;
         half *capPtr = nullptr;
         if (it.convCapture) {
-            if (!Qwen4DenseCudaTensor(*it.convCapture, device) || it.convCapture->dataType != FLOAT16 ||
+            if (!Qwen4DenseCudaTensor(*it.convCapture, device) || (it.convCapture->dataType != FLOAT16 && it.convCapture->dataType != BFLOAT16) ||
                 it.convCapture->dims != std::vector<int>({1, it.seqLen, channels})) return false;
             capPtr = static_cast<half *>(it.convCapture->cudaData);
         }
@@ -15524,7 +15524,7 @@ bool LaunchBatchGdnConv1DIndirect(const Data &qkv, const Data &weight,
     const int device = FastllmCudaGetDevice();
     if (!Qwen4DenseCudaTensor(qkv, device) || !Qwen4DenseCudaTensor(weight, device) ||
         !Qwen4DenseCudaTensor(output, device)) return false;
-    if (qkv.dataType != FLOAT16 || weight.dataType != FLOAT32 || output.dataType != FLOAT32 ||
+    if ((qkv.dataType != FLOAT16 && qkv.dataType != BFLOAT16) || weight.dataType != FLOAT32 || output.dataType != FLOAT32 ||
         qkv.dims.size() != 3 || qkv.dims[0] != 1 || output.dims != qkv.dims) return false;
     const int channels = qkv.dims[2];
     if (channels <= 0 || weight.Count(0) != uint64_t(channels) * 4 ||
@@ -15532,6 +15532,15 @@ bool LaunchBatchGdnConv1DIndirect(const Data &qkv, const Data &weight,
 
     const Qwen4BatchConv1DSpecPtr specPtr{static_cast<const Qwen4BatchConv1DItem *>(deviceSpec), count};
     const dim3 grid1((channels + 63) / 64, count);
+    // Capture the original activation bits for rollback, and promote the
+    // convolution to FP32 exactly as in the non-indirect path.
+    if (qkv.dataType == BFLOAT16) {
+        CausalDepthwiseConv1DPrefillBatchSingleTileKernel<false, Qwen4BatchConv1DSpecPtr, __nv_bfloat16>
+            <<<grid1, 64, 0, cudaStreamPerThread>>>(
+            static_cast<const __nv_bfloat16 *>(qkv.cudaData), static_cast<const float *>(weight.cudaData),
+            specPtr, static_cast<float *>(output.cudaData), channels);
+        return cudaGetLastError() == cudaSuccess;
+    }
     bool launchedPdl1 = false;
 #if !defined(USE_ROCM) && CUDART_VERSION >= 12000
     if (FastllmCudaRuntimeArch() >= 90) {

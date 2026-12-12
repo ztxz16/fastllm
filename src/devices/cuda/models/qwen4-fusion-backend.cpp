@@ -747,13 +747,16 @@ bool TryBatchGdnSequenceConvolution(const Data &qkv, const Data &weight,
                                     const std::vector<GdnSeqConvRow> &rows,
                                     int taps, Data &output,
                                     const void *deviceSpec) {
-    if (qkv.dataDevice != CUDA || qkv.dataType != FLOAT16 || qkv.dims.size() != 3 ||
+    if (qkv.dataDevice != CUDA || (qkv.dataType != FLOAT16 && !(deviceSpec && qkv.dataType == BFLOAT16)) ||
+        qkv.dims.size() != 3 ||
         qkv.dims[0] != 1 || taps != 4 || rows.empty()) return false;
     CudaDeviceScope guard(qkv.dataDeviceIds);
     const int device = FastllmCudaGetDevice();
     const int channels = qkv.dims[2];
     if (!PrepareOutput(output, FLOAT32, qkv.dims, device)) return false;
     if (deviceSpec) {
+        for (const auto &r : rows)
+            if (r.convCapture && r.convCapture->dataType != qkv.dataType) return false;
         return LaunchBatchGdnConv1DIndirect(qkv, weight, deviceSpec, int(rows.size()), output);
     }
     std::vector<FastllmCudaQwen4BatchGdnConvItem> items;
