@@ -68,6 +68,10 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
     from .util import make_normal_parser, add_server_args
     from .parallel_config import prepare_parallel_entry, is_attention_ep
 
+    from .weight_offload import OPTIONS, configuration
+    offload = configuration(args)
+    if offload and getattr(args, "cuda_graph", False):
+        raise ValueError("CPU weight offload requires Eager execution")
     prepare_parallel_entry(args)
     if getattr(args, 'dp', 1) > 1 and not allow_dp:
         raise ValueError('DP>1 requires the model factory or ProcessDPModel, not ProcessTPModel')
@@ -79,6 +83,11 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
     defaults = vars(parser.parse_args([]))
     allowed = {'model', 'path', 'dp', 'attention_dp', 'ep', 'moe_parallel_mode', 'dp_routing', 'tp', 'tp_backend', 'tp_binary', 'tp_worker', 'tp_output', 'tp_timeout',
                'tp_request_timeout', 'tp_queue_size', 'tp_request_log', 'host', 'port', 'model_name', 'cuda_graph', 'custom_allreduce', 'tokens', 'page_size', 'batch_invariant'}
+    allowed.update(OPTIONS)
+    if offload:
+        allowed.add('threads')
+    if offload.get('mode') == 'paged':
+        allowed.update({'max_context_length', 'cache_dir'})
     if allow_pd:
         allowed.update({'role', 'router_managed', 'instance', 'pd_token', 'pd_growth_budget', 'pd_long_threshold',
                         'pd_model_id', 'pd_return_kv', 'pd_retention'})
@@ -87,7 +96,7 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
                   'device': (None, ''), 'FASTLLM_ACTIVATE_NUMA': ('OFF',), 'FASTLLM_NUMA_THREADS': (27,),
                   'max_batch': (-1, 1), 'enable_thinking': ('', 'false'),
                   'prefix_cache': ('', 'false', 'true'), 'cache_history': ('', 'false'), 'cache_fast': ('', 'false')}
-    frontend = {'command', 'version', 'prompt', 'max_new_tokens', '_model_config_loaded'}
+    frontend = {'command', 'version', 'prompt', 'max_new_tokens', '_model_config_loaded', '_explicit_tp_backend'}
     for key, value in vars(args).items():
         if key in allowed or key in frontend:
             continue
@@ -109,7 +118,8 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
             if key == 'FASTLLM_CUDA_CUSTOM_ALLREDUCE':
                 raise ValueError('process TP rejects FASTLLM_CUDA_CUSTOM_ALLREDUCE; use --custom-allreduce')
             raise ValueError(f'process TP does not support {key} yet')
-    if is_attention_ep(args) and any(getattr(args, k, -1) != -1 for k in ('page_size', 'tokens')):
+    if is_attention_ep(args) and (getattr(args, 'page_size', -1) != -1 or
+                                  (offload.get('mode') != 'paged' and getattr(args, 'tokens', -1) != -1)):
         raise ValueError('MoE does not support dense paged cache configuration')
     for name in ('page_size', 'tokens'):
         value = getattr(args, name, -1)
@@ -159,7 +169,7 @@ class ProcessTPModel:
             raise ValueError('Attention DP/EP requires ProcessMoeModel through the model factory')
         if _defer_startup and moe:
             raise ValueError('deferred startup is only supported for ordinary DP replicas')
-        self.devices = process_devices(getattr(args, 'tp', ''))
+        self.devices = process_devices(getattr(args, 'tp', '') or ('1' if _device_ids is not None else ''))
         if _device_ids is not None:
             # DP 内部分配传递逻辑编号，不能重新按裸数字卡数解析单卡编号 1。
             if (not isinstance(_device_ids, (list, tuple)) or not 1 <= len(_device_ids) <= 64 or
@@ -200,12 +210,13 @@ class ProcessTPModel:
                                    queue_size=getattr(args, 'tp_queue_size', 8),
                                    batch_invariant=getattr(args, 'batch_invariant', False))
             self._stream_lock = nullcontext()
+        from .weight_offload import worker_environment
         self.session = session_class(binary, worker, self.model_path, self.devices,
                                           self.output / 'session', timeout=getattr(args, 'tp_timeout', 180),
                                           cuda_graph=getattr(args, 'cuda_graph', False),
                                           prefix_cache=getattr(args, 'prefix_cache', '') == 'true',
                                           request_log=getattr(args, 'tp_request_log', 'on') == 'on',
-                                          environment=_environment, **session_options)
+                                          environment=worker_environment(args, _environment), **session_options)
         # 普通 DP 先登记副本的资源所有权，再显式启动和等待；单副本仍同步加载。
         if not _defer_startup:
             self.session.__enter__()

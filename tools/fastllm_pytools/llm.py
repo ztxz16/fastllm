@@ -2738,6 +2738,14 @@ class model:
     def disable_adapter(self):
         fastllm_lib.disable_adapter(self.model)
     
+    def configure_weight_offload(self, config, device):
+        function = fastllm_lib.configure_cpu_weight_offload
+        function.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+        function.restype = ctypes.c_char_p
+        error = function(self.model, json.dumps(config).encode(), device)
+        if error:
+            raise RuntimeError(error.decode())
+
     def release_memory(self):
         fastllm_lib.release_memory(self.model)
     
