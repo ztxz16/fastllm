@@ -4534,7 +4534,7 @@ namespace fastllm {
             return false;
         }
         int arch = CudaTritonRuntimeArch();
-        if (arch <= 0 || (indexedWeights && arch < 89)) {
+        if (arch <= 0 || (indexedWeights && arch < 89) || (arch < 89 && batch <= 64)) {
             return false;
         }
 
@@ -4553,7 +4553,7 @@ namespace fastllm {
         }
         int routeNumWarps = CudaEnvInt("FASTLLM_CUDA_TRITON_MERGE_MOE_ROUTE_NUM_WARPS", 4);
         int groupNumWarps = 4;
-        int numStages = CudaEnvInt("FASTLLM_CUDA_TRITON_MERGE_MOE_NUM_STAGES", 3);
+        int numStages = CudaEnvInt("FASTLLM_CUDA_TRITON_MERGE_MOE_NUM_STAGES", arch < 80 ? 2 : 3);
         if (experts <= 0 || experts > maxExperts || groupBlockN != groupBlockK) {
             return false;
         }
@@ -4654,7 +4654,7 @@ namespace fastllm {
         }
         int routeNumWarps = CudaEnvInt("FASTLLM_CUDA_TRITON_MERGE_MOE_ROUTE_NUM_WARPS", 4);
         int groupNumWarps = 4;
-        int numStages = CudaEnvInt("FASTLLM_CUDA_TRITON_MERGE_MOE_NUM_STAGES", 3);
+        int numStages = CudaEnvInt("FASTLLM_CUDA_TRITON_MERGE_MOE_NUM_STAGES", arch < 80 ? 2 : 3);
         if (experts > maxExperts || groupBlockN != groupBlockK) {
             return false;
         }
@@ -5573,9 +5573,12 @@ namespace fastllm {
             const int rows = mixLogits.dims.empty() ||
                 mixLogits.dims.back() <= 0 ? 0 :
                 (int)(mixLogits.Count(0) / mixLogits.dims.back());
+            const bool okWeightType = weight.dataType == DataType::FLOAT16 ||
+                (weight.dataType == DataType::FP8_E4M3_BLOCK_128 && rows >= 1 && rows <= 64 &&
+                 weight.dims.size() == 2 && (weight.dims[1] % 128) == 0);
             return input.dataType == DataType::FLOAT32 &&
                    mixLogits.dataType == DataType::FLOAT32 &&
-                   weight.dataType == DataType::FLOAT16 &&
+                   okWeightType &&
                    !input.dims.empty() && !mixLogits.dims.empty() &&
                    weight.dims.size() == 2 && groups > 0 &&
                    input.dims.back() % groups == 0 &&
@@ -5626,8 +5629,15 @@ namespace fastllm {
         auto outputTypeIt = intParams.find("outputType");
         const DataType outputType = outputTypeIt == intParams.end()
             ? input.dataType : (DataType)outputTypeIt->second;
+        const int rows = input.dims.empty() || input.dims.back() <= 0
+            ? 0 : (int)(input.Count(0) / input.dims.back());
+        const bool fp8DownOk = (downWeight.dataType == DataType::FP8_E4M3_BLOCK_128 &&
+             rows >= 1 && rows <= 16 && (downWeight.dims.size() == 2) &&
+             (downWeight.dims[1] % 128) == 0 &&
+             (input.dataType == DataType::FLOAT32 || input.dataType == DataType::FLOAT16));
+        const bool okDownType = downWeight.dataType == DataType::FLOAT16 || fp8DownOk;
         if (outputType != DataType::FLOAT32 ||
-            downWeight.dataType != DataType::FLOAT16 ||
+            !okDownType ||
             injectionWeight.dataType != DataType::FLOAT16 ||
             input.dims.empty() || downWeight.dims.size() != 2 ||
             injectionWeight.dims.size() != 2 || groups <= 0 ||
@@ -5636,9 +5646,8 @@ namespace fastllm {
             injectionWeight.dims[0] != groups) {
             return false;
         }
-        const int rows = (int)(input.Count(0) / input.dims.back());
         return input.dataType == DataType::FLOAT32 ||
-               (input.dataType == DataType::FLOAT16 && rows >= 8);
+               (input.dataType == DataType::FLOAT16 && (rows >= 8 || fp8DownOk));
     }
 
     void CudaQwen4HyperProjectOp::Run(
@@ -5821,7 +5830,10 @@ namespace fastllm {
         const int rows = heads > 0 && headDim > 0
             ? (int)(query.Count(0) / ((uint64_t)heads * headDim)) : 0;
         return CudaQwen4ActivationType(query.dataType) &&
-               compressedKeys.dataType == DataType::FLOAT32 &&
+               (compressedKeys.dataType == DataType::FLOAT32 ||
+                ((compressedKeys.dataType == DataType::FLOAT16 || compressedKeys.dataType == DataType::INT8) &&
+                 compressedKeys.isFake &&
+                 compressedKeys.pagedKVCacheData && compressedKeys.pagedKVCacheData->auxiliaryPages)) &&
                compressedKeys.dims.size() == 2 &&
                compressedKeys.dims[0] >= completeBlocks &&
                compressedKeys.dims[1] == headDim && heads > 0 && heads <= 32 &&
@@ -6103,7 +6115,7 @@ namespace fastllm {
         const int qkvChannels = 2 * keyHeads * keyDim +
                                 valueHeads * valueDim;
         return (qkv.dataType == DataType::FLOAT32 ||
-                (qkv.dataType == DataType::FLOAT16 && batch == 1 && sequence >= 128 && (sequence % 64 == 0))) &&
+                (qkv.dataType == DataType::FLOAT16 && batch == 1 && sequence >= 128)) &&
                state.dataType == DataType::FLOAT32 &&
                aLog.dataType == DataType::FLOAT32 &&
                dtBias.dataType == DataType::FLOAT32 &&
@@ -6143,6 +6155,13 @@ namespace fastllm {
         const int valueDim = intParams.find("valueDim")->second;
         const float recurrentEps =
             floatParams.find("recurrentEps")->second;
+        if (qkv.dataType == DataType::FLOAT16 && qkv.dims.size() == 3 &&
+            qkv.dims[0] == 1 && qkv.dims[1] >= 128 && keyDim == 128 && valueDim == 128 &&
+            stateOutput == nullptr && FastllmCudaRuntimeArch() >= 70 &&
+            !FastllmCudaGraphIsCapturingFast()) {
+            output.dataType = DataType::FLOAT16;
+            output.UpdateUnitSize();
+        }
         output.Allocate(false);
         if (stateOutput != nullptr) {
             stateOutput->Allocate(false);
@@ -11140,6 +11159,14 @@ namespace fastllm {
                     }
                 } else if (batch > 64 && index.dims.size() >= 2 && IsCudaMergeMoeFp8InputType(input.dataType)) {
                     int topk = index.dims[1];
+                    if (input.dataType == DataType::FLOAT16 && gateType == MoeGateSwiglu && swigluLimit == 0.0f &&
+                        (weights[0] == nullptr || sharedScale == 0.0f) && weightsBatch >= 4 && weights[2] != nullptr &&
+                        weights[2]->dataType == DataType::FP8_E4M3 &&
+                        FastllmCudaHalfMergeMOEFP8E4M3Sm75TensorCore(
+                            input, output, index, score, weights, weightsBatch,
+                            batch, topk, input.dims.back(), weights[2]->dims[0] / 2)) {
+                        return;
+                    }
                     if (TryCudaTritonMergeMOEFp8Indexed(input, output, index, score, batch, topk,
                                                         w1, weights, weightsBatch, sharedScale, gateType)) {
                         return;
