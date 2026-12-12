@@ -26,7 +26,7 @@ bool TryTopExperts(const Data &input, const Data &weight, int top, bool normaliz
         weight.dims.size() != 2 || input.dims[1] != weight.dims[1] || weight.dims[0] != 256 ||
         input.dims[0] < 1 || input.dataDeviceIds.size() != 1 ||
         input.dataDeviceIds != weight.dataDeviceIds || input.dataDeviceIds.front() != FastllmCudaGetDevice() ||
-        FastllmCudaRuntimeArch() != 120) return false;
+        (FastllmCudaRuntimeArch() != 120 && FastllmCudaRuntimeArch() != 70)) return false;
     auto prepare = [&](Data &out, DataType type) {
         out.dataType = type;
         out.UpdateUnitSize();
@@ -45,15 +45,18 @@ bool SupportsBFloat16Reduction() { return FastllmCudaRuntimeArch() >= 80; }
 bool ResidentExpertPrefill::ProjectRouterAndShared(const Data &input, Data &router, Data &gateUp,
         Data &down, Data &gate, std::vector<Data*> &experts, int topK, bool prefill, Data &logits, Data &shared,
         const Data *precomputedHalf, Data *preinitOutput) {
-    const bool reuse = prefill && FastllmCudaCanShareMarlinPrefillInput(
-        experts.data(), experts.size(), uint64_t(input.dims.front()) * topK);
-    const bool deferGate = reuse && ((experts[2]->dims.size() == 2 && experts[2]->dims[0] > 0) ||
-        (experts.size() >= 6 && experts[4] && experts[4]->dims.size() == 2 && experts[4]->dims[0] > 0));
+    const uint64_t routes = uint64_t(input.dims.front()) * topK;
+    const bool reuse = prefill && FastllmCudaCanShareMarlinPrefillInput(experts.data(), experts.size(), routes);
+    const bool sm70 = prefill && input.dataType == FLOAT16 &&
+                      FastllmCudaCanShareSm70PrefillInput(experts.data(), experts.size(), routes);
+    const bool deferGate = (reuse || sm70) &&
+        ((experts.size() > 2 && experts[2] && experts[2]->dims.size() == 2 && experts[2]->dims[0] > 0) ||
+         (experts.size() >= 6 && experts[4] && experts[4]->dims.size() == 2 && experts[4]->dims[0] > 0));
     // The FP8 shared branch has a local W8A16 input. Routed A4 quantization still uses the FP32 residual.
     return TryRouterSharedPrefill(input, router, gateUp, down, gate, logits, shared,
                                   reuse && gateUp.dataType == FLOAT16 ? &halfInput : nullptr,
                                   deferGate ? &terms : nullptr, precomputedHalf,
-                                  deferGate ? preinitOutput : nullptr);
+                                  reuse && deferGate ? preinitOutput : nullptr);
 }
 
 bool ResidentExpertPrefill::TryMerge(const Data &input, const Data &index, const Data &score, Data &shared,
@@ -74,9 +77,16 @@ bool ResidentExpertPrefill::TryMerge(const Data &input, const Data &index, const
         return FastllmCudaTryMarlinPrefillAddSharedTyped(halfInput.cudaData ? halfInput : input, index, score,
             output, output, gateUp, middle, experts.data(), experts.size(), outputType, nullptr);
     }
-    return FastllmCudaTryMarlinPrefillCombineRows(halfInput.cudaData ? halfInput : input, index, score,
-        terms.gate.cudaData ? terms.down : shared, output, gateUp, middle, experts.data(), experts.size(),
-        outputType, terms.gate.cudaData ? &terms.gate : nullptr, combine);
+    const Data &sh = terms.gate.cudaData ? terms.down : shared;
+    const Data *sg = terms.gate.cudaData ? &terms.gate : nullptr;
+    if (FastllmCudaTryMarlinPrefillCombineRows(halfInput.cudaData ? halfInput : input, index, score,
+            sh, output, gateUp, middle, experts.data(), experts.size(), outputType, sg, combine)) {
+        return true;
+    }
+    // MergeMOE preserves the native FP16 branch even on a single rank.
+    return input.dataType == FLOAT16 && outputType != BFLOAT16 &&
+           FastllmCudaTrySm70PrefillAddSharedTyped(input, index, score, sh, output, gateUp, middle,
+               experts.data(), experts.size(), FLOAT16, sg);
 }
 
 void ResidentExpertPrefill::FinishShared(Data &output, const Data *preinitSource) const {

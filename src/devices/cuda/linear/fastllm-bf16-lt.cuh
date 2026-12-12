@@ -367,7 +367,10 @@ inline void MakePlan(State &s, Plan &p, const Key &key,
     // BF16 partial-sum rounding, but does NOT reproduce the single-row GEMV tree.
     // The search budget also affects the order of workspace-free algorithms.
     // The FP16 path only executes an unsplit candidate requiring zero bytes.
-    const size_t limit = key[7] == halfPrefillPlan ? (16ull << 20) : (heuristicOnly ? 0 : workspaceBytes);
+    const bool halfComputePlan = key[7] == halfPrefillPlan;
+    const bool sm70HalfPlan = halfComputePlan && !heuristicOnly && s.arch == 70;
+    const size_t limit = heuristicOnly ? (halfComputePlan ? 16ull << 20 : 0) :
+                         sm70HalfPlan ? 0 : workspaceBytes;
     uint32_t reduction = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
     if (!CheckBlas(cublasLtMatmulPreferenceSetAttribute(search.preference,
             CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &limit, sizeof(limit))) ||
@@ -386,7 +389,7 @@ inline void MakePlan(State &s, Plan &p, const Key &key,
     constexpr int maxLargeCandidates = 16;
     cublasLtMatmulHeuristicResult_t candidates[maxLargeCandidates]{};
     int count = 0;
-    const int queryCount = sm103TunedLarge ? maxLargeCandidates : maxCandidates;
+    const int queryCount = (sm103TunedLarge || sm70HalfPlan) ? maxLargeCandidates : maxCandidates;
     if (!CheckBlas(cublasLtMatmulAlgoGetHeuristic(s.handle, p.op, p.a, p.b, p.c, p.c,
             search.preference, queryCount, candidates, &count)) || count == 0) return;
     if (heuristicOnly) {
@@ -407,8 +410,8 @@ inline void MakePlan(State &s, Plan &p, const Key &key,
         return;
     }
     auto end = std::remove_if(candidates, candidates + count, [&](const auto &candidate) {
-        if (candidate.state != CUBLAS_STATUS_SUCCESS || candidate.workspaceSize > workspaceBytes) return true;
-        if (sm103TunedLarge) {
+        if (candidate.state != CUBLAS_STATUS_SUCCESS || candidate.workspaceSize > limit) return true;
+        if (sm103TunedLarge || sm70HalfPlan) {
             uint32_t split = 0;
             size_t written = 0;
             if (!CheckBlas(cublasLtMatmulAlgoConfigGetAttribute(&candidate.algo,
@@ -423,9 +426,9 @@ inline void MakePlan(State &s, Plan &p, const Key &key,
     const bool stableBf16 = dtype == CUDA_R_16BF && (M == 1 || s.arch == 90 || blackwell) && !sm103TunedLarge;
     const bool sm103SmallIndexer = s.arch == 103 && dtype == CUDA_R_16BF && key[1] == 2192 && key[2] == 4096 && M >= 16 && M <= 64;
     if (stableBf16 && blackwell && M > 1) PreferSplitK(candidates, int(end - candidates), sm103SmallIndexer);
-    const bool useHeuristic = stableBf16 || !fastllm::GraphCaptureScope::Allowed();
-    const int repeats = (sm103TunedLarge && dtype == CUDA_R_16BF && key[1] >= 65536) ? 12 : timingRepeats;
-    const int samples = sm103TunedLarge ? 4 : timingSamples;
+    const bool useHeuristic = !sm70HalfPlan && (stableBf16 || !fastllm::GraphCaptureScope::Allowed());
+    const int repeats = sm70HalfPlan ? 6 : ((sm103TunedLarge && dtype == CUDA_R_16BF && key[1] >= 65536) ? 12 : timingRepeats);
+    const int samples = sm70HalfPlan ? 2 : (sm103TunedLarge ? 4 : timingSamples);
     if (!useHeuristic) {
         CheckCuda(cudaEventCreate(&search.begin));
         CheckCuda(cudaEventCreate(&search.end));
@@ -433,12 +436,40 @@ inline void MakePlan(State &s, Plan &p, const Key &key,
     float best = std::numeric_limits<float>::max();
     for (auto candidate = candidates; candidate != end; ++candidate) {
         const auto &algo = candidate->algo;
-        if (!Run(s, p, algo, weight, input, output, s.eager->data)) continue;
+        void *candidateWorkspace = candidate->workspaceSize ? s.eager->data : nullptr;
+        if (!Run(s, p, algo, weight, input, output, candidateWorkspace, cudaStreamPerThread, halfComputePlan)) continue;
         if (useHeuristic) {
             p.algo = algo;
             p.workspaceSize = candidate->workspaceSize;
             p.valid = true;
             return;
+        }
+        if (sm70HalfPlan) {
+            CheckCuda(cudaStreamSynchronize(cudaStreamPerThread));
+            float ms = std::numeric_limits<float>::max();
+            bool ok = true;
+            for (int sample = 0; sample < samples && ok; ++sample) {
+                CheckCuda(cudaEventRecord(search.begin, cudaStreamPerThread));
+                for (int repeat = 0; repeat < repeats; ++repeat) {
+                    if (!Run(s, p, algo, weight, input, output, candidateWorkspace, cudaStreamPerThread, true)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) break;
+                CheckCuda(cudaEventRecord(search.end, cudaStreamPerThread));
+                CheckCuda(cudaStreamSynchronize(cudaStreamPerThread));
+                float elapsed = 0.0f;
+                CheckCuda(cudaEventElapsedTime(&elapsed, search.begin, search.end));
+                ms = std::min(ms, elapsed);
+            }
+            if (ok && ms < best) {
+                best = ms;
+                p.algo = algo;
+                p.workspaceSize = candidate->workspaceSize;
+                p.valid = true;
+            }
+            continue;
         }
         // First use only, before the caller's model capture. Timing individual
         // launches also measures CPU submission gaps, which can reorder these
@@ -515,7 +546,9 @@ inline bool Matmul(const void *input, const void *weight, void *output, int M, i
     const bool largeBf16 = outputType == CUDA_R_16BF && !heuristicOnly && !referenceRows &&
         IsLargeBf16Projection(M, N, K);
     if (halfCompute) {
-        if (outputType != CUDA_R_16F || referenceRows || !heuristicOnly || M < 32 || N % 8 || K % 8) return false;
+        const bool sm120Heur = heuristicOnly && !referenceRows && M >= 32;
+        const bool sm70Prefill = !heuristicOnly && !referenceRows && M >= 1024 && N >= 2048;
+        if (outputType != CUDA_R_16F || (!sm120Heur && !sm70Prefill) || (N % 8) || (K % 8)) return false;
     } else if (outputType == CUDA_R_16BF) {
         if (!prefill && !heuristicOnly && !largeBf16 && (M > (referenceRows ? 256 : 32) ||
             (referenceRows && (referenceRows != 32 || M % referenceRows)))) return false;
@@ -531,8 +564,9 @@ inline bool Matmul(const void *input, const void *weight, void *output, int M, i
     CheckCuda(cudaStreamIsCapturing(cudaStreamPerThread, &capture));
     int device = 0;
     CheckCuda(cudaGetDevice(&device));
-    State *s = GetState(device, capture != cudaStreamCaptureStatusNone, !prefill && !heuristicOnly);
-    if (!s || (halfCompute && s->arch != 120) || (referenceRows && s->arch != (prefill ? 120 : 90))) return false;
+    State *s = GetState(device, capture != cudaStreamCaptureStatusNone, !prefill && !heuristicOnly && !halfCompute);
+    if (!s || (referenceRows && s->arch != (prefill ? 120 : 90))) return false;
+    if (halfCompute && ((heuristicOnly && s->arch != 120) || (!heuristicOnly && s->arch != 70))) return false;
     if ((outputType == CUDA_R_32F || largeBf16) && s->arch != 103) return false;
     Key key{M, N, K, Alignment(weight), Alignment(input), Alignment(output), static_cast<int>(outputType), halfCompute ? halfPrefillPlan : heuristicOnly ? -2 : referenceRows};
     if (prefill) {
@@ -578,7 +612,7 @@ inline bool Matmul(const void *input, const void *weight, void *output, int M, i
         return Run(*s, p, p.algo, weight, input, output, nullptr, cudaStreamPerThread, halfCompute);
     void *workspace = capture == cudaStreamCaptureStatusNone
         ? s->eager->data : CaptureWorkspace(*s);
-    return workspace && Run(*s, p, p.algo, weight, input, output, workspace);
+    return workspace && Run(*s, p, p.algo, weight, input, output, workspace, cudaStreamPerThread, halfCompute);
 }
 
 } // namespace fastllm_bf16_lt

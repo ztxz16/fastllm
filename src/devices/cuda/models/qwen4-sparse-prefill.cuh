@@ -522,7 +522,8 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm70(
         half * __restrict__ output, int sequence, int queryHeads,
         int length, int maxPlanPages,
         uint64_t keyStride, uint64_t valueStride,
-        float scale, Qwen4CacheAddress address) {
+        float scale, Qwen4CacheAddress address,
+        int pageShift, int pageMask) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     using namespace nvcuda;
     __shared__ __align__(32) half shQ[64][264];    // 33,792 B
@@ -566,7 +567,8 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm70(
     const int kvR1 = kvR0 + 8;
     const int kvC = (tid & 31) << 3;
     const bool page4Contig = (address.pageLen == 0) || ((address.pageLen & 3) == 0);
-    const uint64_t tokStep = (address.pageLen == 0) ? 256ULL : uint64_t(address.heads) * 256ULL;
+    const bool pow2Page = (pageShift >= 0);
+    const uint64_t tokStep = (address.pageLen == 0 && !address.contiguousTokenMajor) ? 256ULL : uint64_t(address.heads) * 256ULL;
 
     // Load Q[64, 256] once into shQ[q*8 + h][col].
     #pragma unroll
@@ -578,8 +580,8 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm70(
         const int h = r & 7;               // 0..7
         *reinterpret_cast<uint4 *>(&shQ[r][c]) =
             (q < activeQ)
-                ? *reinterpret_cast<const uint4 *>(
-                      query + (uint64_t(firstHead + h) * sequence + (qStart + q)) * 256 + c)
+                ? __ldg(reinterpret_cast<const uint4 *>(
+                      query + (uint64_t(firstHead + h) * sequence + (qStart + q)) * 256 + c))
                 : make_uint4(0, 0, 0, 0);
     }
 
@@ -588,10 +590,14 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm70(
             if (tid < 4) {
                 const int pIdx = pBase + tid;
                 if (pIdx < numActivePages) {
-                    const uint32_t m4 = myMasks[pIdx];
-                    const int tok0 = myPages[pIdx] * 4;
-                    const uint64_t offK0 = address.Offset(false, kvHead, tok0, keyStride);
-                    const uint64_t offV0 = address.Offset(true, kvHead, tok0, valueStride);
+                    const uint32_t m4 = __ldg(myMasks + pIdx);
+                    const int tok0 = __ldg(myPages + pIdx) * 4;
+                    const uint64_t offK0 = pow2Page
+                        ? address.OffsetFast256(false, kvHead, tok0, keyStride, pageShift, pageMask)
+                        : address.Offset(false, kvHead, tok0, keyStride);
+                    const uint64_t offV0 = pow2Page
+                        ? address.OffsetFast256(true, kvHead, tok0, valueStride, pageShift, pageMask)
+                        : address.Offset(true, kvHead, tok0, valueStride);
                     #pragma unroll
                     for (int si = 0; si < 4; ++si) {
                         shTokMask[tid * 4 + si] = static_cast<uint8_t>((m4 >> (si * 8)) & 0xffu);
@@ -608,18 +614,17 @@ __global__ __launch_bounds__(256, 2) void Qwen4SparseFlashPage4Sm70(
                 const int pi = tid >> 2;
                 const int si = tid & 3;
                 const int pIdx = pBase + pi;
+                uint8_t tm = 0;
                 if (pIdx < numActivePages) {
-                    const uint32_t m4 = myMasks[pIdx];
-                    const uint8_t tm = static_cast<uint8_t>((m4 >> (si * 8)) & 0xffu);
-                    shTokMask[tid] = tm;
+                    const uint32_t m4 = __ldg(myMasks + pIdx);
+                    tm = static_cast<uint8_t>((m4 >> (si * 8)) & 0xffu);
                     if (tm) {
-                        const int tok = myPages[pIdx] * 4 + si;
+                        const int tok = __ldg(myPages + pIdx) * 4 + si;
                         shOffK[tid] = address.Offset(false, kvHead, tok, keyStride);
                         shOffV[tid] = address.Offset(true, kvHead, tok, valueStride);
                     }
-                } else {
-                    shTokMask[tid] = 0;
                 }
+                shTokMask[tid] = tm;
             }
         }
     };

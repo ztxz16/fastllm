@@ -8519,8 +8519,9 @@ bool FastllmCudaSigmoidMulTo(fastllm::Data &input,
     const int channelLen = len / gateLen;
     bool launched = false;
     if (input.dataType == fastllm::FLOAT32 && gate.dataType == fastllm::FLOAT32 &&
-        gateLen >= 32 && channelLen >= 128 && channelLen % 4 == 0 &&
-        !(reinterpret_cast<uintptr_t>(inputData) % alignof(float4))) {
+        channelLen >= 128 && channelLen % 4 == 0 &&
+        !(reinterpret_cast<uintptr_t>(inputData) % alignof(float4)) &&
+        (gateLen >= 32 || FastllmCudaRuntimeArch() == 70)) {
         FastllmSigmoidMulRowsKernel<<<gateLen, std::min(256, channelLen / 4)>>>(
             static_cast<float4 *>(inputData), static_cast<const float *>(gateData), channelLen / 4);
         launched = true;

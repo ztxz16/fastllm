@@ -124,6 +124,26 @@ struct SplitKWorkspace {
 };
 } // namespace
 
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+#include "devices/cuda/fastllm-fp16-sm70.cuh"
+namespace {
+template <typename InT, typename OutT, bool AddTo>
+static bool TryLaunchFp16Sm70(const InT *X, const half *W, OutT *Y, const OutT *bias,
+                              int M, int K, int N) {
+    if (FastllmCudaRuntimeArch() != 70) return false;
+    SplitKWorkspace scratch;
+    return fastllm::fp16sm70::TryLaunchWithWorkspace<InT, OutT, AddTo>(
+        X, W, Y, bias, M, K, N, FastllmCudaGetDevice(), cudaStreamPerThread,
+        [&](int tiles, int splits, int tileFloats, float *&partials, int *&counters) -> bool {
+            if (!scratch.Prepare(tiles, splits, tileFloats)) return false;
+            partials = scratch.partials;
+            counters = scratch.counters;
+            return true;
+        });
+}
+} // namespace
+#endif
+
 typedef union __align__(16) _union_bf16_4_fp16 {
     uint2 in;
     __nv_bfloat16 out[4];
@@ -591,6 +611,18 @@ template<int TILE> void LaunchHalfMultiLinear(const HalfMultiLinearCase &c) {
 }
 
 
+static bool TrySm70HalfPrefill(const void *input, const void *weight, void *output,
+                              int rows, int columns, int width) {
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+    return rows >= 1024 && width >= 2048 && (columns % 8) == 0 && (width % 8) == 0 &&
+           input != output && FastllmCudaRuntimeArch() == 70 &&
+           fastllm_bf16_lt::Matmul(input, weight, output, rows, columns, width,
+                                   CUDA_R_16F, 0, false, CUBLAS_COMPUTE_16F);
+#else
+    return false;
+#endif
+}
+
 bool RunHalfMultiLinear(void *opaque,int impl) {
     const auto &c=*static_cast<HalfMultiLinearCase *>(opaque);
     if (impl == 0 && c.rows > 8 && c.rows <= 64 && c.total <= 256) {
@@ -598,6 +630,8 @@ bool RunHalfMultiLinear(void *opaque,int impl) {
     } else if(impl==1 || (impl==0 && c.rows>8)) {
         const half alpha=__float2half_rn(1),beta=__float2half_rn(0);
         for(int i=0;i<c.count;++i) {
+            if (TrySm70HalfPrefill(c.input, c.weights[i], c.outputs[i], c.rows, c.columns, c.widths[i]))
+                continue;
             auto status=cublasGemmEx(getFastllmCublasHandle(),CUBLAS_OP_T,CUBLAS_OP_N,
                 c.widths[i],c.rows,c.columns,&alpha,c.weights[i],CUDA_R_16F,c.columns,
                 c.input,CUDA_R_16F,c.columns,&beta,c.outputs[i],CUDA_R_16F,c.widths[i],
@@ -3541,7 +3575,7 @@ bool FastllmCudaQwen4FusedRouter256Top8(
         int n, int m, float routeScale) {
     if ( !input || !weight || !outIndex || !outScore ||
         n < 1 || m < 256 || (m % 32) != 0 || m > 4096 ||
-        FastllmCudaRuntimeArch() < 80 ||
+        FastllmCudaRuntimeArch() < 70 ||
         ((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(weight)) & 15) != 0) {
         return false;
     }
@@ -3578,28 +3612,31 @@ bool FastllmCudaQwen4FusedRouter256Top8(
             if (cudaGetLastError() == cudaSuccess) return true;
         }
     }
-    if (n >= 2 && n <= 8 && FastllmCudaRuntimeArch() == 120 && m >= 1024 && (m % 1024) == 0) {
+    if (n >= 2 && n <= 8 && (FastllmCudaRuntimeArch() == 120 || FastllmCudaRuntimeArch() == 70) &&
+        m >= 1024 && (m % 1024) == 0) {
         SplitKWorkspace sc;
         if (sc.PrepareRaw(size_t(n) * 256, 1)) {
             auto launchStream = [&](auto rMaxTag) -> bool {
                 constexpr int R_MAX = decltype(rMaxTag)::value;
 #if CUDART_VERSION >= 12000
-                cudaLaunchAttribute attr{};
-                attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
-                attr.val.programmaticStreamSerializationAllowed = 1;
-                cudaLaunchConfig_t cfg{};
-                cfg.gridDim = dim3(128);
-                cfg.blockDim = dim3(128);
-                cfg.dynamicSmemBytes = 0;
-                cfg.stream = cudaStreamPerThread;
-                cfg.attrs = &attr;
-                cfg.numAttrs = 1;
-                if (cudaLaunchKernelEx(&cfg, Qwen4FusedRouter256Top8StreamSm120Kernel<R_MAX, true>,
-                        static_cast<const float *>(input), static_cast<const half *>(weight),
-                        sc.partials, sc.counters,
-                        static_cast<int32_t *>(outIndex), static_cast<float *>(outScore),
-                        n, m, routeScale) == cudaSuccess) {
-                    return true;
+                if (FastllmCudaRuntimeArch() >= 90) {
+                    cudaLaunchAttribute attr{};
+                    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+                    attr.val.programmaticStreamSerializationAllowed = 1;
+                    cudaLaunchConfig_t cfg{};
+                    cfg.gridDim = dim3(128);
+                    cfg.blockDim = dim3(128);
+                    cfg.dynamicSmemBytes = 0;
+                    cfg.stream = cudaStreamPerThread;
+                    cfg.attrs = &attr;
+                    cfg.numAttrs = 1;
+                    if (cudaLaunchKernelEx(&cfg, Qwen4FusedRouter256Top8StreamSm120Kernel<R_MAX, true>,
+                            static_cast<const float *>(input), static_cast<const half *>(weight),
+                            sc.partials, sc.counters,
+                            static_cast<int32_t *>(outIndex), static_cast<float *>(outScore),
+                            n, m, routeScale) == cudaSuccess) {
+                        return true;
+                    }
                 }
 #endif
                 Qwen4FusedRouter256Top8StreamSm120Kernel<R_MAX, false><<<128, 128, 0, cudaStreamPerThread>>>(
@@ -3714,6 +3751,14 @@ bool FastllmCudaFp32HalfMatMulFloat32(const void *input, const void *weight, voi
             static_cast<float *>(output), n, m);
         return cudaGetLastError() == cudaSuccess;
     }
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+    if (n >= 8 && n <= 32 && n >= fastllm::FastllmCudaGetLinearExactBatchThreshold() &&
+        TryLaunchFp16Sm70<float, float, false>(
+            static_cast<const float *>(input), static_cast<const half *>(weight),
+            static_cast<float *>(output), nullptr, n, m, k)) {
+        return true;
+    }
+#endif
     const int maxN = 64;
     if (!input || !weight || !output || n <= 0 || n > maxN || k < 16 || k > 512 || (k % 16) != 0 ||
         m < 512 || (m % 512) != 0 || FastllmCudaRuntimeArch() < 75 ||
@@ -4265,8 +4310,16 @@ bool FastllmCudaHalfMultiLinear(
                     TrySm75MultiLinear(operation, packedW)) return true;
                 half *packedOut = static_cast<half *>(FastllmCudaMalloc(size_t(rows) * operation.total * sizeof(half)));
                 if (packedOut) {
+                    bool sm70MultiDone = false;
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+                    if (rows >= 8 && rows <= 16 && rows >= fastllm::FastllmCudaGetLinearExactBatchThreshold()) {
+                        sm70MultiDone = TryLaunchFp16Sm70<half, half, false>(
+                            operation.input, packedW, packedOut, nullptr,
+                            rows, columns, operation.total);
+                    }
+#endif
                     const float alphaF = 1.0f, betaF = 0.0f;
-                    const cublasStatus_t st = cublasGemmEx(
+                    const cublasStatus_t st = sm70MultiDone ? CUBLAS_STATUS_SUCCESS : cublasGemmEx(
                         getFastllmCublasHandle(), CUBLAS_OP_T, CUBLAS_OP_N,
                         operation.total, rows, columns,
                         &alphaF, packedW, CUDA_R_16F, columns,
@@ -7142,6 +7195,11 @@ bool fastllm::qwen4::TryVerifyHead(const Data &input, Data &weight, Data &output
     shape.back() = vocab;
     if (!PrepareOutput(output, FLOAT32, shape, devices.front())) return false;
     auto *y = static_cast<float *>(output.cudaData);
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+    if (rows <= 32 && TryLaunchFp16Sm70<float, float, false>(x, w, y, nullptr, int(rows), width, vocab)) {
+        return true;
+    }
+#endif
     void *workspace = nullptr;
     if (FastllmCudaTryMalloc(&workspace, elements * sizeof(half)) == FASTLLM_CUDA_TRY_MALLOC_ERROR) {
         ErrorInFastLLM("Qwen4 verifier could not prepare its projection workspace.");
@@ -7181,6 +7239,14 @@ bool FastllmCudaMatMulFloat16(const fastllm::Data &input, fastllm::Data &weight,
     } else if (n == 8 && CanUseVocabGemv8(cudaInput, static_cast<const half *>(weight.cudaData), m, k)) {
         LaunchVocabGemv8(cudaInput, static_cast<const half *>(weight.cudaData), cudaOutput,
                          bias.dims.empty() ? nullptr : cudaBiasData, m, k);
+#endif
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+    } else if (n <= 32 &&
+               n >= fastllm::FastllmCudaGetLinearExactBatchThreshold() &&
+               TryLaunchFp16Sm70<float, float, false>(
+                   cudaInput, (half*)weight.cudaData, cudaOutput,
+                   bias.dims.size() > 0 ? cudaBiasData : nullptr,
+                   n, m, k)) {
 #endif
     } else {
         auto fastllmCublasHandle = getFastllmCublasHandle();
@@ -7837,14 +7903,20 @@ static bool Qwen4RunProjectedMix(const fastllm::Data *scales, const fastllm::Dat
     }
     const half alpha = __float2half_rn(1.0f);
     const half beta = __float2half_rn(0.0f);
-    bool projectedWithLt = false;
-#ifndef USE_ROCM
-    if (scales) projectedWithLt = fastllm_bf16_lt::Matmul(cudaFp16Input, upWeight.cudaData, cudaProjected,
-        n, m, k, CUDA_R_16F, 0, true, CUBLAS_COMPUTE_16F);
+    bool projectionDone = false;
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+    if (scales) {
+        projectionDone = fastllm_bf16_lt::Matmul(cudaFp16Input, upWeight.cudaData, cudaProjected,
+                        n, m, k, CUDA_R_16F, 0, true, CUBLAS_COMPUTE_16F) ||
+                    TrySm70HalfPrefill(cudaFp16Input, upWeight.cudaData, cudaProjected, n, m, k);
+    } else if (n >= 1 && n <= 32 && n >= fastllm::FastllmCudaGetLinearExactBatchThreshold()) {
+        projectionDone = TryLaunchFp16Sm70<half, half, false>(
+            cudaFp16Input, static_cast<const half *>(upWeight.cudaData), cudaProjected, nullptr, n, m, k);
+    }
 #endif
     const float alphaF = 1.0f, betaF = 0.0f;
     cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
-    if (!projectedWithLt) {
+    if (!projectionDone) {
         if (!scales) {
             status = cublasGemmEx(
                 getFastllmCublasHandle(), CUBLAS_OP_T, CUBLAS_OP_N,
@@ -8423,6 +8495,27 @@ __global__ void FastllmHyperProjectPackedActivate2DKernel(const half * __restric
 #endif
 }
 
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+// The last split-K block can write the two HC outputs directly. Round the
+// projection to FP16 at exactly the same boundary as the packed GEMM.
+template<int MWarps>
+__global__ __launch_bounds__(MWarps * (MWarps <= 2 ? 2 : 1) * 32)
+void Sm70HyperProject(const half *input, const half *packedWeight, half *activated,
+                      float *injection, float *partials, int *counters, int rows, int inner) {
+    constexpr int down = 256, groups = 4, stride = 264;
+    fastllm::fp16sm70::MWarpFp16Project<MWarps, MWarps <= 2 ? 2 : 1, 8>(
+        input, packedWeight, partials, counters, rows, inner, stride,
+        [=](int row, int col, float value) {
+            const float scaled = __half2float(__float2half_rn(value)) * 0.25f;
+            if (col < down) {
+                activated[row * down + col] = fastllm::cuda_conv::SiluHalfRZ(scaled);
+            } else if (col < down + groups) {
+                injection[row * groups + col - down] = (1.0f / (1.0f + expf(-scaled))) * 2.0f;
+            }
+        });
+}
+#endif
+
 template<typename Activation>
 __global__ void FastllmHyperProjectHalfActivate(const half *down,const half *inject,
         Activation *activated,float *injection,int rows,int downRows,int groups) {
@@ -8536,6 +8629,34 @@ bool RunHyperProject(void *opaque,int impl) {
             paddedRows = (down + c.groups + 7) / 8 * 8;
             packedWeight = GetPackedHalfWeights(dev, inner, paddedRows, weights, 2);
         }
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+        if (packedWeight && c.input->dataType == FLOAT16 && c.activated->dataType == FLOAT16 &&
+            inner == 8192 && down == 256 && c.groups == 4 && rows >= 8 && rows <= 32 &&
+            rows >= FastllmCudaGetLinearExactBatchThreshold() &&
+            (reinterpret_cast<uintptr_t>(c.input->cudaData) & 15) == 0 &&
+            FastllmCudaRuntimeArch() == 70 && fp16sm70::IsSm70BinaryReady(FastllmCudaGetDevice()) &&
+            !qwen4::SharesStorage(*c.input, *c.activated) && !qwen4::SharesStorage(*c.input, *c.injection)) {
+            const int mWarps = (rows + 7) / 8;
+            SplitKWorkspace scratch;
+            if (scratch.Prepare(paddedRows / 8, 8, mWarps * 64)) {
+                auto launch = [&](auto tile) {
+                    constexpr int mw = decltype(tile)::value;
+                    constexpr int threads = mw * (mw <= 2 ? 2 : 1) * 32;
+                    Sm70HyperProject<mw><<<dim3(paddedRows / 8, 8), threads, 0, cudaStreamPerThread>>>(
+                        static_cast<const half *>(c.input->cudaData), packedWeight,
+                        static_cast<half *>(c.activated->cudaData), static_cast<float *>(c.injection->cudaData),
+                        scratch.partials, scratch.counters, rows, inner);
+                };
+                switch (mWarps) {
+                    case 1: launch(fp16sm70::TileDim<1>); break;
+                    case 2: launch(fp16sm70::TileDim<2>); break;
+                    case 3: launch(fp16sm70::TileDim<3>); break;
+                    case 4: launch(fp16sm70::TileDim<4>); break;
+                }
+                return cudaPeekAtLastError() == cudaSuccess;
+            }
+        }
+#endif
         Data input(FLOAT16,{chunk,inner}),projected(FLOAT16,{chunk,down}),gate(FLOAT16,{chunk,c.groups});
         Data packedOut(FLOAT16, {chunk, std::max(1, paddedRows)});
         if (c.input->dataType != FLOAT16) {
@@ -8569,10 +8690,21 @@ bool RunHyperProject(void *opaque,int impl) {
             }
             const auto main = getFastllmCublasHandle();
             if (packedWeight) {
-                cublasStatus_t st = cublasGemmEx(main, CUBLAS_OP_T, CUBLAS_OP_N, paddedRows, count, inner,
-                        &alphaF, packedWeight, CUDA_R_16F, inner, activation, CUDA_R_16F, inner,
-                        &betaF, packedOut.cudaData, CUDA_R_16F, paddedRows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-                if (st != CUBLAS_STATUS_SUCCESS) return false;
+                bool sm70Done = false;
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+                if (count >= 1 && count <= 32 && count >= fastllm::FastllmCudaGetLinearExactBatchThreshold()) {
+                    sm70Done = TryLaunchFp16Sm70<half, half, false>(
+                        activation, static_cast<const half *>(packedWeight),
+                        static_cast<half *>(packedOut.cudaData), nullptr,
+                        count, inner, paddedRows);
+                }
+#endif
+                if (!sm70Done) {
+                    cublasStatus_t st = cublasGemmEx(main, CUBLAS_OP_T, CUBLAS_OP_N, paddedRows, count, inner,
+                            &alphaF, packedWeight, CUDA_R_16F, inner, activation, CUDA_R_16F, inner,
+                            &betaF, packedOut.cudaData, CUDA_R_16F, paddedRows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+                    if (st != CUBLAS_STATUS_SUCCESS) return false;
+                }
                 const int totalCols = down + c.groups;
                 const int threads = totalCols <= 288 ? 288 : 256;
                 const dim3 grid2d((totalCols + threads - 1) / threads, count);
@@ -8905,6 +9037,18 @@ namespace {
             cudaGetLastError();
         }
         if (!addTo && !bias && FastllmCudaTryHalfMatMulSplitKTC(input, weight, output, n, m, k)) return true;
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+        if (n >= 1 && n <= 32 &&
+            n >= fastllm::FastllmCudaGetLinearExactBatchThreshold()) {
+            const bool launched = addTo
+                ? TryLaunchFp16Sm70<half, half, true>(input, weight, output, bias, n, m, k)
+                : TryLaunchFp16Sm70<half, half, false>(input, weight, output, bias, n, m, k);
+            if (launched) return true;
+        }
+        if (!addTo && !bias && TrySm70HalfPrefill(input, weight, output, n, m, k)) {
+            return true;
+        }
+#endif
         auto fastllmCublasHandle = getFastllmCublasHandle();
         cublasStatus_t status;
 #ifdef CUDA_NO_TENSOR_CORE
@@ -9085,6 +9229,15 @@ bool FastllmCudaHalfMatMulFloat16Fp32(const void *input, const void *weight, voi
     }
 #endif
     if (FastllmCudaTryHalfMatMulSplitKTC(input, weight, output, n, m, k)) return true;
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+    if (n >= 1 && n <= 32 &&
+        n >= fastllm::FastllmCudaGetLinearExactBatchThreshold() &&
+        TryLaunchFp16Sm70<half, half, false>(
+            static_cast<const half *>(input), static_cast<const half *>(weight),
+            static_cast<half *>(output), nullptr, n, m, k)) {
+        return true;
+    }
+#endif
     const float alpha = 1.f, beta = 0.f;
     return cublasGemmEx(getFastllmCublasHandle(), CUBLAS_OP_T, CUBLAS_OP_N,
         k, n, m, &alpha, weight, CUDA_R_16F, m, input, CUDA_R_16F, m,
