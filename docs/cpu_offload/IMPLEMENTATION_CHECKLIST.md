@@ -15,6 +15,8 @@
 | [LOAD-20](#group-prefetch) | 分组卸载的默认预取、步长和触发时机对齐 vLLM | 首批预取在初始化结束时发起，后续由参与卸载的层触发 |
 | [LOAD-21](#budget-uva) | 普通卸载显式指定 UVA 后端 | 按预算卸载，可选参数名筛选。UVA 启用失败时启动报错退出 |
 | [LOAD-22](#budget-copy) | 普通卸载显式指定 copy 后端 | 在调用当前模块时，将其 CPU 常驻权重复制到 GPU 后计算 |
+| [LOAD-23](INITIALIZATION_AND_TEST_CASES.md#paged-gpu-capacity) | `--paged-experts-num-resident` 对齐 SGLang | 默认 `auto` 先安排 KV 再确定专家槽位数，手动 K 先固定每层 GPU 专家槽位 |
+| [LOAD-24](INITIALIZATION_AND_TEST_CASES.md#paged-gpu-initial-experts) | 分页专家的 GPU 初始权重对齐 SGLang | 每层按专家编号装入前 K 个 |
 
 <a id="load-01"></a>
 

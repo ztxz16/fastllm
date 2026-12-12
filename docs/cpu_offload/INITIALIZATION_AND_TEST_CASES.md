@@ -9,7 +9,7 @@
 | 总开关 | `--enable-cpu-weight-offload` | 默认关闭。省略全部卸载选项时沿用原加载方式 |
 | 普通卸载 | `--cpu-offload-gb G`，可选 `--cpu-offload-params`，可显式指定 `--offload-backend uva` 或 `--offload-backend copy` | 每张 GPU 的预算为 G GiB。名称筛选限定候选权重。显式选 UVA 时启用失败须报错退出，选 copy 时在调用模块时复制所需权重。[UVA 启动规则](IMPLEMENTATION_CHECKLIST.md#budget-uva) · [按需复制](IMPLEMENTATION_CHECKLIST.md#budget-copy) |
 | 分组卸载 | `--offload-group-size N`、`--offload-num-in-group M`、可选的 `--offload-prefetch-step S` | N、M 决定选层，默认分别为 0、1。启用分组后默认预取，S 默认为 1，按实际卸载层计步。[预取步长与示例](IMPLEMENTATION_CHECKLIST.md#group-prefetch) |
-| 专家分页 | `--enable-paged-experts`、可选的 `--paged-experts-enable-disk` | 单卡 MoE 的路由专家分页；磁盘开关依赖分页开关 |
+| 专家分页 | `--enable-paged-experts`，可选 `--paged-experts-num-resident` 和 `--paged-experts-enable-disk` | 单卡 MoE 的路由专家分页。显式设置驻留数或启用磁盘层都需要总开关和分页开关。[GPU 槽位数](#paged-gpu-capacity) |
 
 - **缺少总开关**：显式传入任何卸载选项都应报错，包括手写 `--cpu-offload-gb 0`。解析器自动给出的默认值不算显式传参。
 - **模式互斥**：开了总开关，普通＋分组、普通＋分页、分组＋分页以及三类混用都应报错。只混入辅助参数也算冲突，例如分页开关加 `--cpu-offload-params experts`。
@@ -79,6 +79,25 @@ EP 单独验证 `--cpu-offload-params experts.0`。只有持有 E0 的 rank 卸�
 | <a id="paged-disk"></a>磁盘专家存储（LOAD-11） | 开启磁盘层且磁盘空间充足。主机内存不足以保存全部分页专家但能容纳所需缓存时，磁盘保存完整专家，CPU 缓存一部分，启动成功。主机内存充足时，CPU 和磁盘均有完整专家 |
 | <a id="cache-restart"></a>重启复用有效缓存（LOAD-12） | 退出后保留缓存，从原路径重启同一模型。验证实际命中已有缓存，逐项核对恢复到 CPU 的权重与首次一致。只比较启动耗时不足以判通过 |
 | <a id="cache-stale"></a>旧缓存失效（LOAD-13） | 保留缓存，替换同路径测试模型中专家 E2 的源权重。重新启动后实际装入的 E2 必须是新值；只打印“已重建”而仍加载旧值，判失败 |
+
+<a id="paged-gpu-capacity"></a>
+
+**GPU 专家槽位数（LOAD-23）**　`--paged-experts-num-resident` 控制每个分页 MoE 层在 GPU 上驻留的路由专家数，取值与 SGLang 对齐。
+
+| 取值 | 初始化行为 |
+| --- | --- |
+| 省略或传 `auto`（默认） | 以路由的 `top_k` 为最小工作集，先安排 KV Cache 容量，再用剩余显存增加各层的专家槽位，直至该层专家全部驻留或达到容量上限。 |
+| 正整数 K | K 必须至少为该层的 `top_k`。每层先按 `min(K, 该层路由专家总数)` 固定 GPU 槽位数，再用剩余显存安排 KV Cache。专家槽位或所需 KV 分配失败时启动报错。 |
+
+实际使用磁盘分层的层还受 CPU 专家缓存行数限制。手动指定的有效槽位数超过磁盘层容量时启动报错。[SGLang 容量规则](https://docs.sglang.io/docs/advanced_features/paged_experts#choosing-k) · [按层确定有效 K，method.py:475](https://github.com/sgl-project/sglang/blob/dd93fc66f723949afb5fb2c8b06446f200a14568/python/sglang/srt/layers/moe/paged_experts/method.py#L475) · [磁盘层容量校验，disk_tier.py:209](https://github.com/sgl-project/sglang/blob/dd93fc66f723949afb5fb2c8b06446f200a14568/python/sglang/srt/layers/moe/paged_experts/disk_tier.py#L209)
+
+`auto` 模式复用 FastLLM 的两个现有参数。显式设置 `--tokens T` 时，按 T 个 token 折算总 KV 页数。未指定总量时，默认按一个请求的上下文长度规划 KV；服务端可用 `--max-context-length L`（别名 `--max_context_length`）限制单请求输入和输出合计长度，缺省参考模型上下文。两个参数同时指定时，T 管共享池，L 管单请求。[上下文参数，util.py:585](../../tools/fastllm_pytools/util.py#L585) · [总 token 参数，util.py:535](../../tools/fastllm_pytools/util.py#L535) · [页数换算，basellm.cpp:5249](../../src/models/basellm.cpp#L5249)
+
+**验收示例**　每层有 4 个专家、`top_k=2`。比较省略参数与显式 `auto` 在相同预算下的结果，并覆盖每层能放 2 个和 4 个专家的显存边界。在足够放下全部专家时，手动设 2 仍只建两个槽，设 4 或 5 均驻留全部四个。设 1 低于 `top_k`，应报错；0、负数和非 `auto` 的非整数值也应报错。逐层核对实际槽位数。
+
+<a id="paged-gpu-initial-experts"></a>
+
+**GPU 初始专家（LOAD-24）**　K 确定后，每层按逻辑专家编号装入 `0..K-1`。例如 A、B、C、D 对应编号 0～3，K=2 时槽位 0、1 分别装 A、B，K=4 时四个专家全部驻留 GPU。验收时打乱 checkpoint 中的专家存放顺序，在首次路由前逐层核对槽位、专家编号与权重内容。[SGLang 初始填槽，method.py:335](https://github.com/sgl-project/sglang/blob/dd93fc66f723949afb5fb2c8b06446f200a14568/python/sglang/srt/layers/moe/paged_experts/method.py#L335)
 
 **留给第二部分验证的分页行为**　CPU 能放下全部专家时，初始化后 GPU 缺某个专家，应该从 CPU 取，该次请求的专家磁盘补读次数应为 0。GPU、CPU 都未命中时，开启磁盘层的路径为磁盘 → CPU → GPU。此前讨论的候选缓存策略是启动时优先缓存 GPU 未驻留的专家，运行时优先用空位，满时再按 LRU 选择可替换项。
 

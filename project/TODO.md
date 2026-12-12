@@ -351,6 +351,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [LOAD-20](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#group-prefetch) | 分组默认预取、`--offload-prefetch-step` 步长和触发时机对齐 vLLM | 设计已确认，待实现 | 待验证 | 未验收 | 对照首批预取、卸载层计算前等待、前向返回触发及跨轮缓冲槽复用，覆盖默认步长、1、2 和非法值 |
 | [LOAD-21](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-uva) | 普通卸载显式指定 UVA 时的启动校验 | 设计已确认，待实现 | 待验证 | 未验收 | 覆盖仅预算、预算加名称筛选；核对可用时的直读路径，以及启用失败时的错误原因与非零退出码 |
 | [LOAD-22](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-copy) | 普通卸载显式指定 copy 后端 | 设计已确认，待实现 | 待验证 | 未验收 | 核对模块调用时的 CPU 到 GPU 复制、显存副本的实际读取及 CPU 原件保留 |
+| [LOAD-23](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-gpu-capacity) | 单卡专家分页通过 `--paged-experts-num-resident` 自动或手动确定每层 GPU 槽位数 | 设计已确认，待实现 | 待验证 | 未验收 | 核对默认与显式 auto、手动 K 的槽位数、KV 预算顺序、非法值和磁盘层容量边界 |
+| [LOAD-24](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-gpu-initial-experts) | 单卡专家分页按编号填充 GPU 初始槽位 | 设计已确认，待实现 | 待验证 | 未验收 | 首次路由前核对 K=2、K=4 的专家编号和内容，覆盖打乱 checkpoint 顺序 |
 
 ### 通用 KV 与实例路由
 
