@@ -22,6 +22,7 @@
 | [LOAD-27](#budget-uva-capacity) | 显存放不下整块权重时通过 UVA 计算 | 已映射的 CPU 权重可供算子直接读取，激活、输出和工作区仍需显存 |
 | [LOAD-28](#group-prefetch-pool) | 分组预取在初始化时分配固定 GPU 缓冲槽 | 按预取步长建槽，分配失败时报告显存不足并终止启动 |
 | [LOAD-29](#group-prefetch-reuse) | 分组预取在推理时复用固定槽位 | 复制流等上一层读完再覆盖，计算流等新权重就绪再读取 |
+| [LOAD-30](#paged-gpu-replacement) | 专家分页在 GPU 槽位已满时原址换入 | 保留本轮需要的驻留专家，在可替换槽中按 LRU 选择换入位置 |
 
 <a id="load-01"></a>
 
@@ -144,3 +145,19 @@
 | --- | --- |
 | <a id="budget-copy-oom"></a>LOAD-26　`copy` 副本分配失败 | 进入模块时申请 A 的显存副本。分配器最终报告 OOM 时，本次前向返回显存不足错误，当前模块不能继续计算。核对 CPU 原件与其他常驻权重的位置和内容。若卸载器换出其他权重、把 A 拆小重试或改走 UVA，则判失败。显存充足的对照须能复制并算出正确结果。[vLLM 按模块复制，uva.py:137](https://github.com/vllm-project/vllm/blob/c6a0f5563f33f071335ab1956f5b27dbfa4b9102/vllm/model_executor/offloader/uva.py#L137) |
 | <a id="budget-uva-capacity"></a>LOAD-27　UVA 直读 | 映射成功且算子启动资源充足时，GPU 通过映射地址读取 A，每个线程块只访问本次计算所需的数据。核对计算结果，并从地址和分配记录确认没有为 A 创建 6 GiB 的显存副本。将显存进一步限制到工作区分配失败时，须报告显存 OOM。若 CUDA 因单个线程块所需资源超出设备上限而拒绝内核启动，则报告对应的启动错误。显式 UVA 的初始化失败规则见 [LOAD-21](#budget-uva)。[vLLM 权重映射，uva.py:128](https://github.com/vllm-project/vllm/blob/c6a0f5563f33f071335ab1956f5b27dbfa4b9102/vllm/model_executor/offloader/uva.py#L128) |
+
+<a id="paged-gpu-replacement"></a>
+
+### LOAD-30｜专家分页在 GPU 槽位已满时原址换入
+
+单卡专家分页在初始化时为每个分页层分配 [K 个 GPU 专家槽](INITIALIZATION_AND_TEST_CASES.md#paged-gpu-capacity)。推理时保留本轮路由命中的驻留专家。需要换入专家且槽位已满时，从本轮不用的驻留专家中选最近最少使用者（LRU），等此前读取完成后，把缺失专家的权重从 CPU 直接复制到该槽。复制完成后，专家算子通过更新后的专家编号与槽号映射读取新权重。一个批次命中的不同专家数超过 K 时，每轮最多计算 K 个专家，最后合并同一批次的结果。[SGLang 槽位选择与分轮，residency.py:24](https://github.com/sgl-project/sglang/blob/4472e27a4b2a0d16ac3ac20de92a216a75078258/python/sglang/srt/layers/moe/paged_experts/residency.py#L24) · [原址换入，store.py:137](https://github.com/sgl-project/sglang/blob/4472e27a4b2a0d16ac3ac20de92a216a75078258/python/sglang/srt/layers/moe/paged_experts/store.py#L137)
+
+**验收用例。** 开启 `--enable-cpu-weight-offload --enable-paged-experts --paged-experts-num-resident 2`。CPU 持有 A、B、C、D，权重内容各不相同。GPU 初始化后槽 0 放 A、槽 1 放 B。为激活、输出和工作区留足显存，剩余空间不足以再分配一份完整专家权重。
+
+| 路由输入 | 核对结果 |
+| --- | --- |
+| 本轮需要 B、C | 仅把 C 写入槽 0，B 留在槽 1。核对两个设备地址、槽内权重、路由映射和实际输出。申请第三个专家副本或仅因槽满而报 OOM 均判失败。 |
+| 从初始 A、B 开始，`top_k=1`，连续三步依次选 B、A、D | 换入 D 时，A、B 都可替换，B 更久未用。D 覆盖槽 1，A 保留在槽 0。 |
+| 同一批次需要 A、B、C 三个不同专家 | 复用两个槽分轮完成，逐请求输出与专家全部驻留的对照结果一致或通过项目准确性判据。 |
+
+初始化时无法分配所需专家槽按 [LOAD-23](INITIALIZATION_AND_TEST_CASES.md#paged-gpu-capacity) 报错。运行时激活、输出或工作区的显存分配失败，按实际失败原因报告。

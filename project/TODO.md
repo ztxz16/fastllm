@@ -358,6 +358,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [LOAD-27](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-uva-capacity) | 显存容不下整块权重时通过 UVA 直读计算 | 设计已确认，待实现 | 待验证 | 未验收 | 核对设备映射、显存分配记录、计算输出及工作区不足时的错误 |
 | [LOAD-28](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#group-prefetch-pool) | 分组预取按步长预分配 GPU 缓冲槽 | 设计已确认，待实现 | 待验证 | 未验收 | 对照两个 3 GiB 槽在显存充足时建池成功、仅有 4 GiB 时启动报 OOM |
 | [LOAD-29](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#group-prefetch-reuse) | 分组预取跨层、跨轮复用固定 GPU 槽位 | 设计已确认，待实现 | 待验证 | 未验收 | 步长 1 时核对两层共用同一地址、复制与读取的顺序及两轮输出 |
+| [LOAD-30](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#paged-gpu-replacement) | 专家分页在 GPU 槽位已满时原址换入 | 设计已确认，待实现 | 待验证 | 未验收 | 两槽满载时核对命中保留、LRU 换入的地址与内容，以及跨轮路由输出 |
 
 ### 通用 KV 与实例路由
 
