@@ -11651,7 +11651,13 @@ __global__ void Qwen4CommitLinearUpdatesKernel(Qwen4LinearCommitBatch batch, int
 #pragma unroll 4
             for (int key = keyStart; key < 128; key += 8) {
                 const int idx = key * 32 + valVec;
-                float4 state = src[idx];
+                float4 state;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                asm("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];"
+                    : "=f"(state.x), "=f"(state.y), "=f"(state.z), "=f"(state.w) : "l"(src + idx));
+#else
+                state = src[idx];
+#endif
                 for (int token = 0; token < committed; ++token) {
                     const float k = shU[token][key];
                     const float decay = shU[token][256];
@@ -11662,7 +11668,12 @@ __global__ void Qwen4CommitLinearUpdatesKernel(Qwen4LinearCommitBatch batch, int
                     state.z = __fmul_rn(state.z, decay); state.z = fmaf(k, uv.z, state.z);
                     state.w = __fmul_rn(state.w, decay); state.w = fmaf(k, uv.w, state.w);
                 }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};"
+                             :: "l"(dst + idx), "f"(state.x), "f"(state.y), "f"(state.z), "f"(state.w) : "memory");
+#else
                 dst[idx] = state;
+#endif
             }
         } else {
             const uint64_t vectors = uint64_t(p.batch) * p.heads * 128 * 32;
@@ -12026,7 +12037,18 @@ bool FastllmCudaQwen4PrepareLinearUpdates(
 
 void FastllmCudaQwen4LaunchLinearUpdates(
         const std::vector<FastllmCudaQwen4LinearUpdate> &prepared, int committedInputs, void *stream, int mode) {
-    const int blocksX = (mode == 1) ? 4 : 32;
+    int blocksX = (mode == 1) ? 4 : 32;
+    if (mode != 1 && !prepared.empty() && prepared[0].batch == 1 &&
+        prepared[0].heads > 0 && prepared[0].heads <= 32) {
+        bool uniformHeads = true;
+        for (size_t i = 1; i < prepared.size(); ++i) {
+            if (prepared[i].batch != 1 || prepared[i].heads != prepared[0].heads) {
+                uniformHeads = false;
+                break;
+            }
+        }
+        if (uniformHeads) blocksX = prepared[0].heads;
+    }
     for (size_t begin = 0; begin < prepared.size(); begin += Qwen4LinearCommitBatch::CAPACITY) {
         Qwen4LinearCommitBatch batch{};
         const int count = int(std::min(size_t(Qwen4LinearCommitBatch::CAPACITY), prepared.size() - begin));
@@ -14270,6 +14292,7 @@ bool FastllmCudaQwen4GatherPinnedPle(void *opaque, const void *tokenIdsDevice, c
     auto *ctx = static_cast<FastllmQwen4PinnedPleContext *>(opaque);
     if (!ctx || !tokenIdsDevice || !historyDevice || !outputDevice || rows <= 0 || rows > 65535) return false;
     const bool outAligned16 = (reinterpret_cast<uintptr_t>(outputDevice) & 15u) == 0u;
+    const bool allowSmallGridPle = (rows >= 32 || (FastllmCudaRuntimeArch() == 70 && rows <= 16));
     if (ctx->pleFormat == FASTLLM_QWEN4_PLE_BF16 && ctx->shardsAligned16 &&
         ctx->ngramHeadDim == 128 && ctx->ngramHeads == 16 && outAligned16) {
         Qwen4GatherPinnedPle128Bf16Kernel<<<rows, 128, 0, cudaStreamPerThread>>>(
@@ -14292,7 +14315,7 @@ bool FastllmCudaQwen4GatherPinnedPle(void *opaque, const void *tokenIdsDevice, c
             ctx->headsPerNgram, ctx->eosToken);
         return cudaGetLastError() == cudaSuccess;
     }
-    if (ctx->pleFormat == FASTLLM_QWEN4_PLE_Q8_0 && ctx->shardsAligned16 && rows >= 32 &&
+    if (ctx->pleFormat == FASTLLM_QWEN4_PLE_Q8_0 && ctx->shardsAligned16 && allowSmallGridPle &&
         ctx->ngramHeadDim == 128 && ctx->ngramHeads == 16 && outAligned16) {
         Qwen4GatherPinnedPle128Q8Kernel<<<rows, 128, 0, cudaStreamPerThread>>>(
             static_cast<const int32_t *>(tokenIdsDevice),
@@ -14303,7 +14326,7 @@ bool FastllmCudaQwen4GatherPinnedPle(void *opaque, const void *tokenIdsDevice, c
             ctx->headsPerNgram, ctx->eosToken);
         return cudaGetLastError() == cudaSuccess;
     }
-    if (ctx->pleFormat == FASTLLM_QWEN4_PLE_FP8_E4M3 && ctx->shardsAligned16 && rows >= 32 && outAligned16) {
+    if (ctx->pleFormat == FASTLLM_QWEN4_PLE_FP8_E4M3 && ctx->shardsAligned16 && allowSmallGridPle && outAligned16) {
         if (ctx->ngramHeadDim == 128 && ctx->ngramHeads == 16) {
             Qwen4GatherPinnedPle128Kernel<<<rows, 128, 0, cudaStreamPerThread>>>(
                 static_cast<const int32_t *>(tokenIdsDevice),

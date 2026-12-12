@@ -2008,6 +2008,354 @@ __global__ void GatePaged(T *context, const T *queryGate, int dim) {
     context[i] = Qwen4AttentionGate(context[i], queryGate[(2 * head + 1) * dim + col]);
 }
 
+// SM70 fused Compress (blockIdx.x == 0) + Prepare256Fast (blockIdx.x >= 1) for single-request
+// short-context dense verification (rows <= 8, headDim == 256, indexDim == 128, ratio == 4).
+// Updates r.tail, r.tailPositions, r.blocks, r.capture identically to CompressAndIndexQuery128.
+template<class Batch>
+__global__ __launch_bounds__(128)
+void Sm70QsaPrepCompress256(
+        Batch batch, Geometry g, QsaInvFreq freqs,
+        const half * __restrict__ qgate, const half * __restrict__ key,
+        const half * __restrict__ value, const half * __restrict__ index,
+        const float * __restrict__ qn, const float * __restrict__ kn,
+        const float * __restrict__ indexKeyNorm, half * __restrict__ query) {
+    const Request &r = batch.items[0];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int halfRot = g.rotary >> 1;
+
+    if (blockIdx.x < 2) {
+        const int nValid = r.valid ? min(r.rows, *r.valid) : r.rows;
+        const int basePos = r.meta[0];
+        const int preSlots = basePos & 3;
+        const int totalSlots = preSlots + nValid;
+        const int numBlocks = totalSlots >> 2;
+        const int stride = (g.indexHeads + 1) * 128;
+
+        if (blockIdx.x == 0) {
+            float raw[8];
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                if (t < r.rows) {
+                    const half *srcRaw = index + uint64_t(r.start + t) * stride + g.indexHeads * 128;
+                    const float rv = __half2float(__ldg(&srcRaw[tid]));
+                    raw[t] = rv;
+                    if (r.capture) r.capture[uint64_t(t) * 128 + tid] = rv;
+                }
+            }
+            float preTail[3];
+#pragma unroll
+            for (int j = 0; j < 3; ++j) {
+                preTail[j] = (j < preSlots) ? r.tail[uint64_t(j) * 128 + tid] : 0.0f;
+            }
+            const float prePos0 = (preSlots > 0) ? r.tailPositions[0] : (nValid > 0 ? r.positions[0] : 0.0f);
+
+            const int rem = totalSlots & 3;
+            const int remStart = totalSlots - rem;
+            if (nValid > 0) {
+                for (int j = 0; j < rem; ++j) {
+                    const int sIdx = remStart + j;
+                    if (sIdx >= preSlots) {
+                        r.tail[uint64_t(j) * 128 + tid] = raw[sIdx - preSlots];
+                        if (tid == 0) r.tailPositions[j] = r.positions[sIdx - preSlots];
+                    }
+                }
+            }
+            if (numBlocks >= 1) {
+                const float v0 = (0 < preSlots) ? preTail[0] : raw[0 - preSlots];
+                const float v1 = (1 < preSlots) ? preTail[1] : raw[1 - preSlots];
+                const float v2 = (2 < preSlots) ? preTail[2] : raw[2 - preSlots];
+                const float v3 = raw[3 - preSlots];
+                const float avg = (((v0 + v1) + v2) + v3) * 0.25f;
+                __shared__ float values[128];
+                __shared__ float sums[4];
+                float sum = Sum(avg * avg);
+                if (lane == 0) sums[warp] = sum;
+                __syncthreads();
+                const float scale = rsqrtf(((sums[0] + sums[1]) + (sums[2] + sums[3])) / 128.0f + g.eps);
+                values[tid] = avg * scale * __ldg(&indexKeyNorm[tid]);
+                __syncthreads();
+                const int block = basePos >> 2;
+                if (block < r.capacity) {
+                    float *dst = r.blocks + uint64_t(r.indexPages.Row(block)) * 128;
+                    if (tid < halfRot) {
+                        const float angle = QsaRopeAngle(float(int(prePos0)), tid, g.rotary, g.theta, freqs);
+                        float si, co;
+                        __sincosf(angle, &si, &co);
+                        const float a = values[tid], b = values[tid + halfRot];
+                        dst[tid] = a * co - b * si;
+                        dst[tid + halfRot] = a * si + b * co;
+                    }
+                    if (tid >= g.rotary) dst[tid] = values[tid];
+                }
+            }
+        } else if (numBlocks >= 2) {
+            const int t0 = 4 - preSlots;
+            const float v0 = __half2float(__ldg(&index[uint64_t(r.start + t0 + 0) * stride + g.indexHeads * 128 + tid]));
+            const float v1 = __half2float(__ldg(&index[uint64_t(r.start + t0 + 1) * stride + g.indexHeads * 128 + tid]));
+            const float v2 = __half2float(__ldg(&index[uint64_t(r.start + t0 + 2) * stride + g.indexHeads * 128 + tid]));
+            const float v3 = __half2float(__ldg(&index[uint64_t(r.start + t0 + 3) * stride + g.indexHeads * 128 + tid]));
+            const float avg = (((v0 + v1) + v2) + v3) * 0.25f;
+            __shared__ float values[128];
+            __shared__ float sums[4];
+            float sum = Sum(avg * avg);
+            if (lane == 0) sums[warp] = sum;
+            __syncthreads();
+            const float scale = rsqrtf(((sums[0] + sums[1]) + (sums[2] + sums[3])) / 128.0f + g.eps);
+            values[tid] = avg * scale * __ldg(&indexKeyNorm[tid]);
+            __syncthreads();
+            const int block = (basePos >> 2) + 1;
+            if (block < r.capacity) {
+                const float pos0 = r.positions[t0];
+                float *dst = r.blocks + uint64_t(r.indexPages.Row(block)) * 128;
+                if (tid < halfRot) {
+                    const float angle = QsaRopeAngle(float(int(pos0)), tid, g.rotary, g.theta, freqs);
+                    float si, co;
+                    __sincosf(angle, &si, &co);
+                    const float a = values[tid], b = values[tid + halfRot];
+                    dst[tid] = a * co - b * si;
+                    dst[tid + halfRot] = a * si + b * co;
+                }
+                if (tid >= g.rotary) dst[tid] = values[tid];
+            }
+        }
+        return;
+    }
+
+    const int roles = g.heads + g.keyHeads;
+    const int idx = blockIdx.x - 2;
+    const int token = idx / roles;
+    const int role = idx - token * roles;
+    if (token >= r.rows) return;
+    if (r.valid && token >= *r.valid) return;
+    const int row = r.start + token;
+    const bool isQ = role < g.heads;
+    const int h = isQ ? role : role - g.heads;
+    const half *src = isQ ? qgate + (uint64_t(row) * g.heads + h) * 512
+                          : key + (uint64_t(row) * g.keyHeads + h) * 256;
+    const float *weight = isQ ? qn : kn;
+
+    const half2 h2 = reinterpret_cast<const half2 *>(src)[tid];
+    const float2 fv = __half22float2(h2);
+    float sum = Sum(fv.x * fv.x + fv.y * fv.y);
+    __shared__ float sums[4];
+    __shared__ float values[256];
+    if (lane == 0) sums[warp] = sum;
+    __syncthreads();
+    const float tot = (sums[0] + sums[1]) + (sums[2] + sums[3]);
+    const float scale = rsqrtf(tot * (1.0f / 256.0f) + g.eps);
+    const float2 w2 = __ldg(reinterpret_cast<const float2 *>(weight) + tid);
+    const half n0 = __float2half_rn(fv.x * scale * w2.x);
+    const half n1 = __float2half_rn(fv.y * scale * w2.y);
+    values[tid * 2 + 0] = __half2float(n0);
+    values[tid * 2 + 1] = __half2float(n1);
+    __syncthreads();
+
+    if (isQ) {
+        half *dst = query + (uint64_t(row) * g.heads + h) * 256;
+        if (tid < halfRot) {
+            const float pos = float(int(r.positions[token]));
+            const float angle = QsaRopeAngle(pos, tid, g.rotary, g.theta, freqs);
+            float si, co;
+            __sincosf(angle, &si, &co);
+            const float a = values[tid], b = values[tid + halfRot];
+            dst[tid] = __float2half_rn(a * co - b * si);
+            dst[tid + halfRot] = __float2half_rn(a * si + b * co);
+        }
+        if (tid * 2 >= g.rotary) {
+            reinterpret_cast<half2 *>(dst)[tid] = __halves2half2(n0, n1);
+        }
+    } else {
+        const int cachePos = r.meta[0] + token;
+        const half2 v2 = reinterpret_cast<const half2 *>(value + (uint64_t(row) * g.keyHeads + h) * 256)[tid];
+        half *kDst = r.key + r.address.Offset(false, h, cachePos, r.keyStride);
+        half *vDst = r.value + r.address.Offset(true, h, cachePos, r.valueStride);
+        if (tid < halfRot) {
+            const float pos = float(int(r.positions[token]));
+            const float angle = QsaRopeAngle(pos, tid, g.rotary, g.theta, freqs);
+            float si, co;
+            __sincosf(angle, &si, &co);
+            const float a = values[tid], b = values[tid + halfRot];
+            kDst[tid] = __float2half_rn(a * co - b * si);
+            kDst[tid + halfRot] = __float2half_rn(a * si + b * co);
+        }
+        if (tid * 2 >= g.rotary) {
+            reinterpret_cast<half2 *>(kDst)[tid] = __halves2half2(n0, n1);
+        }
+        reinterpret_cast<half2 *>(vDst)[tid] = v2;
+    }
+}
+
+// SM70 fused Dense Attention + Split-Merge + Sigmoid Gate for short contexts (kvLen + rows <= budget),
+// heads in {4, 8, 16}, keyHeads in {1, 2}, headDim == 256, non-paged FP16 KV cache.
+// Grid: dim3(kSplits, heads, rows), Block: 256 threads (8 warps).
+// 1 head/CTA with Q pinned in registers (ZERO sQ smem, exp2f + kScaleLog2) -> ~1.7x faster!
+__device__ __forceinline__ float Sm70QsaFastExp2(float x) {
+    float r;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+#else
+    r = exp2f(x);
+#endif
+    return r;
+}
+
+template<class Batch, int kSplits = 10>
+__global__ __launch_bounds__(256, 4)
+void Sm70QsaDenseAttnMerge256(
+        Batch batch, Geometry g,
+        const half * __restrict__ query,
+        const half * __restrict__ qgate,
+        float * __restrict__ partials,
+        int * __restrict__ grpCounters,
+        half * __restrict__ output) {
+    const int split = blockIdx.x;  // 0..kSplits-1
+    const int head = blockIdx.y;   // 0..g.heads-1
+    const int row = blockIdx.z;    // 0..rows-1
+    const int tid = threadIdx.x;   // 0..255
+    const int warp = tid >> 5;     // 0..7
+    const int lane = tid & 31;     // 0..31
+    const Request &r = batch.items[0];
+    const int token = row - r.start;
+    const int length = r.meta[0] + token + 1;
+    const bool valid = (!r.valid || token < *r.valid);
+
+    const int kvHead = (g.keyHeads > 1) ? (head / (g.heads / g.keyHeads)) : 0;
+    const int grpId = row * g.heads + head;
+    float *myPartial = partials + (uint64_t(grpId) * kSplits + split) * 258;
+
+    __shared__ float sWarpM[8];
+    __shared__ float sWarpL[8];
+    __shared__ float sReduce[8][256];
+
+    if (!valid) {
+        if (tid == 0) {
+            myPartial[256] = -FLT_MAX;
+            myPartial[257] = 0.0f;
+        }
+    } else {
+        const int tBegin = (length * split) / kSplits;
+        const int tEnd = (length * (split + 1)) / kSplits;
+        const int dBase = lane * 8;
+
+        const uint4 qRaw = __ldg(reinterpret_cast<const uint4 *>(
+            query + (uint64_t(row) * g.heads + head) * 256 + dBase));
+        const half2 *qh = reinterpret_cast<const half2 *>(&qRaw);
+        const half2 s2 = __float2half2_rn(0.0625f);
+        const half2 qh0 = __hmul2(qh[0], s2), qh1 = __hmul2(qh[1], s2);
+        const half2 qh2 = __hmul2(qh[2], s2), qh3 = __hmul2(qh[3], s2);
+        constexpr float kLog2E = 1.4426950408889634f;
+
+        float m = -FLT_MAX;
+        float l = 0.0f;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+
+        for (int t = tBegin + warp; t < tEnd; t += 8) {
+            const uint4 kRaw = __ldg(reinterpret_cast<const uint4 *>(
+                r.key + r.address.Offset(false, kvHead, t, r.keyStride) + dBase));
+            const uint4 vRaw = __ldg(reinterpret_cast<const uint4 *>(
+                r.value + r.address.Offset(true, kvHead, t, r.valueStride) + dBase));
+            const half2 *kh = reinterpret_cast<const half2 *>(&kRaw);
+            half2 d2 = __hmul2(kh[0], qh0);
+            d2 = __hfma2(kh[1], qh1, d2);
+            d2 = __hfma2(kh[2], qh2, d2);
+            d2 = __hfma2(kh[3], qh3, d2);
+            const float2 df = __half22float2(d2);
+            float sc = (df.x + df.y) * kLog2E;
+#pragma unroll
+            for (int d = 16; d > 0; d >>= 1) sc += __shfl_xor_sync(0xffffffffu, sc, d);
+
+            const half2 *vh = reinterpret_cast<const half2 *>(&vRaw);
+            const float2 v0 = __half22float2(vh[0]);
+            const float2 v1 = __half22float2(vh[1]);
+            const float2 v2 = __half22float2(vh[2]);
+            const float2 v3 = __half22float2(vh[3]);
+
+            const float mNew = fmaxf(m, sc);
+            const float alpha = (m == -FLT_MAX) ? 0.0f : Sm70QsaFastExp2(m - mNew);
+            const float p = Sm70QsaFastExp2(sc - mNew);
+            l = fmaf(l, alpha, p);
+            m = mNew;
+            a0 = fmaf(a0, alpha, p * v0.x); a1 = fmaf(a1, alpha, p * v0.y);
+            a2 = fmaf(a2, alpha, p * v1.x); a3 = fmaf(a3, alpha, p * v1.y);
+            a4 = fmaf(a4, alpha, p * v2.x); a5 = fmaf(a5, alpha, p * v2.y);
+            a6 = fmaf(a6, alpha, p * v3.x); a7 = fmaf(a7, alpha, p * v3.y);
+        }
+
+        if (lane == 0) {
+            sWarpM[warp] = m;
+            sWarpL[warp] = l;
+        }
+        __syncthreads();
+
+        float mCta = -FLT_MAX;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) mCta = fmaxf(mCta, sWarpM[w]);
+        const float scaleW = (m == -FLT_MAX) ? 0.0f : Sm70QsaFastExp2(m - mCta);
+        sReduce[warp][dBase + 0] = a0 * scaleW; sReduce[warp][dBase + 1] = a1 * scaleW;
+        sReduce[warp][dBase + 2] = a2 * scaleW; sReduce[warp][dBase + 3] = a3 * scaleW;
+        sReduce[warp][dBase + 4] = a4 * scaleW; sReduce[warp][dBase + 5] = a5 * scaleW;
+        sReduce[warp][dBase + 6] = a6 * scaleW; sReduce[warp][dBase + 7] = a7 * scaleW;
+        __syncthreads();
+
+        float sumVal = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) sumVal += sReduce[w][tid];
+        myPartial[tid] = sumVal;
+        if (tid == 0) {
+            float lCta = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                if (sWarpM[w] != -FLT_MAX) lCta = fmaf(sWarpL[w], Sm70QsaFastExp2(sWarpM[w] - mCta), lCta);
+            }
+            myPartial[256] = mCta;
+            myPartial[257] = lCta;
+        }
+    }
+
+    __syncthreads();
+
+    __shared__ int sIsLast;
+    if (tid == 0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        asm volatile("fence.acq_rel.gpu;" ::: "memory");
+#else
+        __threadfence();
+#endif
+        const int arr = atomicAdd(&grpCounters[grpId], 1) + 1;
+        sIsLast = (arr == kSplits) ? 1 : 0;
+        if (sIsLast) atomicExch(&grpCounters[grpId], 0);
+    }
+    __syncthreads();
+    if (!sIsLast) return;
+
+    const float *grpPartials = partials + uint64_t(grpId) * kSplits * 258;
+    float maximum = -FLT_MAX;
+    float ms[kSplits], ls[kSplits], as[kSplits];
+#pragma unroll
+    for (int s = 0; s < kSplits; ++s) {
+        const float *p = grpPartials + s * 258;
+        ms[s] = p[256];
+        ls[s] = p[257];
+        as[s] = p[tid];
+        maximum = fmaxf(maximum, ms[s]);
+    }
+    float sum = 0.0f, value = 0.0f;
+#pragma unroll
+    for (int s = 0; s < kSplits; ++s) {
+        if (ms[s] != -FLT_MAX) {
+            const float w = Sm70QsaFastExp2(ms[s] - maximum);
+            sum = fmaf(ls[s], w, sum);
+            value = fmaf(as[s], w, value);
+        }
+    }
+    const half context = __float2half_rn(sum > 0.0f ? (value / sum) : 0.0f);
+    const half gate = qgate[(uint64_t(row) * g.heads + head) * 512 + 256 + tid];
+    output[(uint64_t(row) * g.heads + head) * 256 + tid] = Qwen4AttentionGate(context, gate);
+}
+
 bool PagedDecode(const FastllmCudaQwen4QSARequest &r, Geometry g, fastllm::Data &query,
         fastllm::Data &pages, fastllm::Data &output, const fastllm::Data *meta, int row, int count) {
     using namespace fastllm;
@@ -2708,6 +3056,16 @@ bool FillBatchQsaPack(void *hostOut, const std::vector<FastllmCudaQwen4QSAReques
     constexpr int alignedDecodeLayout = 1 << 2;
     if (rows == int(requests.size()) && FastllmCudaRuntimeArch() == 75 && AlignedFp16QsaDecodeRequests(requests))
         cacheLayouts |= alignedDecodeLayout;
+    // Encode SM70 short-context dense QSA fast-path eligibility so graphs automatically
+    // re-capture with sparse selection the first step a request crosses indexerBudget.
+    constexpr int sm70DenseShortLayout = 1 << 6;
+    if (FastllmCudaRuntimeArch() == 70 && requests.size() == 1 && rows >= 1 && rows <= 8 &&
+        requests.front().key->dataType == FLOAT16 &&
+        !dstItems[0].address.fp8 && !dstItems[0].address.fp4Blocks && !dstItems[0].address.residentSlots &&
+        int64_t(requests.front().key->dims[1]) + rows <= budget &&
+        headDim == 256 && indexDim == 128 && ratio == 4) {
+        cacheLayouts |= sm70DenseShortLayout;
+    }
     return true;
 }
 
@@ -2777,6 +3135,60 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
 
     const auto *dItems = static_cast<const Request *>(devicePack);
     std::vector<IndirectRequests> indirectPacks{IndirectRequests{dItems, int(requests.size()), 0, rows}};
+
+    // SM70 2-kernel short-context dense QSA fast path (kvLen + rows <= budget, FP16 KV):
+    // Kernel 1: Sm70QsaPrepCompress256 (Compress + Prepare256Fast, exact indexer state & rollback capture)
+    // Kernel 2: Sm70QsaDenseAttnMerge256 (fused causal dense attention + split merge + sigmoid gate)
+    const Qwen4CacheAddress sm70Addr = Qwen4GetCacheAddress(*requests.front().key, *requests.front().value);
+    if (!deferredProj && FastllmCudaRuntimeArch() == 70 && requests.size() == 1 &&
+        rows >= 1 && rows <= 8 && actType == FLOAT16 && kvType == FLOAT16 &&
+        !sm70Addr.fp8 && !sm70Addr.fp4Blocks && !sm70Addr.residentSlots &&
+        int64_t(requests.front().key->dims[1]) + rows <= budget &&
+        (heads == 4 || heads == 8 || heads == 16) && (keyHeads == 1 || keyHeads == 2) &&
+        (heads % keyHeads) == 0 && headDim == 256 && indexDim == 128 && ratio == 4 &&
+        rotaryDim <= 128 && (rotaryDim & 1) == 0 &&
+        ((uintptr_t(queryGate.cudaData) | uintptr_t(key.cudaData) | uintptr_t(value.cudaData) |
+          uintptr_t(query.cudaData) | uintptr_t(Qwen4CachePayload(*requests.front().key)) |
+          uintptr_t(Qwen4CachePayload(*requests.front().value))) & 15u) == 0u) {
+        const int numCounters = rows * heads;
+        int *rowCounters = FastllmCudaSplitKGraphCounters::Scope::Take(numCounters);
+        Data fallbackCounters;
+        if (!rowCounters) {
+            fallbackCounters.dataType = INT32;
+            fallbackCounters.UpdateUnitSize();
+            fallbackCounters.Resize({numCounters});
+            fallbackCounters.ToDevice(CUDA, std::vector<int>{device}, false);
+            fallbackCounters.Allocate(false);
+            if (cudaMemsetAsync(fallbackCounters.cudaData, 0, size_t(numCounters) * sizeof(int), cudaStreamPerThread) == cudaSuccess) {
+                rowCounters = static_cast<int *>(fallbackCounters.cudaData);
+            }
+        }
+        if (rowCounters) {
+            const int sm70Splits = (heads == 4) ? 10 : 5;
+            Data sm70Scratch(FLOAT32, {rows, sm70Splits, heads, headDim + 2});
+            sm70Scratch.ToDevice(CUDA, std::vector<int>{device}, false);
+            sm70Scratch.Allocate(false);
+            const IndirectRequests pack{dItems, 1, 0, rows};
+            Sm70QsaPrepCompress256<<<2 + (heads + keyHeads) * rows, 128, 0, cudaStreamPerThread>>>(
+                pack, g, invFreqs,
+                (const half *)queryGate.cudaData, (const half *)key.cudaData,
+                (const half *)value.cudaData, (const half *)indexProjection.cudaData,
+                (const float *)queryNorm.cudaData, (const float *)keyNorm.cudaData,
+                (const float *)indexKeyNorm.cudaData, (half *)query.cudaData);
+            if (heads == 4) {
+                Sm70QsaDenseAttnMerge256<IndirectRequests, 10><<<dim3(10, 4, rows), 256, 0, cudaStreamPerThread>>>(
+                    pack, g, (const half *)query.cudaData, (const half *)queryGate.cudaData,
+                    (float *)sm70Scratch.cudaData, rowCounters, (half *)output.cudaData);
+            } else {
+                Sm70QsaDenseAttnMerge256<IndirectRequests, 5><<<dim3(5, heads, rows), 256, 0, cudaStreamPerThread>>>(
+                    pack, g, (const half *)query.cudaData, (const half *)queryGate.cudaData,
+                    (float *)sm70Scratch.cudaData, rowCounters, (half *)output.cudaData);
+            }
+            AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen SM70 dense QSA launch failed");
+            DeviceSync();
+            return true;
+        }
+    }
 
     PrepareQsaRequests(indirectPacks, requests, g, invFreqs, queryGate, key, value, indexProjection,
             queryNorm, keyNorm, indexQueryNorm, indexKeyNorm, query, indexQuery, indices,

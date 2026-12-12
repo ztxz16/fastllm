@@ -4,6 +4,7 @@
 #ifdef USE_CUDA
 #include "fastllm-cuda.cuh"
 #include "devices/cuda/qwen4-fusion-backend.h"
+#include "devices/cuda/qwen4-sm70-fusion.h"
 #include "devices/cuda/fastllm-prefill-workspace.h"
 #include "models/qwen4_paged_cache.h"
 #endif
@@ -708,16 +709,18 @@ namespace fastllm {
 
     void Qwen4ExpModel::RunBatchGdn(int layer, Data &input, const std::vector<AttentionBatchRow> &batch,
                                     bool independentDecode, Data &output,
-                                    const void *indirectConvSpec, const void *indirectGdnSpec) {
+                                    const void *indirectConvSpec, const void *indirectGdnSpec,
+                                    Data *deferredOutProjInput) {
         const bool useIndirect = indirectConvSpec != nullptr && indirectGdnSpec != nullptr;
-        if (batch.size() == 1 && !independentDecode && !useIndirect) {
+        if (batch.size() == 1 && !independentDecode && !useIndirect && !deferredOutProjInput) {
             const auto &row = batch[0];
             auto &kv = row.cache[layer];
             RunLinearAttention(layer, input, kv.first, kv.second, output, row.capture, row.length > 1);
             return;
         }
         const auto prefix = languagePrefix + "layers." + std::to_string(layer) + ".linear_attn.";
-        Data typed, qkv, z, beta, alpha, convolvedRows, core;
+        Data typed, qkv, z, beta, alpha, convolvedRows, localCore;
+        Data &core = deferredOutProjInput ? *deferredOutProjInput : localCore;
         Qwen4AttentionInput(input, typed, dataType);
         LinearAttentionProjections projections{&qkv, &z, &beta, &alpha};
         std::vector<LinearAttentionConvolution> convolutions(batch.size());
@@ -736,6 +739,34 @@ namespace fastllm {
                 }
             }
         }
+#if !defined(USE_ROCM)
+        if (canBatchSeq && useIndirect && batch.size() == 1 &&
+            !GdnOutputUsesTiledLayout(weight[prefix + "out_proj.weight"]) &&
+            typed.dataType == FLOAT16 && dataType == FLOAT16 && FastllmCudaRuntimeArch() == 70 &&
+            num_k_heads > 0 && num_k_heads <= 16 &&
+            (num_v_heads == 8 || num_v_heads == 16 || num_v_heads == 32) &&
+            (num_v_heads % num_k_heads) == 0 && head_k_dim == 128 && head_v_dim == 128) {
+            auto &sm70OutProjWeight = weight[prefix + "out_proj.weight"];
+            ProjectLinearAttention(layer, typed, projections);
+            const int gdnDev = typed.dataDeviceIds.empty() ? FastllmCudaGetDevice() : typed.dataDeviceIds.front();
+            if (qwen4::TrySm70GdnVerifyFused(
+                    qkv, z, beta, alpha,
+                    weight[prefix + "conv1d.weight"],
+                    weight[prefix + "A_log"],
+                    weight[prefix + "dt_bias"],
+                    weight[prefix + "norm.weight"],
+                    indirectConvSpec, indirectGdnSpec, core,
+                    num_k_heads, num_v_heads, 1e-6f, rms_norm_eps, gdnDev)) {
+                if (deferredOutProjInput && core.dataType == FLOAT16 &&
+                    sm70OutProjWeight.dataType == FLOAT16 && core.dataDevice == CUDA && core.cudaData) {
+                    return;
+                }
+                RunGdnOutputProjection(core, sm70OutProjWeight, output);
+                ThreadTpAllReduce(output);
+                return;
+            }
+        }
+#endif
         std::vector<qwen4::GdnSeqConvRow> convRows;
         if (canBatchSeq) {
             convRows.reserve(batch.size());
@@ -868,6 +899,10 @@ namespace fastllm {
                 parts.push_back(&contexts[i]);
             }
             Qwen4BatchPack(parts, core);
+        }
+        if (deferredOutProjInput && !coreAlreadyTiled && core.dataType == FLOAT16 &&
+            outProjWeight.dataType == FLOAT16 && core.dataDevice == CUDA && core.cudaData) {
+            return;
         }
         if (coreAlreadyTiled) {
             Linear(core, outProjWeight, Data(), output);

@@ -210,6 +210,7 @@ namespace fastllm {
                 PrefillStageContext *prefill = nullptr, const Data *precomputedEmbedding = nullptr);
         std::unique_ptr<ThreadTpState> threadTpState;
         ThreadTpState *threadTpOwner = nullptr;
+        std::map<std::pair<int, int>, uint32_t> sm70PrepackedLayerRanges;
         int threadTpRank = -1;
         int hybridEpRank = -1;
         int hybridEpWorld = 0;
@@ -919,10 +920,12 @@ namespace fastllm {
         };
         void RunBatchGdn(int layer, Data &input, const std::vector<AttentionBatchRow> &batch,
                          bool independentDecode, Data &output,
-                         const void *indirectConvSpec = nullptr, const void *indirectGdnSpec = nullptr);
+                         const void *indirectConvSpec = nullptr, const void *indirectGdnSpec = nullptr,
+                         Data *deferredOutProjInput = nullptr);
         void RunBatchQsa(int layer, Data &input, const std::vector<AttentionBatchRow> &batch,
                          Data *pagedMeta, Data &output,
-                         const void *indirectQsaPack = nullptr, int indirectQsaMaxCap = 0);
+                         const void *indirectQsaPack = nullptr, int indirectQsaMaxCap = 0,
+                         Data *deferredOutProjInput = nullptr);
         struct MoEExecutionPlan {
             ExecutionMode backend = ExecutionMode::Cpu;
             int deviceLayer = 0;

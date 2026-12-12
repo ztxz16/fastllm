@@ -6,6 +6,7 @@
 #include "devices/cuda/fastllm-fp8-small-sm120.h"
 #endif
 #include "devices/cuda/fastllm-fp8-fused.h"
+#include "devices/cuda/qwen4-sm70-fusion.h"
 #include "devices/cuda/fastllm-cuda-gguf-projections.h"
 #include "devices/cuda/fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-device-scope.h"
@@ -268,6 +269,11 @@ static bool TryMultiLinear(const Data &input, const Data *const *weights,
     }
 
     CudaDeviceScope deviceGuard(input.dataDeviceIds);
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+    if (!isBf16 && TrySm70MultiLinear4(input, weights, outputs, count)) {
+        return true;
+    }
+#endif
     for (int i = 0; i < count; i++) {
         std::vector<int> dims = input.dims;
         dims.back() = weights[i]->dims[0];

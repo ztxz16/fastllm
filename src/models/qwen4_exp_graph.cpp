@@ -11,6 +11,7 @@
 #include "utils.h"
 #ifdef USE_CUDA
 #include "devices/cuda/qwen4-fusion-backend.h"
+#include "devices/cuda/qwen4-sm70-fusion.h"
 #include "fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-graph-workspace.h"
 #include "fastllm-cuda-mtp.cuh"
@@ -179,6 +180,24 @@ namespace fastllm {
                     FastllmCudaGetDevice())) return false;
         } else pagedBatchMeta = nullptr;
         if (indirectQsaPack && !projectionsReady) {
+#if !defined(USE_ROCM)
+            const Data *qsaWeights[4] = {
+                &weight[attention + "q_proj.weight"],
+                &weight[attention + "k_proj.weight"],
+                &weight[attention + "v_proj.weight"],
+                &weight[indexer + "index_qk_proj.weight"]
+            };
+            Data *qsaOutputs[4] = {
+                projections.queryGate, projections.key, projections.value, &projected
+            };
+            if (typed.dataType == FLOAT16 && qwen4::TrySm70MultiLinear4(typed, qsaWeights, qsaOutputs, 4)) {
+                return qwen4::RunQsaBatchGraphIndirect(batch, *projections.queryGate, *projections.key,
+                    *projections.value, projected, qn, kn, iqn, ikn, unprojected,
+                    num_attention_heads, num_key_value_heads, head_dim, indexerHeads, indexerHeadDim,
+                    indexerCompressRatio, indexerBudget, rotary_dim, rope_base, rms_norm_eps, pagedBatchMeta,
+                    indirectQsaPack, indirectQsaMaxCap);
+            }
+#endif
             return qwen4::RunQsaBatchGraphIndirect(batch, *projections.queryGate, *projections.key,
                 *projections.value, projected, qn, kn, iqn, ikn, unprojected,
                 num_attention_heads, num_key_value_heads, head_dim, indexerHeads, indexerHeadDim,

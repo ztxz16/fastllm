@@ -6006,6 +6006,780 @@ bool TrySm70FusedHyperMix(
     return cudaGetLastError() == cudaSuccess;
 }
 
+// ============================================================================
+// Direct 2..4-Output SM70 FP16 MultiLinear (writes directly to each output)
+// ============================================================================
+namespace {
+
+__device__ __forceinline__ uint4 MultiLinLoadA8(const half * __restrict__ ptr) {
+    return __ldg(reinterpret_cast<const uint4 *>(ptr));
+}
+
+// Pre-pack up to 4 FP16 input projection weights [totalN, 2048] into coalesced
+// Tile8 contiguous (8 cols/CTA, 4 warps x 16 steps x 128 threads uint4) exact-FP16 Mma884 layout.
+__global__ void PackSm70MultiLinear4Tile8ContigKernel(
+        const half * __restrict__ w0, const half * __restrict__ w1,
+        const half * __restrict__ w2, const half * __restrict__ w3,
+        int c1, int c2, int c3,
+        uint4 * __restrict__ dst) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 700
+    const int tile = blockIdx.x;
+    const int tid = threadIdx.x; // 0..127
+    const int warp = tid >> 5;   // 0..3
+    const int lane = tid & 31;
+    const int qp = (lane >> 2) & 3;
+    const int rLane = (lane & 3) | ((lane & 16) >> 2);
+    const int globalCol = tile * 8 + rLane;
+    const half * __restrict__ wBase = w0;
+    int localCol = globalCol;
+    if (globalCol >= c3) {
+        wBase = w3; localCol = globalCol - c3;
+    } else if (globalCol >= c2) {
+        wBase = w2; localCol = globalCol - c2;
+    } else if (globalCol >= c1) {
+        wBase = w1; localCol = globalCol - c1;
+    }
+    const half * __restrict__ wRow = wBase + size_t(localCol) * 2048 + warp * 512 + qp * 8;
+    uint4 * __restrict__ out = dst + size_t(tile) * 2048 + tid;
+#pragma unroll 4
+    for (int st = 0; st < 16; ++st) {
+        out[st * 128] = *reinterpret_cast<const uint4 *>(wRow + st * 32);
+    }
+#endif
+}
+
+// Coalesced Exact-FP16 Tile8 Contiguous (8 cols/CTA, 128t, 5 CTAs/SM balanced waves, STACK=0!) MultiLinear4 for K=2048.
+template <bool Exact8>
+__global__ __launch_bounds__(128, 8)
+void Qwen4Sm70MultiLinear4Packed8ContigKernel(
+        const half * __restrict__ input,
+        const uint4 * __restrict__ packedW,
+        half * __restrict__ o0, half * __restrict__ o1,
+        half * __restrict__ o2, half * __restrict__ o3,
+        int c1, int c2, int c3,
+        int n0, int n1, int n2, int n3,
+        int rows) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 700
+    const int tid = threadIdx.x; // 0..127
+    const int warp = tid >> 5;   // 0..3 (each warp owns 512 K in 16 steps of 32)
+    const int lane = tid & 31;
+    const int qp = (lane >> 2) & 3;
+    const int rLane = (lane & 3) | ((lane & 16) >> 2);
+    const bool validRow = Exact8 ? true : (rLane < rows);
+    const int colBase = blockIdx.x * 8;
+    const half * __restrict__ xRow =
+        validRow ? (input + size_t(rLane) * 2048 + warp * 512 + qp * 8) : nullptr;
+    const uint4 * __restrict__ wPtr = packedW + size_t(blockIdx.x) * 2048 + tid;
+
+    float acc[8] = {};
+    uint4 w0 = LoadGlobalCsU4(wPtr);
+    uint4 a0 = validRow ? __ldg(reinterpret_cast<const uint4 *>(xRow)) : make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+    for (int st = 0; st < 15; ++st) {
+        const uint4 wN = LoadGlobalCsU4(wPtr + (st + 1) * 128);
+        const uint4 aN = validRow ? __ldg(reinterpret_cast<const uint4 *>(xRow + (st + 1) * 32))
+                                  : make_uint4(0u, 0u, 0u, 0u);
+        fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
+        fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
+        w0 = wN; a0 = aN;
+    }
+    fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
+    fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
+
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        acc[i] += __shfl_xor_sync(0xffffffffu, acc[i], 4);
+        acc[i] += __shfl_xor_sync(0xffffffffu, acc[i], 8);
+    }
+
+    __shared__ float smem[4][64];
+    if (qp == 0) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int rr = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+            const int cc = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
+            smem[warp][rr * 8 + cc] = acc[i];
+        }
+    }
+    __syncthreads();
+
+    if (tid < rows * 8) {
+        const int rr = tid >> 3;
+        const int cc = tid & 7;
+        const float sum = (smem[0][tid] + smem[1][tid]) + (smem[2][tid] + smem[3][tid]);
+        const int globalCol = colBase + cc;
+        half *outPtr = o0;
+        int localCol = globalCol;
+        int outWidth = n0;
+        if (globalCol >= c3) {
+            outPtr = o3; localCol = globalCol - c3; outWidth = n3;
+        } else if (globalCol >= c2) {
+            outPtr = o2; localCol = globalCol - c2; outWidth = n2;
+        } else if (globalCol >= c1) {
+            outPtr = o1; localCol = globalCol - c1; outWidth = n1;
+        }
+        outPtr[size_t(rr) * outWidth + localCol] = __float2half_rn(sum);
+    }
+#endif
+}
+
+template <typename InT, typename OutT>
+__global__ __launch_bounds__(128, 8)
+void Qwen4Sm70MultiLinear4Kernel(
+        const InT * __restrict__ input,
+        const half * __restrict__ w0, const half * __restrict__ w1,
+        const half * __restrict__ w2, const half * __restrict__ w3,
+        OutT * __restrict__ o0, OutT * __restrict__ o1,
+        OutT * __restrict__ o2, OutT * __restrict__ o3,
+        int c1, int c2, int c3,
+        int n0, int n1, int n2, int n3,
+        int rows, int K) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 700
+    const int tid = threadIdx.x;
+    const int kWarp = tid >> 5;  // 0..3
+    const int lane = tid & 31;
+    const int qp = (lane >> 2) & 3;
+    const int rLane = (lane & 3) | ((lane & 16) >> 2);
+
+    const int globalColBase = blockIdx.x * 8;
+    const half * __restrict__ wBase = w0;
+    OutT * __restrict__ outPtr = o0;
+    int localColBase = globalColBase;
+    int outWidth = n0;
+    if (globalColBase >= c3) {
+        wBase = w3; outPtr = o3; localColBase = globalColBase - c3; outWidth = n3;
+    } else if (globalColBase >= c2) {
+        wBase = w2; outPtr = o2; localColBase = globalColBase - c2; outWidth = n2;
+    } else if (globalColBase >= c1) {
+        wBase = w1; outPtr = o1; localColBase = globalColBase - c1; outWidth = n1;
+    }
+
+    const half * __restrict__ wRow = wBase + size_t(localColBase + rLane) * K;
+    const bool validRow = (rLane < rows);
+    const InT * __restrict__ xRow = validRow ? (input + size_t(rLane) * K) : nullptr;
+
+    const int totalSteps = K >> 5;
+    const int perWarp = totalSteps >> 2;
+    const int rem = totalSteps & 3;
+    const int sBegin = kWarp * perWarp + (kWarp < rem ? kWarp : rem);
+    const int sEnd = sBegin + perWarp + (kWarp < rem ? 1 : 0);
+
+    float acc[8] = {};
+    int s = sBegin;
+    for (; s + 1 < sEnd; s += 2) {
+        const int kOff0 = (s << 5) + (qp << 3);
+        const uint4 wv0 = __ldg(reinterpret_cast<const uint4 *>(wRow + kOff0));
+        const uint4 wv1 = __ldg(reinterpret_cast<const uint4 *>(wRow + kOff0 + 32));
+        uint4 a0 = make_uint4(0, 0, 0, 0), a1 = make_uint4(0, 0, 0, 0);
+        if (validRow) {
+            a0 = MultiLinLoadA8(xRow + kOff0);
+            a1 = MultiLinLoadA8(xRow + kOff0 + 32);
+        }
+        fp16sm70::Mma884(acc, a0.x, a0.y, wv0.x, wv0.y);
+        fp16sm70::Mma884(acc, a0.z, a0.w, wv0.z, wv0.w);
+        fp16sm70::Mma884(acc, a1.x, a1.y, wv1.x, wv1.y);
+        fp16sm70::Mma884(acc, a1.z, a1.w, wv1.z, wv1.w);
+    }
+    for (; s < sEnd; ++s) {
+        const int kOff = (s << 5) + (qp << 3);
+        const uint4 wv = __ldg(reinterpret_cast<const uint4 *>(wRow + kOff));
+        uint4 a = make_uint4(0, 0, 0, 0);
+        if (validRow) a = MultiLinLoadA8(xRow + kOff);
+        fp16sm70::Mma884(acc, a.x, a.y, wv.x, wv.y);
+        fp16sm70::Mma884(acc, a.z, a.w, wv.z, wv.w);
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        acc[i] += __shfl_xor_sync(0xffffffffu, acc[i], 4);
+        acc[i] += __shfl_xor_sync(0xffffffffu, acc[i], 8);
+    }
+
+    __shared__ float smem[4][64];
+    if (qp == 0) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int rr = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+            const int cc = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
+            smem[kWarp][rr * 8 + cc] = acc[i];
+        }
+    }
+    __syncthreads();
+
+    if (tid < rows * 8) {
+        const int rr = tid >> 3;
+        const int cc = tid & 7;
+        const float sum = smem[0][tid] + smem[1][tid] + smem[2][tid] + smem[3][tid];
+        const size_t outIdx = size_t(rr) * outWidth + localColBase + cc;
+        if constexpr (std::is_same_v<OutT, half>) {
+            outPtr[outIdx] = __float2half_rn(sum);
+        } else {
+            outPtr[outIdx] = sum;
+        }
+    }
+#endif
+}
+
+// ============================================================================
+// Single-Kernel SM70 GDN Verify
+// ============================================================================
+struct Sm70BatchConv1DItem {
+    float *state;
+    half *captureOut;
+    int startRow;
+    int seqLen;
+};
+
+struct Sm70BatchGdnSeqItem {
+    float *state;
+    float *nextState;
+    float *updates;
+    void *alphaCap;
+    void *betaCap;
+    const float *pendingUpdates;
+    int startRow;
+    int seqLen;
+    int pendingCommitted;
+};
+
+__device__ __forceinline__ float FastSiluPromotedSm70(float x) {
+    const float e = expf(-x);
+    if (!isfinite(e)) return 0.0f;
+    const double den = 1.0 + double(e);
+    double rcp;
+    asm("rcp.approx.ftz.f64 %0, %1;" : "=d"(rcp) : "d"(den));
+    rcp = __fma_rn(rcp, __fma_rn(-den, rcp, 1.0), rcp);
+    double q = double(x) * rcp;
+    q = __fma_rn(__fma_rn(-q, den, double(x)), rcp, q);
+    return float(q);
+}
+
+// 64-CTA 512-thread warp-local GDN Verify (dim3(8, 8), VTILE=16, 64B coalesced .cs state).
+__global__ __launch_bounds__(512, 2)
+void Qwen4Sm70GdnVerifyFusedKernel(
+        const half * __restrict__ qkvRaw,
+        const half * __restrict__ zGate,
+        const half * __restrict__ betaRaw,
+        const half * __restrict__ alphaRaw,
+        const float * __restrict__ convWeight,
+        const float * __restrict__ aLog,
+        const float * __restrict__ dtBias,
+        const float * __restrict__ normWeight,
+        const Sm70BatchConv1DItem * __restrict__ convSpec,
+        const Sm70BatchGdnSeqItem * __restrict__ gdnSpec,
+        half * __restrict__ coreOut,
+        Sm70HyperMixWorkspace * __restrict__ ws,
+        int keyHeads, int valueHeads, float recurrentEps, float normEps, float inverseHead) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 700
+    constexpr int KEY_DIM = 128;
+    constexpr int VALUE_DIM = 128;
+    constexpr int VTILE = 16;
+
+    const int tile = blockIdx.x;      // 0..7 (x-fastest for deadlock-free QK write)
+    const int valueHead = blockIdx.y; // 0..valueHeads-1 (8, 16, or 32)
+    const int tid = threadIdx.x;      // 0..511
+    const int warp = tid >> 5;        // 0..15 (1 warp owns 1 V channel)
+    const int lane = tid & 31;        // 0..31 (1 lane owns 4 K rows via float4)
+
+    const int repeat = valueHeads / keyHeads;
+    const int keyHead = valueHead / repeat;
+    const int vBase = tile * VTILE;
+    const int qkvChannels = (2 * keyHeads + valueHeads) * KEY_DIM;
+
+    const Sm70BatchConv1DItem cItem = convSpec[0];
+    const Sm70BatchGdnSeqItem gItem = gdnSpec[0];
+    const int rowBase = gItem.startRow;
+    const int sequence = gItem.seqLen;
+
+    __shared__ __align__(16) float sState[VTILE][KEY_DIM + 4]; // 8448 B, 0 bank conflicts!
+    __shared__ __align__(16) float sQ[8][KEY_DIM];
+    __shared__ __align__(16) float sK[8][KEY_DIM];
+    __shared__ float sV[8][VTILE];
+    __shared__ float sVBuf[VTILE][12];
+    __shared__ float sB[8];
+    __shared__ float sG[8];
+    __shared__ float sTileSq[8][VTILE];
+
+    // Non-blocking float4 LDG.CS.128 into register BEFORE Phase 1 -> 100% overlapped with Conv1D + L2Norm!
+    float *headState = gItem.state + uint64_t(valueHead) * KEY_DIM * VALUE_DIM;
+    const int sRow = tid >> 2;  // 0..127 (K row)
+    const int sV4  = tid & 3;   // 0..3 (4 float4s = 16 V cols)
+    const float4 myState4 = LoadGlobalCsF32x4(
+        reinterpret_cast<const float4 *>(headState + uint64_t(sRow) * VALUE_DIM + vBase) + sV4);
+
+    // ------------------------------------------------------------------------
+    // Phase 1: Parallel Conv1D(QK) in warps 0..7 + V/Gates load in warps 8..15!
+    // ------------------------------------------------------------------------
+    float4 *histBase4 = reinterpret_cast<float4 *>(cItem.state);
+    const bool ownsQKWrite = ((valueHead % repeat) == (repeat - 1) && tile == 7);
+    half *capBase = cItem.captureOut;
+    half *reqAlphaCap = static_cast<half *>(gItem.alphaCap);
+    half *reqBetaCap = static_cast<half *>(gItem.betaCap);
+    float *reqUpdates = gItem.updates;
+
+    const int chVBase = (2 * keyHeads + valueHead) * KEY_DIM + vBase;
+    float4 wV = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float h_0 = 0.0f, h_1 = 0.0f, h_2 = 0.0f, h_3 = 0.0f;
+    int chQK = 0;
+
+    if (tid < 256) {
+        const bool isK = (tid >= 128);
+        const int cLocal = tid & 127;
+        chQK = (isK ? (keyHeads + keyHead) : keyHead) * KEY_DIM + cLocal;
+        const float4 wQK = __ldg(reinterpret_cast<const float4 *>(convWeight) + chQK);
+        const float4 h0 = histBase4[chQK];
+        h_0 = h0.x; h_1 = h0.y; h_2 = h0.z; h_3 = h0.w;
+        if (sequence == 8) {
+            half rawQK[8];
+#pragma unroll
+            for (int tok = 0; tok < 8; ++tok) {
+                rawQK[tok] = __ldg(qkvRaw + uint64_t(rowBase + tok) * qkvChannels + chQK);
+            }
+#pragma unroll
+            for (int token = 0; token < 8; ++token) {
+                if (ownsQKWrite && capBase) {
+                    capBase[uint64_t(token) * qkvChannels + chQK] = rawQK[token];
+                }
+                const float d = __half2float(rawQK[token]);
+                float val = fastllm::cuda_conv::Accumulate<half, false>(0.f, h_1, wQK.x);
+                val = fastllm::cuda_conv::Accumulate<half, false>(val, h_2, wQK.y);
+                val = fastllm::cuda_conv::Accumulate<half, false>(val, h_3, wQK.z);
+                val = fastllm::cuda_conv::Accumulate<half, false>(val, d, wQK.w);
+                const float sv = FastSiluPromotedSm70(val);
+                if (isK) sK[token][cLocal] = sv; else sQ[token][cLocal] = sv;
+                h_0 = h_1; h_1 = h_2; h_2 = h_3; h_3 = d;
+            }
+        } else {
+            for (int token = 0; token < sequence; ++token) {
+                const half raw = __ldg(qkvRaw + uint64_t(rowBase + token) * qkvChannels + chQK);
+                if (ownsQKWrite && capBase) {
+                    capBase[uint64_t(token) * qkvChannels + chQK] = raw;
+                }
+                const float d = __half2float(raw);
+                float val = fastllm::cuda_conv::Accumulate<half, false>(0.f, h_1, wQK.x);
+                val = fastllm::cuda_conv::Accumulate<half, false>(val, h_2, wQK.y);
+                val = fastllm::cuda_conv::Accumulate<half, false>(val, h_3, wQK.z);
+                val = fastllm::cuda_conv::Accumulate<half, false>(val, d, wQK.w);
+                const float sv = FastSiluPromotedSm70(val);
+                if (isK) sK[token][cLocal] = sv; else sQ[token][cLocal] = sv;
+                h_0 = h_1; h_1 = h_2; h_2 = h_3; h_3 = d;
+            }
+        }
+    } else {
+        const int t2 = tid - 256; // 0..255
+        if (t2 < sequence * VTILE) {
+            const int tok = t2 >> 4;
+            const int c = t2 & 15;
+            const half rawV = __ldg(qkvRaw + uint64_t(rowBase + tok) * qkvChannels + chVBase + c);
+            wV = __ldg(reinterpret_cast<const float4 *>(convWeight) + chVBase + c);
+            if (capBase) capBase[uint64_t(tok) * qkvChannels + chVBase + c] = rawV;
+            sVBuf[c][4 + tok] = __half2float(rawV);
+        }
+        if (t2 >= 128 && (t2 - 128) < VTILE) {
+            const int c = t2 - 128;
+            const float4 hv = histBase4[chVBase + c];
+            sVBuf[c][0] = hv.x; sVBuf[c][1] = hv.y; sVBuf[c][2] = hv.z; sVBuf[c][3] = hv.w;
+        }
+        if (t2 >= 160 && (t2 - 160) < sequence) {
+            const int tk = t2 - 160;
+            const float aLogNegExp = -expf(__ldg(aLog + valueHead));
+            const float dtBiasVal = __ldg(dtBias + valueHead);
+            const uint64_t gateIndex = uint64_t(rowBase + tk) * valueHeads + valueHead;
+            const half rawA = __ldg(alphaRaw + gateIndex);
+            const half rawB = __ldg(betaRaw + gateIndex);
+            if (tile == 0) {
+                if (reqAlphaCap) reqAlphaCap[uint64_t(tk) * valueHeads + valueHead] = rawA;
+                if (reqBetaCap) reqBetaCap[uint64_t(tk) * valueHeads + valueHead] = rawB;
+            }
+            const float biasedAlpha = __half2float(rawA) + dtBiasVal;
+            const float softplus = biasedAlpha > 20.0f ? biasedAlpha : log1pf(expf(biasedAlpha));
+            const float betaValue = __half2float(rawB);
+            sB[tk] = 1.0f / (1.0f + expf(-betaValue));
+            const float gVal = expf(aLogNegExp * softplus);
+            sG[tk] = gVal;
+            if (reqUpdates && tile == 0) {
+                reqUpdates[(uint64_t(tk) * valueHeads + valueHead) * (KEY_DIM + VALUE_DIM + 1) + KEY_DIM + VALUE_DIM] = gVal;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid == 0) atomicAdd(&ws->gdnKhReadDone[keyHead], 1);
+
+    // Parallel L2Norm(QK) in warps 0..7 + V Conv1D in warps 8..11!
+    if (warp < sequence) {
+        const int token = warp;
+        const float4 qv = reinterpret_cast<const float4 *>(sQ[token])[lane];
+        const float4 kv = reinterpret_cast<const float4 *>(sK[token])[lane];
+        float qs = qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w;
+        float ks = kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            qs += __shfl_xor_sync(0xffffffffu, qs, offset);
+            ks += __shfl_xor_sync(0xffffffffu, ks, offset);
+        }
+        const float qScale = rsqrtf(qs / KEY_DIM + recurrentEps);
+        const float kScale = rsqrtf(ks / KEY_DIM + recurrentEps);
+        const float4 qn = make_float4(
+            (qv.x * qScale * inverseHead) * inverseHead,
+            (qv.y * qScale * inverseHead) * inverseHead,
+            (qv.z * qScale * inverseHead) * inverseHead,
+            (qv.w * qScale * inverseHead) * inverseHead);
+        const float4 kn = make_float4(
+            kv.x * kScale * inverseHead,
+            kv.y * kScale * inverseHead,
+            kv.z * kScale * inverseHead,
+            kv.w * kScale * inverseHead);
+        reinterpret_cast<float4 *>(sQ[token])[lane] = qn;
+        reinterpret_cast<float4 *>(sK[token])[lane] = kn;
+        if (reqUpdates && tile == 0) {
+            float *record = reqUpdates + (uint64_t(token) * valueHeads + valueHead) * (KEY_DIM + VALUE_DIM + 1);
+            record[lane * 4 + 0] = kn.x;
+            record[lane * 4 + 1] = kn.y;
+            record[lane * 4 + 2] = kn.z;
+            record[lane * 4 + 3] = kn.w;
+        }
+    } else if (tid >= 256 && (tid - 256) < sequence * VTILE) {
+        const int t2 = tid - 256;
+        const int tok = t2 >> 4;
+        const int c = t2 & 15;
+        float val = fastllm::cuda_conv::Accumulate<half, false>(0.f, sVBuf[c][tok + 1], wV.x);
+        val = fastllm::cuda_conv::Accumulate<half, false>(val, sVBuf[c][tok + 2], wV.y);
+        val = fastllm::cuda_conv::Accumulate<half, false>(val, sVBuf[c][tok + 3], wV.z);
+        val = fastllm::cuda_conv::Accumulate<half, false>(val, sVBuf[c][tok + 4], wV.w);
+        sV[tok][c] = FastSiluPromotedSm70(val);
+        if (tok == 0) {
+            histBase4[chVBase + c] = make_float4(
+                sVBuf[c][sequence + 0], sVBuf[c][sequence + 1],
+                sVBuf[c][sequence + 2], sVBuf[c][sequence + 3]);
+        }
+    }
+    // Write register-prefetched float4 headState (already arrived from HBM!) into sState right before Phase 2!
+    sState[sV4 * 4 + 0][sRow] = myState4.x;
+    sState[sV4 * 4 + 1][sRow] = myState4.y;
+    sState[sV4 * 4 + 2][sRow] = myState4.z;
+    sState[sV4 * 4 + 3][sRow] = myState4.w;
+    __syncthreads();
+
+    // ------------------------------------------------------------------------
+    // Phase 2: 16-Warp Warp-Local 4-K/lane ZERO-__syncthreads() GDN Recurrence!
+    // ------------------------------------------------------------------------
+    float4 s = *reinterpret_cast<const float4 *>(&sState[warp][lane * 4]);
+    if (gItem.pendingCommitted > 0 && gItem.pendingUpdates) {
+        const float *pendingUpdates = gItem.pendingUpdates;
+        const int pendingCommitted = gItem.pendingCommitted;
+        for (int pt = 0; pt < pendingCommitted; ++pt) {
+            const float *u = pendingUpdates + (uint64_t(pt) * valueHeads + valueHead) * (KEY_DIM + VALUE_DIM + 1);
+            const float decay = __ldg(&u[KEY_DIM + VALUE_DIM]);
+            const float delta = __ldg(&u[KEY_DIM + vBase + warp]);
+            const float k0 = __ldg(u + lane * 4 + 0);
+            const float k1 = __ldg(u + lane * 4 + 1);
+            const float k2 = __ldg(u + lane * 4 + 2);
+            const float k3 = __ldg(u + lane * 4 + 3);
+            s.x = fmaf(k0, delta, __fmul_rn(s.x, decay));
+            s.y = fmaf(k1, delta, __fmul_rn(s.y, decay));
+            s.z = fmaf(k2, delta, __fmul_rn(s.z, decay));
+            s.w = fmaf(k3, delta, __fmul_rn(s.w, decay));
+        }
+        *reinterpret_cast<float4 *>(&sState[warp][lane * 4]) = s;
+        __syncthreads();
+        const float4 out4 = make_float4(
+            sState[sV4 * 4 + 0][sRow], sState[sV4 * 4 + 1][sRow],
+            sState[sV4 * 4 + 2][sRow], sState[sV4 * 4 + 3][sRow]);
+        StoreGlobalCsF32x4(
+            reinterpret_cast<float4 *>(headState + uint64_t(sRow) * VALUE_DIM + vBase) + sV4, out4);
+    }
+
+    auto runStep = [&](int token) {
+        const float bVal = sB[token];
+        const float gVal = sG[token];
+        const float4 kv = *reinterpret_cast<const float4 *>(&sK[token][lane * 4]);
+        const float4 qv = *reinterpret_cast<const float4 *>(&sQ[token][lane * 4]);
+
+        s.x *= gVal; s.y *= gVal; s.z *= gVal; s.w *= gVal;
+        float mem = fmaf(s.w, kv.w, fmaf(s.z, kv.z, fmaf(s.y, kv.y, s.x * kv.x)));
+        mem += __shfl_xor_sync(0xffffffffu, mem, 16);
+        mem += __shfl_xor_sync(0xffffffffu, mem, 8);
+        mem += __shfl_xor_sync(0xffffffffu, mem, 4);
+        mem += __shfl_xor_sync(0xffffffffu, mem, 2);
+        mem += __shfl_xor_sync(0xffffffffu, mem, 1);
+        const float delta = (sV[token][warp] - mem) * bVal;
+
+        if (reqUpdates && lane == 0) {
+            float *record = reqUpdates + (uint64_t(token) * valueHeads + valueHead) * (KEY_DIM + VALUE_DIM + 1);
+            record[KEY_DIM + vBase + warp] = delta;
+        }
+
+        s.x = fmaf(kv.x, delta, s.x);
+        s.y = fmaf(kv.y, delta, s.y);
+        s.z = fmaf(kv.z, delta, s.z);
+        s.w = fmaf(kv.w, delta, s.w);
+        float core = fmaf(s.w, qv.w, fmaf(s.z, qv.z, fmaf(s.y, qv.y, s.x * qv.x)));
+        core += __shfl_xor_sync(0xffffffffu, core, 16);
+        core += __shfl_xor_sync(0xffffffffu, core, 8);
+        core += __shfl_xor_sync(0xffffffffu, core, 4);
+        core += __shfl_xor_sync(0xffffffffu, core, 2);
+        core += __shfl_xor_sync(0xffffffffu, core, 1);
+        if (lane == 0) {
+            const float cv = __half2float(__float2half_rn(core));
+            ws->gdnCore[token][valueHead][vBase + warp] = cv;
+            sTileSq[token][warp] = cv * cv;
+        }
+    };
+    if (sequence == 8) {
+#pragma unroll
+        for (int token = 0; token < 8; ++token) runStep(token);
+    } else {
+        for (int token = 0; token < sequence; ++token) runStep(token);
+    }
+    __syncthreads();
+
+    if (tid < sequence) {
+        const float sum =
+            (((sTileSq[tid][0] + sTileSq[tid][1]) + (sTileSq[tid][2] + sTileSq[tid][3])) +
+             ((sTileSq[tid][4] + sTileSq[tid][5]) + (sTileSq[tid][6] + sTileSq[tid][7]))) +
+            (((sTileSq[tid][8] + sTileSq[tid][9]) + (sTileSq[tid][10] + sTileSq[tid][11])) +
+             ((sTileSq[tid][12] + sTileSq[tid][13]) + (sTileSq[tid][14] + sTileSq[tid][15])));
+        ws->gdnTileSumSq[tid][valueHead][tile] = sum;
+    }
+    __syncthreads();
+
+    __shared__ int sIsLastVh;
+    if (tid == 0) {
+        FenceGpuSm70();
+        const int arr = atomicAdd(&ws->gdnVhDone[valueHead], 1) + 1;
+        sIsLastVh = (arr == 8) ? 1 : 0;
+        if (sIsLastVh) ws->gdnVhDone[valueHead] = 0;
+    }
+    __syncthreads();
+
+    // ------------------------------------------------------------------------
+    // Phase 3: Fused OutputGateExact (last of 8 tiles runs ALL <=8 tokens in parallel!)
+    // ------------------------------------------------------------------------
+    if (sIsLastVh && warp < sequence) {
+        const int outTok = warp;
+        const float *tsq = ws->gdnTileSumSq[outTok][valueHead];
+        const float4 s0 = LoadGlobalCgF32x4(tsq + 0);
+        const float4 s1 = LoadGlobalCgF32x4(tsq + 4);
+        const float sum = ((s0.x + s0.y) + (s0.z + s0.w)) + ((s1.x + s1.y) + (s1.z + s1.w));
+        const float scale = rsqrtf(sum * (1.0f / 128.0f) + normEps);
+
+        const float4 f = LoadGlobalCgF32x4(&ws->gdnCore[outTok][valueHead][lane * 4]);
+        const float4 w = __ldg(reinterpret_cast<const float4 *>(normWeight) + lane);
+        const uint64_t outRowOff = uint64_t((rowBase + outTok) * valueHeads + valueHead) * 128;
+        const uint2 graw = *reinterpret_cast<const uint2 *>(zGate + outRowOff + lane * 4);
+        const float2 g0 = __half22float2(*reinterpret_cast<const half2 *>(&graw.x));
+        const float2 g1 = __half22float2(*reinterpret_cast<const half2 *>(&graw.y));
+        const float sig0 = 1.0f / (1.0f + __expf(-g0.x));
+        const float sig1 = 1.0f / (1.0f + __expf(-g0.y));
+        const float sig2 = 1.0f / (1.0f + __expf(-g1.x));
+        const float sig3 = 1.0f / (1.0f + __expf(-g1.y));
+        const half2 o0 = __floats2half2_rn(f.x * scale * w.x * sig0, f.y * scale * w.y * sig1);
+        const half2 o1 = __floats2half2_rn(f.z * scale * w.z * sig2, f.w * scale * w.w * sig3);
+        *reinterpret_cast<uint2 *>(coreOut + outRowOff + lane * 4) = make_uint2(
+            *reinterpret_cast<const uint32_t *>(&o0), *reinterpret_cast<const uint32_t *>(&o1));
+    }
+    if (gItem.nextState) {
+        *reinterpret_cast<float4 *>(&sState[warp][lane * 4]) = s;
+        __syncthreads();
+        float *headNextState = gItem.nextState + uint64_t(valueHead) * KEY_DIM * VALUE_DIM;
+        const float4 out4 = make_float4(
+            sState[sV4 * 4 + 0][sRow], sState[sV4 * 4 + 1][sRow],
+            sState[sV4 * 4 + 2][sRow], sState[sV4 * 4 + 3][sRow]);
+        StoreGlobalCsF32x4(
+            reinterpret_cast<float4 *>(headNextState + uint64_t(sRow) * VALUE_DIM + vBase) + sV4, out4);
+    }
+    // Deferred histBase4[chQK] write at kernel tail -> ZERO spin-wait on gdnKhReadDone!
+    if (ownsQKWrite) {
+        if (tid == 0) {
+            while (LoadAcquireGpuS32(&ws->gdnKhReadDone[keyHead]) < repeat * 8) {}
+            ws->gdnKhReadDone[keyHead] = 0;
+        }
+        __syncthreads();
+        if (tid < 256 && sequence > 0) {
+            histBase4[chQK] = make_float4(h_0, h_1, h_2, h_3);
+        }
+    }
+#endif
+}
+
+// ============================================================================
+// Single-Kernel SM70 PLE Tail
+// Fuses GroupedRMSNorm(key) + GroupedRMSNorm(query) + PLEGate + GroupedRMSNorm(gated)
+// + PLECausalConv + PLEUpdateHistory (+ optional in-place AddTo hyperInput).
+// Grid: 64 CTAs, Block: 256 threads.
+// ============================================================================
+__global__ __launch_bounds__(256, 1)
+void Qwen4Sm70PleTailFusedKernel(
+        const float * __restrict__ keyIn,
+        float * __restrict__ hyperInOut,
+        const float * __restrict__ valIn,
+        const float * __restrict__ normKeyW,
+        const float * __restrict__ normQryW,
+        const float * __restrict__ normConvW,
+        const float * __restrict__ convWeight,
+        const float * __restrict__ histIn,
+        float * __restrict__ histOut,
+        float * __restrict__ normCapOut,
+        float * __restrict__ pleOut,
+        Sm70HyperMixWorkspace * __restrict__ ws,
+        int rows, float eps) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 700
+    constexpr int kHidden = 2048;
+    constexpr int kChannels = 8192;
+    constexpr int kHistLen = 9; // (4 - 1) * 3
+    const int bid = blockIdx.x;  // 0..63
+    const int tid = threadIdx.x; // 0..255
+    const int warp = tid >> 5;   // 0..7
+    const int lane = tid & 31;   // 0..31
+    const int cBase = bid * 32;
+
+    int localSense = LoadAcquireGpuS32(&ws->barrierSense);
+
+    // Zero Phase 2 & 3 accumulators before Barrier 1.
+    if (bid == 0 && tid < 32) {
+        ws->pleDot[tid >> 2][tid & 3] = 0.0f;
+        ws->pleSumGated[tid >> 2][tid & 3] = 0.0f;
+    }
+
+    // Phase 1: sumSq(key) and sumSq(hyperInput)
+    if (warp < rows) {
+        const int rr = warp;
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const size_t idx = (size_t(rr) * 4 + g) * kHidden + cBase + lane;
+            const float kv = keyIn[idx];
+            const float qv = hyperInOut[idx];
+            float sk = kv * kv;
+            float sq = qv * qv;
+#pragma unroll
+            for (int d = 16; d > 0; d >>= 1) {
+                sk += __shfl_xor_sync(0xffffffffu, sk, d);
+                sq += __shfl_xor_sync(0xffffffffu, sq, d);
+            }
+            if (lane == 0) {
+                atomicAdd(&ws->pleSumKey[rr][g], sk);
+                atomicAdd(&ws->pleSumQry[rr][g], sq);
+            }
+        }
+    }
+    GridBarrier64(&ws->barrierCounter, &ws->barrierSense, localSense);
+
+    // Phase 2: dot(keyNorm, queryNorm) per (row, group)
+    if (warp < rows) {
+        const int rr = warp;
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const int ch = g * kHidden + cBase + lane;
+            const size_t idx = size_t(rr) * kChannels + ch;
+            const float invK = rsqrtf(ws->pleSumKey[rr][g] * (1.0f / float(kHidden)) + eps);
+            const float invQ = rsqrtf(ws->pleSumQry[rr][g] * (1.0f / float(kHidden)) + eps);
+            const float kn = keyIn[idx] * invK * __ldg(normKeyW + ch);
+            const float qn = hyperInOut[idx] * invQ * __ldg(normQryW + ch);
+            float dot = kn * qn;
+#pragma unroll
+            for (int d = 16; d > 0; d >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, d);
+            if (lane == 0) atomicAdd(&ws->pleDot[rr][g], dot);
+        }
+    }
+    GridBarrier64(&ws->barrierCounter, &ws->barrierSense, localSense);
+
+    // Reset Phase 1 accumulators for next call!
+    if (bid == 0 && tid < 32) {
+        ws->pleSumKey[tid >> 2][tid & 3] = 0.0f;
+        ws->pleSumQry[tid >> 2][tid & 3] = 0.0f;
+    }
+
+    // Phase 3: PLEGate prob + sumSq(gated = val * prob)
+    const float invSqrtH = 1.0f / sqrtf(float(kHidden));
+    if (warp < rows) {
+        const int rr = warp;
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            float gate = ws->pleDot[rr][g] * invSqrtH;
+            if (gate != 0.0f) gate = copysignf(sqrtf(fmaxf(fabsf(gate), 1e-6f)), gate);
+            const float prob = 1.0f / (1.0f + expf(-gate));
+            const float gv = valIn[size_t(rr) * kHidden + cBase + lane] * prob;
+            float sg = gv * gv;
+#pragma unroll
+            for (int d = 16; d > 0; d >>= 1) sg += __shfl_xor_sync(0xffffffffu, sg, d);
+            if (lane == 0) atomicAdd(&ws->pleSumGated[rr][g], sg);
+        }
+    }
+    GridBarrier64(&ws->barrierCounter, &ws->barrierSense, localSense);
+
+    // Phase 4: 128 channels per CTA (64 * 128 = 8192) -> NormConv + Dilated Causal Conv + History Update (+ AddTo)
+    if (tid < 128) {
+        const int ch = bid * 128 + tid;
+        const int g = ch >> 11; // 0..3
+        const float nwConv = __ldg(normConvW + ch);
+        const float4 cw = __ldg(reinterpret_cast<const float4 *>(convWeight) + ch);
+
+        float gated[8];
+        float normed[8];
+        for (int r = 0; r < rows; ++r) {
+            float gate = ws->pleDot[r][g] * invSqrtH;
+            if (gate != 0.0f) gate = copysignf(sqrtf(fmaxf(fabsf(gate), 1e-6f)), gate);
+            const float prob = 1.0f / (1.0f + expf(-gate));
+            const float invG = rsqrtf(ws->pleSumGated[r][g] * (1.0f / float(kHidden)) + eps);
+            const float gv = valIn[size_t(r) * kHidden + (ch & (kHidden - 1))] * prob;
+            const float nv = gv * invG * nwConv;
+            gated[r] = gv;
+            normed[r] = nv;
+            if (normCapOut) normCapOut[size_t(r) * kChannels + ch] = nv;
+        }
+
+        float hCache[kHistLen];
+#pragma unroll
+        for (int h = 0; h < kHistLen; ++h) {
+            hCache[h] = __ldg(histIn + size_t(h) * kChannels + ch);
+        }
+
+        for (int r = 0; r < rows; ++r) {
+            float sum = 0.0f;
+            const int r0 = r - 9;
+            const int r1 = r - 6;
+            const int r2 = r - 3;
+            const float s0 = (r0 >= 0) ? normed[r0] : hCache[9 + r0];
+            const float s1 = (r1 >= 0) ? normed[r1] : hCache[9 + r1];
+            const float s2 = (r2 >= 0) ? normed[r2] : hCache[9 + r2];
+            const float s3 = normed[r];
+            sum = s0 * cw.x + s1 * cw.y + s2 * cw.z + s3 * cw.w;
+            const float outV = gated[r] + sum / (1.0f + expf(-sum));
+            if (pleOut) {
+                pleOut[size_t(r) * kChannels + ch] = outV;
+            } else {
+                hyperInOut[size_t(r) * kChannels + ch] += outV;
+            }
+        }
+
+#pragma unroll
+        for (int h = 0; h < kHistLen; ++h) {
+            const int srcTok = rows - kHistLen + h;
+            histOut[size_t(h) * kChannels + ch] = (srcTok >= 0) ? normed[srcTok] : hCache[kHistLen + srcTok];
+        }
+    }
+#endif
+}
+
+static const uint4 *GetOrPackSm70MultiLinear4(int device, const Data *const *weights, int count,
+                                             const int widths[4], const int colOffsets[5], int columns) {
+    if (columns <= 0 || columns % 16 != 0) return nullptr;
+    Sm70WeightPackKey key{Sm70PackKind::Projection, device, {}, {}};
+    const half *w[4] = {};
+    for (int i = 0; i < count; ++i) {
+        if (!weights[i]->isModelWeight) return nullptr;
+        key.owners[i] = weights[i];
+        key.layout[i] = widths[i];
+        w[i] = static_cast<const half *>(weights[i]->cudaData);
+    }
+    return static_cast<const uint4 *>(GetSm70WeightPack(key, size_t(columns) * 2048 * sizeof(half),
+        [&](void *dst, cudaStream_t stream) {
+            PackSm70MultiLinear4Tile8ContigKernel<<<columns / 8, 128, 0, stream>>>(
+                w[0], w[1], w[2], w[3], colOffsets[1], colOffsets[2], colOffsets[3], static_cast<uint4 *>(dst));
+            return cudaGetLastError() == cudaSuccess;
+        }));
+}
+
+} // namespace
 
 void ReleaseSm70PackedWeights(Data &owner) {
     std::vector<std::pair<int, void *>> retired;
@@ -6037,6 +6811,869 @@ void RetireSm70ScaleTables(uint8_t **gate, uint8_t **down) {
     gSm70SafeScale14Cache.erase(gate);
     gSm70SafeScale14Cache.erase(down);
 }
+
+bool TrySm70MultiLinear4(
+        const Data &input,
+        const Data *const *weights,
+        Data *const *outputs,
+        int count) {
+    if (FastllmCudaRuntimeArch() != 70) return false;
+    if (!weights || !outputs || count < 2 || count > 4) return false;
+    if (input.dataDevice != CUDA || input.dataType != FLOAT16 || !input.cudaData ||
+        input.multiDeviceData || input.dims.empty() || input.dims.back() <= 0) {
+        return false;
+    }
+    const int K = input.dims.back();
+    if (K < 128 || (K % 32) != 0 || (reinterpret_cast<uintptr_t>(input.cudaData) & 15) != 0) {
+        return false;
+    }
+    const uint64_t totalElems = input.Count(0);
+    const uint64_t rows64 = totalElems / K;
+    if (rows64 < 1 || rows64 > 8 || totalElems != rows64 * K) return false;
+    const int rows = int(rows64);
+    const int device = input.dataDeviceIds.empty() ? FastllmCudaGetDevice() : input.dataDeviceIds[0];
+
+    const half *wPtrs[4] = {nullptr, nullptr, nullptr, nullptr};
+    int widths[4] = {0, 0, 0, 0};
+    int colOffsets[5] = {0, 0, 0, 0, 0};
+    int colOffset = 0;
+    for (int i = 0; i < count; ++i) {
+        const Data *w = weights[i];
+        if (!w || !outputs[i] || w->dataDevice != CUDA || w->dataType != FLOAT16 ||
+            !w->cudaData || w->multiDeviceData || w->dims.size() != 2 ||
+            w->dims[1] != K || w->dims[0] <= 0 || (w->dims[0] % 8) != 0 ||
+            (reinterpret_cast<uintptr_t>(w->cudaData) & 15) != 0 ||
+            (!w->dataDeviceIds.empty() && w->dataDeviceIds[0] != device)) {
+            return false;
+        }
+        wPtrs[i] = static_cast<const half *>(w->cudaData);
+        widths[i] = w->dims[0];
+        colOffsets[i] = colOffset;
+        colOffset += w->dims[0];
+    }
+    for (int i = count; i <= 4; ++i) colOffsets[i] = colOffset;
+
+    const int totalTiles8 = colOffset / 8;
+    half *oPtrs[4] = {nullptr, nullptr, nullptr, nullptr};
+    for (int i = 0; i < count; ++i) {
+        std::vector<int> outDims = input.dims;
+        outDims.back() = widths[i];
+        if (!PrepareOutput(*outputs[i], FLOAT16, outDims, device)) return false;
+        oPtrs[i] = static_cast<half *>(outputs[i]->cudaData);
+    }
+    if (K == 2048 && (colOffset % 16) == 0 && device >= 0 && device < 8) {
+        const uint4 *packedW = GetOrPackSm70MultiLinear4(device, weights, count, widths, colOffsets, colOffset);
+        if (packedW) {
+            if (rows == 8) {
+                Qwen4Sm70MultiLinear4Packed8ContigKernel<true><<<colOffset / 8, 128, 0, cudaStreamPerThread>>>(
+                    static_cast<const half *>(input.cudaData), packedW,
+                    oPtrs[0], oPtrs[1], oPtrs[2], oPtrs[3],
+                    colOffsets[1], colOffsets[2], colOffsets[3],
+                    widths[0], widths[1], widths[2], widths[3],
+                    rows);
+            } else {
+                Qwen4Sm70MultiLinear4Packed8ContigKernel<false><<<colOffset / 8, 128, 0, cudaStreamPerThread>>>(
+                    static_cast<const half *>(input.cudaData), packedW,
+                    oPtrs[0], oPtrs[1], oPtrs[2], oPtrs[3],
+                    colOffsets[1], colOffsets[2], colOffsets[3],
+                    widths[0], widths[1], widths[2], widths[3],
+                    rows);
+            }
+            return cudaGetLastError() == cudaSuccess;
+        }
+    }
+    Qwen4Sm70MultiLinear4Kernel<half, half><<<totalTiles8, 128, 0, cudaStreamPerThread>>>(
+        static_cast<const half *>(input.cudaData),
+        wPtrs[0], wPtrs[1], wPtrs[2], wPtrs[3],
+        oPtrs[0], oPtrs[1], oPtrs[2], oPtrs[3],
+        colOffsets[1], colOffsets[2], colOffsets[3],
+        widths[0], widths[1], widths[2], widths[3],
+        rows, K);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool TrySm70GdnVerifyFused(
+        const Data &qkv,
+        const Data &z,
+        const Data &beta,
+        const Data &alpha,
+        const Data &convWeight,
+        const Data &aLog,
+        const Data &dtBias,
+        const Data &normWeight,
+        const void *indirectConvSpec,
+        const void *indirectGdnSpec,
+        Data &coreOut,
+        int keyHeads,
+        int valueHeads,
+        float recurrentEps,
+        float normEps,
+        int deviceId) {
+    if (FastllmCudaRuntimeArch() != 70) return false;
+    if (!indirectConvSpec || !indirectGdnSpec || keyHeads <= 0 || keyHeads > 16 ||
+        (valueHeads != 8 && valueHeads != 16 && valueHeads != 32) ||
+        (valueHeads % keyHeads) != 0) {
+        return false;
+    }
+    if (qkv.dataDevice != CUDA || qkv.dataType != FLOAT16 || !qkv.cudaData || qkv.dims.size() != 3 ||
+        qkv.dims[0] != 1 || qkv.dims[1] < 1 || qkv.dims[1] > 8 ||
+        qkv.dims[2] != (2 * keyHeads + valueHeads) * 128) {
+        return false;
+    }
+    const int rows = qkv.dims[1];
+    if (z.dataDevice != CUDA || z.dataType != FLOAT16 || !z.cudaData ||
+        z.Count(0) != uint64_t(rows) * valueHeads * 128 ||
+        beta.dataDevice != CUDA || beta.dataType != FLOAT16 || !beta.cudaData ||
+        beta.Count(0) != uint64_t(rows) * valueHeads ||
+        alpha.dataDevice != CUDA || alpha.dataType != FLOAT16 || !alpha.cudaData ||
+        alpha.Count(0) != uint64_t(rows) * valueHeads ||
+        convWeight.dataDevice != CUDA || convWeight.dataType != FLOAT32 || !convWeight.cudaData ||
+        convWeight.Count(0) != uint64_t(qkv.dims[2]) * 4 ||
+        (reinterpret_cast<uintptr_t>(convWeight.cudaData) & 15) != 0 ||
+        aLog.dataDevice != CUDA || aLog.dataType != FLOAT32 || !aLog.cudaData ||
+        dtBias.dataDevice != CUDA || dtBias.dataType != FLOAT32 || !dtBias.cudaData ||
+        normWeight.dataDevice != CUDA || normWeight.dataType != FLOAT32 || !normWeight.cudaData ||
+        (reinterpret_cast<uintptr_t>(normWeight.cudaData) & 15) != 0) {
+        return false;
+    }
+    Sm70HyperMixWorkspace *ws = GetSm70HyperMixWorkspace(deviceId);
+    if (!ws) return false;
+    if (!PrepareOutput(coreOut, FLOAT16, {1, rows, valueHeads * 128}, deviceId)) return false;
+
+    const float inverseHead = 1.0f / std::sqrt(128.0f);
+    Qwen4Sm70GdnVerifyFusedKernel<<<dim3(8, valueHeads), 512, 0, cudaStreamPerThread>>>(
+        static_cast<const half *>(qkv.cudaData),
+        static_cast<const half *>(z.cudaData),
+        static_cast<const half *>(beta.cudaData),
+        static_cast<const half *>(alpha.cudaData),
+        static_cast<const float *>(convWeight.cudaData),
+        static_cast<const float *>(aLog.cudaData),
+        static_cast<const float *>(dtBias.cudaData),
+        static_cast<const float *>(normWeight.cudaData),
+        static_cast<const Sm70BatchConv1DItem *>(indirectConvSpec),
+        static_cast<const Sm70BatchGdnSeqItem *>(indirectGdnSpec),
+        static_cast<half *>(coreOut.cudaData),
+        ws, keyHeads, valueHeads, recurrentEps, normEps, inverseHead);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool TrySm70PleTailFused(
+        const Data &key,
+        Data &hyperInput,
+        const Data &value,
+        const Data &normKey,
+        const Data &normQuery,
+        const Data &normConv,
+        const Data &convWeight,
+        const Data &historyIn,
+        Data &historyOut,
+        Data *normalizedCapture,
+        Data *pleOut,
+        int hcCount,
+        int convKernel,
+        int dilation,
+        float eps,
+        int deviceId) {
+    if (FastllmCudaRuntimeArch() != 70) return false;
+    if (hcCount != 4 || convKernel != 4 || dilation != 3) return false;
+    if (key.dataDevice != CUDA || key.dataType != FLOAT32 || !key.cudaData ||
+        hyperInput.dataDevice != CUDA || hyperInput.dataType != FLOAT32 || !hyperInput.cudaData ||
+        value.dataDevice != CUDA || value.dataType != FLOAT32 || !value.cudaData ||
+        key.dims.size() != 3 || key.dims[0] != 1 || key.dims[2] != 8192 ||
+        hyperInput.dims != key.dims ||
+        value.dims.size() != 3 || value.dims[0] != 1 || value.dims[1] != key.dims[1] || value.dims[2] != 2048) {
+        return false;
+    }
+    const int rows = key.dims[1];
+    if (rows < 1 || rows > 8) return false;
+    if (normKey.dataDevice != CUDA || normKey.dataType != FLOAT32 || !normKey.cudaData || normKey.Count(0) != 8192 ||
+        normQuery.dataDevice != CUDA || normQuery.dataType != FLOAT32 || !normQuery.cudaData || normQuery.Count(0) != 8192 ||
+        normConv.dataDevice != CUDA || normConv.dataType != FLOAT32 || !normConv.cudaData || normConv.Count(0) != 8192 ||
+        convWeight.dataDevice != CUDA || convWeight.dataType != FLOAT32 || !convWeight.cudaData ||
+        convWeight.Count(0) != 8192ULL * 4ULL || (reinterpret_cast<uintptr_t>(convWeight.cudaData) & 15) != 0 ||
+        historyIn.dataDevice != CUDA || historyIn.dataType != FLOAT32 || !historyIn.cudaData ||
+        historyIn.Count(0) != 9ULL * 8192ULL ||
+        historyOut.dataDevice != CUDA || historyOut.dataType != FLOAT32 || !historyOut.cudaData ||
+        historyOut.Count(0) != 9ULL * 8192ULL) {
+        return false;
+    }
+    Sm70HyperMixWorkspace *ws = GetSm70HyperMixWorkspace(deviceId);
+    if (!ws) return false;
+
+    if (normalizedCapture && !PrepareOutput(*normalizedCapture, FLOAT32, key.dims, deviceId)) return false;
+    if (pleOut && !PrepareOutput(*pleOut, FLOAT32, key.dims, deviceId)) return false;
+
+    Qwen4Sm70PleTailFusedKernel<<<64, 256, 0, cudaStreamPerThread>>>(
+        static_cast<const float *>(key.cudaData),
+        static_cast<float *>(hyperInput.cudaData),
+        static_cast<const float *>(value.cudaData),
+        static_cast<const float *>(normKey.cudaData),
+        static_cast<const float *>(normQuery.cudaData),
+        static_cast<const float *>(normConv.cudaData),
+        static_cast<const float *>(convWeight.cudaData),
+        static_cast<const float *>(historyIn.cudaData),
+        static_cast<float *>(historyOut.cudaData),
+        normalizedCapture ? static_cast<float *>(normalizedCapture->cudaData) : nullptr,
+        pleOut ? static_cast<float *>(pleOut->cudaData) : nullptr,
+        ws, rows, eps);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+namespace {
+
+__device__ __forceinline__ uint64_t PleNextPeerStep(uint64_t s) {
+    return (s + 1ULL == 0xffffffffULL) ? 0ULL : (s + 1ULL);
+}
+
+
+// Kernel 1 (32 CTAs x 256 threads): Rank 0 converts pleEmbeddings FP32->FP16 into ws->normHalf
+// and pushes rows*(K/8) 16B uint4 sentinel packets to Ranks 1..3; Ranks 1..3 receive into ws->normHalf.
+__global__ __launch_bounds__(256, 4)
+void Qwen4Sm70PleBcastEmbedKernel(
+        const float * __restrict__ pleEmbedRank0,
+        Sm70HyperMixWorkspace * __restrict__ ws,
+        Sm70HyperMixPeerPtrs peer,
+        Sm70HyperMixPeerBuffers sent,
+        int rows, int K) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 700
+    const int bid = blockIdx.x;  // 0..31 (each CTA owns peer.epochs[bid]!)
+    const int tid = threadIdx.x; // 0..255
+    __shared__ uint64_t sStep;
+    if (tid == 0) {
+        const uint64_t st = peer.epochs[bid];
+        sStep = st;
+        peer.epochs[bid] = PleNextPeerStep(st);
+    }
+    __syncthreads();
+
+    const int embedPage = int(sStep & 3ULL);
+    const uint4 kSent = make_uint4(kSm70HyperMixSentU32, kSm70HyperMixSentU32, kSm70HyperMixSentU32, kSm70HyperMixSentU32);
+    if (sent.worldSize == 2) {
+        // Exact FP32 PLE embedding broadcast for TP2 (preserves exact FP32 precision matching rows=1).
+        const int u4Count = rows * (K >> 2);
+        uint4 * __restrict__ dstU4 = reinterpret_cast<uint4 *>(&ws->pleEmbedF32[0][0]);
+        if (peer.rank == 0) {
+            const uint4 * __restrict__ srcU4 = reinterpret_cast<const uint4 *>(pleEmbedRank0);
+            for (int idx = bid * 256 + tid; idx < u4Count; idx += 32 * 256) {
+                const uint4 v = __ldg(srcU4 + idx);
+                dstU4[idx] = v;
+                StoreGlobalWtU4(&sent.p0->pleEmbedSent[embedPage][idx], v);
+            }
+        } else {
+            for (int idx = bid * 256 + tid; idx < u4Count; idx += 32 * 256) {
+                uint4 *slot = &sent.self->pleEmbedSent[embedPage][idx];
+                uint4 v;
+                do { v = LoadGlobalCvU4(slot); } while (IsHyperMixSentU4(v));
+                StoreGlobalCgU4(slot, kSent);
+                dstU4[idx] = v;
+            }
+        }
+        return;
+    }
+    const int u4Count = rows * (K >> 3);
+    uint4 * __restrict__ dstU4 = reinterpret_cast<uint4 *>(&ws->normHalf[0][0]);
+
+    if (peer.rank == 0) {
+        const float4 * __restrict__ srcF4 = reinterpret_cast<const float4 *>(pleEmbedRank0);
+        for (int idx = bid * 256 + tid; idx < u4Count; idx += 32 * 256) {
+            const float4 f0 = __ldg(srcF4 + idx * 2 + 0);
+            const float4 f1 = __ldg(srcF4 + idx * 2 + 1);
+            const half2 h0 = __floats2half2_rn(f0.x, f0.y);
+            const half2 h1 = __floats2half2_rn(f0.z, f0.w);
+            const half2 h2 = __floats2half2_rn(f1.x, f1.y);
+            const half2 h3 = __floats2half2_rn(f1.z, f1.w);
+            const uint4 v = make_uint4(
+                *reinterpret_cast<const uint32_t *>(&h0),
+                *reinterpret_cast<const uint32_t *>(&h1),
+                *reinterpret_cast<const uint32_t *>(&h2),
+                *reinterpret_cast<const uint32_t *>(&h3));
+            dstU4[idx] = v;
+            StoreGlobalWtU4(&sent.p0->pleEmbedSent[embedPage][idx], v);
+            StoreGlobalWtU4(&sent.p1->pleEmbedSent[embedPage][idx], v);
+            StoreGlobalWtU4(&sent.p2->pleEmbedSent[embedPage][idx], v);
+        }
+    } else {
+        for (int idx = bid * 256 + tid; idx < u4Count; idx += 32 * 256) {
+            uint4 *slot = &sent.self->pleEmbedSent[embedPage][idx];
+            uint4 v;
+            do { v = LoadGlobalCvU4(slot); } while (IsHyperMixSentU4(v));
+            StoreGlobalCgU4(slot, kSent);
+            dstU4[idx] = v;
+        }
+    }
+#endif
+}
+
+// Kernel 2 (TP2 exact FP32 x FP16 -> FP32, 640 CTAs x 128 threads):
+// Each rank computes 1/2 of key_proj (4096xK = 512 CTAs) + 1/2 of value_proj (1024xK = 128 CTAs)
+// using exact FP32 pleEmbedF32 without FP16 input rounding (matches rows=1 RunPLEProjection).
+__global__ __launch_bounds__(128, 8)
+void Qwen4Sm70PleProjShardTp2F32Kernel(
+        const half * __restrict__ keyProjW,
+        const half * __restrict__ valProjW,
+        float * __restrict__ keyOutRank0,
+        float * __restrict__ valOutRank0,
+        const Sm70HyperMixWorkspace * __restrict__ ws,
+        Sm70HyperMixPeerPtrs peer,
+        Sm70HyperMixPeerBuffers sent,
+        int rows, int K) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 700
+    const int bid = blockIdx.x;  // 0..639
+    const int tid = threadIdx.x; // 0..127
+    const int warp = tid >> 5;   // 0..3 (each warp computes 2 output cols)
+    const int lane = tid & 31;
+
+    const bool isKey = (bid < 512);
+    const int localColBase = isKey ? (bid * 8) : ((bid - 512) * 8);
+    const int shardRowBase = isKey ? (peer.rank * 4096 + localColBase) : (peer.rank * 1024 + localColBase);
+    const half * __restrict__ wBase = isKey ? keyProjW : valProjW;
+    const uint2 * __restrict__ w0 = reinterpret_cast<const uint2 *>(wBase + size_t(shardRowBase + warp * 2 + 0) * K);
+    const uint2 * __restrict__ w1 = reinterpret_cast<const uint2 *>(wBase + size_t(shardRowBase + warp * 2 + 1) * K);
+    const float4 * __restrict__ xBase = reinterpret_cast<const float4 *>(&ws->pleEmbedF32[0][0]);
+    const int K4 = K >> 2;
+
+    float acc0[8] = {};
+    float acc1[8] = {};
+    for (int k4 = lane; k4 < K4; k4 += 32) {
+        const uint2 u0 = __ldg(w0 + k4);
+        const uint2 u1 = __ldg(w1 + k4);
+        const float2 a0 = __half22float2(*reinterpret_cast<const half2 *>(&u0.x));
+        const float2 b0 = __half22float2(*reinterpret_cast<const half2 *>(&u0.y));
+        const float2 a1 = __half22float2(*reinterpret_cast<const half2 *>(&u1.x));
+        const float2 b1 = __half22float2(*reinterpret_cast<const half2 *>(&u1.y));
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < rows) {
+                const float4 xv = __ldg(xBase + size_t(r) * K4 + k4);
+                acc0[r] = fmaf(xv.x, a0.x, fmaf(xv.y, a0.y, fmaf(xv.z, b0.x, fmaf(xv.w, b0.y, acc0[r]))));
+                acc1[r] = fmaf(xv.x, a1.x, fmaf(xv.y, a1.y, fmaf(xv.z, b1.x, fmaf(xv.w, b1.y, acc1[r]))));
+            }
+        }
+    }
+
+    __shared__ alignas(16) float smem[8][8];
+    for (int r = 0; r < rows; ++r) {
+        float s0 = acc0[r];
+        float s1 = acc1[r];
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            s0 += __shfl_xor_sync(0xffffffffu, s0, d);
+            s1 += __shfl_xor_sync(0xffffffffu, s1, d);
+        }
+        if (lane == 0) {
+            smem[r][warp * 2 + 0] = s0;
+            smem[r][warp * 2 + 1] = s1;
+        }
+    }
+    __syncthreads();
+
+    if (tid < rows * 2) {
+        const int rr = tid >> 1;
+        const int v2 = tid & 1;
+        const uint4 v = reinterpret_cast<const uint4 *>(smem[0])[tid];
+        if (peer.rank == 0) {
+            if (isKey) {
+                *reinterpret_cast<uint4 *>(keyOutRank0 + size_t(rr) * 4096 + localColBase + v2 * 4) = v;
+            } else {
+                *reinterpret_cast<uint4 *>(valOutRank0 + size_t(rr) * 2048 + localColBase + v2 * 4) = v;
+            }
+        } else {
+            const int plePage = int(peer.epochs[0] & 3ULL);
+            Sm70HyperMixPeerBuffer *wsRoot = sent.p0;
+            if (isKey) {
+                const int pIdx = bid >> 8;
+                const int bLocal = bid & 255;
+                StoreGlobalWtU4(&wsRoot->pleKeySent[plePage][pIdx][rr][bLocal * 2 + v2], v);
+            } else {
+                const int vBid = bid - 512;
+                const int pIdx = vBid >> 6;
+                const int bLocal = vBid & 63;
+                StoreGlobalWtU4(&wsRoot->pleValSent[plePage][pIdx][rr][bLocal * 2 + v2], v);
+            }
+        }
+    }
+#endif
+}
+
+// Kernel 2 (320 CTAs x 128 threads = 1 exact full wave on 80-SM V100!):
+// Each rank computes 1/4 of key_proj (2048xK = 256 CTAs) + 1/4 of value_proj (512xK = 64 CTAs).
+// Rank 0 writes uint4 directly to keyOut/valOut; Ranks 1..3 push 16B uint4 sentinel to Rank 0!
+__global__ __launch_bounds__(128, 8)
+void Qwen4Sm70PleProjShardKernel(
+        const half * __restrict__ keyProjW,
+        const half * __restrict__ valProjW,
+        float * __restrict__ keyOutRank0,
+        float * __restrict__ valOutRank0,
+        const Sm70HyperMixWorkspace * __restrict__ ws,
+        Sm70HyperMixPeerPtrs peer,
+        Sm70HyperMixPeerBuffers sent,
+        int rows, int K) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 700
+    const int bid = blockIdx.x;  // 0..319
+    const int tid = threadIdx.x; // 0..127
+    const int kWarp = tid >> 5;  // 0..3
+    const int lane = tid & 31;
+    const int qp = (lane >> 2) & 3;
+    const int rLane = (lane & 3) | ((lane & 16) >> 2);
+
+    const int keyCtas = (sent.worldSize == 2) ? 512 : 256;
+    const int keyColsPerRank = (sent.worldSize == 2) ? 4096 : 2048;
+    const int valColsPerRank = (sent.worldSize == 2) ? 1024 : 512;
+    const bool isKey = (bid < keyCtas);
+    const int localColBase = isKey ? (bid * 8) : ((bid - keyCtas) * 8);
+    const int shardRowBase = isKey ? (peer.rank * keyColsPerRank + localColBase) : (peer.rank * valColsPerRank + localColBase);
+    const half * __restrict__ wRow = (isKey ? keyProjW : valProjW) + size_t(shardRowBase + rLane) * K;
+    const bool validRow = (rLane < rows);
+    const half * __restrict__ xRow = validRow ? (&ws->normHalf[0][0] + size_t(rLane) * K) : nullptr;
+
+    const int totalSteps = K >> 5;
+    const int perWarp = totalSteps >> 2;
+    const int rem = totalSteps & 3;
+    const int sBegin = kWarp * perWarp + (kWarp < rem ? kWarp : rem);
+    const int sEnd = sBegin + perWarp + (kWarp < rem ? 1 : 0);
+
+    float acc[8] = {};
+    int s = sBegin;
+#pragma unroll 4
+    for (; s + 1 < sEnd; s += 2) {
+        const int kOff0 = (s << 5) + (qp << 3);
+        const uint4 wv0 = LoadGlobalCsU4(reinterpret_cast<const uint4 *>(wRow + kOff0));
+        const uint4 wv1 = LoadGlobalCsU4(reinterpret_cast<const uint4 *>(wRow + kOff0 + 32));
+        uint4 a0 = make_uint4(0, 0, 0, 0), a1 = make_uint4(0, 0, 0, 0);
+        if (validRow) {
+            a0 = __ldg(reinterpret_cast<const uint4 *>(xRow + kOff0));
+            a1 = __ldg(reinterpret_cast<const uint4 *>(xRow + kOff0 + 32));
+        }
+        fp16sm70::Mma884(acc, a0.x, a0.y, wv0.x, wv0.y);
+        fp16sm70::Mma884(acc, a0.z, a0.w, wv0.z, wv0.w);
+        fp16sm70::Mma884(acc, a1.x, a1.y, wv1.x, wv1.y);
+        fp16sm70::Mma884(acc, a1.z, a1.w, wv1.z, wv1.w);
+    }
+    for (; s < sEnd; ++s) {
+        const int kOff = (s << 5) + (qp << 3);
+        const uint4 wv = LoadGlobalCsU4(reinterpret_cast<const uint4 *>(wRow + kOff));
+        uint4 a = make_uint4(0, 0, 0, 0);
+        if (validRow) a = __ldg(reinterpret_cast<const uint4 *>(xRow + kOff));
+        fp16sm70::Mma884(acc, a.x, a.y, wv.x, wv.y);
+        fp16sm70::Mma884(acc, a.z, a.w, wv.z, wv.w);
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        acc[i] += __shfl_xor_sync(0xffffffffu, acc[i], 4);
+        acc[i] += __shfl_xor_sync(0xffffffffu, acc[i], 8);
+    }
+
+    __shared__ alignas(16) float smem[4][64];
+    if (qp == 0) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int rr = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+            const int cc = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
+            smem[kWarp][rr * 8 + cc] = acc[i];
+        }
+    }
+    __syncthreads();
+
+    if (tid < rows * 8) {
+        smem[0][tid] = smem[0][tid] + smem[1][tid] + smem[2][tid] + smem[3][tid];
+    }
+    __syncthreads();
+
+    if (tid < rows * 2) {
+        const int rr = tid >> 1;
+        const int v2 = tid & 1;
+        const uint4 v = reinterpret_cast<const uint4 *>(smem[0])[tid];
+        if (peer.rank == 0) {
+            if (isKey) {
+                *reinterpret_cast<uint4 *>(keyOutRank0 + size_t(rr) * keyColsPerRank + localColBase + v2 * 4) = v;
+            } else {
+                *reinterpret_cast<uint4 *>(valOutRank0 + size_t(rr) * 2048 + localColBase + v2 * 4) = v;
+            }
+        } else {
+            const int plePage = int(peer.epochs[0] & 3ULL); // Read-only! Advanced by Kernel 3 on all ranks.
+            if (sent.worldSize == 2) {
+                Sm70HyperMixPeerBuffer *wsRoot = sent.p0;
+                if (isKey) {
+                    const int pIdx = bid >> 8;     // 0..1 (groups 2..3)
+                    const int bLocal = bid & 255;  // 0..255
+                    StoreGlobalWtU4(&wsRoot->pleKeySent[plePage][pIdx][rr][bLocal * 2 + v2], v);
+                } else {
+                    const int vBid = bid - 512;    // 0..127
+                    const int pIdx = vBid >> 6;    // 0..1 (val quarters 2..3)
+                    const int bLocal = vBid & 63;  // 0..63
+                    StoreGlobalWtU4(&wsRoot->pleValSent[plePage][pIdx][rr][bLocal * 2 + v2], v);
+                }
+            } else {
+                Sm70HyperMixPeerBuffer *wsRoot = (sent.rank == 1) ? sent.p2 : ((sent.rank == 2) ? sent.p1 : sent.p0);
+                const int pIdx = sent.rank - 1;
+                if (isKey) {
+                    StoreGlobalWtU4(&wsRoot->pleKeySent[plePage][pIdx][rr][bid * 2 + v2], v);
+                } else {
+                    StoreGlobalWtU4(&wsRoot->pleValSent[plePage][pIdx][rr][(bid - 256) * 2 + v2], v);
+                }
+            }
+        }
+    }
+#endif
+}
+
+// Kernel 3a (Rank 0 only, 64 CTAs x 256 threads):
+// 1-Barrier exact FP32 PLE: receives peer key/val shards via 16B uint4 sentinel (4x fewer polls!),
+// factors invK*invQ out of pleDot to eliminate Phase 2 + 2nd GridBarrier64 + 512 KiB keyBuf HBM,
+// computes val^2 in Phase 1, and pushes updated residual via 16B uint4 sentinel to Ranks 1..3!
+__global__ __launch_bounds__(256, 4)
+void Qwen4Sm70PleTailFusedPeerKernel(
+        const float * __restrict__ keyBufRank0,
+        float * __restrict__ hyperInOut,
+        float * __restrict__ valBuf,
+        const float * __restrict__ normKeyW,
+        const float * __restrict__ normQryW,
+        const float * __restrict__ normConvW,
+        const float * __restrict__ convWeight,
+        const float * __restrict__ histIn,
+        float * __restrict__ histOut,
+        float * __restrict__ normCapOut,
+        Sm70HyperMixWorkspace * __restrict__ ws,
+        Sm70HyperMixPeerPtrs peer,
+        Sm70HyperMixPeerBuffers sent,
+        int rows, float eps) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 700
+    constexpr int kHidden = 2048;
+    constexpr int kChannels = 8192;
+    constexpr int kHistLen = 9;
+    const int bid = blockIdx.x;  // 0..63
+    const int tid = threadIdx.x; // 0..255
+    const int warp = tid >> 5;   // 0..7
+    const int lane = tid & 31;   // 0..31
+    const int cBase = bid * 32;
+    const uint4 kSent = make_uint4(kSm70HyperMixSentU32, kSm70HyperMixSentU32, kSm70HyperMixSentU32, kSm70HyperMixSentU32);
+
+    int localSense = LoadAcquireGpuS32(&ws->barrierSense);
+    __shared__ uint64_t sStep1;
+    if (tid == 0) sStep1 = peer.epochs[bid & 31];
+    __shared__ float sProb[8][4];
+    __shared__ float sInvG[8][4];
+    __shared__ alignas(16) union {
+        struct {
+            alignas(16) float keyPeer[8][3][32]; // 3 KiB
+            alignas(16) float valPeer[8][3][32]; // 3 KiB
+        } p1;
+        struct {
+            alignas(16) float normed[8][128];    // 4 KiB
+            alignas(16) float newH[8][128];      // 4 KiB
+        } p4;
+    } smem;
+    __syncthreads();
+
+    const uint64_t step1 = sStep1;
+    const int plePage = int(step1 & 3ULL);
+    const int pleSlot = LoadGlobalCgS32(&sent.self->pleSumToggle) & 1;
+    const int clrSlot = pleSlot ^ 1;
+    if (bid == 0 && tid < 128) {
+        sent.self->pleSums[clrSlot][tid >> 5][(tid >> 2) & 7][tid & 3] = 0.0f;
+    }
+
+    // Phase 1 (SINGLE-PASS!): Receive peer key[1..3] & val[1..3] via 16B uint4 sentinel +
+    // compute sumSq(key), sumSq(query), factored rawDot = sum((kv*nwK)*(qv*nwQ)), and sum(val^2)!
+    if (warp < rows) {
+        const int rr = warp;
+        // Poll peer key shards simultaneously (TP4: 3 peers x 8 uint4s; TP2: 2 slots x 8 uint4s)
+        const int keyPollLanes = (sent.worldSize == 2) ? 16 : 24;
+        if (lane < keyPollLanes) {
+            const int pIdx = lane >> 3;
+            const int v8 = lane & 7;
+            uint4 *slot = &sent.self->pleKeySent[plePage][pIdx][rr][bid * 8 + v8];
+            uint4 v;
+            do { v = LoadGlobalCvU4(slot); } while (IsHyperMixSentU4(v));
+            StoreGlobalCgU4(slot, kSent);
+            reinterpret_cast<uint4 *>(smem.p1.keyPeer[rr][pIdx])[v8] = v;
+        }
+        __syncwarp();
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const int ch = g * kHidden + cBase + lane;
+            const size_t idx = size_t(rr) * kChannels + ch;
+            float kv;
+            if (sent.worldSize == 2) {
+                kv = (g < 2) ? __ldg(keyBufRank0 + size_t(rr) * 4096 + g * kHidden + cBase + lane)
+                             : smem.p1.keyPeer[rr][g - 2][lane];
+            } else {
+                kv = (g == 0) ? __ldg(keyBufRank0 + size_t(rr) * kHidden + cBase + lane)
+                              : smem.p1.keyPeer[rr][g - 1][lane];
+            }
+            const float qv = hyperInOut[idx];
+            const float nwK = __ldg(normKeyW + ch);
+            const float nwQ = __ldg(normQryW + ch);
+            float sk = kv * kv;
+            float sq = qv * qv;
+            float dot = (kv * nwK) * (qv * nwQ);
+#pragma unroll
+            for (int d = 16; d > 0; d >>= 1) {
+                sk += __shfl_xor_sync(0xffffffffu, sk, d);
+                sq += __shfl_xor_sync(0xffffffffu, sq, d);
+                dot += __shfl_xor_sync(0xffffffffu, dot, d);
+            }
+            if (lane == 0) {
+                atomicAdd(&sent.self->pleSums[pleSlot][0][rr][g], sk);
+                atomicAdd(&sent.self->pleSums[pleSlot][1][rr][g], sq);
+                atomicAdd(&sent.self->pleSums[pleSlot][2][rr][g], dot);
+            }
+        }
+        if (bid < 16) {
+            if (lane < keyPollLanes) {
+                const int pIdx = lane >> 3;
+                const int v8 = lane & 7;
+                uint4 *slot = &sent.self->pleValSent[plePage][pIdx][rr][bid * 8 + v8];
+                uint4 v;
+                do { v = LoadGlobalCvU4(slot); } while (IsHyperMixSentU4(v));
+                StoreGlobalCgU4(slot, kSent);
+                const int dstQuarter = (sent.worldSize == 2) ? (pIdx + 2) : (pIdx + 1);
+                *reinterpret_cast<uint4 *>(valBuf + size_t(rr) * kHidden + dstQuarter * 512 + cBase + v8 * 4) = v;
+                reinterpret_cast<uint4 *>(smem.p1.valPeer[rr][pIdx])[v8] = v;
+            }
+            __syncwarp();
+            const float v0 = valBuf[size_t(rr) * kHidden + cBase + lane];
+            const float v1 = (sent.worldSize == 2) ? valBuf[size_t(rr) * kHidden + 512 + cBase + lane]
+                                                   : smem.p1.valPeer[rr][0][lane];
+            const float v2 = (sent.worldSize == 2) ? smem.p1.valPeer[rr][0][lane]
+                                                   : smem.p1.valPeer[rr][1][lane];
+            const float v3 = (sent.worldSize == 2) ? smem.p1.valPeer[rr][1][lane]
+                                                   : smem.p1.valPeer[rr][2][lane];
+            float sv = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
+#pragma unroll
+            for (int d = 16; d > 0; d >>= 1) sv += __shfl_xor_sync(0xffffffffu, sv, d);
+            if (lane == 0) atomicAdd(&sent.self->pleSums[pleSlot][3][rr][0], sv);
+        }
+    }
+    // THE ONLY FULL-GRID BARRIER IN PLE!
+    GridBarrier64(&ws->barrierCounter, &ws->barrierSense, localSense);
+
+    if (bid < 32 && tid == 0) {
+        peer.epochs[bid] = PleNextPeerStep(step1);
+        if (bid == 0) StoreGlobalCgS32(&sent.self->pleSumToggle, clrSlot);
+    }
+
+    // Phase 3 (zero-barrier): PLEGate prob + analytical invG using factored invK*invQ!
+    const float invSqrtH = 1.0f / sqrtf(float(kHidden));
+    if (tid < rows * 4) {
+        const int rr = tid >> 2;
+        const int g = tid & 3;
+        const float invK = rsqrtf(sent.self->pleSums[pleSlot][0][rr][g] * (1.0f / float(kHidden)) + eps);
+        const float invQ = rsqrtf(sent.self->pleSums[pleSlot][1][rr][g] * (1.0f / float(kHidden)) + eps);
+        float gate = (sent.self->pleSums[pleSlot][2][rr][g] * (invK * invQ)) * invSqrtH;
+        if (gate != 0.0f) gate = copysignf(sqrtf(fmaxf(fabsf(gate), 1e-6f)), gate);
+        const float p = 1.0f / (1.0f + expf(-gate));
+        sProb[rr][g] = p;
+        sInvG[rr][g] = rsqrtf((sent.self->pleSums[pleSlot][3][rr][0] * (p * p)) * (1.0f / float(kHidden)) + eps);
+    }
+    __syncthreads();
+
+    // Phase 4: STACK=0 SMEM NormConv + Dilated Conv + History + Coalesced uint4 Push to Ranks 1..3!
+    if (tid < 128) {
+        const int ch = bid * 128 + tid;
+        const int g = ch >> 11;
+        const int vCh = ch & (kHidden - 1);
+        const float nwConv = __ldg(normConvW + ch);
+        const float4 cw = __ldg(reinterpret_cast<const float4 *>(convWeight) + ch);
+
+        for (int r = 0; r < rows; ++r) {
+            const float gv = valBuf[size_t(r) * kHidden + vCh] * sProb[r][g];
+            const float nv = gv * sInvG[r][g] * nwConv;
+            smem.p4.normed[r][tid] = nv;
+            smem.p4.newH[r][tid] = gv; // temporarily hold gated[r]
+            if (normCapOut) normCapOut[size_t(r) * kChannels + ch] = nv;
+        }
+        for (int r = 0; r < rows; ++r) {
+            const int r0 = r - 9;
+            const int r1 = r - 6;
+            const int r2 = r - 3;
+            const float s0 = (r0 >= 0) ? smem.p4.normed[r0][tid] : __ldg(histIn + size_t(9 + r0) * kChannels + ch);
+            const float s1 = (r1 >= 0) ? smem.p4.normed[r1][tid] : __ldg(histIn + size_t(9 + r1) * kChannels + ch);
+            const float s2 = (r2 >= 0) ? smem.p4.normed[r2][tid] : __ldg(histIn + size_t(9 + r2) * kChannels + ch);
+            const float s3 = smem.p4.normed[r][tid];
+            const float sum = s0 * cw.x + s1 * cw.y + s2 * cw.z + s3 * cw.w;
+            const float outV = smem.p4.newH[r][tid] + sum / (1.0f + expf(-sum));
+            smem.p4.newH[r][tid] = hyperInOut[size_t(r) * kChannels + ch] + outV;
+        }
+#pragma unroll
+        for (int h = 0; h < kHistLen; ++h) {
+            const int srcTok = rows - kHistLen + h;
+            histOut[size_t(h) * kChannels + ch] =
+                (srcTok >= 0) ? smem.p4.normed[srcTok][tid] : __ldg(histIn + size_t(kHistLen + srcTok) * kChannels + ch);
+        }
+    }
+    __syncthreads();
+
+    // All 256 threads (warp = row 0..7, lane = vec4 0..31 -> 128 floats) write hyperInOut + push 16B uint4 to Peers 1..3!
+    if (warp < rows) {
+        const uint4 v = reinterpret_cast<const uint4 *>(smem.p4.newH[warp])[lane];
+        *reinterpret_cast<uint4 *>(hyperInOut + size_t(warp) * kChannels + bid * 128 + lane * 4) = v;
+        StoreGlobalWtU4(&sent.p0->pleResSent[plePage][bid][tid], v);
+        if (sent.worldSize == 4) {
+            StoreGlobalWtU4(&sent.p1->pleResSent[plePage][bid][tid], v);
+            StoreGlobalWtU4(&sent.p2->pleResSent[plePage][bid][tid], v);
+        }
+    }
+#endif
+}
+
+// Kernel 3b (Ranks 1..3 only, 32 CTAs x 256 threads):
+// Receives updated residual from Rank 0 via 16B uint4 sentinel ring (256 KiB vs 1.57 MiB TagU64!).
+__global__ __launch_bounds__(256, 4)
+void Qwen4Sm70PlePeerRecvResidualKernel(
+        float * __restrict__ hyperOut,
+        Sm70HyperMixPeerPtrs peer,
+        Sm70HyperMixPeerBuffer * __restrict__ wsSelf,
+        int rows) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 700
+    constexpr int kChannels = 8192;
+    const int bid = blockIdx.x;  // 0..31 (each CTA owns peer.epochs[bid] and handles 2x 128-ch blocks!)
+    const int tid = threadIdx.x; // 0..255
+    const int warp = tid >> 5;   // row 0..7
+    const int lane = tid & 31;   // vec4 0..31 (128 floats)
+    const uint4 kSent = make_uint4(kSm70HyperMixSentU32, kSm70HyperMixSentU32, kSm70HyperMixSentU32, kSm70HyperMixSentU32);
+
+    __shared__ uint64_t sStep1;
+    if (tid == 0) {
+        const uint64_t st1 = peer.epochs[bid];
+        sStep1 = st1;
+        peer.epochs[bid] = PleNextPeerStep(st1);
+    }
+    __syncthreads();
+
+    const int resPage = int(sStep1 & 3ULL);
+    if (warp < rows) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int b64 = bid * 2 + h;
+            uint4 *slot = &wsSelf->pleResSent[resPage][b64][tid];
+            uint4 v;
+            do { v = LoadGlobalCvU4(slot); } while (IsHyperMixSentU4(v));
+            StoreGlobalCgU4(slot, kSent);
+            *reinterpret_cast<uint4 *>(hyperOut + size_t(warp) * kChannels + b64 * 128 + lane * 4) = v;
+        }
+    }
+#endif
+}
+
+} // namespace
+
+bool TrySm70PleShardedTp4(
+        const Data *pleEmbeddings,
+        const Data &keyProjWeight,
+        const Data &valProjWeight,
+        Data &hyperInput,
+        Data *keyScratch,
+        Data *valScratch,
+        const Data *normKey,
+        const Data *normQuery,
+        const Data *normConv,
+        const Data *convWeight,
+        const Data *historyIn,
+        Data *historyOut,
+        Data *normalizedCapture,
+        int hcCount,
+        int convKernel,
+        int dilation,
+        float eps,
+        int deviceId) {
+    if (FastllmCudaRuntimeArch() != 70) return false;
+    if (hcCount != 4 || convKernel != 4 || dilation != 3) return false;
+    if (hyperInput.dataDevice != CUDA || hyperInput.dataType != FLOAT32 || !hyperInput.cudaData ||
+        hyperInput.dims.size() != 3 || hyperInput.dims[0] != 1 || hyperInput.dims[2] != 8192) {
+        return false;
+    }
+    const int rows = hyperInput.dims[1];
+    if (rows < 1 || rows > 8) return false;
+    if (keyProjWeight.dataDevice != CUDA || keyProjWeight.dataType != FLOAT16 || !keyProjWeight.cudaData ||
+        keyProjWeight.multiDeviceData || keyProjWeight.dims.size() != 2 || keyProjWeight.dims[0] != 8192 ||
+        (reinterpret_cast<uintptr_t>(keyProjWeight.cudaData) & 15) != 0) {
+        return false;
+    }
+    const int K = keyProjWeight.dims[1];
+    if (K < 128 || (K % 64) != 0 || K > 4096 || rows * (K >> 1) > 32768) return false;
+    if (valProjWeight.dataDevice != CUDA || valProjWeight.dataType != FLOAT16 || !valProjWeight.cudaData ||
+        valProjWeight.multiDeviceData || valProjWeight.dims != std::vector<int>({2048, K}) ||
+        (reinterpret_cast<uintptr_t>(valProjWeight.cudaData) & 15) != 0) {
+        return false;
+    }
+
+    FastllmVoltaTaggedPeerTransport peer{};
+    if (!FastllmGetVoltaTaggedPeerTransport(deviceId, peer)) return false;
+    Sm70HyperMixPeerPtrs peerPtrs{};
+    if (!InitSm70HyperMixPeerPtrs(peer, peerPtrs)) return false;
+
+    Sm70HyperMixWorkspace *ws = GetSm70HyperMixWorkspace(deviceId);
+    if (!ws) return false;
+    Sm70HyperMixPeerBuffers sent{};
+    if (!GetSm70HyperMixPeerBuffers(deviceId, sent) ||
+        sent.worldSize != peer.worldSize || sent.rank != peer.rank) return false;
+
+    float *keyBuf = nullptr;
+    float *valBuf = nullptr;
+    const float *pleEmbedPtr = nullptr;
+    if (peer.rank == 0) {
+        if (!pleEmbeddings || !keyScratch || !valScratch || !normKey || !normQuery ||
+            !normConv || !convWeight || !historyIn || !historyOut) {
+            return false;
+        }
+        if (pleEmbeddings->dataDevice != CUDA || pleEmbeddings->dataType != FLOAT32 || !pleEmbeddings->cudaData ||
+            (reinterpret_cast<uintptr_t>(pleEmbeddings->cudaData) & 15) != 0 ||
+            pleEmbeddings->dims != std::vector<int>({1, rows, K})) {
+            return false;
+        }
+        if (normKey->dataDevice != CUDA || normKey->dataType != FLOAT32 || !normKey->cudaData || normKey->Count(0) != 8192 ||
+            normQuery->dataDevice != CUDA || normQuery->dataType != FLOAT32 || !normQuery->cudaData || normQuery->Count(0) != 8192 ||
+            normConv->dataDevice != CUDA || normConv->dataType != FLOAT32 || !normConv->cudaData || normConv->Count(0) != 8192 ||
+            convWeight->dataDevice != CUDA || convWeight->dataType != FLOAT32 || !convWeight->cudaData ||
+            convWeight->Count(0) != 8192ULL * 4ULL || (reinterpret_cast<uintptr_t>(convWeight->cudaData) & 15) != 0 ||
+            historyIn->dataDevice != CUDA || historyIn->dataType != FLOAT32 || !historyIn->cudaData ||
+            historyIn->Count(0) != 9ULL * 8192ULL ||
+            historyOut->dataDevice != CUDA || historyOut->dataType != FLOAT32 || !historyOut->cudaData ||
+            historyOut->Count(0) != 9ULL * 8192ULL) {
+            return false;
+        }
+        if (!PrepareOutput(*keyScratch, FLOAT32, {1, rows, (sent.worldSize == 2) ? 4096 : 2048}, deviceId)) return false;
+        if (!PrepareOutput(*valScratch, FLOAT32, {1, rows, 2048}, deviceId)) return false;
+        if (normalizedCapture && !PrepareOutput(*normalizedCapture, FLOAT32, {1, rows, 8192}, deviceId)) return false;
+        keyBuf = static_cast<float *>(keyScratch->cudaData);
+        valBuf = static_cast<float *>(valScratch->cudaData);
+        pleEmbedPtr = static_cast<const float *>(pleEmbeddings->cudaData);
+    }
+
+    const auto stream = cudaStreamPerThread;
+    Qwen4Sm70PleBcastEmbedKernel<<<32, 256, 0, stream>>>(pleEmbedPtr, ws, peerPtrs, sent, rows, K);
+    if (sent.worldSize == 2) {
+        Qwen4Sm70PleProjShardTp2F32Kernel<<<640, 128, 0, stream>>>(
+            static_cast<const half *>(keyProjWeight.cudaData),
+            static_cast<const half *>(valProjWeight.cudaData),
+            keyBuf, valBuf, ws, peerPtrs, sent, rows, K);
+    } else {
+        Qwen4Sm70PleProjShardKernel<<<320, 128, 0, stream>>>(
+            static_cast<const half *>(keyProjWeight.cudaData),
+            static_cast<const half *>(valProjWeight.cudaData),
+            keyBuf, valBuf, ws, peerPtrs, sent, rows, K);
+    }
+    if (peer.rank == 0) {
+        Qwen4Sm70PleTailFusedPeerKernel<<<64, 256, 0, stream>>>(
+            keyBuf,
+            static_cast<float *>(hyperInput.cudaData),
+            valBuf,
+            static_cast<const float *>(normKey->cudaData),
+            static_cast<const float *>(normQuery->cudaData),
+            static_cast<const float *>(normConv->cudaData),
+            static_cast<const float *>(convWeight->cudaData),
+            static_cast<const float *>(historyIn->cudaData),
+            static_cast<float *>(historyOut->cudaData),
+            normalizedCapture ? static_cast<float *>(normalizedCapture->cudaData) : nullptr,
+            ws, peerPtrs, sent, rows, eps);
+    } else {
+        Qwen4Sm70PlePeerRecvResidualKernel<<<32, 256, 0, stream>>>(
+            static_cast<float *>(hyperInput.cudaData), peerPtrs, sent.self, rows);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
 
 void PrepackSm70TargetWorkspaces(int deviceId) {
     if (FastllmCudaRuntimeArch() != 70) return;
@@ -6099,6 +7736,32 @@ void PrepackSm70MoeWeights(
     GetOrPackSm70RouterOrShared(deviceId, true, inter, routerWeight);
     GetOrPackSm70RouterOrShared(deviceId, false, inter, sharedGateUpWeight);
     GetOrPackSm70SharedDown(deviceId, inter, sharedDownWeight);
+}
+
+void PrepackSm70MultiLinear4Weights(
+        int deviceId,
+        const Data *const *weights,
+        int count) {
+    if (FastllmCudaRuntimeArch() != 70 || !weights || count < 2 || count > 4) return;
+    int widths[4] = {0, 0, 0, 0};
+    int colOffsets[5] = {0, 0, 0, 0, 0};
+    int colOffset = 0;
+    for (int i = 0; i < count; ++i) {
+        const Data *w = weights[i];
+        if (!w || w->dataDevice != CUDA || w->dataType != FLOAT16 || !w->cudaData ||
+            w->multiDeviceData || w->dims.size() != 2 || w->dims[1] != 2048 ||
+            w->dims[0] <= 0 || (w->dims[0] % 8) != 0 ||
+            (reinterpret_cast<uintptr_t>(w->cudaData) & 15) != 0 ||
+            (!w->dataDeviceIds.empty() && w->dataDeviceIds[0] != deviceId)) {
+            return;
+        }
+        widths[i] = w->dims[0];
+        colOffsets[i] = colOffset;
+        colOffset += w->dims[0];
+    }
+    for (int i = count; i <= 4; ++i) colOffsets[i] = colOffset;
+    if ((colOffset % 16) != 0) return;
+    GetOrPackSm70MultiLinear4(deviceId, weights, count, widths, colOffsets, colOffset);
 }
 
 } // namespace fastllm::qwen4

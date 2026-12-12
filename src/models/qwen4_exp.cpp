@@ -16,6 +16,9 @@
 //
 
 #include "qwen4_exp.h"
+#ifdef USE_CUDA
+#include "devices/cuda/qwen4-sm70-fusion.h"
+#endif
 #include "utils/dflash_sampling.h"
 #include "qwen4_exp_execution.h"
 #include "qwen4_exp_graph.h"

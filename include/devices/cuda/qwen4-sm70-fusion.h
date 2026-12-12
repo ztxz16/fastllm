@@ -56,6 +56,77 @@ bool TrySm70FusedHyperMix(
     bool allowPeerShard = false,
     bool arPrepushed = false);
 
+// Direct 2..4-output SM70 Volta Tensor Core FP16 MultiLinear (writes directly to each output
+// tensor without packed intermediate or SplitPackedRows kernel).
+bool TrySm70MultiLinear4(
+    const Data &input,
+    const Data *const *weights,
+    Data *const *outputs,
+    int count);
+
+// Single-kernel SM70 GDN Verify: fuses Conv1D+SiLU + 8-token GDN Recurrence (with full rollback
+// capture & pending commit support) + OutputGateExact4W into 1 kernel (64 CTAs x 128 threads).
+bool TrySm70GdnVerifyFused(
+    const Data &qkv,
+    const Data &z,
+    const Data &beta,
+    const Data &alpha,
+    const Data &convWeight,
+    const Data &aLog,
+    const Data &dtBias,
+    const Data &normWeight,
+    const void *indirectConvSpec,
+    const void *indirectGdnSpec,
+    Data &coreOut,
+    int keyHeads,
+    int valueHeads,
+    float recurrentEps,
+    float normEps,
+    int deviceId);
+
+// Single-kernel SM70 PLE tail: fuses GroupedRMSNorm(key) + GroupedRMSNorm(query) + PLEGate
+// + GroupedRMSNorm(gated) + PLECausalConv + PLEUpdateHistory (+ optional AddTo hyperInput)
+// into 1 kernel.
+bool TrySm70PleTailFused(
+    const Data &key,
+    Data &hyperInput,
+    const Data &value,
+    const Data &normKey,
+    const Data &normQuery,
+    const Data &normConv,
+    const Data &convWeight,
+    const Data &historyIn,
+    Data &historyOut,
+    Data *normalizedCapture,
+    Data *pleOut,        // if nullptr, adds PLE result directly into hyperInput in-place!
+    int hcCount,
+    int convKernel,
+    int dilation,
+    float eps,
+    int deviceId);
+
+// SM70 TP4-sharded PLE (key_proj + value_proj across all 4 GPUs + NVLink gather +
+// PleTailFused + direct NVLink P2P residual broadcast).
+bool TrySm70PleShardedTp4(
+    const Data *pleEmbeddings, // non-null on rank 0 only: [1, rows, 2560] FP32
+    const Data &keyProjWeight, // [8192, 2560] FP16 on each rank
+    const Data &valProjWeight, // [2048, 2560] FP16 on each rank
+    Data &hyperInput,          // [1, rows, 8192] FP32 in-place on all 4 ranks
+    Data *keyScratch,          // non-null on rank 0 only
+    Data *valScratch,          // non-null on rank 0 only
+    const Data *normKey,       // non-null on rank 0 only
+    const Data *normQuery,     // non-null on rank 0 only
+    const Data *normConv,      // non-null on rank 0 only
+    const Data *convWeight,    // non-null on rank 0 only
+    const Data *historyIn,     // non-null on rank 0 only
+    Data *historyOut,          // non-null on rank 0 only
+    Data *normalizedCapture,   // optional on rank 0 only
+    int hcCount,
+    int convKernel,
+    int dilation,
+    float eps,
+    int deviceId);
+
 // Prepack SM70 target workspaces & packed weight caches before entering multi-GPU P2P spin-wait loops,
 // preventing cudaMalloc/cudaMemGetInfo on one rank from deadlocking against a peer GPU spin-waiting.
 void PrepackSm70TargetWorkspaces(int deviceId);
@@ -71,6 +142,10 @@ void PrepackSm70MoeWeights(
     const Data &routerWeight,
     const Data &sharedGateUpWeight,
     const Data &sharedDownWeight);
+void PrepackSm70MultiLinear4Weights(
+    int deviceId,
+    const Data *const *weights,
+    int count);
 #endif
 
 } // namespace fastllm::qwen4
