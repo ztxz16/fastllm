@@ -360,10 +360,14 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [LOAD-25A](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-host-budget) | 每行 1 GiB 的四层显式 CPU 预算 | 普通路由已接入 | [第五轮](#load-v100-limits)1 GiB 精确预算计算 8/8，实测每行 1 GiB 减 256 字节，四档磁盘开关通过 | 验收成功 | 限 16/10/8/4 GiB 预算与可驻留行数，FP16 权重按实际字节核对 |
 | [LOAD-25B](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-host-budget) | 容器可用量受限时的自动 CPU 预算 | 按主机和容器可用量取小值 | [第五轮](#load-v100-limits)容器快照及现场全量驻留通过 | 部分验收 | 真实 16/14 GiB 受限容器待验，当前 cgroup 只读 |
 | [LOAD-25C](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-host-budget) | 前置哈希路由层的 CPU 预算 | 待接入 | 普通 Qwen2 MoE 不覆盖哈希路由 | 未验收 | 验半预算阈值和其余层的容量分配 |
-| [LOAD-26](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-copy-oom) | 普通卸载 copy 权重副本分配失败时上报 OOM | 已接入 CUDA 分配错误传播 | [第二轮](#load-v100-capacity)单卡及 TP4、[第六轮](#load-v100-multi)DP4、DP2×TP2、EP4 及[第八轮](#load-v100-pd-capacity) P/D 缩比验收成功，均在首次申请 768 MiB 副本时按预期 OOM | 部分验收 | 6 GiB 副本对 4 GiB 可用显存待验 |
-| [LOAD-27](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-uva-capacity) | 显存容不下整块权重时通过 UVA 直读计算 | 已接入锁页主机地址映射 | [第二轮](#load-v100-capacity)单卡及 TP4、[第六轮](#load-v100-multi)DP4、DP2×TP2、EP4 及[第八轮](#load-v100-pd-capacity) P/D 缩比验收成功，受限 UVA 映射直读、零复制，生成 exact | 部分验收 | 6 GiB 副本对 4 GiB 可用显存待验，显式启用失败见 LOAD-21 |
-| [LOAD-28](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#group-prefetch-pool) | 分组预取按步长预分配 GPU 缓冲槽 | 已接入固定的逐布局槽位 | [第二轮](#load-v100-capacity)单卡及 TP4、[第六轮](#load-v100-multi)DP4、DP2×TP2、EP4 及[第八轮](#load-v100-pd-capacity) P/D 缩比验收成功，双槽空闲建池成功、受限建池按预期 OOM | 部分验收 | 每槽 3 GiB 对 4 GiB 可用显存待验 |
-| [LOAD-29](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#group-prefetch-reuse) | 分组预取跨层、跨轮复用固定 GPU 槽位 | 已接入复制流和读写事件 | [第二轮](#load-v100-capacity)单卡及 TP4、[第六轮](#load-v100-multi)DP4、DP2×TP2、EP4 及[第八轮](#load-v100-pd-capacity) P/D 缩比验收成功，受限单槽地址、复制顺序及生成通过 | 部分验收 | 每槽 3 GiB 对 4 GiB 可用显存待验 |
+| [LOAD-26](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-copy-oom) | 普通卸载 copy 权重副本分配失败时上报 OOM | 已接入 CUDA 分配错误传播 | [第二轮](#load-v100-capacity)单卡及 TP4、[第六轮](#load-v100-multi)DP4、DP2×TP2、EP4 及[第八轮](#load-v100-pd-capacity) P/D 缩比验收成功，均在首次申请 768 MiB 副本时按预期 OOM。[第九轮](#load-v100-gib)用户回传单卡 6 GiB 副本首次申请整块时报告 OOM | 验收成功 | 单卡原始规模及多卡缩比，原始规模并行见 LOAD-26A |
+| [LOAD-26A](#load-v100-gib) | 并行原始规模 6 GiB 副本的首次分配失败 | 目标 rank 可用 4 GiB | 并行仅有缩比记录 | 未验收 | 核对故障 rank、阶段与组回收 |
+| [LOAD-27](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-uva-capacity) | 显存容不下整块权重时通过 UVA 直读计算 | 已接入锁页主机地址映射 | [第二轮](#load-v100-capacity)单卡及 TP4、[第六轮](#load-v100-multi)DP4、DP2×TP2、EP4 及[第八轮](#load-v100-pd-capacity) P/D 缩比验收成功，受限 UVA 映射直读、零复制，生成 exact。[第九轮](#load-v100-gib)用户回传单卡 6 GiB 权重映射直读，无 GPU 副本，生成 exact | 验收成功 | 单卡原始规模及多卡缩比，原始规模并行见 LOAD-27A，显式启用失败见 LOAD-21 |
+| [LOAD-27A](#load-v100-gib) | 并行原始规模 6 GiB 权重的 UVA 直读 | 目标 rank 可用 4 GiB | 并行仅有缩比记录 | 未验收 | 核对映射地址、零复制及生成 |
+| [LOAD-28](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#group-prefetch-pool) | 分组预取按步长预分配 GPU 缓冲槽 | 已接入固定的逐布局槽位 | [第二轮](#load-v100-capacity)单卡及 TP4、[第六轮](#load-v100-multi)DP4、DP2×TP2、EP4 及[第八轮](#load-v100-pd-capacity) P/D 缩比验收成功，双槽空闲建池成功、受限建池按预期 OOM。[第九轮](#load-v100-gib)用户回传单卡每槽 3 GiB，空闲建双槽，受限建池拒绝 | 验收成功 | 单卡原始规模及多卡缩比，原始规模并行见 LOAD-28A |
+| [LOAD-28A](#load-v100-gib) | 并行原始规模 3 GiB 双槽建池 | 目标 rank 可用 4 GiB | 并行仅有缩比记录 | 未验收 | 核对空闲建池和目标 rank 受限拒绝 |
+| [LOAD-29](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#group-prefetch-reuse) | 分组预取跨层、跨轮复用固定 GPU 槽位 | 已接入复制流和读写事件 | [第二轮](#load-v100-capacity)单卡及 TP4、[第六轮](#load-v100-multi)DP4、DP2×TP2、EP4 及[第八轮](#load-v100-pd-capacity) P/D 缩比验收成功，受限单槽地址、复制顺序及生成通过。[第九轮](#load-v100-gib)用户回传单卡 3 GiB 单槽两轮复用，连续块逐字节通过，整层生成 exact | 验收成功 | 单卡原始规模及多卡缩比，原始规模并行见 LOAD-29A |
+| [LOAD-29A](#load-v100-gib) | 并行原始规模 3 GiB 单槽复用 | 目标 rank 可用 4 GiB | 并行仅有缩比记录 | 未验收 | 核对逐层地址、内容与计算输出 |
 | [LOAD-30](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#paged-gpu-replacement) | 专家分页在 GPU 槽位已满时原址换入 | 已接入保留本轮专家与 LRU 复用 | [第四轮](#load-v100-paging)B/C 路由保留 B，仅 C 覆盖槽 0。B/A/D 路由淘汰更久未用的 B，地址和内容通过 | 验收成功 | 受限显存下两槽，单行 384 MiB |
 | [LOAD-31](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#paged-gpu-hit) | 无磁盘分页的 GPU 专家命中 | 已接入 GPU 命中直接计算 | [第四轮](#load-v100-paging)仅路由 B 时从槽 1 读取，实际 Gate/Up 和 Down 指针、摘要、零 H2D 及生成通过 | 验收成功 | 计算时剩余显存不足一个完整专家 |
 | [LOAD-32](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#paged-waves) | 同批命中的专家数超过 GPU 槽数时分轮计算 | 已接入按专家槽数分轮执行 | [第四轮](#load-v100-paging)A/B/C/A 在两槽内分轮，逐 Token 路由索引、计算槽和合并后生成通过 | 验收成功 | 单卡 top_k=1，含同一专家多次选中 |
@@ -432,23 +436,35 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [LOAD-V59](#load-v100-pd-capacity) | 第八轮 P/D 受限双槽 | 可用显存仅够单槽 | 用户回传复测 **4/4** | 验收成功 | 初始化建池时 OOM |
 | [LOAD-V60](#load-v100-pd-capacity) | 第八轮 P/D 空闲单槽 | P 与 D 分开校准 | 用户回传复测 **4/4** | 验收成功 | 两层交替读取与生成 |
 | [LOAD-V61](#load-v100-pd-capacity) | 第八轮 P/D 受限单槽 | 可用显存仅够单槽 | 用户回传复测 **4/4** | 验收成功 | 同一槽位交替读取与生成 |
-| [LOAD-V62](#load-v100-gib) | 第九轮 命令行上限拒绝 | 零、负数及 uint64 溢出 | 待服务器验证 3 项 | 待验收 | 启动 worker 前拒绝 |
-| [LOAD-V63](#load-v100-gib) | 第九轮 源张量读取上限 | 默认 1 GiB 和 6 GiB 少一字节 | 待服务器验证 2 项 | 待验收 | 加载期拒绝，不读权重，不生成 |
-| [LOAD-V64](#load-v100-gib) | 第九轮 进程全显存基线 | 两种合成 FP16 Qwen3 | 待服务器验证 2 项 | 待验收 | 权重摘要及生成自检 |
-| [LOAD-V65](#load-v100-gib) | 第九轮 空闲 copy | 6 GiB 融合权重 | 待服务器验证 1 项 | 待验收 | 逐次申请、复制、计算及生成对照 |
-| [LOAD-V66](#load-v100-gib) | 第九轮 受限 copy | 6 GiB 副本对 4 GiB 余量 | 待服务器验证 1 项 | 待验收 | 首次申请整块副本时报 OOM |
-| [LOAD-V67](#load-v100-gib) | 第九轮 UVA 直读 | 空闲和受限各一次 | 待服务器验证 2 项 | 待验收 | 映射同址、无副本、生成对照 |
-| [LOAD-V68](#load-v100-gib) | 第九轮 整层双槽建池 | 每层合计 3 GiB | 待服务器验证 2 项 | 待验收 | 空闲生成，受限建池 OOM |
-| [LOAD-V69](#load-v100-gib) | 第九轮 整层单槽复用 | 每层合计 3 GiB | 待服务器验证 2 项 | 待验收 | 空闲和受限均检查地址、顺序及生成 |
-| [LOAD-V70](#load-v100-gib) | 第九轮 连续双槽建池 | 第 3、7 层各一块 3 GiB 权重 | 待服务器验证 2 项 | 待验收 | 空闲检查两槽内容和计算，受限建池 OOM |
-| [LOAD-V71](#load-v100-gib) | 第九轮 连续单槽复用 | 第 3、7 层跨两轮同址复用 | 待服务器验证 2 项 | 待验收 | 空闲和受限均逐字节检查并核对矩阵输出 |
+| [LOAD-V62](#load-v100-gib) | 第九轮 命令行上限拒绝 | 零、负数及 uint64 溢出 | 用户回传 **3/3** | 验收成功 | 启动 worker 前拒绝 |
+| [LOAD-V63](#load-v100-gib) | 第九轮 源张量读取上限 | 默认 1 GiB 和 6 GiB 少一字节 | 用户回传 **2/2** | 验收成功 | 加载期拒绝，不读权重，不生成 |
+| [LOAD-V64](#load-v100-gib) | 第九轮 进程全显存基线 | 两种合成 FP16 Qwen3 | 用户回传 **2/2** | 验收成功 | 权重摘要及生成自检 |
+| [LOAD-V65](#load-v100-gib) | 第九轮 空闲 copy | 6 GiB 融合权重 | 用户回传 **1/1** | 验收成功 | 逐次申请、复制、计算及生成对照 |
+| [LOAD-V66](#load-v100-gib) | 第九轮 受限 copy | 6 GiB 副本对 4 GiB 余量 | 用户回传 **1/1** | 验收成功 | 首次申请整块副本时报 OOM |
+| [LOAD-V67](#load-v100-gib) | 第九轮 UVA 直读 | 空闲和受限各一次 | 用户回传 **2/2** | 验收成功 | 映射同址、无副本、生成对照 |
+| [LOAD-V68](#load-v100-gib) | 第九轮 整层双槽建池 | 每层合计 3 GiB | 用户回传 **2/2** | 验收成功 | 空闲生成，受限建池 OOM |
+| [LOAD-V69](#load-v100-gib) | 第九轮 整层单槽复用 | 每层合计 3 GiB | 用户回传 **2/2** | 验收成功 | 空闲和受限均检查地址、顺序及生成 |
+| [LOAD-V70](#load-v100-gib) | 第九轮 连续双槽建池 | 第 3、7 层各一块 3 GiB 权重 | 用户回传 **2/2** | 验收成功 | 空闲检查两槽内容和计算，受限建池 OOM |
+| [LOAD-V71](#load-v100-gib) | 第九轮 连续单槽复用 | 第 3、7 层跨两轮同址复用 | 用户回传 **2/2** | 验收成功 | 空闲和受限均逐字节检查并核对矩阵输出 |
 
 <a id="load-v100-gib"></a>
 
-**2026-12-13，第九轮单卡原始容量。** [测试计划](../docs/cpu_offload/V100_TEST_PLAN.md#第九轮单卡大张量)按 19 项独立计数。
-用户回传四张 V100 空闲，磁盘可用 42 GiB。仅在逻辑卡 0 生成两套固定种子权重，按空闲对照标定 4 GiB 余量。
-正式进程生成与权重存储独立检查分别判定。空闲和受限两组都验收真实计算输出，负例要核对故障阶段、退出码及回收。
-多卡原始容量、显式 UVA 映射失败和性能不计入本轮。
+**2026-12-13，第九轮单卡原始容量。** 用户回传 V100 服务器 `3859b120b668754172c74487cdc9adb90c23daa1`，
+[第九轮测试计划](../docs/cpu_offload/V100_TEST_PLAN.md#第九轮单卡大张量)共 **19/19**，退出码 0。
+报告为 `test/distributed/results/20261213T042416Z_offload_round9_6a15a7e3/20261213T042424Z_offload_gib_c1ff5ba0/summary.json`。
+仅使用逻辑卡 0，固定种子合成 FP16 Qwen3。六个受限用例均实测 4295229440 字节可用，约 4 GiB。
+
+- 上限拒绝 5 项。零、负数及溢出在启动前拒绝。默认上限和比 6 GiB 少一字节的上限在加载阶段拒绝。
+- 正式 Eager 生成入口 10 项。8 条生成均为 exact，含 2 条全显存基线自检和 6 条卸载对照。
+  另 2 项分别在申请 6442450944 字节 copy 副本和建立两个整层槽时按预期 OOM，未生成 Token，worker 已回收。
+  受限 UVA 直读没有创建 GPU 权重副本。每层合计 3221225472 字节的单槽在两层间交替使用，完成生成。
+- 独立连续槽 4 项。第 3、7 层各一块连续 3 GiB 权重。受限双槽在建池时按预期 OOM。
+  空闲双槽、空闲单槽、受限单槽各跑两轮，分别读回并逐字节核对 12 GiB。
+  每项 786432 个 FP32 输出均为 PASS，超差元素数均为 0。此组未计入生成对照。
+
+九轮按各自实测版本累计 **353 项通过**（91 + 20 + 19 + 45 + 39 + 48 + 24 + 48 + 19），不重复计入复测或请求数。
+并行缩比记录分别见[第二轮](#load-v100-capacity)、[第六轮](#load-v100-multi)和[第八轮](#load-v100-pd-capacity)。
+LOAD-26A～29A 单列相同字节数下的并行范围。显式 UVA 映射失败、真实受限容器和前置哈希路由分别见 LOAD-21、25B、25C。
 
 <a id="load-v100-pd-capacity"></a>
 
@@ -468,7 +484,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
   4 项单槽复用与生成通过，4 项双槽按预期在建池前拒绝。旧配置下 D 端的 KV OOM 证据保留，未在原压力点复验。
 
 八轮按各自实际版本累计 **334 项通过**（91 + 20 + 19 + 45 + 39 + 48 + 24 + 48），复测与逐请求对照不重复计数。
-LOAD-26～29 的缩比功能已覆盖 P/D 两端，原始容量专项、UVA 映射失败、真实受限容器及哈希路由仍按主表单列。
+LOAD-26～29 的缩比功能已覆盖 P/D 两端，单卡原始容量见[第九轮](#load-v100-gib)。
 
 **2026-12-13，第八轮首跑。** 用户回传服务器 `cd72ef81` 四卡空闲、磁盘可用 22 GiB。
 按[第八轮方案](../docs/cpu_offload/V100_TEST_PLAN.md#第八轮-pd-显存压力与批内复用)串行执行线程 12 项和 P/D 36 项。
@@ -605,8 +621,7 @@ UVA 生成 exact。单卡双槽受限时可用 535035904 字节，按预期拒�
 TP4 的空闲双槽及单槽对照可用 16118972416 字节，受限两项均为 635699200 字节。
 双槽在建池阶段按预期拒绝，单槽跨层及跨轮使用相同地址并通过生成对照。
 按拓扑和配置汇总，模块沿用 `a0c18f61` 的 10 项，预取采用此次复测的 10 项。
-合计 20/20，未重测最初的 512 MiB 单槽压力点。原始 GiB 规模、DP、EP、PD 显存边界
-及 UVA 映射失败分别保留在 LOAD-26～29、LOAD-21。
+合计 20/20，未重测最初的 512 MiB 单槽压力点。后续扩展见第六、八、九轮。UVA 映射失败见 LOAD-21。
 
 <a id="load-v100-first"></a>
 
