@@ -2463,8 +2463,7 @@ namespace {
                 const int packedChannels = groupChannels / 4;
                 const float injScale = Qwen4CudaLoadActivation(injection, injectionType, injectionIndex);
                 const float4 *packedHyper = reinterpret_cast<const float4 *>(hyperInput + hyperBase);
-                for (int index = threadIdx.x; index < packedChannels;
-                     index += THREADS) {
+                auto stepCombine = [&](int index, int tileIdx) {
                     const float4 h = packedHyper[index];
                     float4 b;
                     if (blockType == (int)fastllm::DataType::FLOAT32) {
@@ -2483,13 +2482,24 @@ namespace {
                     value.y = h.y + b.y * injScale;
                     value.z = h.z + b.z * injScale;
                     value.w = h.w + b.w * injScale;
-                    if constexpr (RegisterTiles) {
-                        retained[index / THREADS] = value;
-                        retainedWeight[index / THREADS] = reinterpret_cast<const float4*>(groupWeight)[index];
+                    if constexpr (RegisterTiles > 0) {
+                        retained[tileIdx] = value;
+                        retainedWeight[tileIdx] = reinterpret_cast<const float4*>(groupWeight)[index];
                     }
                     reinterpret_cast<float4*>(groupResidual)[index] = value;
                     sum += value.x * value.x + value.y * value.y +
                            value.z * value.z + value.w * value.w;
+                };
+                if constexpr (RegisterTiles > 0) {
+#pragma unroll
+                    for (int tile = 0; tile < RegisterTiles; ++tile) {
+                        const int index = threadIdx.x + tile * THREADS;
+                        if (index < packedChannels) stepCombine(index, tile);
+                    }
+                } else {
+                    for (int index = threadIdx.x; index < packedChannels; index += THREADS) {
+                        stepCombine(index, 0);
+                    }
                 }
             } else {
                 for (int channel = threadIdx.x; channel < groupChannels;
@@ -2600,10 +2610,15 @@ namespace {
                     reinterpret_cast<float4*>(groupNormalized);
                 const float4 *packedWeight =
                     reinterpret_cast<const float4*>(groupWeight);
-                for (int index = threadIdx.x; index < packedChannels;
-                     index += THREADS) {
-                    const float4 value = RegisterTiles ? retained[index / THREADS] : packedResidual[index];
-                    const float4 currentWeight = RegisterTiles ? retainedWeight[index / THREADS] : packedWeight[index];
+                auto stepNorm = [&](int index, int tileIdx) {
+                    float4 value, currentWeight;
+                    if constexpr (RegisterTiles > 0) {
+                        value = retained[tileIdx];
+                        currentWeight = retainedWeight[tileIdx];
+                    } else {
+                        value = packedResidual[index];
+                        currentWeight = packedWeight[index];
+                    }
                     const float4 norm = {
                         value.x * normScale * currentWeight.x,
                         value.y * normScale * currentWeight.y,
@@ -2617,6 +2632,17 @@ namespace {
                                 __half_as_ushort(__float2half_rz(norm.y)), __half_as_ushort(__float2half_rz(norm.z)),
                                 __half_as_ushort(__float2half_rz(norm.w)));
                         }
+                    }
+                };
+                if constexpr (RegisterTiles > 0) {
+#pragma unroll
+                    for (int tile = 0; tile < RegisterTiles; ++tile) {
+                        const int index = threadIdx.x + tile * THREADS;
+                        if (index < packedChannels) stepNorm(index, tile);
+                    }
+                } else {
+                    for (int index = threadIdx.x; index < packedChannels; index += THREADS) {
+                        stepNorm(index, 0);
                     }
                 }
             } else {
