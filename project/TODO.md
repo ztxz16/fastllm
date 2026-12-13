@@ -343,16 +343,16 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [LOAD-11](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-disk) | 磁盘层开启时的初始专家放置 | 已接入专家磁盘层和部分主机驻留 | [第四轮](#load-v100-paging)CPU 全量和部分驻留时，初始内容、GPU 槽及完整磁盘字节均通过 | 验收成功 | 4 层，每层 4 个专家 |
 | [LOAD-12](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#cache-restart) | 原模型重启复用专家磁盘缓存 | 已接入原子发布与重启恢复 | [第四轮](#load-v100-paging)同路径重启命中原缓存，未读源专家，恢复的全部 CPU 行摘要和生成均通过 | 验收成功 | 对照原始权重及全显存基线 |
 | [LOAD-13](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#cache-stale) | 替换源权重后的专家缓存失效 | 已接入源文件版本校验 | [第四轮](#load-v100-paging)同路径替换首层 E2 后使用新缓存，CPU 中 E2 摘要、磁盘字节及新基线生成通过 | 验收成功 | 旧缓存保留且内容不变 |
-| [LOAD-14](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#runtime) | 推理时读取 CPU 常驻权重（单卡、多卡并行及 PD 分离） | 已接入 Qwen 进程 Eager 和单卡稠密 Qwen3 线程 Eager | [单卡、TP4 和 EP4](#load-v100-tp4)、[普通 DP](#load-v100-dp)、[线程 Eager](#load-v100-batch-retry) 通过，[第六轮](#load-v100-multi)补齐三种四卡拓扑读取证据 | 部分验收 | 补 P/D 实际前向和分端读取证据 |
+| [LOAD-14](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#runtime) | 推理时读取 CPU 常驻权重（单卡、多卡并行及 PD 分离） | 已接入 Qwen 进程 Eager 和单卡稠密 Qwen3 线程 Eager | [单卡、TP4 和 EP4](#load-v100-tp4)、[普通 DP](#load-v100-dp)、[线程 Eager](#load-v100-batch-retry) 通过，[第六轮](#load-v100-multi)补齐三种四卡拓扑读取证据，[第七轮](#load-v100-pd-forward)两端实际前向与生成通过 | 验收成功 | 限已测 Eager 功能，显存边界见 LOAD-26～29 |
 | [LOAD-15](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-prefill-only) | PD 仅 P 开启专家分页 | 已接入按 P/D 各自配置启动 | [用户回传复测](#load-v100-pd-retry) P 单卡分页、D 双 rank 默认放置，两端就绪 | 验收成功 | 限两处代表权重，完整清单见 LOAD-17A |
 | [LOAD-16](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-decode-only) | PD 仅 D 开启分组卸载 | 已接入按 P/D 各自配置启动 | [用户回传复测](#load-v100-pd-retry) D 第 3 层 Attention 权重在 CPU，P 默认放置，两端就绪 | 验收成功 | 限两处代表权重，完整清单见 LOAD-17A |
 | [LOAD-17](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-mixed-modes) | P 按预算筛选专家，D 按组卸载 | 已接入 P/D 独立模式 | [用户回传复测](#load-v100-pd-retry) 第 0 层目标专家仅 P 卸载，第 3 层目标 Attention 仅 D 卸载 | 验收成功 | 限两处代表权重，完整清单见 LOAD-17A |
-| [LOAD-17A](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-offload) | PD 三种正常启动配置的完整权重清单 | 已支持指定权重读回 | 本轮按端和 rank 核对两处代表权重 | 未验收 | 按端和 rank 对照全部权重的位置及内容，独立于 V100 的 91 项 |
+| [LOAD-17A](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-offload) | PD 三种正常启动配置的完整权重清单 | 已支持按 rank 逐字节读回 | [第七轮](#load-v100-pd-forward)仅 P 分页、仅 D 分组、两端独立模式均通过 | 验收成功 | 每个 rank 135 个本地张量，含 D 双卡分片 |
 | [LOAD-18](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-missing-switch) | P 开启卸载时 D 缺少总开关 | 已接入服务本地开关校验 | [用户回传复测](#load-v100-pd-retry) D 因缺少总开关在读取权重前非零退出，未就绪 | 验收成功 | 限 D 显式传分组参数、仅 P 开启总开关 |
 | [LOAD-19](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-paging-topology) | PD 专家分页按开启端校验单卡限制 | 已接入服务本地拓扑校验 | [用户回传复测](#load-v100-pd-retry) P 单卡分页就绪，D 因 TP=2 在读取权重前拒绝分页 | 验收成功 | 与 LOAD-15 的 D 默认模式对照 |
 | [LOAD-20](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#group-prefetch) | 分组默认预取、`--offload-prefetch-step` 步长和触发时机对齐 vLLM | 已接入按实际卸载层推进预取 | [第三轮](#load-v100-real)单卡及 TP4 的 36 层默认步长、显式 1/2 的顺序与地址及负步长拒绝通过 | 验收成功 | 36 层覆盖第 3、7、11 层和跨轮复用，步长 0 拒绝见首轮 |
-| [LOAD-21](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-uva) | 普通卸载显式指定 UVA 时的启动校验 | 已接入严格 UVA 设备及映射检查 | [用户回传](#load-v100-tp4)单卡及 TP4 的 UVA 读取、零 H2D 和 EP4 筛选生成通过 | 部分验收 | 补设备不支持或映射失败时的报错和非零退出码 |
-| [LOAD-22](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-copy) | 普通卸载显式指定 copy 后端 | 已接入按模块复制及回收 | [单卡与 TP4](#load-v100-capacity)、[DP4、DP2×TP2 和 EP4](#load-v100-multi) 显式 copy 的内容、复制与生成通过 | 部分验收 | 补 P/D 显式 copy |
+| [LOAD-21](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-uva) | 普通卸载显式指定 UVA 时的启动校验 | 已接入严格 UVA 设备及映射检查 | [用户回传](#load-v100-tp4)单卡及 TP4 的 UVA 读取、零 H2D 和 EP4 筛选生成通过，[第七轮](#load-v100-pd-forward)P/D 显式 UVA 直读通过 | 部分验收 | 补设备不支持或映射失败时的报错和非零退出码 |
+| [LOAD-22](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-copy) | 普通卸载显式指定 copy 后端 | 已接入按模块复制及回收 | [单卡与 TP4](#load-v100-capacity)、[DP4、DP2×TP2 和 EP4](#load-v100-multi)及 [P/D 两端](#load-v100-pd-forward)显式 copy 的内容、复制与生成通过 | 验收成功 | P、D 分别启用，Pull 和 Push 各 2 项 |
 | [LOAD-23](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-gpu-capacity) | 单卡专家分页通过 `--paged-experts-num-resident` 自动或手动确定每层 GPU 槽位数 | 已接入按 KV 预留或手动槽数分配 | [第四轮](#load-v100-paging)默认与显式 auto、K=2/4/5、非法 K、磁盘上限和 KV 不足拒绝通过 | 验收成功 | top_k=2 验初始容量，top_k=1 验受限显存，其他边界见 LOAD-23A |
 | [LOAD-23A](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-gpu-capacity) | top_k=2 的受限显存容量边界 | 按 KV 预留或固定槽数计算 | [第五轮复测](#load-v100-limits)空闲 4 槽、受限 2 槽和手动建槽后 KV 不足拒绝通过 | 验收成功 | 前向额外预留 352 MiB，仍不足以容纳第三槽 |
 | [LOAD-24](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-gpu-initial-experts) | 单卡专家分页按编号填充 GPU 初始槽位 | 已接入按编号冷启动 | [第四轮](#load-v100-paging)反序分片，首次路由前逐层核对 K=2/4 的槽号、专家编号及完整权重摘要通过 | 验收成功 | 4 层，手动 K=5 截至 4 槽 |
@@ -414,19 +414,30 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [LOAD-V41](#load-v100-multi) | 第六轮 Attention DP4×EP4 权重放置 | 逐分片内容、预算筛选与实际读写 | 用户回传 **6/6** | 验收成功 | 含同拓扑全显存基线 |
 | [LOAD-V42](#load-v100-multi) | 第六轮 Attention DP4×EP4 模块显存边界 | copy 副本 OOM 与 UVA 直读 | 用户回传 **5/5** | 验收成功 | 含同拓扑全显存基线 |
 | [LOAD-V43](#load-v100-multi) | 第六轮 Attention DP4×EP4 预取池显存边界 | 双槽 OOM 与单槽复用 | 用户回传 **5/5** | 验收成功 | 含同拓扑全显存基线 |
-| [LOAD-V44](#load-v100-pd-forward) | 第七轮 全显存 P/D 基线 | D 单卡与双卡 | 待服务器回传 4 项 | 待验收 | Pull 与 Push 各 2 项 |
-| [LOAD-V45](#load-v100-pd-forward) | 第七轮 分组预取 | 仅 P 或仅 D 开启 | 待服务器回传 4 项 | 待验收 | Pull 与 Push 各 2 项 |
-| [LOAD-V46](#load-v100-pd-forward) | 第七轮 两端独立策略 | P 仅专家，D 仅第 3 层 | 待服务器回传 2 项 | 待验收 | Pull 与 Push 各 1 项 |
-| [LOAD-V47](#load-v100-pd-forward) | 第七轮 显式 copy | P 与 D 分开核对副本 | 待服务器回传 4 项 | 待验收 | Pull 与 Push 各 2 项 |
-| [LOAD-V48](#load-v100-pd-forward) | 第七轮 显式 UVA | P 与 D 分开核对映射直读 | 待服务器回传 4 项 | 待验收 | Pull 与 Push 各 2 项 |
-| [LOAD-V49](#load-v100-pd-forward) | 第七轮 专家分页 | P 分页时 D 单卡或双卡，D 分页时单卡 | 待服务器回传 6 项 | 待验收 | Pull 与 Push 各 3 项 |
+| [LOAD-V44](#load-v100-pd-forward) | 第七轮 全显存 P/D 基线 | D 单卡与双卡 | 用户回传 **4/4** | 验收成功 | Pull 与 Push 各 2 项 |
+| [LOAD-V45](#load-v100-pd-forward) | 第七轮 分组预取 | 仅 P 或仅 D 开启 | 用户回传 **4/4** | 验收成功 | Pull 与 Push 各 2 项 |
+| [LOAD-V46](#load-v100-pd-forward) | 第七轮 两端独立策略 | P 仅专家，D 仅第 3 层 | 用户回传 **2/2** | 验收成功 | Pull 与 Push 各 1 项 |
+| [LOAD-V47](#load-v100-pd-forward) | 第七轮 显式 copy | P 与 D 分开核对副本 | 用户回传 **4/4** | 验收成功 | Pull 与 Push 各 2 项 |
+| [LOAD-V48](#load-v100-pd-forward) | 第七轮 显式 UVA | P 与 D 分开核对映射直读 | 用户回传 **4/4** | 验收成功 | Pull 与 Push 各 2 项 |
+| [LOAD-V49](#load-v100-pd-forward) | 第七轮 专家分页 | P 分页时 D 单卡或双卡，D 分页时单卡 | 用户回传 **6/6** | 验收成功 | Pull 与 Push 各 3 项 |
 
 <a id="load-v100-pd-forward"></a>
 
-**2026-12-13，第七轮准备。** 用户回传 `3b9acf1d` 上的四卡 V100 均空闲，P2P 读写全通，剩余磁盘 22 GB。
-[第七轮方案](../docs/cpu_offload/V100_TEST_PLAN.md#第七轮-pd-分离推理)在正式服务上补 LOAD-14、17A 和 22。
-本轮用相同模型核对每个 rank 的完整内容与位置、逐请求的实际读取及 KV 交接、生成结果和资源释放。
-独立于早期 P/D 性能项目与首轮五项启动检查，受限显存另验。
+**2026-12-13，第七轮服务器验收。** 用户回传四卡 V100 的 P2P 读写检查通过。
+服务器从 `3b9acf1d` 更新到 `cd72ef81ba12a60ef91a809e8a62b52b2ad226bb`，按[第七轮方案](../docs/cpu_offload/V100_TEST_PLAN.md#第七轮-pd-分离推理)
+运行正式 P/D 服务，汇总 **PASS 24/24**，退出码 0。用户回传报告位置为
+`test/distributed/results/20261213T023902Z_offload_round7_3d2feed3/20261213T023906Z_offload_pd_forward_e1dd01dc/summary.json`。
+
+- Pull 和 Push 各 12 项，每个方向 P TP1 → D TP1 通过 10 项，P TP1 → D TP2 通过 2 项。
+  核对两端每个 rank 的 135 个本地张量位置与内容，包含仅 P 分页、仅 D 分组和 P 筛选专家且 D 分组三种启动配置。
+- 48 条请求均为 exact，含 8 条全显存基线自检及 40 条卸载对照。每条请求生成 4 个 Token，
+  检查 D 端原生候选、实际前向读取、交接 ID、物理设备、KV 头范围和释放。各服务的 worker 回收检查通过。
+- 每个提示 Token 对应 6 层 × 2 份 K/V × 1 个 KV 头 × 4 个 FP16 元素，共 96 字节。
+  4、6 Token 提示在 D 单卡分别传输 384、576 字节，各 20 次。D 双卡复制同一个 KV 头，
+  分别传输 768、1152 字节，各 4 次。
+
+七轮按各自实际版本累计 262 + 24 = **286 项通过**，请求数量和复测不重复计入。
+本轮覆盖 LOAD-14、17A、22 的 P/D 功能。P/D 显存压力、原始张量规模、UVA 启动拒绝与性能均另验。
 
 <a id="load-v100-multi"></a>
 
