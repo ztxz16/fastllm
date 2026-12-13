@@ -13,11 +13,12 @@ namespace cuda { class MappedHostBuffer; }
 class Qwen4KvMem final : public KvMemCache {
 public:
     static constexpr int pageTokens = 4;
-    // Keep small request indices device-local. Longer requests own a mapped
-    // FP32 index, staged one layer at a time during prefill.
+    // Small indices use the regular CUDA cache. Larger reservations can
+    // spill individual layers to a mapped FP32 index if device space is tight.
     static constexpr int deviceIndexTokens = 32768;
     static constexpr int stageTokens = 131072;
-    static std::shared_ptr<Data> CreateIndex(int device, int blocks, int dim);
+    static std::shared_ptr<Data> CreateIndex(int device, int blocks, int dim, bool preferDevice = false,
+                                             const std::shared_ptr<CudaWorkspace> &workspace = {});
     static void StageIndex(const Data &index, void *destination);
     Qwen4KvMem(const KvMemConfig &config, DataType type, int heads, int dim, int device);
     ~Qwen4KvMem() override;

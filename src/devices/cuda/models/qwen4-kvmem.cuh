@@ -2,6 +2,7 @@
 // ranking: retain requested hits, then use unrequested slots for missing pages.
 // Overflow reads the host backing directly, never drops an attention token.
 #include "models/qwen4_paged_cache.h"
+#include "devices/cuda/cudaworkspace.h"
 #include "devices/cuda/fastllm-cuda-mapped-host.h"
 namespace {
     void Qwen4KvMemCheck(cudaError_t status) {
@@ -46,8 +47,9 @@ namespace {
         }
     }
 
-    __global__ void Qwen4KvMemMark(const int *indices, int count, int *needed,
+    __global__ void Qwen4KvMemMark(const int *indices, int count, int *needed, int *counts,
                                   int length, const int *decodeMeta, int appended) {
+        if (blockIdx.x == 0 && threadIdx.x < 2) counts[threadIdx.x] = 0;
         if (decodeMeta) length = decodeMeta[0] + appended;
         for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
              i += blockDim.x * gridDim.x) {
@@ -66,13 +68,17 @@ namespace {
         if (take) queue[base + __popc(mask & ((1u << lane) - 1))] = item;
     }
 
-    __global__ void Qwen4KvMemFind(const int *needed, const int *pageSlots,
-                                  const int *slotPages, int *misses, int *available,
-                                  int *counts, int pages, int slots) {
+    __global__ void Qwen4KvMemFind(int *needed, const int *pageSlots, int *misses,
+                                  int *available, int *counts, int pages) {
+        // Each slot has exactly one owner. Enumerating by logical page also
+        // makes this thread the only reader of its mark, so it can clear the
+        // mark for the next round without a separate graph memset.
         const int i = blockIdx.x * blockDim.x + threadIdx.x;
-        Qwen4KvMemEnqueue(i < pages && needed[i] && pageSlots[i] < 0, i, misses, counts);
-        Qwen4KvMemEnqueue(i < slots && (slotPages[i] < 0 || !needed[slotPages[i]]),
-                          i, available, counts + 1);
+        const int slot = i < pages ? pageSlots[i] : -1;
+        const bool requested = i < pages && needed[i];
+        if (requested) needed[i] = 0;
+        Qwen4KvMemEnqueue(requested && slot < 0, i, misses, counts);
+        Qwen4KvMemEnqueue(!requested && slot >= 0, slot, available, counts + 1);
     }
 
     __global__ void Qwen4KvMemRefill(const uint4 *hostKey, const uint4 *hostValue,
@@ -104,7 +110,8 @@ namespace {
 }
 
 namespace fastllm {
-    std::shared_ptr<Data> Qwen4KvMem::CreateIndex(int device, int blocks, int dim) {
+    std::shared_ptr<Data> Qwen4KvMem::CreateIndex(int device, int blocks, int dim, bool preferDevice,
+                                                  const std::shared_ptr<CudaWorkspace> &workspace) {
         Qwen4CudaDeviceGuard guard({device});
         auto backing = std::make_shared<Qwen4IndexBacking>();
         auto &view = backing->view;
@@ -114,9 +121,31 @@ namespace fastllm {
         view.expansionDims = view.dims;
         view.expansionSize = view.Count(0);
         view.expansionBytes = view.GetBytes();
-        Qwen4KvMemCheck(backing->storage.Allocate(view.expansionBytes));
-        view.cudaData = backing->storage.Device();
-        view.cudaDataBorrowed = true;
+        // Verification scans every compressed key on every round. Prefer
+        // device storage when the entire layer fits without spending the
+        // configured reserve or the runtime workspace. Keep a stable address
+        // for both backings for the lifetime of the captured graph.
+        uint64_t free = 0, total = 0;
+        if (preferDevice && FastllmCudaGetMemoryInfo(device, free, total)) {
+            const uint64_t reserve = uint64_t(total * (1.0 - std::clamp(GetGpuMemRatio(), 0.f, 1.f)));
+            const uint64_t headroom = std::max<uint64_t>(128ULL << 20, view.expansionBytes);
+            if (free > reserve + headroom + view.expansionBytes) {
+                const auto result = FastllmCudaTryMalloc(&view.cudaData, view.expansionBytes);
+                AssertInFastLLM(result != FASTLLM_CUDA_TRY_MALLOC_ERROR, "Qwen4 KVMem index allocation failed.");
+            }
+        }
+        // cudaMemGetInfo excludes reclaimed warmup storage. A workspace
+        // allocation retains its owner until the last graph user releases
+        // the index. Leave at least half the arena for prefill temporaries.
+        if (preferDevice && !view.cudaData && workspace && workspace->Device() == device &&
+            workspace->LiveBytes() + view.expansionBytes <= workspace->Capacity() / 2) {
+            view.cudaData = AllocateCudaWorkspace(workspace, view.expansionBytes, false);
+        }
+        if (!view.cudaData) {
+            Qwen4KvMemCheck(backing->storage.Allocate(view.expansionBytes));
+            view.cudaData = backing->storage.Device();
+            view.cudaDataBorrowed = true;
+        }
         view.Resize({0, dim});
         return std::shared_ptr<Data>(backing, &view);
     }
@@ -253,6 +282,7 @@ namespace fastllm {
 
     void Qwen4KvMem::InitializeSlots() {
         Qwen4KvMemCheck(cudaMemset(pageSlots, 0xff, logicalPages * sizeof(int)));
+        Qwen4KvMemCheck(cudaMemset(needed, 0, logicalPages * sizeof(int)));
         Qwen4KvMemCheck(cudaMemset(metrics, 0, 2 * sizeof(unsigned long long)));
         // The initial prefix is written directly into both tiers. Until
         // the first eviction, short prefill needs no selection/refill pass.
@@ -303,14 +333,12 @@ namespace fastllm {
         // A captured call has a dynamic length. Conservatively retire this
         // host-side shortcut before capture; replay always resolves residency.
         prefixResident = false;
-        Qwen4KvMemCheck(cudaMemsetAsync(needed, 0, logicalPages * sizeof(int), cudaStreamPerThread));
-        Qwen4KvMemCheck(cudaMemsetAsync(counts, 0, 2 * sizeof(int), cudaStreamPerThread));
         const int count = rows * indices.dims[1];
         Qwen4KvMemMark<<<std::min(1024, (count + 255) / 256), 256, 0, cudaStreamPerThread>>>(
             (const int *)indices.cudaData + size_t(rowStart) * indices.dims[1], count,
-            needed, length, decodeMeta, appended);
+            needed, counts, length, decodeMeta, appended);
         Qwen4KvMemFind<<<(logicalPages + 255) / 256, 256, 0, cudaStreamPerThread>>>(
-            needed, pageSlots, slotPages, misses, available, counts, logicalPages, residentPages);
+            needed, pageSlots, misses, available, counts, logicalPages);
         Qwen4KvMemRefill<<<std::min(residentPages, 1024), 128, 0, cudaStreamPerThread>>>(
             (const uint4 *)mappedKey, (const uint4 *)mappedValue,
             (uint4 *)deviceKey, (uint4 *)deviceValue, pageSlots, slotPages,
