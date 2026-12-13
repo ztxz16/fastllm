@@ -1735,9 +1735,11 @@ static void FastllmCudaFP8E4M3Block128EnsureBiasOnDevice(fastllm::Data &weight, 
 }
 
 bool FastllmCudaMatMulFloatFP8E4M3Block128(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
-    FastllmCudaFP8E4M3Block128EnsureBiasOnDevice(weight, bias, k);
-
-    float *cudaBiasData = (float*)weight.extraCudaData[0];
+    float *cudaBiasData = nullptr;
+    if (bias.dims.size() > 0) {
+        FastllmCudaFP8E4M3Block128EnsureBiasOnDevice(weight, bias, k);
+        cudaBiasData = (float*)weight.extraCudaData[0];
+    }
 
     float *cudaInput = (float*)FastllmCudaPrepareInput(input);
     float *cudaOutput = (float*)FastllmCudaPrepareOutput(output);
@@ -1764,12 +1766,12 @@ bool FastllmCudaMatMulFloatFP8E4M3Block128(const fastllm::Data &input, fastllm::
 
         int len = n * m;
         int threadPerBlock = std::min(256, len);
-        FastllmCudaFloat2HalfKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>(cudaInput, cudaFp16Input, len);
+        FastllmCudaFloat2HalfKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock, 0, cudaStreamPerThread >>>(cudaInput, cudaFp16Input, len);
 
         for (int kOff = 0; kOff < k; kOff += maxRowsPerChunk) {
             int kc = std::min(maxRowsPerChunk, k - kOff);
 
-            FastllmCudaFP8E4M3BLOCK1282HalfKernel <<< kc * blocksPerRow, 128 >>>(
+            FastllmCudaFP8E4M3BLOCK1282HalfKernel <<< kc * blocksPerRow, 128, 0, cudaStreamPerThread >>>(
                 (uint8_t*)weight.cudaData + (size_t)kOff * blocksPerRow * fp8BlockBytes,
                 cudaFp16Weight);
 
@@ -1789,10 +1791,10 @@ bool FastllmCudaMatMulFloatFP8E4M3Block128(const fastllm::Data &input, fastllm::
         }
 
         len = n * k;
-        FastllmCudaHalf2FloatKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock >>>(cudaFp16Output, cudaOutput,
+        FastllmCudaHalf2FloatKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock, 0, cudaStreamPerThread >>>(cudaFp16Output, cudaOutput,
                                                                                            len);
         if (bias.dims.size() > 0) {
-            FastllmCudaBiasKernel <<< n, 256 >>>(cudaOutput, cudaBiasData, k);
+            FastllmCudaBiasKernel <<< n, 256, 0, cudaStreamPerThread >>>(cudaOutput, cudaBiasData, k);
         }
 
         FastllmCudaFree(cudaFp16Input);
@@ -2242,12 +2244,12 @@ bool FastllmCudaMatMulFloatFP8E4M3(const fastllm::Data &input, fastllm::Data &we
 
         int len = n * m;
         int threadPerBlock = std::min(256, len);
-        FastllmCudaFloat2HalfKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>(cudaInput, cudaFp16Input,
+        FastllmCudaFloat2HalfKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock, 0, cudaStreamPerThread >>>(cudaInput, cudaFp16Input,
                                                                                           len);
 
         for (int kOff = 0; kOff < k; kOff += maxRowsPerChunk) {
             int kc = std::min(maxRowsPerChunk, k - kOff);
-            FastllmCudaFP8E4M32HalfKernel <<< kc, 256 >>>(
+            FastllmCudaFP8E4M32HalfKernel <<< kc, 256, 0, cudaStreamPerThread >>>(
                 (uint8_t*)weight.cudaData + (size_t)kOff * m,
                 cudaScales + (size_t)(kOff / blockK) * ms,
                 cudaFp16Weight, kc, m, weight.blockK, weight.blockM);
@@ -2267,10 +2269,10 @@ bool FastllmCudaMatMulFloatFP8E4M3(const fastllm::Data &input, fastllm::Data &we
         }
 
         len = n * k;
-        FastllmCudaHalf2FloatKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock >>>(cudaFp16Output, cudaOutput,
+        FastllmCudaHalf2FloatKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock, 0, cudaStreamPerThread >>>(cudaFp16Output, cudaOutput,
                                                                                            len);
         if (bias.dims.size() > 0) {
-            FastllmCudaBiasKernel <<< n, 256 >>>(cudaOutput, cudaBiasData, k);
+            FastllmCudaBiasKernel <<< n, 256, 0, cudaStreamPerThread >>>(cudaOutput, cudaBiasData, k);
         }
 
         FastllmCudaFree(cudaFp16Input);
@@ -5919,9 +5921,11 @@ static inline size_t FastllmCudaNVFP4Block16E8M0BytesPerRow(
 }
 
 bool FastllmCudaMatMulFloatNVFP4Block16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
-    FastllmCudaFP8E4M3Block128EnsureBiasOnDevice(weight, bias, k);
-
-    float *cudaBiasData = (float*)weight.extraCudaData[0];
+    float *cudaBiasData = nullptr;
+    if (bias.dims.size() > 0) {
+        FastllmCudaFP8E4M3Block128EnsureBiasOnDevice(weight, bias, k);
+        cudaBiasData = (float*)weight.extraCudaData[0];
+    }
     float *cudaInput = (float*)FastllmCudaPrepareInput(input);
     float *cudaOutput = (float*)FastllmCudaPrepareOutput(output);
 
