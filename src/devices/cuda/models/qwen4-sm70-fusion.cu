@@ -7975,9 +7975,17 @@ bool TryFusedDecodeProjections(
     }
     const uint64_t totalElems = input.Count(0);
     const uint64_t rows64 = totalElems / K;
-    if (convSpec && rows64 % width != 0) return false;
-    if (PreferWideVerifyGemm(rows64)) return false;
-    if (rows64 < 1 || (rows64 > 8 && FastllmCudaRuntimeArch() != 120) || totalElems != rows64 * K) return false;
+    if (rows64 == 0 || totalElems != rows64 * K || (convSpec && rows64 % width != 0)) return false;
+    // An already materialized index projection lets short QSA use the
+    // same dense prepare and attention pair as the half checkpoint.
+    if (!convSpec && count == 4 && rows64 <= 32 && FastllmCudaRuntimeArch() == 120 &&
+        weights[0] && weights[0]->dataType == FP8_E4M3) {
+        // Projection helpers lazily bind the weight scales to this device.
+        Data *matrices[4];
+        for (int i = 0; i < 4; ++i) matrices[i] = const_cast<Data *>(weights[i]);
+        return TryProjectQsaWithIndexer(input, matrices, outputs);
+    }
+    if (PreferWideVerifyGemm(rows64) || (rows64 > 8 && FastllmCudaRuntimeArch() != 120)) return false;
     const int rows = int(rows64);
     const int device = input.dataDeviceIds.empty() ? FastllmCudaGetDevice() : input.dataDeviceIds[0];
 

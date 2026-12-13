@@ -851,7 +851,7 @@ bool TryBatchGdnSequenceCapture(const Data &qkv, const Data &alpha, const Data &
                                                  heads.keys, heads.values, 1e-6f / float(heads.keyDim));
 }
 
-bool TryProjectGdnFusedConvSeq(const Data &input, Data &qkvWeight, Data &zWeight,
+bool TryProjectGdnFusedConvSeq(Data &input, Data &qkvWeight, Data &zWeight,
                                Data &betaWeight, Data &alphaWeight,
                                const Data &convWeight, const std::vector<GdnSeqConvRow> &rows,
                                Data &convolved, Data &z, Data &beta, Data &alpha,
@@ -891,6 +891,18 @@ bool TryProjectGdnFusedConvSeq(const Data &input, Data &qkvWeight, Data &zWeight
     if (endRow != input.dims[1]) return false;
     const int totalRows = input.dims[1];
 #if !defined(USE_ROCM)
+    // The narrow FP8 projection+conv kernel handles four M8 tiles.
+    // Wider batches still benefit from the batched register recurrence:
+    // project jointly, then apply the indirect convolution in a single pass.
+    if (deviceSpec && arch == 120 && allFp8 && totalRows > 32 &&
+        input.dims[2] == 2048 && std::all_of(rows.begin(), rows.end(), [](const auto &r) {
+            return r.seqLen <= 8 && (!r.convCapture || r.convCapture->dataType == FLOAT16);
+        })) {
+        Data qkv;
+        ProjectGdn(input, qkvWeight, zWeight, betaWeight, alphaWeight, qkv, z, beta, alpha,
+                   GdnProjectionPass::Verify, true, {});
+        return TryBatchGdnSequenceConvolution(qkv, convWeight, rows, taps, convolved, deviceSpec);
+    }
     const bool wide = allFp16 && deviceSpec && PreferWideVerifyGemm(totalRows);
     if (!wide && allFp16 && deviceSpec && arch == 120 && input.dims[2] == 2048 &&
         convWeight.Count(0) == uint64_t(qkvWeight.dims[0]) * 4 &&

@@ -3223,8 +3223,8 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
         (heads == 4 || heads == 8 || heads == 16) && (keyHeads == 1 || keyHeads == 2) &&
         headDim == 256 && indexDim == 128 && ratio == 4 &&
         rotaryDim <= 128 && (rotaryDim & 1) == 0 && CanFuseShortQsa(requests, budget);
-    const bool wideDense = shortQsa && kvSupportsTC && rows > 32 && projectIndex && projectQkv &&
-        FastllmCudaRuntimeArch() == 120;
+    const bool tensorDense = shortQsa && kvSupportsTC && rows > 8 && FastllmCudaRuntimeArch() == 120;
+    const bool wideDense = tensorDense && rows > 32 && projectIndex && projectQkv;
     if (wideDense) {
         projectIndex();
         projectQkv();
@@ -3243,7 +3243,7 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
             (const float *)queryNorm.cudaData, (const float *)keyNorm.cudaData,
             (const float *)indexKeyNorm.cudaData, (half *)query.cudaData, denseIndices);
     };
-    if (alignedDense && !wideDense) {
+    if (alignedDense && !tensorDense) {
         const int numCounters = rows * heads;
         int *rowCounters = FastllmCudaSplitKGraphCounters::Scope::Take(numCounters);
         Data fallbackCounters;
@@ -3279,7 +3279,7 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
         }
     }
 
-    if (wideDense && alignedDense) {
+    if (tensorDense && alignedDense) {
         prepareDense(std::true_type{});
     } else {
         PrepareQsaRequests(indirectPacks, requests, g, invFreqs, queryGate, key, value, indexProjection,
