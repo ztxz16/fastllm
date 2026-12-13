@@ -19757,6 +19757,7 @@ bool FastllmCudaDFlashReducePeer(const fastllm::Data &local, const fastllm::Data
 
 namespace {
 struct DFlashPeerPartials { const __nv_bfloat16 *ptrs[8]; };
+struct DFlashPeerHalfPartials { const DFlashHalfChannels *ptrs[8]; };
 struct alignas(16) DFlashU16x8 { uint16_t v[8]; };
 
 __device__ __forceinline__ float DFlashFastBf16ToFloat(uint16_t b) {
@@ -19797,10 +19798,66 @@ __global__ void DFlashSumPeerPartials(DFlashPeerPartials partials, int ranks,
         sum = __float2bfloat16_rn(__bfloat162float(sum) + __bfloat162float(partials.ptrs[r][i]));
     out[i] = sum;
 }
+
+template <bool OutHalf>
+__global__ void DFlashSumPeerHalfPartials(DFlashPeerHalfPartials partials, int ranks,
+                                          void *out, size_t packs) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= packs) return;
+    const DFlashHalfChannels p0 = partials.ptrs[0][i];
+    float2 acc[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) acc[j] = __half22float2(p0.pairs[j]);
+    for (int r = 1; r < ranks; ++r) {
+        const DFlashHalfChannels pr = partials.ptrs[r][i];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 f = __half22float2(pr.pairs[j]);
+            acc[j].x += f.x;
+            acc[j].y += f.y;
+        }
+    }
+    if constexpr (OutHalf) {
+        DFlashHalfChannels res;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) res.pairs[j] = __floats2half2_rn(acc[j].x, acc[j].y);
+        static_cast<DFlashHalfChannels *>(out)[i] = res;
+    } else {
+        DFlashBf16Channels res;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) res.pairs[j] = __floats2bfloat162_rn(acc[j].x, acc[j].y);
+        static_cast<DFlashBf16Channels *>(out)[i] = res;
+    }
+}
 }
 bool FastllmCudaDFlashSumPeers(const std::vector<const fastllm::Data *> &partials, fastllm::Data &out) {
-    if (partials.size() < 2 || partials.size() > 8 || out.dataType != fastllm::BFLOAT16 ||
+    if (partials.size() < 2 || partials.size() > 8 ||
         !out.cudaData || !FastllmCudaDataHasDenseStrides(out)) return false;
+    const size_t count = out.Count(0);
+    if (!count) return false;
+    if (partials[0] && partials[0]->dataType == fastllm::FLOAT16 &&
+        (out.dataType == fastllm::FLOAT16 || out.dataType == fastllm::BFLOAT16) &&
+        (count & 7) == 0 && (uintptr_t(out.cudaData) & 15) == 0) {
+        DFlashPeerHalfPartials args{};
+        for (size_t i = 0; i < partials.size(); ++i) {
+            const auto *p = partials[i];
+            if (!p || p->dataType != fastllm::FLOAT16 || p->dims != out.dims || !p->cudaData ||
+                (uintptr_t(p->cudaData) & 15) != 0 || !FastllmCudaDataHasDenseStrides(*p)) return false;
+            args.ptrs[i] = static_cast<const DFlashHalfChannels *>(p->cudaData);
+        }
+        const size_t packs = count >> 3;
+        constexpr int threads = 256;
+        if (out.dataType == fastllm::FLOAT16) {
+            DFlashSumPeerHalfPartials<true><<<(packs + threads - 1) / threads, threads, 0, cudaStreamPerThread>>>(
+                args, (int)partials.size(), out.cudaData, packs);
+        } else {
+            DFlashSumPeerHalfPartials<false><<<(packs + threads - 1) / threads, threads, 0, cudaStreamPerThread>>>(
+                args, (int)partials.size(), out.cudaData, packs);
+        }
+        checkCudaErrors("DFlash peer half partial sum", cudaGetLastError());
+        return true;
+    }
+    if (out.dataType != fastllm::BFLOAT16) return false;
     DFlashPeerPartials args{};
     for (size_t i = 0; i < partials.size(); ++i) {
         const auto *p = partials[i];
@@ -19808,8 +19865,6 @@ bool FastllmCudaDFlashSumPeers(const std::vector<const fastllm::Data *> &partial
             !FastllmCudaDataHasDenseStrides(*p)) return false;
         args.ptrs[i] = static_cast<const __nv_bfloat16 *>(p->cudaData);
     }
-    const size_t count = out.Count(0);
-    if (!count) return false;
     if (FastllmCudaRuntimeArch() == 70 && partials.size() == 4 && (count & 7) == 0 &&
         ((uintptr_t(out.cudaData) | uintptr_t(args.ptrs[0]) | uintptr_t(args.ptrs[1]) |
           uintptr_t(args.ptrs[2]) | uintptr_t(args.ptrs[3])) & 15) == 0) {
