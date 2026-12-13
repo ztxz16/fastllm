@@ -96,17 +96,20 @@ def digest(parts):
     return f'{value:016x}'
 
 
-def large_fixture(path):
+def large_fixture(path, *, h=2048, m=32768, layers=1, topk=1):
     """/**
-     * 生成单层四专家，各行 384 MiB。用文件空洞表示零尾，推理仍读取整个稠密 FP16 矩阵。
+     * 生成每层四专家的模型，默认单层、每行 384 MiB。用文件空洞表示零尾，推理仍读取整个稠密 FP16 矩阵。
      * @param path 本轮独立目录。非零前缀保证不同专家的输出和摘要可区分。
+     * @param h 隐藏宽度，矩阵行主序，行大小为 6*h*m 字节。
+     * @param m 各专家的中间宽度。
+     * @param layers 分页层数。
+     * @param topk 每个 Token 选择的专家数，支持 1 和 2。
      * @return 模型配置及每行预期摘要。
      */"""
     path.mkdir()
-    h, m = 2048, 32768
-    cfg = dict(model_type='qwen2_moe', hidden_size=h, num_hidden_layers=1, num_attention_heads=4,
+    cfg = dict(model_type='qwen2_moe', hidden_size=h, num_hidden_layers=layers, num_attention_heads=4,
                num_key_value_heads=4, head_dim=64, intermediate_size=32, moe_intermediate_size=m,
-               shared_expert_intermediate_size=16, num_experts=4, num_experts_per_tok=1, norm_topk_prob=False,
+               shared_expert_intermediate_size=16, num_experts=4, num_experts_per_tok=topk, norm_topk_prob=False,
                decoder_sparse_step=1, rms_norm_eps=1e-6, rope_theta=10000.0, hidden_act='silu',
                vocab_size=13, tie_word_embeddings=False)
     p = 'model.layers.0.'
@@ -125,20 +128,31 @@ def large_fixture(path):
     for name in ('gate', 'up'):
         weights[p + f'mlp.shared_expert.{name}_proj.weight'] = ((16, h), [])
 
+    if topk == 2:
+        gate = weights[p + 'mlp.gate.weight'][1]
+        for i in range(4):
+            gate[(i + 1) % 4, i] = 0.5
+        # RMS 归一化会放大独热输入，缩放两个候选分数以避免第二个权重在 FP16 下归零。
+        gate *= 1 / 16
+    common = [(name[len(p):], tensor) for name, tensor in weights.items() if name.startswith(p)]
     hashes = {}
-    for expert in reversed(range(4)):
-        parts = []
-        for part in ('down', 'gate', 'up'):
-            if part == 'down':
-                data = np.zeros((expert + 5, m))
-                data[-1, 0] = expert + 1
-                shape = (h, m)
-            else:
-                data = [1 / 16] * 4
-                shape = (m, h)
-            weights[p + f'mlp.experts.{expert}.{part}_proj.weight'] = shape, data
-            parts.append((np.asarray(data, dtype='<f2').tobytes(), 2 * math.prod(shape)))
-        hashes[0, expert] = digest(parts)
+    for layer in range(layers):
+        prefix = f'model.layers.{layer}.'
+        for name, tensor in common:
+            weights[prefix + name] = tensor
+        for expert in reversed(range(4)):
+            parts = []
+            for part in ('down', 'gate', 'up'):
+                if part == 'down':
+                    data = np.zeros((expert + 5, m))
+                    data[-1, 0] = expert + 1 + layer / 8
+                    shape = (h, m)
+                else:
+                    data = [1 / 16] * 4
+                    shape = (m, h)
+                weights[prefix + f'mlp.experts.{expert}.{part}_proj.weight'] = shape, data
+                parts.append((np.asarray(data, dtype='<f2').tobytes(), 2 * math.prod(shape)))
+            hashes[layer, expert] = digest(parts)
 
     header, size = {}, 0
     for name, (shape, _) in weights.items():
@@ -221,7 +235,7 @@ def one(events, kind, **fields):
     return matches[0]
 
 
-def reject_worker(build, model, folder, env, row, error):
+def reject_worker(build, model, folder, env, row, error, *, after_load=False):
     """/**
      * 直接走正式协调器，要求就绪前非零退出，并取得指定 worker 诊断。
      * @param build 已构建的服务目录。
@@ -230,6 +244,7 @@ def reject_worker(build, model, folder, env, row, error):
      * @param env 正式配置生成的子进程环境。
      * @param row 保存实际退出码和原始诊断。
      * @param error 预期错误类别，双卡负例故意让协调器的设备数违反单卡要求。
+     * @param after_load 为真时必须已经加载专家且尚未完成服务就绪。
      */"""
     folder.mkdir()
     with (folder / 'native.stdout.log').open('wb') as out, \
@@ -249,7 +264,8 @@ def reject_worker(build, model, folder, env, row, error):
     log = (folder / 'native.stderr.log').read_text(errors='replace')
     diagnostics = [s for s in log.splitlines() if 'fastllm_tp_worker: rank=' in s and error in s]
     require(row['exit_code'] == 1 and diagnostics and 'MoE coordinator failed:' in log, log[-1200:])
-    require('[weight-read]' not in log and '[paged-experts] ready' not in log, 'worker read payload or started')
+    require(('[weight-read]' in log) == after_load and ('[paged-experts] ready' in log) == after_load,
+            'wrong worker rejection phase')
     row['diagnostic'] = diagnostics
     if error == KV_ERROR:
         cap = one(records(log), 'capacity')
@@ -266,7 +282,7 @@ def check_start(folder, cfg, case, family, hashes, payload, row):
      * @param case 用例规格。
      * @param family 模型组。
      * @param hashes 由源文件生成的完整专家行摘要。
-     * @param payload 小模型的预期磁盘字节。
+     * @param payload 小模型的预期磁盘字节或大模型的流式逐字节核对函数。
      * @param row 保存本次实际容量和位置。
      * @return 以层号、存储类型及槽序号索引的初始记录。
      */"""
@@ -275,11 +291,11 @@ def check_start(folder, cfg, case, family, hashes, payload, row):
     require(delim and '[paged-experts] route' not in head, 'missing clean initialization boundary')
     events = records(head)
     layers, experts = cfg['num_hidden_layers'], cfg['num_experts']
-    size = BIG if family == 'pressure' else ROW
+    size = 6 * cfg['hidden_size'] * cfg['moe_intermediate_size']
     full = layers * experts * size
     disk = case.get('disk', False)
-    budget = case.get('budget', layers * experts) * size
-    if disk and 'budget' not in case:
+    budget = case.get('budget_bytes', case.get('budget', layers * experts) * size)
+    if disk and 'budget' not in case and 'budget_bytes' not in case:
         available = [one(events, 'host')['available']]
         available.extend(max(0, c['limit'] - c['used']) for c in select(events, 'cgroup'))
         row['available_bytes'] = available
@@ -292,11 +308,15 @@ def check_start(folder, cfg, case, family, hashes, payload, row):
     require(reads and any('.experts.' in name for name in reads) == (not restored), 'source payload reads')
     if disk:
         cache = Path(row['config']['file'])
-        require(cache.read_bytes() == payload, 'expert cache bytes differ from checkpoint')
+        if callable(payload):
+            payload(cache)
+        else:
+            require(cache.read_bytes() == payload, 'expert cache bytes differ from checkpoint')
         row['cache_file'] = str(cache)
 
     cap = row['capacity'] = one(events, 'capacity')
-    kv = 4 * (TOKENS if family == 'pressure' else 2048) * cfg['num_key_value_heads'] * cfg['head_dim'] * layers
+    tokens = case.get('tokens', TOKENS if family == 'pressure' else 2048)
+    kv = 4 * tokens * cfg['num_key_value_heads'] * cfg['head_dim'] * layers
     require(cap['minimum'] == layers * cfg['num_experts_per_tok'] * size and cap['kv'] == kv, cap)
     if case.get('tight'):
         spare = cap['free'] - cap['nonpaged']

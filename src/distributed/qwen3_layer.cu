@@ -1009,7 +1009,10 @@ struct Qwen3LayerExecutor::Impl {
         }
         kvCache.resize(p.layerCount, nullptr);
         for (auto &cache : kvCache) {
-            Cuda(cudaMalloc(reinterpret_cast<void**>(&cache), bytes));
+            auto status = cudaMalloc(reinterpret_cast<void**>(&cache), bytes);
+            if (status != cudaSuccess)
+                throw std::runtime_error("MoE KV allocation bytes=" + std::to_string(bytes) +
+                                         ": " + cudaGetErrorString(status));
             Cuda(cudaMemsetAsync(cache, 0, bytes, stream));
             reservedKVBytes += bytes;
         }

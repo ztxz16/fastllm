@@ -86,7 +86,7 @@ echo "$!" > "$run_dir/pid"
 
 使用确定性 Qwen2 MoE FP16 夹具，无需下载模型。单卡正例使用 GPU 0 上的进程 Eager，
 关闭 Graph 和前缀缓存。双卡只验证 worker 拒绝。运行前确认 GPU 空闲，保留至少 3 GiB 磁盘。
-[Python 测试入口 run_weight_offload_paging.py:511](../../test/distributed/run_weight_offload_paging.py#L511)
+[Python 测试入口 run_weight_offload_paging.py:531](../../test/distributed/run_weight_offload_paging.py#L531)
 接收 `--build`、`--output`，可用 `--family` 独立复测下列组。默认 45 项，计入全显存对照。
 
 | 组别 | 数量 | 主要判据 |
@@ -98,20 +98,48 @@ echo "$!" > "$run_dir/pid"
 
 [Python 夹具 run_weight_offload_paging.py:99](../../test/distributed/run_weight_offload_paging.py#L99)
 用零尾构建逻辑大小约 1.5 GiB 的稠密权重，正式加载器读取完整矩阵。
-[C++ 行摘要 paged_expert_weights.cpp:195](../../src/paged_expert_weights.cpp#L195)
+[C++ 行摘要 paged_expert_weights.cpp:136](../../src/paged_expert_weights.cpp#L136)
 仅在权重跟踪和 `FASTLLM_PAGED_EXPERT_AUDIT=1` 同时开启时读回。
 [CUDA C++ 专家计算 qwen3_layer.cu:796](../../src/distributed/qwen3_layer.cu#L796)
 提供实际权重指针和路由索引。
-[Python 初始检查 run_weight_offload_paging.py:261](../../test/distributed/run_weight_offload_paging.py#L261)
-与[逐请求检查 run_weight_offload_paging.py:327](../../test/distributed/run_weight_offload_paging.py#L327)
+[Python 初始检查 run_weight_offload_paging.py:277](../../test/distributed/run_weight_offload_paging.py#L277)
+与[逐请求检查 run_weight_offload_paging.py:347](../../test/distributed/run_weight_offload_paging.py#L347)
 独立复算行摘要、槽位替换及每个 Token 对应的专家，逐请求与同形状全显存生成比较。
 读回包含同步，不计性能。普通四层预算按每行 336 字节缩放，自动预算使用现场可用内存，
 未构造 14/16 GiB 容器边界或前置哈希路由。
 
+## 第五轮专家分页容量边界
+
+[Python 入口 run_weight_offload_limits.py:333](../../test/distributed/run_weight_offload_limits.py#L333)
+接收 `--build`、`--output` 和可选 `--family`。默认 39 项，含独立 CPU 预算验证 19 项和实际模型流程 20 项。
+先确认 4 张 GPU 空闲，运行时单卡分页仅使用 GPU 0。测试自行生成稀疏文件，实际执行采用稠密 FP16 矩阵。
+模型生成后至少留 17 GiB 给缓存和报告。测试不修改服务器 cgroup。
+
+| 组别 | 数量 | 主要判据 |
+| --- | ---: | --- |
+| planner | 19 | 4 层各 4 行，逻辑行精确为 1 GiB。8 项显式预算与 11 项自动预算，覆盖 16/14 GiB、各少一字节、10 GiB 预留、主机和父组限额、v1 及信息缺失。 |
+| small | 3 | 两层各 4 个专家，全显存对照、恰好 8 行成功、少一行在读权重前拒绝。 |
+| vram | 7 | 单层 4 个专家，每行 384 MiB，top_k=2。全显存对照，空闲 4 槽、受限 2 槽和手动 K=2 建槽后 KV 申请失败。 |
+| host | 10 | 4 层各 4 个专家，EP4 全显存对照，单卡磁盘开关各测 16/10/8/4 GiB，再读实际容器可用量自动规划。 |
+
+[C++ 容量规划 paged_expert_budget.h:21](../../src/paged_expert_budget.h#L21) 读取主机和容器信息，
+[自动预算 paged_expert_budget.h:89](../../src/paged_expert_budget.h#L89) 与[逐层行数 paged_expert_budget.h:116](../../src/paged_expert_budget.h#L116)
+由推理进程和[独立预算程序 paged_expert_budget_check.cpp:10](../../test/distributed/paged_expert_budget_check.cpp#L10) 共用。
+后者读取 Python 生成的隔离文件快照，不分配权重。推理进程始终读取实际系统路径。
+[CUDA C++ 连续 KV 预留 qwen3_layer.cu:1003](../../src/distributed/qwen3_layer.cu#L1003)
+失败时报告申请字节数和 CUDA 错误。[Python 检查 run_weight_offload_limits.py:193](../../test/distributed/run_weight_offload_limits.py#L193)
+要求两个手动槽已装入正确权重，且可用显存不足以再容纳 384 MiB KV。
+
+单个路由专家含三个等大的 FP16 矩阵，行长必须是 6 的倍数。实测维度为 5464 × 32752，
+每行 1073741568 字节，距 1 GiB 少 256 字节。显式预算仍按完整 GiB 设置。
+四层全量权重加运行开销超出单张 16 GB 卡，因此仅该组用同一模型的四卡 EP 全显存输出作跨拓扑对照。
+[Python 逐块核对 run_weight_offload_limits.py:139](../../test/distributed/run_weight_offload_limits.py#L139)
+对照原始分片的全部专家字节。所有生成使用相同输入和贪心配置，含基线自检，禁用 Graph 和前缀缓存，不计性能。
+
 ## 判定与报告
 
 - PD 通过 [Python 控制客户端 http.py:14](../../tools/fastllm_pytools/pd/http.py#L14) 携带本次服务的凭据访问健康接口。[启动检查 run_weight_offload_pd.py:49](../../test/distributed/run_weight_offload_pd.py#L49) 允许连接尚未建立、超时或 HTTP 503 时重试，认证失败直接报告状态码。先确认 P 就绪，再启动 D。D 端两个负例必须在加载权重前按预期拒绝。
-- 开启专家分页时，[C++ worker tp_worker.cpp:185](../../tools/src/tp_worker.cpp#L185) 在加载阶段创建执行器，普通 TP 的 [CUDA 页池 qwen3_layer.cu:1132](../../src/distributed/qwen3_layer.cu#L1132) 可提前预留容量。[Python 会话 qwen3_process_session.py:152](../../tools/fastllm_pytools/qwen3_process_session.py#L152) 区分首次就绪与卸载。[资源检查 tp_graph.py:120](../../tools/fastllm_pytools/tp_graph.py#L120) 要求首次就绪时活动页、缓存页和历史计数均为零，卸载后还要求页池容量为零。
+- 开启专家分页时，[C++ worker tp_worker.cpp:185](../../tools/src/tp_worker.cpp#L185) 在加载阶段创建执行器，普通 TP 的 [CUDA 页池 qwen3_layer.cu:1137](../../src/distributed/qwen3_layer.cu#L1137) 可提前预留容量。[Python 会话 qwen3_process_session.py:152](../../tools/fastllm_pytools/qwen3_process_session.py#L152) 区分首次就绪与卸载。[资源检查 tp_graph.py:120](../../tools/fastllm_pytools/tp_graph.py#L120) 要求首次就绪时活动页、缓存页和历史计数均为零，卸载后还要求页池容量为零。
 - 单卡线程用例请求完整 logits。[全显存路径 qwen3.cpp:3081](../../src/models/qwen3.cpp#L3081) 调用 [C++ 全词表采样 fastllm.cpp:3612](../../src/fastllm.cpp#L3612)，温度为 0 时直接选取允许范围内的最大值，同分取较小 token ID。[卸载路径 qwen3.cpp:3254](../../src/models/qwen3.cpp#L3254) 走 [C++ 采样块 llmsamplingblock.cpp:935](../../src/blocks/llmsamplingblock.cpp#L935) 的 Top-1 分支。两条路径均用实际返回的 token 参加比较。
 - [Python 检查器 run_weight_offload_batch.py:160](../../test/distributed/run_weight_offload_batch.py#L160) 分别记录目标权重搬运量和生成结果。只有通过自身校验的全显存输出才能用作同形状对照。基线无效时仍核对卸载输出和搬运证据，依赖该基线的用例判 FAIL。修复后重跑原 12 项，保留旧报告。
 - 正向生成按同模型、同拓扑、同后端的全显存 Eager 对照。固定输入 token、输出长度、EOS、采样、KV 类型、前缀缓存和 Graph 关闭状态。逐请求按 `exact → top5 → top5_near_tie` 比较，保留已失败等级的 WARNING，首次通过后的等级记 SKIP。[IMPLEMENTATION_CHECKLIST.md:111](IMPLEMENTATION_CHECKLIST.md#L111)
