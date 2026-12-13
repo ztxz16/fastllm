@@ -739,15 +739,12 @@ if (USE_CUDA)
         endif()
         if (NOT CUDA_NO_TENSOR_CORE)
             list(APPEND FASTLLM_CUDA_SM120_SOURCES src/devices/cuda/linear/fastllm-basalt-i8-sm120.cu
-                src/devices/cuda/models/qwen4-gdn-prefill-sm120.cu
                 src/devices/cuda/models/qwen4-hc-prefill-sm120.cu
                 src/devices/cuda/models/qwen4-w8a16-prefill-sm120.cu
                 src/devices/cuda/linear/fastllm-fp8-small-sm120.cu
                 src/devices/cuda/moe/fastllm-nvfp4-tma-moe-sm120.cu
                 src/devices/cuda/gguf_mmq/fastllm-gguf-moe-w8a8-sm120.cu
                 src/devices/cuda/gguf_mmq/fastllm-gguf-linear-w8a8-sm120.cu)
-            set_property(SOURCE src/devices/cuda/models/qwen4-fusion-backend.cpp
-                APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_QWEN4_GDN_SM120)
             set_property(SOURCE src/devices/cuda/models/qwen4-fusion-backend.cpp src/devices/cuda/models/qwen4-hc-q8.cu
                 APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_ENABLE_QWEN4_HC_SM120)
             set_property(SOURCE src/devices/cuda/linear/fastllm-linear-fp16.cu src/devices/cuda/models/qwen4-fusion-backend.cpp
@@ -1067,6 +1064,46 @@ if (FASTLLM_CUDA_SM120_SOURCES)
             "--expt-relaxed-constexpr")
     endif()
     set(FASTLLM_CUDA_SM120_OBJECTS $<TARGET_OBJECTS:fastllm_cuda_sm120>)
+endif()
+
+set(FASTLLM_QWEN4_GDN_PREFILL_ARCHS "")
+set(FASTLLM_QWEN4_GDN_SM89_ENABLED OFF)
+set(FASTLLM_QWEN4_GDN_SM120_ENABLED OFF)
+set(FASTLLM_QWEN4_GDN_DEFS "")
+if (USE_CUDA AND NOT USE_ROCM AND NOT CUDA_NO_TENSOR_CORE)
+    set(FASTLLM_GDN_REQ_ARCHS ${FASTLLM_CUDA_ARCHITECTURES})
+    if ("native" IN_LIST FASTLLM_CUDA_ARCHITECTURES)
+        list(APPEND FASTLLM_GDN_REQ_ARCHS ${CMAKE_CUDA_ARCHITECTURES_NATIVE})
+    endif()
+    foreach(arch IN LISTS FASTLLM_GDN_REQ_ARCHS)
+        string(REGEX MATCH "^[0-9]+" num "${arch}")
+        if (num STREQUAL "89" AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 11.8)
+            set(FASTLLM_QWEN4_GDN_SM89_ENABLED ON)
+            list(APPEND FASTLLM_QWEN4_GDN_PREFILL_ARCHS "89${FASTLLM_LLM_CUDA_ARCH_SUFFIX}")
+        endif()
+    endforeach()
+    if (FASTLLM_CUTLASS_FP8_SM120_ENABLED AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.9)
+        set(FASTLLM_QWEN4_GDN_SM120_ENABLED ON)
+        list(APPEND FASTLLM_QWEN4_GDN_PREFILL_ARCHS "120f${FASTLLM_LLM_CUDA_ARCH_SUFFIX}")
+    endif()
+    list(REMOVE_DUPLICATES FASTLLM_QWEN4_GDN_PREFILL_ARCHS)
+endif()
+if (FASTLLM_QWEN4_GDN_PREFILL_ARCHS)
+    add_library(fastllm_qwen4_gdn_prefill OBJECT src/devices/cuda/models/qwen4-gdn-prefill-sm120.cu)
+    set_target_properties(fastllm_qwen4_gdn_prefill PROPERTIES
+        CUDA_ARCHITECTURES "${FASTLLM_QWEN4_GDN_PREFILL_ARCHS}"
+        POSITION_INDEPENDENT_CODE ON)
+    if (FASTLLM_QWEN4_GDN_SM89_ENABLED)
+        list(APPEND FASTLLM_QWEN4_GDN_DEFS FASTLLM_ENABLE_QWEN4_GDN_SM89)
+    endif()
+    if (FASTLLM_QWEN4_GDN_SM120_ENABLED)
+        list(APPEND FASTLLM_QWEN4_GDN_DEFS FASTLLM_ENABLE_QWEN4_GDN_SM120)
+    endif()
+    target_compile_definitions(fastllm_qwen4_gdn_prefill PRIVATE ${FASTLLM_QWEN4_GDN_DEFS})
+    set_property(SOURCE src/devices/cuda/models/qwen4-fusion-backend.cpp
+        APPEND PROPERTY COMPILE_DEFINITIONS ${FASTLLM_QWEN4_GDN_DEFS})
+    set(FASTLLM_QWEN4_GDN_PREFILL_OBJECTS $<TARGET_OBJECTS:fastllm_qwen4_gdn_prefill>)
+    message(STATUS "Qwen4 resident GDN prefill architectures: ${FASTLLM_QWEN4_GDN_PREFILL_ARCHS}")
 endif()
 
 if (FASTLLM_MIMO_EP8_MEGA_ENABLED)
@@ -1412,7 +1449,7 @@ if (PY_API)
 
     include_directories(third_party/pybind11/include)
     file(GLOB FASTLLM_CXX_HEADERS include/**/*.h)
-    add_library(pyfastllm MODULE src/pybinding.cpp ${FASTLLM_LARGE_MODEL_SOURCES} ${FASTLLM_CXX_SOURCES} ${FASTLLM_CXX_HEADERS} ${FASTLLM_CUDA_SOURCES} ${FASTLLM_CUDA_SM120_OBJECTS} ${FASTLLM_CUDA_SM90_OBJECTS} ${FASTLLM_DSA_BLACKWELL_OBJECTS} ${FASTLLM_NAIVE_INDEXER_OBJECTS} ${FASTLLM_MXFP8_LINEAR_OBJECTS} ${FASTLLM_MIMO_EP8_MEGA_OBJECTS} ${FASTLLM_NAIVE_FLEX_OBJECTS} ${FASTLLM_GLM53_FLASHINFER_OBJECTS} ${FASTLLM_DSV41_FLASHINFER_OBJECTS} ${FASTLLM_TFACC_SOURCES} ${FASTLLM_TOPS_SOURCES})
+    add_library(pyfastllm MODULE src/pybinding.cpp ${FASTLLM_LARGE_MODEL_SOURCES} ${FASTLLM_CXX_SOURCES} ${FASTLLM_CXX_HEADERS} ${FASTLLM_CUDA_SOURCES} ${FASTLLM_CUDA_SM120_OBJECTS} ${FASTLLM_QWEN4_GDN_PREFILL_OBJECTS} ${FASTLLM_CUDA_SM90_OBJECTS} ${FASTLLM_DSA_BLACKWELL_OBJECTS} ${FASTLLM_NAIVE_INDEXER_OBJECTS} ${FASTLLM_MXFP8_LINEAR_OBJECTS} ${FASTLLM_MIMO_EP8_MEGA_OBJECTS} ${FASTLLM_NAIVE_FLEX_OBJECTS} ${FASTLLM_GLM53_FLASHINFER_OBJECTS} ${FASTLLM_DSV41_FLASHINFER_OBJECTS} ${FASTLLM_TFACC_SOURCES} ${FASTLLM_TOPS_SOURCES})
     target_link_libraries(pyfastllm PUBLIC pybind11::module ${FASTLLM_LINKED_LIBS})
     pybind11_extension(pyfastllm)
 else()
@@ -1451,6 +1488,10 @@ if (FASTLLM_CUDA_SM120_SOURCES)
     # fastllm consumer gets the implementations referenced by the core code.
     target_link_libraries(
         fastllm INTERFACE $<TARGET_OBJECTS:fastllm_cuda_sm120>)
+endif()
+if (TARGET fastllm_qwen4_gdn_prefill)
+    target_link_libraries(
+        fastllm INTERFACE $<TARGET_OBJECTS:fastllm_qwen4_gdn_prefill>)
 endif()
 
 if (FASTLLM_GLM53_FLASHINFER_SM120_ENABLED)
@@ -4935,6 +4976,7 @@ if (UNIT_TEST)
         set_target_properties(cuda_qwen4_confidence_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
         fastllm_add_checked_test(cuda_qwen4_confidence cuda_qwen4_confidence_test "PASS MTP confidence" 600)
         set_tests_properties(cuda_qwen4_confidence PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+
 
         add_executable(cuda_gguf_t8_extended_test test/basic/test_cuda_gguf_t8_extended.cu)
         target_link_libraries(cuda_gguf_t8_extended_test PRIVATE fastllm)
