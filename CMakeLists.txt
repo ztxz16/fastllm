@@ -800,6 +800,10 @@ if (BUILD_PROCESS_TP)
         if(NOT FASTLLM_PROCESS_CUBLAS OR NOT FASTLLM_PROCESS_CUBLASLT)
             message(FATAL_ERROR "Process TP layer execution requires cuBLAS and cuBLASLt")
         endif()
+        add_executable(fastllm_weight_slot_check EXCLUDE_FROM_ALL test/distributed/weight_slot_check.cpp)
+        target_include_directories(fastllm_weight_slot_check PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        target_link_libraries(fastllm_weight_slot_check PRIVATE fastllm_weight_offload fastllm_tp_weights
+            ${FASTLLM_PROCESS_CUBLAS} ${FASTLLM_PROCESS_CUDART})
         add_library(fastllm_tp_layer STATIC src/distributed/qwen3_layer.cu
             src/distributed/process_allreduce.cu src/distributed/sm70_expert_gemm.cu)
         target_include_directories(fastllm_tp_layer PRIVATE ${PROJECT_SOURCE_DIR}/third_party/cutlass/include)

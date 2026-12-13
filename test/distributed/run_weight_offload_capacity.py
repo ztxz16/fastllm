@@ -149,17 +149,17 @@ def pressure(cuda, row, overhead):
         require(row['recovered_bytes'] >= before - 64 * MIB, 'target GPU memory not recovered')
 
 
-def flags_for(mode, step):
+def flags_for(mode, step, *, budget_gib=1):
     if mode == 'baseline':
         return []
     if mode == 'prefetch':
         return [ENABLE, '--offload-group-size', '1', '--offload-num-in-group', '1',
                 '--offload-prefetch-step', str(step)]
-    return [ENABLE, '--cpu-offload-gb', '1', '--cpu-offload-params', TARGET, '--offload-backend', mode]
+    return [ENABLE, '--cpu-offload-gb', str(budget_gib), '--cpu-offload-params', TARGET, '--offload-backend', mode]
 
 
 def invoke(build, model, folder, devices, row, sizes):
-    flags = flags_for(row['mode'], row['step'])
+    flags = flags_for(row['mode'], row['step'], budget_gib=math.ceil(sizes[TARGET] / (1 << 30)))
     env = worker_environment(args_for(model, flags + ['--threads', '1'], folder, devices))
     env.update(FASTLLM_WEIGHT_OFFLOAD_TRACE='1', FASTLLM_WEIGHT_OFFLOAD_CHECK_WEIGHTS=','.join(sizes))
     request = folder / 'request.json'
@@ -167,6 +167,8 @@ def invoke(build, model, folder, devices, row, sizes):
     command = [str(build / 'fastllm_tp_generate'), '--worker', str(build / 'fastllm_tp_worker'),
                '--devices', ','.join(map(str, devices)), '--model', str(model), '--request', str(request),
                '--trace-logits', '1', '--page-size', '128', '--tokens', '256']
+    if row.get('max_tensor_bytes') is not None:
+        command.extend(['--max-tensor-bytes', str(row['max_tensor_bytes'])])
     keys = ('FASTLLM_WORKER_WEIGHT_OFFLOAD', 'FASTLLM_WEIGHT_OFFLOAD_TRACE', 'FASTLLM_WEIGHT_OFFLOAD_CHECK_WEIGHTS',
             'CUDA_VISIBLE_DEVICES', 'FASTLLM_CUDA_GRAPH', 'CUDA_MODULE_LOADING')
     row.update(flags=flags, command=shlex.join(command), environment={k: env.get(k) for k in keys})
@@ -213,7 +215,7 @@ def check_storage(records, sizes, mode, *, cpu=None):
     return digests
 
 
-def check_pool(records, sizes, step, oom, *, forwards=REQUEST['max_new_tokens'], attention_rank=None):
+def check_pool(records, sizes, step, oom, *, forwards=REQUEST['max_new_tokens'], attention_rank=None, layers=(0, 1)):
     """/**
      * 核对建池预算、实际分配量及每个布局在两层多轮前向中的地址与事件顺序。
      * @param records 单 rank 按出现顺序提取的记录。
@@ -222,9 +224,13 @@ def check_pool(records, sizes, step, oom, *, forwards=REQUEST['max_new_tokens'],
      * @param oom 是否要求在分配双槽之前拒绝。
      * @param forwards 该组实际执行的前向次数。
      * @param attention_rank 串行逐卡发单时本卡处理注意力的轮次。稠密模型每轮都处理，传 None。
+     * @param layers 按前向顺序选择的两个层号。槽号按卸载顺序分配。
      * @return 建池前空闲字节数。
      */"""
-    layouts = {name.split('.', 3)[3]: size for name, size in sizes.items() if name.startswith('model.layers.0.')}
+    require(len(set(layers)) == len(layers) == 2 and step in (1, 2), 'invalid two-layer fixture')
+    slots = {layer: i % step for i, layer in enumerate(layers)}
+    layouts = {name.split('.', 3)[3]: size for name, size in sizes.items()
+               if name.startswith(f'model.layers.{layers[0]}.')}
     slot = sum(layouts.values())
     caps = [item for kind, item in records if kind == 'capacity']
     require(len(caps) == 1 and caps[0]['mode'] == 'prefetch' and int(caps[0]['step']) == step
@@ -240,31 +246,31 @@ def check_pool(records, sizes, step, oom, *, forwards=REQUEST['max_new_tokens'],
         return free
 
     require(free >= step * slot, f'insufficient free bytes {free=} {slot=}')
-    initial = [('h2d', layer) for layer in range(step)]
+    initial = [('h2d', layer) for layer in layers[:step]]
     addresses = {}
     for layout, size in layouts.items():
         expected = initial.copy()
         for turn in range(forwards):
-            for layer in (0, 1):
+            for index, layer in enumerate(layers):
                 expected.append(('begin', layer))
                 # EP 每轮都执行本地专家，空闲 Attention 副本跳过注意力、路由和共享专家。
                 if attention_rank is None or turn == attention_rank or layout.startswith('mlp.experts.'):
                     expected.append(('use', layer))
-                expected.extend([('end', layer), ('h2d', (layer + step) % 2)])
+                expected.extend([('end', layer), ('h2d', layers[(index + step) % 2])])
 
         events = []
         for kind, item in records:
             if kind == 'layer':
                 action = 'begin' if 'begin' in item else 'end'
                 layer = int(item[action])
-                require(int(item['slot']) == layer % step, f'wrong slot {item}')
+                require(int(item['slot']) == slots[layer], f'wrong slot {item}')
                 events.append((action, layer))
             if kind != 'offload' or item['event'] == 'host' or not item['name'].endswith('.' + layout):
                 continue
             layer = int(item['name'].split('.')[2])
             ptr = item['ptr']
             require(int(item['bytes']) == size and int(ptr, 16) > 0, f'wrong transfer {item}')
-            require(addresses.setdefault((layout, layer % step), ptr) == ptr, f'address changed {item}')
+            require(addresses.setdefault((layout, slots[layer]), ptr) == ptr, f'address changed {item}')
             events.append((item['event'], layer))
         require(events == expected, f'{layout} unexpected prefetch order {events}')
     require(len(set(addresses.values())) == step * len(layouts), 'aliased slot buffers')
@@ -318,6 +324,8 @@ def validate(row, report, log, sizes, baseline):
     tight = row['constrained']
     oom = tight and (mode == 'copy' or step == 2)
     row['observed_error'] = report.get('error', '')
+    if row.get('max_tensor_bytes') is not None:
+        require(report.get('max_tensor_bytes') == str(row['max_tensor_bytes']), 'wrong native tensor limit')
     require(report['execution'] == 'eager', 'unexpected generation backend')
     if not report.get('shutdown_complete') or not row.get('workers_reaped'):
         raise AssertionError('incomplete shutdown')
@@ -379,10 +387,14 @@ def validate(row, report, log, sizes, baseline):
     return dict(report=report, digests=digests)
 
 
-def run_family(cuda, build, output, devices, family, rows, metadata):
+def run_family(cuda, build, output, devices, family, rows, metadata, *,
+               config=None, target_free_bytes=None, max_tensor_bytes=None):
     tp = len(devices)
     model = output / f'tp{tp}_{family}'
-    config = model_config(tp, family)
+    if config is None:
+        config = model_config(tp, family)
+    if target_free_bytes is None:
+        target_free_bytes = TARGET_FREE[family]
     sizes = rank_sizes(config, tp)
     slot = sum(size for name, size in sizes.items() if name.startswith('model.layers.0.'))
     metadata['models'][model.name] = dict(config=config, local_bytes=sizes)
@@ -399,7 +411,7 @@ def run_family(cuda, build, output, devices, family, rows, metadata):
             row = dict(case=name, backend='CUDA Eager ' + mode, model=model.name, dtype='F16', tp=tp,
                        step=step, mode=mode, constrained=tight, status='FAIL', reason='',
                        weight_bytes=sizes[TARGET], slot_bytes=slot if step else None,
-                       target_free_bytes=TARGET_FREE[family] if tight else None)
+                       target_free_bytes=target_free_bytes if tight else None, max_tensor_bytes=max_tensor_bytes)
             rows.append(row)
             print(name, 'START', flush=True)
             try:

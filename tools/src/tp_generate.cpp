@@ -559,6 +559,7 @@ void Serve(ProcessGroup &group, SessionSocket &socket, bool trace, Json::object 
  * 从 token ID 文件或常驻控制通道执行真实生成；文本和聊天模板由 Python 前端负责。
  * @param argc/argv --worker、--model 必填，--request 与 --session-fd 二选一，--devices 默认 0,1；
  *                 --trace-logits 1 开启有界诊断，默认不保留词表历史。
+ *                 --max-tensor-bytes 指定每个 rank 单张量的读取上限，默认 1 GiB。
  * @return 0 表示生成、KV 释放和 worker 回收均成功；否则 JSON 含错误及部分输出。
  */
 int main(int argc, char **argv) {
@@ -572,10 +573,29 @@ int main(int argc, char **argv) {
             const std::string key = argv[i];
             if (i + 1 == argc || (key != "--worker" && key != "--model" && key != "--request" &&
                 key != "--devices" && key != "--trace-logits" && key != "--session-fd" &&
-                key != "--cancel-fd" && key != "--cuda-graph" && key != "--custom-allreduce" && key != "--prefix-cache" && key != "--page-size" && key != "--tokens") || !args.emplace(key, argv[i+1]).second) {
+                key != "--cancel-fd" && key != "--cuda-graph" && key != "--custom-allreduce" && key != "--prefix-cache" &&
+                key != "--page-size" && key != "--tokens" && key != "--max-tensor-bytes") ||
+                !args.emplace(key, argv[i+1]).second) {
                 throw std::runtime_error("invalid/duplicate generation argument");
             }
         }
+
+        // 只扩大显式指定的每 rank 单张量读取上限。未设置时沿用 ProcessGroup 的默认值。
+        uint64_t maxTensorBytes = 0;
+        if (args.count("--max-tensor-bytes")) {
+            const auto &value = args.at("--max-tensor-bytes");
+            if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos)
+                throw std::invalid_argument("--max-tensor-bytes must be a positive uint64");
+            try {
+                maxTensorBytes = std::stoull(value);
+            } catch (const std::out_of_range &) {
+                throw std::invalid_argument("--max-tensor-bytes must be a positive uint64");
+            }
+            if (!maxTensorBytes)
+                throw std::invalid_argument("--max-tensor-bytes must be a positive uint64");
+            report["max_tensor_bytes"] = std::to_string(maxTensorBytes);
+        }
+
         bool trace = false;
         if (args.count("--trace-logits")) {
             if (args.at("--trace-logits") != "1" && args.at("--trace-logits") != "0") {
@@ -631,7 +651,11 @@ int main(int argc, char **argv) {
                 {"gpu", worker.deviceName}, {"cuda_runtime_version", worker.cudaRuntimeVersion}, {"nccl_version", worker.ncclVersion}});
         }
         report["workers"] = workers;
-        group.LoadQwen3(fs::absolute(args.at("--model")).string());
+        const auto model = fs::absolute(args.at("--model")).string();
+        if (maxTensorBytes)
+            group.LoadQwen3(model, maxTensorBytes);
+        else
+            group.LoadQwen3(model);
         if (session) {
             Serve(group, *session, trace, report, cancellation.get());
         } else {

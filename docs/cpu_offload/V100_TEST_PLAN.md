@@ -57,16 +57,16 @@ echo "$!" > "$run_dir/pid"
 
 ## 第二轮显存边界
 
-运行 [run_weight_offload_capacity.py:424](../../test/distributed/run_weight_offload_capacity.py#L424)，指定已有构建目录和 `--devices 0,1,2,3`。单卡与 TP4 顺序执行，每种拓扑各 10 项。仅复测预取时追加 `--family pool`，每种拓扑保留全显存基线和 4 个预取用例。无需下载模型，预留约 10 GiB 磁盘空间用于两种拓扑的本轮输入和日志。先确认四卡空闲。保留首轮结果，第二轮独立计数。
+运行 [run_weight_offload_capacity.py:436](../../test/distributed/run_weight_offload_capacity.py#L436)，指定已有构建目录和 `--devices 0,1,2,3`。单卡与 TP4 顺序执行，每种拓扑各 10 项。仅复测预取时追加 `--family pool`，每种拓扑保留全显存基线和 4 个预取用例。无需下载模型，预留约 10 GiB 磁盘空间用于两种拓扑的本轮输入和日志。先确认四卡空闲。保留首轮结果，第二轮独立计数。
 
 | 每种拓扑 | 空闲对照 | 仅逻辑卡 0 受限 | 验收对象 |
 | --- | --- | --- | --- |
 | 单层模块 | 全显存、显式 copy、UVA | copy、UVA | LOAD-26 在首次副本申请时报 OOM，LOAD-27 从映射地址读取，整块副本申请和 H2D 均为零 |
 | 两层预取 | 全显存、双槽、单槽 | 双槽、单槽 | LOAD-28 双槽在建池阶段拒绝，LOAD-29 单槽跨层、跨轮复用并返回正确输出 |
 
-- [Python 夹具 run_weight_offload_capacity.py:45](../../test/distributed/run_weight_offload_capacity.py#L45) 按 TP 数扩大中间维，分块写入固定种子的 FP16 权重。正式入口的[单分片上限 process_group.h:168](../../include/distributed/process_group.h#L168) 为 1 GiB。每 rank 的模块副本为 768 MiB，预取槽约 338～344 MiB，模块分配或直读前实测余量须在 512 ± 64 MiB 内。预取池在常驻权重、分页缓存和前向工作区之前分配，建池时保留 608 ± 32 MiB，实测仍须满足单槽可放、双槽不可放。预取选择第 0、1 层各一组，核对每种布局的复制和读取。原始 GiB 规模、其他并行拓扑和设备拒绝 UVA 的场景另验。
-- [Python 施压 run_weight_offload_capacity.py:123](../../test/distributed/run_weight_offload_capacity.py#L123) 按同配置空闲对照标定，父进程通过 CUDA Runtime 实际分配显存，在原生进程组退出后释放。使用 [C++ 进程生成入口 tp_generate.cpp:634](../../tools/src/tp_generate.cpp#L634) 执行预填充及两次解码。[C++ 日志 weight_trace.h:22](../../include/weight_trace.h#L22) 在 Linux 下先拼接短记录再一次写入，避免多个 rank 将地址拆开。跟踪开启时记录 [UVA 映射 weight_offload.cpp:186](../../src/weight_offload.cpp#L186)、[槽预算 weight_offload.cpp:214](../../src/weight_offload.cpp#L214)、[建池字节 weight_offload.cpp:229](../../src/weight_offload.cpp#L229)、[模块余量 weight_offload.cpp:268](../../src/weight_offload.cpp#L268)和[分配结果 weight_offload.cpp:279](../../src/weight_offload.cpp#L279)。
-- [Python 验收 run_weight_offload_capacity.py:316](../../test/distributed/run_weight_offload_capacity.py#L316) 检查各 rank 的权重位置和摘要、同拓扑生成对照、错误阶段、退出码及 worker 回收。预期 OOM 必须有 rank 0 原生诊断和协调器错误，未产生任何 token。超时、缺少证据、基线失败或未达到目标压力均计 FAIL。
+- [Python 夹具 run_weight_offload_capacity.py:45](../../test/distributed/run_weight_offload_capacity.py#L45) 按 TP 数扩大中间维，分块写入固定种子的 FP16 权重。正式入口的[单分片默认上限 process_group.h:168](../../include/distributed/process_group.h#L168) 为 1 GiB。每 rank 的模块副本为 768 MiB，预取槽约 338～344 MiB，模块分配或直读前实测余量须在 512 ± 64 MiB 内。预取池在常驻权重、分页缓存和前向工作区之前分配，建池时保留 608 ± 32 MiB，实测仍须满足单槽可放、双槽不可放。预取选择第 0、1 层各一组，核对每种布局的复制和读取。原始 GiB 规模、其他并行拓扑和设备拒绝 UVA 的场景另验。
+- [Python 施压 run_weight_offload_capacity.py:123](../../test/distributed/run_weight_offload_capacity.py#L123) 按同配置空闲对照标定，父进程通过 CUDA Runtime 实际分配显存，在原生进程组退出后释放。使用 [C++ 进程生成入口 tp_generate.cpp:654](../../tools/src/tp_generate.cpp#L654) 执行预填充及两次解码。[C++ 日志 weight_trace.h:22](../../include/weight_trace.h#L22) 在 Linux 下先拼接短记录再一次写入，避免多个 rank 将地址拆开。跟踪开启时记录 [UVA 映射 weight_offload.cpp:186](../../src/weight_offload.cpp#L186)、[槽预算 weight_offload.cpp:214](../../src/weight_offload.cpp#L214)、[建池字节 weight_offload.cpp:229](../../src/weight_offload.cpp#L229)、[模块余量 weight_offload.cpp:268](../../src/weight_offload.cpp#L268)和[分配结果 weight_offload.cpp:279](../../src/weight_offload.cpp#L279)。
+- [Python 验收 run_weight_offload_capacity.py:322](../../test/distributed/run_weight_offload_capacity.py#L322) 检查各 rank 的权重位置和摘要、同拓扑生成对照、错误阶段、退出码及 worker 回收。预期 OOM 必须有 rank 0 原生诊断和协调器错误，未产生任何 token。超时、缺少证据、基线失败或未达到目标压力均计 FAIL。
 
 ## 第三轮真实稠密模型
 
@@ -233,6 +233,31 @@ copy 负例要求 HTTP 503、故障服务不健康且占用请求数归零、服
 仅在进程组回收完成后写入标志。[C++ 副本 pd_execution.cpp:24](../../src/distributed/pd_execution.cpp#L24)
 同时确认会话失败与进程组回收后关闭准入，在原有租约与身份检查之后清理本地导出和执行记录。
 正常会话仍向 worker 发送释放和结束命令。
+
+## 第九轮单卡大张量
+
+运行 [Python 入口 run_weight_offload_gib.py:165](../../test/distributed/run_weight_offload_gib.py#L165)，
+指定 `--build` 和 `--output`，仅暴露 GPU 0，关闭 Graph，设置 CUDA 模块提前加载。
+使用已有的进程生成和 worker 目标，另构建 [CMakeLists.txt:803](../../CMakeLists.txt#L803) 的独立连续槽检查。
+本轮共 19 项，可重复指定 `--family` 复测。两套合成 FP16 权重共约 15.02 GiB，建议预留 17 GiB 磁盘。
+连续槽验证最多同时使用 18 GiB 锁页主机内存。无需下载模型。
+
+- **cli，3 项。** [C++ 进程入口 tp_generate.cpp:584](../../tools/src/tp_generate.cpp#L584)
+  支持显式指定 `--max-tensor-bytes`，单位为字节。零、负数、超出 uint64 均须在启动 worker 前拒绝。
+  未传时保留 1 GiB 默认上限。该参数控制加载器的单张量读取上限，CPU 卸载预算和 GPU 容量检查仍独立生效。
+- **module，7 项。** [Python 模型构造 run_weight_offload_gib.py:33](../../test/distributed/run_weight_offload_gib.py#L33)
+  生成一层 Qwen3，融合 Gate/Up 形状为 [393216,8192]。默认上限和 6442450943 字节上限均须在读权重前拒绝。
+  指定 6442450944 字节后跑全显存基线、空闲与受限的 copy 和 UVA。目标模块进入时保留 4096 ± 64 MiB，
+  copy 须在首次整块申请时报 OOM，UVA 须通过映射地址直接生成。核对实际后端、完整摘要、生成结果和回收。
+- **pool，5 项。** 正式 Qwen3 生成，两层各自的 FP16 布局合计恰为 3 GiB。全显存基线、空闲双槽与单槽、
+  受限双槽与单槽。Python 使用 CUDA Runtime 占用显存，按建池前 4096 ± 32 MiB 校准。
+  受限双槽须在建池时拒绝，单槽须在两层之间交替复用并完成预填充和两次解码。
+- **slot，4 项。** [C++ 独立检查 weight_slot_check.cpp:48](../../test/distributed/weight_slot_check.cpp#L48)
+  按八层、每四层卸载末层调用正式权重存储。第 3、7 层各有连续 3 GiB、内容不同的 FP16 矩阵。
+  空闲和受限各测步长 1、2。与整层池相同的容量判据下，三个成功计算的用例分别用 cuBLAS 连跑两轮，
+  同流异步读回四份完整权重，逐字节校验 12 GiB。[Python 验收 run_weight_offload_gib.py:97](../../test/distributed/run_weight_offload_gib.py#L97)
+  核对地址、顺序、槽数和 FP32 输出。张量差异记录 WARNING，内容覆盖、形状非法、非有限值或缺失证据判 FAIL。
+  这一组只证明连续槽存储和矩阵计算，单独计数，不计入模型生成。
 
 ## 判定与报告
 
