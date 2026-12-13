@@ -18427,4 +18427,5 @@ namespace fastllm {
                      (std::streamsize)cpu.Count(0) * sizeof(float));
     }
 
+#include "qwen4_exp_packed_prefill.inc"
 }

@@ -127,6 +127,20 @@ namespace fastllm {
         const char *AttentionParallelMediaError() const override;
         bool SetSaveHistoryChat(bool save) override;
         bool SupportsPrefillBatching() const override;
+        int GetPackedPrefillMaxBatch() const override;
+        int GetPackedPrefillMaxTokens() const override;
+        int GetPackedPrefillWaitMs() const override;
+        int GetPackedPrefillMinDecode() const override;
+        bool TryForwardPackedPrefill(
+                const std::vector<ResponseContext *> &contexts,
+                const Data &inputIds,
+                const std::vector<Data *> &attentionMasks,
+                const std::vector<Data *> &positionIds,
+                const std::vector<int> &seqLens,
+                const std::vector<GenerationConfig> &generationConfigs,
+                const LastTokensManager &lastTokens,
+                std::vector<std::vector<float> *> *logits,
+                std::vector<int> &outTokens) override;
         void HintPrefillTokens(const Data *cacheKey, const Data &allInputIds, int chunkSize) override;
         PagedCacheManager *GetPagedKVCacheManager(int layerIndex, bool isKey) const override;
         std::vector<std::pair<int, PagedCacheManager *>> GetPagedKVCacheManagers(

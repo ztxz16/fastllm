@@ -779,6 +779,22 @@ namespace fastllm {
         // target preserves the existing scheduler, and zero wait batches only
         // requests already queued. Unsupported models keep their old policy.
         virtual bool SupportsPrefillBatching() const { return false; }
+        virtual int GetPackedPrefillMaxBatch() const { return 0; }
+        virtual int GetPackedPrefillMaxTokens() const { return 0; }
+        virtual int GetPackedPrefillWaitMs() const { return 0; }
+        virtual int GetPackedPrefillMinDecode() const { return 4; }
+        virtual bool TryForwardPackedPrefill(
+                const std::vector<ResponseContext *> &contexts,
+                const Data &inputIds,
+                const std::vector<Data *> &attentionMasks,
+                const std::vector<Data *> &positionIds,
+                const std::vector<int> &seqLens,
+                const std::vector<GenerationConfig> &generationConfigs,
+                const LastTokensManager &lastTokens,
+                std::vector<std::vector<float> *> *logits,
+                std::vector<int> &outTokens) {
+            return false;
+        }
         // A negative key or unequal keys keep the ordinary scheduler for this pass.
         virtual int GetPrefillBatchKey(const ResponseContext &, int chunkSize) const { return 0; }
         // Stable attention owner while queued; cache ownership is not migrated
