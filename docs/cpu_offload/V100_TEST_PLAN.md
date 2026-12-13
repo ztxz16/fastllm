@@ -82,6 +82,32 @@ echo "$!" > "$run_dir/pid"
 
 [C++ 分片读取顺序 qwen3_shard_loader.cpp:509](../../src/distributed/qwen3_shard_loader.cpp#L509) 按每个文件内的任务序号稳定排序，每轮从各分片取至多一项，融合权重按第一片来源归组。[C++ 派发 qwen3_device_weights.cpp:139](../../src/distributed/qwen3_device_weights.cpp#L139) 仅在稠密 Qwen3 多线程加载时使用此顺序，已确定的 CPU/GPU 清单和本地张量下标不变。串行、单文件和 MoE 沿用原顺序。[Python 时间区间核对 run_weight_offload_real.py:86](../../test/distributed/run_weight_offload_real.py#L86) 依据实际读取线程、文件和起止时间判定是否重叠，任务交错本身不能作为重叠证据。
 
+## 第四轮单卡专家分页
+
+使用确定性 Qwen2 MoE FP16 夹具，无需下载模型。单卡正例使用 GPU 0 上的进程 Eager，
+关闭 Graph 和前缀缓存。双卡只验证 worker 拒绝。运行前确认 GPU 空闲，保留至少 3 GiB 磁盘。
+[Python 测试入口 run_weight_offload_paging.py:511](../../test/distributed/run_weight_offload_paging.py#L511)
+接收 `--build`、`--output`，可用 `--family` 独立复测下列组。默认 45 项，计入全显存对照。
+
+| 组别 | 数量 | 主要判据 |
+| --- | ---: | --- |
+| guards | 15 | 三种非法 K。磁盘关闭、开启时各验 TP、DP、PP、Attention DP、EP 配置拒绝及双卡 worker 读权重前拒绝。PP 只验配置字段。 |
+| capacity | 21 | 4 层、每层 4 个专家、top_k=2，反序存储，核对逐层初始槽号、地址和完整行摘要。覆盖默认、auto、手动 K、CPU 预算不足、磁盘逐字节对照、重启及同路径替换 E2。 |
+| disk | 2 | 2 层、每层 6 个专家，CPU 和 GPU 各两槽。首层依次选择 C、D、E、E、D，核对 C 原槽被 E 复用，磁盘到 CPU 再到 GPU 的地址、内容与顺序。 |
+| pressure | 7 | 单层 4 个专家，top_k=1，单行 384 MiB。空闲校准后父进程占用显存。预留 128 MiB KV 后只能放两槽。核对 B 命中、B/C 换入、A/B/C 分轮和 B/A/D 淘汰顺序。最后一项要求容量不足时明确拒绝。 |
+
+[Python 夹具 run_weight_offload_paging.py:99](../../test/distributed/run_weight_offload_paging.py#L99)
+用零尾构建逻辑大小约 1.5 GiB 的稠密权重，正式加载器读取完整矩阵。
+[C++ 行摘要 paged_expert_weights.cpp:195](../../src/paged_expert_weights.cpp#L195)
+仅在权重跟踪和 `FASTLLM_PAGED_EXPERT_AUDIT=1` 同时开启时读回。
+[CUDA C++ 专家计算 qwen3_layer.cu:796](../../src/distributed/qwen3_layer.cu#L796)
+提供实际权重指针和路由索引。
+[Python 初始检查 run_weight_offload_paging.py:261](../../test/distributed/run_weight_offload_paging.py#L261)
+与[逐请求检查 run_weight_offload_paging.py:327](../../test/distributed/run_weight_offload_paging.py#L327)
+独立复算行摘要、槽位替换及每个 Token 对应的专家，逐请求与同形状全显存生成比较。
+读回包含同步，不计性能。普通四层预算按每行 336 字节缩放，自动预算使用现场可用内存，
+未构造 14/16 GiB 容器边界或前置哈希路由。
+
 ## 判定与报告
 
 - PD 通过 [Python 控制客户端 http.py:14](../../tools/fastllm_pytools/pd/http.py#L14) 携带本次服务的凭据访问健康接口。[启动检查 run_weight_offload_pd.py:49](../../test/distributed/run_weight_offload_pd.py#L49) 允许连接尚未建立、超时或 HTTP 503 时重试，认证失败直接报告状态码。先确认 P 就绪，再启动 D。D 端两个负例必须在加载权重前按预期拒绝。
