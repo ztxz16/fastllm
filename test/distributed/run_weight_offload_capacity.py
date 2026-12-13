@@ -202,13 +202,15 @@ def check_storage(records, sizes, mode, *, cpu=None):
     return digests
 
 
-def check_pool(records, sizes, step, oom):
+def check_pool(records, sizes, step, oom, *, forwards=REQUEST['max_new_tokens'], attention_rank=None):
     """/**
-     * 核对建池预算、实际分配量及每个布局在两层和三轮前向中的地址与事件顺序。
+     * 核对建池预算、实际分配量及每个布局在两层多轮前向中的地址与事件顺序。
      * @param records 单 rank 按出现顺序提取的记录。
      * @param sizes 本地 FP16 张量名与字节数。
      * @param step 一槽交替或两槽独占。
      * @param oom 是否要求在分配双槽之前拒绝。
+     * @param forwards 该组实际执行的前向次数。
+     * @param attention_rank 串行逐卡发单时本卡处理注意力的轮次。稠密模型每轮都处理，传 None。
      * @return 建池前空闲字节数。
      */"""
     layouts = {name.split('.', 3)[3]: size for name, size in sizes.items() if name.startswith('model.layers.0.')}
@@ -228,12 +230,17 @@ def check_pool(records, sizes, step, oom):
 
     require(free >= step * slot, f'insufficient free bytes {free=} {slot=}')
     initial = [('h2d', layer) for layer in range(step)]
-    cycle = []
-    for layer in (0, 1):
-        cycle.extend([('begin', layer), ('use', layer), ('end', layer), ('h2d', (layer + step) % 2)])
-    expected = initial + cycle * REQUEST['max_new_tokens']
     addresses = {}
     for layout, size in layouts.items():
+        expected = initial.copy()
+        for turn in range(forwards):
+            for layer in (0, 1):
+                expected.append(('begin', layer))
+                # EP 每轮都执行本地专家，空闲 Attention 副本跳过注意力、路由和共享专家。
+                if attention_rank is None or turn == attention_rank or layout.startswith('mlp.experts.'):
+                    expected.append(('use', layer))
+                expected.extend([('end', layer), ('h2d', (layer + step) % 2)])
+
         events = []
         for kind, item in records:
             if kind == 'layer':
@@ -253,21 +260,23 @@ def check_pool(records, sizes, step, oom):
     return free
 
 
-def check_module(records, mode, size, oom):
+def check_module(records, mode, size, oom, *, target=TARGET, forwards=REQUEST['max_new_tokens']):
     """/**
      * 从副本申请到实际读取检查 copy 或 UVA 路径，拒绝换出、拆分重试及后端切换。
      * @param records 单 rank 实际事件。
      * @param mode 正式入口选择的后端。
      * @param size 目标融合权重的本地字节数。
      * @param oom 是否要求首次申请整块副本报 CUDA 内存分配失败。
+     * @param target 本地稠密或专家融合权重名。
+     * @param forwards 该权重应被使用的前向次数。
      * @return 每次申请或直读前的可用字节数列表。
      */"""
     events, free, pointers = [], [], []
-    count = REQUEST['max_new_tokens']
+    count = forwards
     for kind, item in records:
         if kind == 'check':
             continue
-        require(kind in ('capacity', 'allocation', 'offload') and item['name'] == TARGET
+        require(kind in ('capacity', 'allocation', 'offload') and item['name'] == target
                 and int(item['bytes']) == size, f'unexpected {kind} {item}')
         if kind == 'capacity':
             free.append(int(item['free']))
