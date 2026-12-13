@@ -39,7 +39,7 @@
 #include "devices/moe_frequency_policy.h"
 #include "devices/cuda/fastllm-cuda-moe-policy.h"
 #include "devices/cuda/fastllm-cuda-moe-prefill.h"
-#include "devices/cuda/qwen4-sm70-fusion.h"
+#include "devices/cuda/qwen4-fusion-kernels.h"
 #include "devices/cuda/cudaworkspace.h"
 #ifdef USE_NUMAS
 #include "devices/numas/numasdevice.h"

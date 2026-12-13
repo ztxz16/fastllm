@@ -239,7 +239,7 @@ bool TryShardedPle(
     float eps,
     int deviceId);
 
-// Optional bounded lm_head (FASTLLM_SM70_BOUNDED_HEAD=1). Candidates use the original FP16 weights.
+// Optional bounded lm_head (FASTLLM_QWEN4_BOUNDED_HEAD=1). Candidates use the original FP16 weights.
 // Slot 63 carries this rank's upper bound for omitted logits. The host checks the global top-k
 // threshold against these bounds and falls back to the full head when it cannot certify the result.
 bool IsBoundedHeadEnabled();

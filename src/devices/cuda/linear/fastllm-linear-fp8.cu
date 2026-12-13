@@ -5824,7 +5824,7 @@ static __global__ void FastllmSm70UnpackNvfp4PrefillPanel(
     const int stripe = first / 32 + blockIdx.x, group8 = blockIdx.y * 8 + warp;
     const uint32_t word = codes[(size_t(stripe) * (k / 8) + group8) * 32 + lane];
     const half2 scale = __half2half2(scales[size_t(group8 / 2) * channels + stripe * 32 + lane]);
-    using fastllm::sm70gate::DecodePair;
+    using fastllm::s884gate::DecodePair;
     tile[lane][warp] = make_uint4(DecodePair<0>(word, scale), DecodePair<1>(word, scale),
                                   DecodePair<2>(word, scale), DecodePair<3>(word, scale));
     __syncthreads();
@@ -5884,11 +5884,11 @@ static bool FastllmCudaTryNVFP4Sm70TurboMind(
     bool launched = false;
 #ifndef USE_ROCM
     // TurboMind still wins for plain projections that fit its small-row tile.
-    if (n > 16 && fastllm::sm70gate::UseTiledS884(n, m, k) && reinterpret_cast<uintptr_t>(cudaInput) % 16 == 0 &&
+    if (n > 16 && fastllm::s884gate::UseTiledS884(n, m, k) && reinterpret_cast<uintptr_t>(cudaInput) % 16 == 0 &&
         reinterpret_cast<uintptr_t>(weight.cudaData) % alignof(uint32_t) == 0) {
         const auto *codes = static_cast<const uint32_t *>(weight.cudaData);
         const auto *scales = reinterpret_cast<const half *>(codes + size_t(k) * m / 8);
-        fastllm::sm70gate::LaunchTiledS884<false>(codes, scales, cudaInput, cudaOutput, n, m, k, cudaStreamPerThread);
+        fastllm::s884gate::LaunchTiledS884<false>(codes, scales, cudaInput, cudaOutput, n, m, k, cudaStreamPerThread);
         const auto status = cudaGetLastError();
         if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
         launched = true;
@@ -6722,4 +6722,4 @@ bool FastllmCudaNativeFp8Fused(Data &input,Data &weight,Data &output,bool gate) 
 }
 }
 
-#include "fastllm-dflash-linear-sm70.cuh"
+#include "fastllm-dflash-linear.cuh"

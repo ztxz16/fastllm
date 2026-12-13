@@ -4,17 +4,17 @@
 // See sm70_router.cuh and qwen38_gdn_input_batch_sm70.cu for warp scans and
 // routing, and hcx_sm70.cu for the single-hop TP4 schedule and local RMS scaling.
 // FastLLM uses FP32 routing scores and its own peer buffers and graph dispatch.
-#include "devices/cuda/qwen4-sm70-fusion.h"
+#include "devices/cuda/qwen4-fusion-kernels.h"
 #include "devices/cuda/fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-conv.cuh"
 #include "devices/cuda/fastllm-cuda-moe-activation.h"
-#include "devices/cuda/fastllm-fp16-sm70.cuh"
+#include "devices/cuda/fastllm-fp16-mma884.cuh"
 #include "devices/cuda/fastllm-fp8-sm70.cuh"
 #include "devices/cuda/fastllm-splitk-workspace.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "devices/multicuda/fastllm-multicuda.cuh"
-#include "../linear/fastllm-nvfp4-gate-sm70.cuh"
-#include "devices/cuda/qwen4-sm120-mma.cuh"
+#include "../linear/fastllm-nvfp4-gate-s884.cuh"
+#include "devices/cuda/fastllm-mma16816.cuh"
 #include "devices/cuda/fastllm-dflash-graph.h"
 #include "qwen4-sm120-fp8-moe.cuh"
 #include "../linear/fastllm-fp8-float-tile.cuh"
@@ -59,7 +59,7 @@ bool FastllmCudaGetSm70Nvfp4ExpertTables(fastllm::Data **weights, int count, int
 #define QWEN4_GDN_PRECONVOLVED 0
 #endif
 
-namespace fastllm::q4sm120 {
+namespace fastllm::mma16816 {
 // The dense checkpoint supplies independent, row-major [N,K] expert matrices.
 // Load a quad's 32 K elements directly, with the same K permutation for W and X.
 template<int K, int Splits>
@@ -497,13 +497,13 @@ void Qwen4Sm70RouterTop8GroupSharedGateKernel(
             const uint4 w1 = __ldg(reinterpret_cast<const uint4 *>(wRow + k0 + 32));
             uint4 a0 = make_uint4(0, 0, 0, 0), a1 = make_uint4(0, 0, 0, 0);
             if (validRow) {
-                a0 = fp16sm70::LoadInput8Half<float>(xRow + k0);
-                a1 = fp16sm70::LoadInput8Half<float>(xRow + k0 + 32);
+                a0 = fp16_mma884::LoadInput8Half<float>(xRow + k0);
+                a1 = fp16_mma884::LoadInput8Half<float>(xRow + k0 + 32);
             }
-            fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
-            fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
-            fp16sm70::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
-            fp16sm70::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
+            fp16_mma884::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
+            fp16_mma884::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
+            fp16_mma884::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
+            fp16_mma884::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
         }
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -569,13 +569,13 @@ void Qwen4Sm70RouterTop8GroupSharedGateKernel(
                 const uint4 w1 = __ldg(reinterpret_cast<const uint4 *>(wRow + k0 + 32));
                 uint4 a0 = make_uint4(0, 0, 0, 0), a1 = make_uint4(0, 0, 0, 0);
                 if (validRow) {
-                    a0 = fp16sm70::LoadInput8Half<float>(xRow + k0);
-                    a1 = fp16sm70::LoadInput8Half<float>(xRow + k0 + 32);
+                    a0 = fp16_mma884::LoadInput8Half<float>(xRow + k0);
+                    a1 = fp16_mma884::LoadInput8Half<float>(xRow + k0 + 32);
                 }
-                fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
-                fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
-                fp16sm70::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
-                fp16sm70::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
+                fp16_mma884::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
+                fp16_mma884::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
+                fp16_mma884::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
+                fp16_mma884::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
             }
         } else {
             const int totalSteps = hidden >> 5;
@@ -592,20 +592,20 @@ void Qwen4Sm70RouterTop8GroupSharedGateKernel(
                 const uint4 w1 = __ldg(reinterpret_cast<const uint4 *>(wRow + k0 + 32));
                 uint4 a0 = make_uint4(0, 0, 0, 0), a1 = make_uint4(0, 0, 0, 0);
                 if (validRow) {
-                    a0 = fp16sm70::LoadInput8Half<float>(xRow + k0);
-                    a1 = fp16sm70::LoadInput8Half<float>(xRow + k0 + 32);
+                    a0 = fp16_mma884::LoadInput8Half<float>(xRow + k0);
+                    a1 = fp16_mma884::LoadInput8Half<float>(xRow + k0 + 32);
                 }
-                fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
-                fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
-                fp16sm70::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
-                fp16sm70::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
+                fp16_mma884::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
+                fp16_mma884::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
+                fp16_mma884::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
+                fp16_mma884::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
             }
             for (; s < sEnd; ++s) {
                 const int kOff = (s << 5) + (qp << 3);
                 const uint4 w = __ldg(reinterpret_cast<const uint4 *>(wRow + kOff));
-                const uint4 a = validRow ? fp16sm70::LoadInput8Half<float>(xRow + kOff) : make_uint4(0, 0, 0, 0);
-                fp16sm70::Mma884(acc, a.x, a.y, w.x, w.y);
-                fp16sm70::Mma884(acc, a.z, a.w, w.z, w.w);
+                const uint4 a = validRow ? fp16_mma884::LoadInput8Half<float>(xRow + kOff) : make_uint4(0, 0, 0, 0);
+                fp16_mma884::Mma884(acc, a.x, a.y, w.x, w.y);
+                fp16_mma884::Mma884(acc, a.z, a.w, w.z, w.w);
             }
         }
 #pragma unroll
@@ -860,10 +860,10 @@ void Qwen4Sm70Router2048HalfKernel(
                 const uint4 w1 = __ldg(reinterpret_cast<const uint4 *>(wRow + k0 + 32));
                 const uint4 a0 = __ldg(reinterpret_cast<const uint4 *>(xRow + k0));
                 const uint4 a1 = __ldg(reinterpret_cast<const uint4 *>(xRow + k0 + 32));
-                fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
-                fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
-                fp16sm70::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
-                fp16sm70::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
+                fp16_mma884::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
+                fp16_mma884::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
+                fp16_mma884::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
+                fp16_mma884::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
             }
         } else {
             for (int st = 0; st < 16; st += 2) {
@@ -875,10 +875,10 @@ void Qwen4Sm70Router2048HalfKernel(
                     a0 = __ldg(reinterpret_cast<const uint4 *>(xRow + k0));
                     a1 = __ldg(reinterpret_cast<const uint4 *>(xRow + k0 + 32));
                 }
-                fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
-                fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
-                fp16sm70::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
-                fp16sm70::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
+                fp16_mma884::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
+                fp16_mma884::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
+                fp16_mma884::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
+                fp16_mma884::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
             }
         }
 #pragma unroll
@@ -923,10 +923,10 @@ void Qwen4Sm70Router2048HalfKernel(
             const uint4 w1 = __ldg(reinterpret_cast<const uint4 *>(wRow + k0 + 32));
             const uint4 a0 = __ldg(reinterpret_cast<const uint4 *>(xRow + k0));
             const uint4 a1 = __ldg(reinterpret_cast<const uint4 *>(xRow + k0 + 32));
-            fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
-            fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
-            fp16sm70::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
-            fp16sm70::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
+            fp16_mma884::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
+            fp16_mma884::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
+            fp16_mma884::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
+            fp16_mma884::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
         }
     } else {
 #pragma unroll
@@ -939,10 +939,10 @@ void Qwen4Sm70Router2048HalfKernel(
                 a0 = __ldg(reinterpret_cast<const uint4 *>(xRow + k0));
                 a1 = __ldg(reinterpret_cast<const uint4 *>(xRow + k0 + 32));
             }
-            fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
-            fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
-            fp16sm70::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
-            fp16sm70::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
+            fp16_mma884::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
+            fp16_mma884::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
+            fp16_mma884::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
+            fp16_mma884::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
         }
     }
 #pragma unroll
@@ -1408,7 +1408,7 @@ void Qwen4Sm70RouterPacked80HalfKernel(
         const int sBegin = split * 16;
 #if QWEN4_VERIFY_MMA
         float frag[4]={};
-        q4sm120::dot8<16>(frag,wp,32,validRow?xRow+sBegin*32:nullptr);
+        mma16816::dot8<16>(frag,wp,32,validRow?xRow+sBegin*32:nullptr);
         smem.sShared[side][split][(qp*2)*8+rLane]=frag[0];
         smem.sShared[side][split][(qp*2+1)*8+rLane]=frag[1];
 #else
@@ -1419,12 +1419,12 @@ void Qwen4Sm70RouterPacked80HalfKernel(
                 const int k0 = ((sBegin + st) << 5) + (qp << 3);
                 const uint4 w0 = LoadGlobalCsU4(wp + st * 32);
                 const uint4 w1 = LoadGlobalCsU4(wp + (st + 1) * 32);
-                const uint4 a0 = fp16sm70::LoadInput8Half(xRow + k0);
-                const uint4 a1 = fp16sm70::LoadInput8Half(xRow + k0 + 32);
-                fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
-                fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
-                fp16sm70::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
-                fp16sm70::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
+                const uint4 a0 = fp16_mma884::LoadInput8Half(xRow + k0);
+                const uint4 a1 = fp16_mma884::LoadInput8Half(xRow + k0 + 32);
+                fp16_mma884::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
+                fp16_mma884::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
+                fp16_mma884::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
+                fp16_mma884::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
             }
         } else {
             for (int st = 0; st < 16; st += 2) {
@@ -1433,13 +1433,13 @@ void Qwen4Sm70RouterPacked80HalfKernel(
                 const uint4 w1 = LoadGlobalCsU4(wp + (st + 1) * 32);
                 uint4 a0 = make_uint4(0, 0, 0, 0), a1 = make_uint4(0, 0, 0, 0);
                 if (validRow) {
-                    a0 = fp16sm70::LoadInput8Half(xRow + k0);
-                    a1 = fp16sm70::LoadInput8Half(xRow + k0 + 32);
+                    a0 = fp16_mma884::LoadInput8Half(xRow + k0);
+                    a1 = fp16_mma884::LoadInput8Half(xRow + k0 + 32);
                 }
-                fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
-                fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
-                fp16sm70::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
-                fp16sm70::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
+                fp16_mma884::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
+                fp16_mma884::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
+                fp16_mma884::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
+                fp16_mma884::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
             }
         }
 #pragma unroll
@@ -1475,7 +1475,7 @@ void Qwen4Sm70RouterPacked80HalfKernel(
         const int r = tid / 4, start = bid * 32 + (tid & 3) * 8;
         if (r < rows) {
             *reinterpret_cast<uint4 *>(&meta->inputHalf[r][start]) =
-                fp16sm70::LoadInput8Half(input + r * kHidden + start);
+                fp16_mma884::LoadInput8Half(input + r * kHidden + start);
         }
     }
     // CTAs 0..63: 32 colTiles x 2 split-K halves, coalesced packed uint4 Mma884
@@ -1486,7 +1486,7 @@ void Qwen4Sm70RouterPacked80HalfKernel(
     const int sBegin = sp * 32 + warp * 4;
 #if QWEN4_VERIFY_MMA
         float frag[4]={};
-        q4sm120::dot8<4>(frag,wp,32,validRow?xRow+sBegin*32:nullptr);
+        mma16816::dot8<4>(frag,wp,32,validRow?xRow+sBegin*32:nullptr);
         smem.routerSmem[warp][(qp*2)*8+rLane]=frag[0];
         smem.routerSmem[warp][(qp*2+1)*8+rLane]=frag[1];
 #else
@@ -1497,12 +1497,12 @@ void Qwen4Sm70RouterPacked80HalfKernel(
             const int k0 = ((sBegin + st) << 5) + (qp << 3);
             const uint4 w0 = LoadGlobalCsU4(wp + st * 32);
             const uint4 w1 = LoadGlobalCsU4(wp + (st + 1) * 32);
-            const uint4 a0 = fp16sm70::LoadInput8Half(xRow + k0);
-            const uint4 a1 = fp16sm70::LoadInput8Half(xRow + k0 + 32);
-            fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
-            fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
-            fp16sm70::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
-            fp16sm70::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
+            const uint4 a0 = fp16_mma884::LoadInput8Half(xRow + k0);
+            const uint4 a1 = fp16_mma884::LoadInput8Half(xRow + k0 + 32);
+            fp16_mma884::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
+            fp16_mma884::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
+            fp16_mma884::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
+            fp16_mma884::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
         }
     } else {
 #pragma unroll
@@ -1512,13 +1512,13 @@ void Qwen4Sm70RouterPacked80HalfKernel(
             const uint4 w1 = LoadGlobalCsU4(wp + (st + 1) * 32);
             uint4 a0 = make_uint4(0, 0, 0, 0), a1 = make_uint4(0, 0, 0, 0);
             if (validRow) {
-                a0 = fp16sm70::LoadInput8Half(xRow + k0);
-                a1 = fp16sm70::LoadInput8Half(xRow + k0 + 32);
+                a0 = fp16_mma884::LoadInput8Half(xRow + k0);
+                a1 = fp16_mma884::LoadInput8Half(xRow + k0 + 32);
             }
-            fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
-            fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
-            fp16sm70::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
-            fp16sm70::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
+            fp16_mma884::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
+            fp16_mma884::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
+            fp16_mma884::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
+            fp16_mma884::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
         }
     }
 #pragma unroll
@@ -1882,15 +1882,15 @@ void Qwen4Sm70SkinnyW13RoutedOnlyKernel(
         const half2 scale = __half2half2(sc0);
         if constexpr (FastDec) {
             const half2 sc14 = __hmul2(scale, kPow14);
-            sm70gate::Accumulate(make_uint2(a0.x, a0.y), DecodePairFast<0>(lo0, sc14), DecodePairFast<1>(lo0, sc14), acc);
-            sm70gate::Accumulate(make_uint2(a0.z, a0.w), DecodePairFast<2>(lo0, sc14), DecodePairFast<3>(lo0, sc14), acc);
-            sm70gate::Accumulate(make_uint2(b0.x, b0.y), DecodePairFast<0>(hi0, sc14), DecodePairFast<1>(hi0, sc14), acc);
-            sm70gate::Accumulate(make_uint2(b0.z, b0.w), DecodePairFast<2>(hi0, sc14), DecodePairFast<3>(hi0, sc14), acc);
+            s884gate::Accumulate(make_uint2(a0.x, a0.y), DecodePairFast<0>(lo0, sc14), DecodePairFast<1>(lo0, sc14), acc);
+            s884gate::Accumulate(make_uint2(a0.z, a0.w), DecodePairFast<2>(lo0, sc14), DecodePairFast<3>(lo0, sc14), acc);
+            s884gate::Accumulate(make_uint2(b0.x, b0.y), DecodePairFast<0>(hi0, sc14), DecodePairFast<1>(hi0, sc14), acc);
+            s884gate::Accumulate(make_uint2(b0.z, b0.w), DecodePairFast<2>(hi0, sc14), DecodePairFast<3>(hi0, sc14), acc);
         } else {
-            sm70gate::Accumulate(make_uint2(a0.x, a0.y), sm70gate::DecodePair<0>(lo0, scale), sm70gate::DecodePair<1>(lo0, scale), acc);
-            sm70gate::Accumulate(make_uint2(a0.z, a0.w), sm70gate::DecodePair<2>(lo0, scale), sm70gate::DecodePair<3>(lo0, scale), acc);
-            sm70gate::Accumulate(make_uint2(b0.x, b0.y), sm70gate::DecodePair<0>(hi0, scale), sm70gate::DecodePair<1>(hi0, scale), acc);
-            sm70gate::Accumulate(make_uint2(b0.z, b0.w), sm70gate::DecodePair<2>(hi0, scale), sm70gate::DecodePair<3>(hi0, scale), acc);
+            s884gate::Accumulate(make_uint2(a0.x, a0.y), s884gate::DecodePair<0>(lo0, scale), s884gate::DecodePair<1>(lo0, scale), acc);
+            s884gate::Accumulate(make_uint2(a0.z, a0.w), s884gate::DecodePair<2>(lo0, scale), s884gate::DecodePair<3>(lo0, scale), acc);
+            s884gate::Accumulate(make_uint2(b0.x, b0.y), s884gate::DecodePair<0>(hi0, scale), s884gate::DecodePair<1>(hi0, scale), acc);
+            s884gate::Accumulate(make_uint2(b0.z, b0.w), s884gate::DecodePair<2>(hi0, scale), s884gate::DecodePair<3>(hi0, scale), acc);
         }
         lo0 = lo1; hi0 = hi1; sc0 = sc1; a0 = a1; b0 = b1;
     }
@@ -1898,15 +1898,15 @@ void Qwen4Sm70SkinnyW13RoutedOnlyKernel(
         const half2 scale = __half2half2(sc0);
         if constexpr (FastDec) {
             const half2 sc14 = __hmul2(scale, kPow14);
-            sm70gate::Accumulate(make_uint2(a0.x, a0.y), DecodePairFast<0>(lo0, sc14), DecodePairFast<1>(lo0, sc14), acc);
-            sm70gate::Accumulate(make_uint2(a0.z, a0.w), DecodePairFast<2>(lo0, sc14), DecodePairFast<3>(lo0, sc14), acc);
-            sm70gate::Accumulate(make_uint2(b0.x, b0.y), DecodePairFast<0>(hi0, sc14), DecodePairFast<1>(hi0, sc14), acc);
-            sm70gate::Accumulate(make_uint2(b0.z, b0.w), DecodePairFast<2>(hi0, sc14), DecodePairFast<3>(hi0, sc14), acc);
+            s884gate::Accumulate(make_uint2(a0.x, a0.y), DecodePairFast<0>(lo0, sc14), DecodePairFast<1>(lo0, sc14), acc);
+            s884gate::Accumulate(make_uint2(a0.z, a0.w), DecodePairFast<2>(lo0, sc14), DecodePairFast<3>(lo0, sc14), acc);
+            s884gate::Accumulate(make_uint2(b0.x, b0.y), DecodePairFast<0>(hi0, sc14), DecodePairFast<1>(hi0, sc14), acc);
+            s884gate::Accumulate(make_uint2(b0.z, b0.w), DecodePairFast<2>(hi0, sc14), DecodePairFast<3>(hi0, sc14), acc);
         } else {
-            sm70gate::Accumulate(make_uint2(a0.x, a0.y), sm70gate::DecodePair<0>(lo0, scale), sm70gate::DecodePair<1>(lo0, scale), acc);
-            sm70gate::Accumulate(make_uint2(a0.z, a0.w), sm70gate::DecodePair<2>(lo0, scale), sm70gate::DecodePair<3>(lo0, scale), acc);
-            sm70gate::Accumulate(make_uint2(b0.x, b0.y), sm70gate::DecodePair<0>(hi0, scale), sm70gate::DecodePair<1>(hi0, scale), acc);
-            sm70gate::Accumulate(make_uint2(b0.z, b0.w), sm70gate::DecodePair<2>(hi0, scale), sm70gate::DecodePair<3>(hi0, scale), acc);
+            s884gate::Accumulate(make_uint2(a0.x, a0.y), s884gate::DecodePair<0>(lo0, scale), s884gate::DecodePair<1>(lo0, scale), acc);
+            s884gate::Accumulate(make_uint2(a0.z, a0.w), s884gate::DecodePair<2>(lo0, scale), s884gate::DecodePair<3>(lo0, scale), acc);
+            s884gate::Accumulate(make_uint2(b0.x, b0.y), s884gate::DecodePair<0>(hi0, scale), s884gate::DecodePair<1>(hi0, scale), acc);
+            s884gate::Accumulate(make_uint2(b0.z, b0.w), s884gate::DecodePair<2>(hi0, scale), s884gate::DecodePair<3>(hi0, scale), acc);
         }
     }
 
@@ -2042,11 +2042,11 @@ void Qwen4Sm70SkinnyW13RoutedOnlyE4M3Kernel(
     }
     float acc[8]={};
     if constexpr (std::is_same_v<Table, HalfExpertTable>) {
-        q4sm120::halfExpert<kHidden, kSplitWarps>(acc, basePtr, tile, x, split);
+        mma16816::halfExpert<kHidden, kSplitWarps>(acc, basePtr, tile, x, split);
     } else if constexpr (Fp8) {
-        q4sm120::fp8Expert<kHidden, kSplitWarps>(acc, basePtr, blockScales[expertId], tile, x, split);
+        mma16816::fp8Expert<kHidden, kSplitWarps>(acc, basePtr, blockScales[expertId], tile, x, split);
     } else {
-        q4sm120::expert<kHidden,kN,kSplitWarps>(acc,basePtr,tile,x,split);
+        mma16816::expert<kHidden,kN,kSplitWarps>(acc,basePtr,tile,x,split);
     }
     __shared__ float partial[2][kSplitWarps][8][SharedFp8 ? 36 : 32];
 #pragma unroll
@@ -2092,27 +2092,27 @@ void Qwen4Sm70SkinnyW13RoutedOnlyE4M3Kernel(
         const uint4 d1 = __ldg(reinterpret_cast<const uint4 *>(xHalfRow + kOff1 + 24));
         half2 scA, scB;
         Decode2E4M3Scale14(s0, gPow8, kPow14, scA, scB);
-        sm70gate::Accumulate(make_uint2(a0.x, a0.y), DecodePairFast<0>(w0.x, scA), DecodePairFast<1>(w0.x, scA), acc);
-        sm70gate::Accumulate(make_uint2(a0.z, a0.w), DecodePairFast<2>(w0.x, scA), DecodePairFast<3>(w0.x, scA), acc);
-        sm70gate::Accumulate(make_uint2(b0.x, b0.y), DecodePairFast<0>(w0.y, scA), DecodePairFast<1>(w0.y, scA), acc);
-        sm70gate::Accumulate(make_uint2(b0.z, b0.w), DecodePairFast<2>(w0.y, scA), DecodePairFast<3>(w0.y, scA), acc);
-        sm70gate::Accumulate(make_uint2(c0.x, c0.y), DecodePairFast<0>(w0.z, scB), DecodePairFast<1>(w0.z, scB), acc);
-        sm70gate::Accumulate(make_uint2(c0.z, c0.w), DecodePairFast<2>(w0.z, scB), DecodePairFast<3>(w0.z, scB), acc);
-        sm70gate::Accumulate(make_uint2(d0.x, d0.y), DecodePairFast<0>(w0.w, scB), DecodePairFast<1>(w0.w, scB), acc);
-        sm70gate::Accumulate(make_uint2(d0.z, d0.w), DecodePairFast<2>(w0.w, scB), DecodePairFast<3>(w0.w, scB), acc);
+        s884gate::Accumulate(make_uint2(a0.x, a0.y), DecodePairFast<0>(w0.x, scA), DecodePairFast<1>(w0.x, scA), acc);
+        s884gate::Accumulate(make_uint2(a0.z, a0.w), DecodePairFast<2>(w0.x, scA), DecodePairFast<3>(w0.x, scA), acc);
+        s884gate::Accumulate(make_uint2(b0.x, b0.y), DecodePairFast<0>(w0.y, scA), DecodePairFast<1>(w0.y, scA), acc);
+        s884gate::Accumulate(make_uint2(b0.z, b0.w), DecodePairFast<2>(w0.y, scA), DecodePairFast<3>(w0.y, scA), acc);
+        s884gate::Accumulate(make_uint2(c0.x, c0.y), DecodePairFast<0>(w0.z, scB), DecodePairFast<1>(w0.z, scB), acc);
+        s884gate::Accumulate(make_uint2(c0.z, c0.w), DecodePairFast<2>(w0.z, scB), DecodePairFast<3>(w0.z, scB), acc);
+        s884gate::Accumulate(make_uint2(d0.x, d0.y), DecodePairFast<0>(w0.w, scB), DecodePairFast<1>(w0.w, scB), acc);
+        s884gate::Accumulate(make_uint2(d0.z, d0.w), DecodePairFast<2>(w0.w, scB), DecodePairFast<3>(w0.w, scB), acc);
         w0 = w1; s0 = s1; a0 = a1; b0 = b1; c0 = c1; d0 = d1;
     }
     {
         half2 scA, scB;
         Decode2E4M3Scale14(s0, gPow8, kPow14, scA, scB);
-        sm70gate::Accumulate(make_uint2(a0.x, a0.y), DecodePairFast<0>(w0.x, scA), DecodePairFast<1>(w0.x, scA), acc);
-        sm70gate::Accumulate(make_uint2(a0.z, a0.w), DecodePairFast<2>(w0.x, scA), DecodePairFast<3>(w0.x, scA), acc);
-        sm70gate::Accumulate(make_uint2(b0.x, b0.y), DecodePairFast<0>(w0.y, scA), DecodePairFast<1>(w0.y, scA), acc);
-        sm70gate::Accumulate(make_uint2(b0.z, b0.w), DecodePairFast<2>(w0.y, scA), DecodePairFast<3>(w0.y, scA), acc);
-        sm70gate::Accumulate(make_uint2(c0.x, c0.y), DecodePairFast<0>(w0.z, scB), DecodePairFast<1>(w0.z, scB), acc);
-        sm70gate::Accumulate(make_uint2(c0.z, c0.w), DecodePairFast<2>(w0.z, scB), DecodePairFast<3>(w0.z, scB), acc);
-        sm70gate::Accumulate(make_uint2(d0.x, d0.y), DecodePairFast<0>(w0.w, scB), DecodePairFast<1>(w0.w, scB), acc);
-        sm70gate::Accumulate(make_uint2(d0.z, d0.w), DecodePairFast<2>(w0.w, scB), DecodePairFast<3>(w0.w, scB), acc);
+        s884gate::Accumulate(make_uint2(a0.x, a0.y), DecodePairFast<0>(w0.x, scA), DecodePairFast<1>(w0.x, scA), acc);
+        s884gate::Accumulate(make_uint2(a0.z, a0.w), DecodePairFast<2>(w0.x, scA), DecodePairFast<3>(w0.x, scA), acc);
+        s884gate::Accumulate(make_uint2(b0.x, b0.y), DecodePairFast<0>(w0.y, scA), DecodePairFast<1>(w0.y, scA), acc);
+        s884gate::Accumulate(make_uint2(b0.z, b0.w), DecodePairFast<2>(w0.y, scA), DecodePairFast<3>(w0.y, scA), acc);
+        s884gate::Accumulate(make_uint2(c0.x, c0.y), DecodePairFast<0>(w0.z, scB), DecodePairFast<1>(w0.z, scB), acc);
+        s884gate::Accumulate(make_uint2(c0.z, c0.w), DecodePairFast<2>(w0.z, scB), DecodePairFast<3>(w0.z, scB), acc);
+        s884gate::Accumulate(make_uint2(d0.x, d0.y), DecodePairFast<0>(w0.w, scB), DecodePairFast<1>(w0.w, scB), acc);
+        s884gate::Accumulate(make_uint2(d0.z, d0.w), DecodePairFast<2>(w0.w, scB), DecodePairFast<3>(w0.w, scB), acc);
     }
 
     __shared__ float partial[2][kSplitWarps][8][32];
@@ -2206,22 +2206,22 @@ void Qwen4Sm70SkinnyW13SwigluWithSharedKernel(
                 a0 = __ldg(reinterpret_cast<const uint4 *>(xHalfRow + k0));
                 a1 = __ldg(reinterpret_cast<const uint4 *>(xHalfRow + k0 + 32));
             } else if (xFloatRow) {
-                a0 = fp16sm70::LoadInput8Half<float>(xFloatRow + k0);
-                a1 = fp16sm70::LoadInput8Half<float>(xFloatRow + k0 + 32);
+                a0 = fp16_mma884::LoadInput8Half<float>(xFloatRow + k0);
+                a1 = fp16_mma884::LoadInput8Half<float>(xFloatRow + k0 + 32);
             }
-            fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
-            fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
-            fp16sm70::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
-            fp16sm70::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
+            fp16_mma884::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
+            fp16_mma884::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
+            fp16_mma884::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
+            fp16_mma884::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
         }
         for (; s < sEnd; ++s) {
             const int k0 = (s << 5) + (qp << 3);
             const uint4 w0 = __ldg(reinterpret_cast<const uint4 *>(wRow + k0));
             uint4 a0 = make_uint4(0, 0, 0, 0);
             if (xHalfRow) a0 = __ldg(reinterpret_cast<const uint4 *>(xHalfRow + k0));
-            else if (xFloatRow) a0 = fp16sm70::LoadInput8Half<float>(xFloatRow + k0);
-            fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
-            fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
+            else if (xFloatRow) a0 = fp16_mma884::LoadInput8Half<float>(xFloatRow + k0);
+            fp16_mma884::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
+            fp16_mma884::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
         }
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -2282,10 +2282,10 @@ void Qwen4Sm70SkinnyW13SwigluWithSharedKernel(
                     a = __ldg(reinterpret_cast<const uint4 *>(xHalfRow + g * 16));
                     b = __ldg(reinterpret_cast<const uint4 *>(xHalfRow + g * 16 + 8));
                 }
-                sm70gate::Accumulate(make_uint2(a.x, a.y), sm70gate::DecodePair<0>(lo, scale), sm70gate::DecodePair<1>(lo, scale), acc);
-                sm70gate::Accumulate(make_uint2(a.z, a.w), sm70gate::DecodePair<2>(lo, scale), sm70gate::DecodePair<3>(lo, scale), acc);
-                sm70gate::Accumulate(make_uint2(b.x, b.y), sm70gate::DecodePair<0>(hi, scale), sm70gate::DecodePair<1>(hi, scale), acc);
-                sm70gate::Accumulate(make_uint2(b.z, b.w), sm70gate::DecodePair<2>(hi, scale), sm70gate::DecodePair<3>(hi, scale), acc);
+                s884gate::Accumulate(make_uint2(a.x, a.y), s884gate::DecodePair<0>(lo, scale), s884gate::DecodePair<1>(lo, scale), acc);
+                s884gate::Accumulate(make_uint2(a.z, a.w), s884gate::DecodePair<2>(lo, scale), s884gate::DecodePair<3>(lo, scale), acc);
+                s884gate::Accumulate(make_uint2(b.x, b.y), s884gate::DecodePair<0>(hi, scale), s884gate::DecodePair<1>(hi, scale), acc);
+                s884gate::Accumulate(make_uint2(b.z, b.w), s884gate::DecodePair<2>(hi, scale), s884gate::DecodePair<3>(hi, scale), acc);
             }
         } else {
             const float * __restrict__ xFloatRow = (myTok >= 0) ? (input + size_t(myTok) * hidden) : nullptr;
@@ -2295,13 +2295,13 @@ void Qwen4Sm70SkinnyW13SwigluWithSharedKernel(
                 const half2 scale = __half2half2(__ldg(groupScales + size_t(g) * n));
                 uint4 a = make_uint4(0, 0, 0, 0), b = make_uint4(0, 0, 0, 0);
                 if (xFloatRow) {
-                    a = fp16sm70::LoadInput8Half<float>(xFloatRow + g * 16);
-                    b = fp16sm70::LoadInput8Half<float>(xFloatRow + g * 16 + 8);
+                    a = fp16_mma884::LoadInput8Half<float>(xFloatRow + g * 16);
+                    b = fp16_mma884::LoadInput8Half<float>(xFloatRow + g * 16 + 8);
                 }
-                sm70gate::Accumulate(make_uint2(a.x, a.y), sm70gate::DecodePair<0>(lo, scale), sm70gate::DecodePair<1>(lo, scale), acc);
-                sm70gate::Accumulate(make_uint2(a.z, a.w), sm70gate::DecodePair<2>(lo, scale), sm70gate::DecodePair<3>(lo, scale), acc);
-                sm70gate::Accumulate(make_uint2(b.x, b.y), sm70gate::DecodePair<0>(hi, scale), sm70gate::DecodePair<1>(hi, scale), acc);
-                sm70gate::Accumulate(make_uint2(b.z, b.w), sm70gate::DecodePair<2>(hi, scale), sm70gate::DecodePair<3>(hi, scale), acc);
+                s884gate::Accumulate(make_uint2(a.x, a.y), s884gate::DecodePair<0>(lo, scale), s884gate::DecodePair<1>(lo, scale), acc);
+                s884gate::Accumulate(make_uint2(a.z, a.w), s884gate::DecodePair<2>(lo, scale), s884gate::DecodePair<3>(lo, scale), acc);
+                s884gate::Accumulate(make_uint2(b.x, b.y), s884gate::DecodePair<0>(hi, scale), s884gate::DecodePair<1>(hi, scale), acc);
+                s884gate::Accumulate(make_uint2(b.z, b.w), s884gate::DecodePair<2>(hi, scale), s884gate::DecodePair<3>(hi, scale), acc);
             }
         }
     }
@@ -2428,15 +2428,15 @@ void Qwen4Sm70SkinnyW2Reduce5SliceKernel(
             float acc[8] = {};
             if constexpr (FastDec) {
                 const half2 sc14 = __hmul2(scale, __float2half2_rn(16384.0f));
-                sm70gate::Accumulate(make_uint2(a.x, a.y), DecodePairFast<0>(lo, sc14), DecodePairFast<1>(lo, sc14), acc);
-                sm70gate::Accumulate(make_uint2(a.z, a.w), DecodePairFast<2>(lo, sc14), DecodePairFast<3>(lo, sc14), acc);
-                sm70gate::Accumulate(make_uint2(b.x, b.y), DecodePairFast<0>(hi, sc14), DecodePairFast<1>(hi, sc14), acc);
-                sm70gate::Accumulate(make_uint2(b.z, b.w), DecodePairFast<2>(hi, sc14), DecodePairFast<3>(hi, sc14), acc);
+                s884gate::Accumulate(make_uint2(a.x, a.y), DecodePairFast<0>(lo, sc14), DecodePairFast<1>(lo, sc14), acc);
+                s884gate::Accumulate(make_uint2(a.z, a.w), DecodePairFast<2>(lo, sc14), DecodePairFast<3>(lo, sc14), acc);
+                s884gate::Accumulate(make_uint2(b.x, b.y), DecodePairFast<0>(hi, sc14), DecodePairFast<1>(hi, sc14), acc);
+                s884gate::Accumulate(make_uint2(b.z, b.w), DecodePairFast<2>(hi, sc14), DecodePairFast<3>(hi, sc14), acc);
             } else {
-                sm70gate::Accumulate(make_uint2(a.x, a.y), sm70gate::DecodePair<0>(lo, scale), sm70gate::DecodePair<1>(lo, scale), acc);
-                sm70gate::Accumulate(make_uint2(a.z, a.w), sm70gate::DecodePair<2>(lo, scale), sm70gate::DecodePair<3>(lo, scale), acc);
-                sm70gate::Accumulate(make_uint2(b.x, b.y), sm70gate::DecodePair<0>(hi, scale), sm70gate::DecodePair<1>(hi, scale), acc);
-                sm70gate::Accumulate(make_uint2(b.z, b.w), sm70gate::DecodePair<2>(hi, scale), sm70gate::DecodePair<3>(hi, scale), acc);
+                s884gate::Accumulate(make_uint2(a.x, a.y), s884gate::DecodePair<0>(lo, scale), s884gate::DecodePair<1>(lo, scale), acc);
+                s884gate::Accumulate(make_uint2(a.z, a.w), s884gate::DecodePair<2>(lo, scale), s884gate::DecodePair<3>(lo, scale), acc);
+                s884gate::Accumulate(make_uint2(b.x, b.y), s884gate::DecodePair<0>(hi, scale), s884gate::DecodePair<1>(hi, scale), acc);
+                s884gate::Accumulate(make_uint2(b.z, b.w), s884gate::DecodePair<2>(hi, scale), s884gate::DecodePair<3>(hi, scale), acc);
             }
 
             if (r0 < cnt) {
@@ -2470,10 +2470,10 @@ void Qwen4Sm70SkinnyW2Reduce5SliceKernel(
             b = __ldg(x + 1);
         }
         float sAcc[8] = {};
-        sm70gate::Accumulate(make_uint2(a.x, a.y), w0.x, w0.y, sAcc);
-        sm70gate::Accumulate(make_uint2(a.z, a.w), w0.z, w0.w, sAcc);
-        sm70gate::Accumulate(make_uint2(b.x, b.y), w1.x, w1.y, sAcc);
-        sm70gate::Accumulate(make_uint2(b.z, b.w), w1.z, w1.w, sAcc);
+        s884gate::Accumulate(make_uint2(a.x, a.y), w0.x, w0.y, sAcc);
+        s884gate::Accumulate(make_uint2(a.z, a.w), w0.z, w0.w, sAcc);
+        s884gate::Accumulate(make_uint2(b.x, b.y), w1.x, w1.y, sAcc);
+        s884gate::Accumulate(make_uint2(b.z, b.w), w1.z, w1.w, sAcc);
         if (r0 < rows) {
             const float p = sSharedProb[r0];
             sOut[split][r0][baseC + 0] = fmaf(p, sAcc[0], sOut[split][r0][baseC + 0]);
@@ -3146,11 +3146,11 @@ void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
         const half *x=ch<count ? routedAct+size_t(start+ch)*kInter : nullptr;
         float frag[8]={};
         if constexpr (std::is_same_v<Table, HalfExpertTable>) {
-            q4sm120::halfExpert<kInter, 4>(frag, sDownPtrs[u], colTile, x, split);
+            mma16816::halfExpert<kInter, 4>(frag, sDownPtrs[u], colTile, x, split);
         } else if constexpr (Fp8) {
-            q4sm120::fp8Expert<kInter, 4>(frag, sDownPtrs[u], sScales[u], colTile, x, split);
+            mma16816::fp8Expert<kInter, 4>(frag, sDownPtrs[u], sScales[u], colTile, x, split);
         } else {
-            q4sm120::expert<kInter,kHidden,4>(frag,sDownPtrs[u],colTile,x,split);
+            mma16816::expert<kInter,kHidden,4>(frag,sDownPtrs[u],colTile,x,split);
         }
 #pragma unroll
         for(int i=0;i<2;++i) if(token+i<count) {
@@ -3174,8 +3174,8 @@ void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
                 const auto *w=sharedDownW+size_t(colBase+ch+16*j)*kInter+k;
                 uint4 a=__ldg(reinterpret_cast<const uint4*>(w));
                 uint4 b=__ldg(reinterpret_cast<const uint4*>(w+8*kInter));
-                q4sm120::mma(frag+4*j,a.x,b.x,a.y,b.y,x.x,x.y);
-                q4sm120::mma(frag+4*j,a.z,b.z,a.w,b.w,x.z,x.w);
+                mma16816::mma(frag+4*j,a.x,b.x,a.y,b.y,x.x,x.y);
+                mma16816::mma(frag+4*j,a.z,b.z,a.w,b.w,x.z,x.w);
             }
         }
 #pragma unroll
@@ -3322,14 +3322,14 @@ void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
                 half2 scA, scB;
                 Decode2E4M3Scale14(sv, gPow8, kPow14, scA, scB);
                 float acc[8] = {};
-                sm70gate::Accumulate(make_uint2(a.x, a.y), DecodePairFast<0>(wv.x, scA), DecodePairFast<1>(wv.x, scA), acc);
-                sm70gate::Accumulate(make_uint2(a.z, a.w), DecodePairFast<2>(wv.x, scA), DecodePairFast<3>(wv.x, scA), acc);
-                sm70gate::Accumulate(make_uint2(b.x, b.y), DecodePairFast<0>(wv.y, scA), DecodePairFast<1>(wv.y, scA), acc);
-                sm70gate::Accumulate(make_uint2(b.z, b.w), DecodePairFast<2>(wv.y, scA), DecodePairFast<3>(wv.y, scA), acc);
-                sm70gate::Accumulate(make_uint2(c.x, c.y), DecodePairFast<0>(wv.z, scB), DecodePairFast<1>(wv.z, scB), acc);
-                sm70gate::Accumulate(make_uint2(c.z, c.w), DecodePairFast<2>(wv.z, scB), DecodePairFast<3>(wv.z, scB), acc);
-                sm70gate::Accumulate(make_uint2(d.x, d.y), DecodePairFast<0>(wv.w, scB), DecodePairFast<1>(wv.w, scB), acc);
-                sm70gate::Accumulate(make_uint2(d.z, d.w), DecodePairFast<2>(wv.w, scB), DecodePairFast<3>(wv.w, scB), acc);
+                s884gate::Accumulate(make_uint2(a.x, a.y), DecodePairFast<0>(wv.x, scA), DecodePairFast<1>(wv.x, scA), acc);
+                s884gate::Accumulate(make_uint2(a.z, a.w), DecodePairFast<2>(wv.x, scA), DecodePairFast<3>(wv.x, scA), acc);
+                s884gate::Accumulate(make_uint2(b.x, b.y), DecodePairFast<0>(wv.y, scA), DecodePairFast<1>(wv.y, scA), acc);
+                s884gate::Accumulate(make_uint2(b.z, b.w), DecodePairFast<2>(wv.y, scA), DecodePairFast<3>(wv.y, scA), acc);
+                s884gate::Accumulate(make_uint2(c.x, c.y), DecodePairFast<0>(wv.z, scB), DecodePairFast<1>(wv.z, scB), acc);
+                s884gate::Accumulate(make_uint2(c.z, c.w), DecodePairFast<2>(wv.z, scB), DecodePairFast<3>(wv.z, scB), acc);
+                s884gate::Accumulate(make_uint2(d.x, d.y), DecodePairFast<0>(wv.w, scB), DecodePairFast<1>(wv.w, scB), acc);
+                s884gate::Accumulate(make_uint2(d.z, d.w), DecodePairFast<2>(wv.w, scB), DecodePairFast<3>(wv.w, scB), acc);
 
                 if (r0 < cnt) {
                     const int tok = sRouteTokens[start + r0];
@@ -3384,14 +3384,14 @@ void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
                     }
                     half2 scA, scB;
                     Decode2E4M3Scale14(sv, gPow8, kPow14, scA, scB);
-                    sm70gate::Accumulate(make_uint2(a.x, a.y), DecodePairFast<0>(wv.x, scA), DecodePairFast<1>(wv.x, scA), acc);
-                    sm70gate::Accumulate(make_uint2(a.z, a.w), DecodePairFast<2>(wv.x, scA), DecodePairFast<3>(wv.x, scA), acc);
-                    sm70gate::Accumulate(make_uint2(b.x, b.y), DecodePairFast<0>(wv.y, scA), DecodePairFast<1>(wv.y, scA), acc);
-                    sm70gate::Accumulate(make_uint2(b.z, b.w), DecodePairFast<2>(wv.y, scA), DecodePairFast<3>(wv.y, scA), acc);
-                    sm70gate::Accumulate(make_uint2(c.x, c.y), DecodePairFast<0>(wv.z, scB), DecodePairFast<1>(wv.z, scB), acc);
-                    sm70gate::Accumulate(make_uint2(c.z, c.w), DecodePairFast<2>(wv.z, scB), DecodePairFast<3>(wv.z, scB), acc);
-                    sm70gate::Accumulate(make_uint2(d.x, d.y), DecodePairFast<0>(wv.w, scB), DecodePairFast<1>(wv.w, scB), acc);
-                    sm70gate::Accumulate(make_uint2(d.z, d.w), DecodePairFast<2>(wv.w, scB), DecodePairFast<3>(wv.w, scB), acc);
+                    s884gate::Accumulate(make_uint2(a.x, a.y), DecodePairFast<0>(wv.x, scA), DecodePairFast<1>(wv.x, scA), acc);
+                    s884gate::Accumulate(make_uint2(a.z, a.w), DecodePairFast<2>(wv.x, scA), DecodePairFast<3>(wv.x, scA), acc);
+                    s884gate::Accumulate(make_uint2(b.x, b.y), DecodePairFast<0>(wv.y, scA), DecodePairFast<1>(wv.y, scA), acc);
+                    s884gate::Accumulate(make_uint2(b.z, b.w), DecodePairFast<2>(wv.y, scA), DecodePairFast<3>(wv.y, scA), acc);
+                    s884gate::Accumulate(make_uint2(c.x, c.y), DecodePairFast<0>(wv.z, scB), DecodePairFast<1>(wv.z, scB), acc);
+                    s884gate::Accumulate(make_uint2(c.z, c.w), DecodePairFast<2>(wv.z, scB), DecodePairFast<3>(wv.z, scB), acc);
+                    s884gate::Accumulate(make_uint2(d.x, d.y), DecodePairFast<0>(wv.w, scB), DecodePairFast<1>(wv.w, scB), acc);
+                    s884gate::Accumulate(make_uint2(d.z, d.w), DecodePairFast<2>(wv.w, scB), DecodePairFast<3>(wv.w, scB), acc);
                 }
                 bpCur = bpNext;
                 gCur = gNext;
@@ -3443,14 +3443,14 @@ void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
                 a = __ldg(x + 0); b = __ldg(x + 1);
                 c = __ldg(x + 2); d = __ldg(x + 3);
             }
-            sm70gate::Accumulate(make_uint2(a.x, a.y), w0.x, w0.y, sAcc);
-            sm70gate::Accumulate(make_uint2(a.z, a.w), w0.z, w0.w, sAcc);
-            sm70gate::Accumulate(make_uint2(b.x, b.y), w1.x, w1.y, sAcc);
-            sm70gate::Accumulate(make_uint2(b.z, b.w), w1.z, w1.w, sAcc);
-            sm70gate::Accumulate(make_uint2(c.x, c.y), w2.x, w2.y, sAcc);
-            sm70gate::Accumulate(make_uint2(c.z, c.w), w2.z, w2.w, sAcc);
-            sm70gate::Accumulate(make_uint2(d.x, d.y), w3.x, w3.y, sAcc);
-            sm70gate::Accumulate(make_uint2(d.z, d.w), w3.z, w3.w, sAcc);
+            s884gate::Accumulate(make_uint2(a.x, a.y), w0.x, w0.y, sAcc);
+            s884gate::Accumulate(make_uint2(a.z, a.w), w0.z, w0.w, sAcc);
+            s884gate::Accumulate(make_uint2(b.x, b.y), w1.x, w1.y, sAcc);
+            s884gate::Accumulate(make_uint2(b.z, b.w), w1.z, w1.w, sAcc);
+            s884gate::Accumulate(make_uint2(c.x, c.y), w2.x, w2.y, sAcc);
+            s884gate::Accumulate(make_uint2(c.z, c.w), w2.z, w2.w, sAcc);
+            s884gate::Accumulate(make_uint2(d.x, d.y), w3.x, w3.y, sAcc);
+            s884gate::Accumulate(make_uint2(d.z, d.w), w3.z, w3.w, sAcc);
         }
         if (r0 < rows) {
             const float p = sSharedProb[r0];
@@ -3672,10 +3672,10 @@ void Qwen4Sm70SkinnyW2ReduceWithSharedKernel(
                 }
 
                 float acc[8] = {};
-                sm70gate::Accumulate(make_uint2(a.x, a.y), sm70gate::DecodePair<0>(lo, scale), sm70gate::DecodePair<1>(lo, scale), acc);
-                sm70gate::Accumulate(make_uint2(a.z, a.w), sm70gate::DecodePair<2>(lo, scale), sm70gate::DecodePair<3>(lo, scale), acc);
-                sm70gate::Accumulate(make_uint2(b.x, b.y), sm70gate::DecodePair<0>(hi, scale), sm70gate::DecodePair<1>(hi, scale), acc);
-                sm70gate::Accumulate(make_uint2(b.z, b.w), sm70gate::DecodePair<2>(hi, scale), sm70gate::DecodePair<3>(hi, scale), acc);
+                s884gate::Accumulate(make_uint2(a.x, a.y), s884gate::DecodePair<0>(lo, scale), s884gate::DecodePair<1>(lo, scale), acc);
+                s884gate::Accumulate(make_uint2(a.z, a.w), s884gate::DecodePair<2>(lo, scale), s884gate::DecodePair<3>(lo, scale), acc);
+                s884gate::Accumulate(make_uint2(b.x, b.y), s884gate::DecodePair<0>(hi, scale), s884gate::DecodePair<1>(hi, scale), acc);
+                s884gate::Accumulate(make_uint2(b.z, b.w), s884gate::DecodePair<2>(hi, scale), s884gate::DecodePair<3>(hi, scale), acc);
 
                 if (r0 < cnt) {
                     const int tok = sRouteTokens[start + r0];
@@ -3716,10 +3716,10 @@ void Qwen4Sm70SkinnyW2ReduceWithSharedKernel(
                     a = __ldg(x);
                     b = __ldg(x + 1);
                 }
-                sm70gate::Accumulate(make_uint2(a.x, a.y), sm70gate::DecodePair<0>(lo, scale), sm70gate::DecodePair<1>(lo, scale), acc);
-                sm70gate::Accumulate(make_uint2(a.z, a.w), sm70gate::DecodePair<2>(lo, scale), sm70gate::DecodePair<3>(lo, scale), acc);
-                sm70gate::Accumulate(make_uint2(b.x, b.y), sm70gate::DecodePair<0>(hi, scale), sm70gate::DecodePair<1>(hi, scale), acc);
-                sm70gate::Accumulate(make_uint2(b.z, b.w), sm70gate::DecodePair<2>(hi, scale), sm70gate::DecodePair<3>(hi, scale), acc);
+                s884gate::Accumulate(make_uint2(a.x, a.y), s884gate::DecodePair<0>(lo, scale), s884gate::DecodePair<1>(lo, scale), acc);
+                s884gate::Accumulate(make_uint2(a.z, a.w), s884gate::DecodePair<2>(lo, scale), s884gate::DecodePair<3>(lo, scale), acc);
+                s884gate::Accumulate(make_uint2(b.x, b.y), s884gate::DecodePair<0>(hi, scale), s884gate::DecodePair<1>(hi, scale), acc);
+                s884gate::Accumulate(make_uint2(b.z, b.w), s884gate::DecodePair<2>(hi, scale), s884gate::DecodePair<3>(hi, scale), acc);
             }
             if (r0 < cnt) {
                 const int tok = sRouteTokens[start + r0];
@@ -3753,10 +3753,10 @@ void Qwen4Sm70SkinnyW2ReduceWithSharedKernel(
                 a = __ldg(x);
                 b = __ldg(x + 1);
             }
-            sm70gate::Accumulate(make_uint2(a.x, a.y), w0.x, w0.y, sAcc);
-            sm70gate::Accumulate(make_uint2(a.z, a.w), w0.z, w0.w, sAcc);
-            sm70gate::Accumulate(make_uint2(b.x, b.y), w1.x, w1.y, sAcc);
-            sm70gate::Accumulate(make_uint2(b.z, b.w), w1.z, w1.w, sAcc);
+            s884gate::Accumulate(make_uint2(a.x, a.y), w0.x, w0.y, sAcc);
+            s884gate::Accumulate(make_uint2(a.z, a.w), w0.z, w0.w, sAcc);
+            s884gate::Accumulate(make_uint2(b.x, b.y), w1.x, w1.y, sAcc);
+            s884gate::Accumulate(make_uint2(b.z, b.w), w1.z, w1.w, sAcc);
         }
         if (r0 < rows) {
             const float p = sSharedProb[r0];
@@ -4982,17 +4982,17 @@ void Qwen4Sm70FusedHyperMixTp4UnpackedKernel(
                 a0 = __ldg(reinterpret_cast<const uint4 *>(xRow + k0));
                 a1 = __ldg(reinterpret_cast<const uint4 *>(xRow + k0 + 32));
             }
-            fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
-            fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
-            fp16sm70::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
-            fp16sm70::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
+            fp16_mma884::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
+            fp16_mma884::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
+            fp16_mma884::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
+            fp16_mma884::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
         }
         for (; s < sEnd; ++s) {
             const int kOff = (s << 5) + (qp << 3);
             const uint4 w = __ldg(reinterpret_cast<const uint4 *>(wRow + kOff));
             const uint4 a = validRow ? __ldg(reinterpret_cast<const uint4 *>(xRow + kOff)) : make_uint4(0, 0, 0, 0);
-            fp16sm70::Mma884(acc, a.x, a.y, w.x, w.y);
-            fp16sm70::Mma884(acc, a.z, a.w, w.z, w.w);
+            fp16_mma884::Mma884(acc, a.x, a.y, w.x, w.y);
+            fp16_mma884::Mma884(acc, a.z, a.w, w.z, w.w);
         }
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -5191,13 +5191,13 @@ void Qwen4Sm70FusedHyperMixTp4UnpackedKernel(
                 a2 = *reinterpret_cast<const uint32_t *>(&h2);
                 a3 = *reinterpret_cast<const uint32_t *>(&h3);
             }
-            fp16sm70::Mma884(acc, a0, a1, dwArr[st].x, dwArr[st].y);
-            fp16sm70::Mma884(acc, a2, a3, dwArr[st].z, dwArr[st].w);
+            fp16_mma884::Mma884(acc, a0, a1, dwArr[st].x, dwArr[st].y);
+            fp16_mma884::Mma884(acc, a2, a3, dwArr[st].z, dwArr[st].w);
             if constexpr (HasInject) {
                 if (colTile == 0) {
                     const uint4 iw = __ldg(reinterpret_cast<const uint4 *>(iwRow + k0 + st * 32));
-                    fp16sm70::Mma884(iAcc, a0, a1, iw.x, iw.y);
-                    fp16sm70::Mma884(iAcc, a2, a3, iw.z, iw.w);
+                    fp16_mma884::Mma884(iAcc, a0, a1, iw.x, iw.y);
+                    fp16_mma884::Mma884(iAcc, a2, a3, iw.z, iw.w);
                 }
             }
         }
@@ -5361,14 +5361,14 @@ void Qwen4Sm70FusedHyperMixTp4UnpackedKernel(
                 a3 = *reinterpret_cast<const uint4 *>(&ws->lowRankAll[rLane][uk0 + 96]);
             }
             float uAcc[8] = {};
-            fp16sm70::Mma884(uAcc, a0.x, a0.y, uw0.x, uw0.y);
-            fp16sm70::Mma884(uAcc, a0.z, a0.w, uw0.z, uw0.w);
-            fp16sm70::Mma884(uAcc, a1.x, a1.y, uw1.x, uw1.y);
-            fp16sm70::Mma884(uAcc, a1.z, a1.w, uw1.z, uw1.w);
-            fp16sm70::Mma884(uAcc, a2.x, a2.y, uw2.x, uw2.y);
-            fp16sm70::Mma884(uAcc, a2.z, a2.w, uw2.z, uw2.w);
-            fp16sm70::Mma884(uAcc, a3.x, a3.y, uw3.x, uw3.y);
-            fp16sm70::Mma884(uAcc, a3.z, a3.w, uw3.z, uw3.w);
+            fp16_mma884::Mma884(uAcc, a0.x, a0.y, uw0.x, uw0.y);
+            fp16_mma884::Mma884(uAcc, a0.z, a0.w, uw0.z, uw0.w);
+            fp16_mma884::Mma884(uAcc, a1.x, a1.y, uw1.x, uw1.y);
+            fp16_mma884::Mma884(uAcc, a1.z, a1.w, uw1.z, uw1.w);
+            fp16_mma884::Mma884(uAcc, a2.x, a2.y, uw2.x, uw2.y);
+            fp16_mma884::Mma884(uAcc, a2.z, a2.w, uw2.z, uw2.w);
+            fp16_mma884::Mma884(uAcc, a3.x, a3.y, uw3.x, uw3.y);
+            fp16_mma884::Mma884(uAcc, a3.z, a3.w, uw3.z, uw3.w);
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 uAcc[i] += __shfl_xor_sync(0xffffffffu, uAcc[i], 4);
@@ -5499,18 +5499,18 @@ void Qwen4Sm70FusedHyperMixTp4UnpackedKernel(
                 a0 = __ldg(reinterpret_cast<const uint4 *>(nhRow + k0));
                 a1 = __ldg(reinterpret_cast<const uint4 *>(nhRow + k0 + 32));
             }
-            fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
-            fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
-            fp16sm70::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
-            fp16sm70::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
+            fp16_mma884::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
+            fp16_mma884::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
+            fp16_mma884::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
+            fp16_mma884::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
             if constexpr (HasInject) {
                 if (colTile == 0) {
                     const uint4 iw0 = __ldg(reinterpret_cast<const uint4 *>(iwRow + k0));
                     const uint4 iw1 = __ldg(reinterpret_cast<const uint4 *>(iwRow + k0 + 32));
-                    fp16sm70::Mma884(iAcc, a0.x, a0.y, iw0.x, iw0.y);
-                    fp16sm70::Mma884(iAcc, a0.z, a0.w, iw0.z, iw0.w);
-                    fp16sm70::Mma884(iAcc, a1.x, a1.y, iw1.x, iw1.y);
-                    fp16sm70::Mma884(iAcc, a1.z, a1.w, iw1.z, iw1.w);
+                    fp16_mma884::Mma884(iAcc, a0.x, a0.y, iw0.x, iw0.y);
+                    fp16_mma884::Mma884(iAcc, a0.z, a0.w, iw0.z, iw0.w);
+                    fp16_mma884::Mma884(iAcc, a1.x, a1.y, iw1.x, iw1.y);
+                    fp16_mma884::Mma884(iAcc, a1.z, a1.w, iw1.z, iw1.w);
                 }
             }
         }
@@ -5602,10 +5602,10 @@ void Qwen4Sm70FusedHyperMixTp4UnpackedKernel(
                         a0 = *reinterpret_cast<const uint4 *>(&smem.p3.lowRank[rLane][k0]);
                         a1 = *reinterpret_cast<const uint4 *>(&smem.p3.lowRank[rLane][k0 + 32]);
                     }
-                    fp16sm70::Mma884(uAcc, a0.x, a0.y, w0.x, w0.y);
-                    fp16sm70::Mma884(uAcc, a0.z, a0.w, w0.z, w0.w);
-                    fp16sm70::Mma884(uAcc, a1.x, a1.y, w1.x, w1.y);
-                    fp16sm70::Mma884(uAcc, a1.z, a1.w, w1.z, w1.w);
+                    fp16_mma884::Mma884(uAcc, a0.x, a0.y, w0.x, w0.y);
+                    fp16_mma884::Mma884(uAcc, a0.z, a0.w, w0.z, w0.w);
+                    fp16_mma884::Mma884(uAcc, a1.x, a1.y, w1.x, w1.y);
+                    fp16_mma884::Mma884(uAcc, a1.z, a1.w, w1.z, w1.w);
                 }
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
@@ -5812,8 +5812,8 @@ __global__ void PackSm70HyperMixUpLocalKernel(
     fp8sm70::fp8_decode_quad(b.y, decoded[2], decoded[3]);
     uint4 w;
     memcpy(&w, decoded, sizeof(w));
-    fp16sm70::Mma884(acc, a.x, a.y, w.x, w.y);
-    fp16sm70::Mma884(acc, a.z, a.w, w.z, w.w);
+    fp16_mma884::Mma884(acc, a.x, a.y, w.x, w.y);
+    fp16_mma884::Mma884(acc, a.z, a.w, w.z, w.w);
 #endif
 }
 
@@ -5869,7 +5869,7 @@ __device__ __forceinline__ void ProjectAda13(float *acc, const uint4 *packed, co
     constexpr int base = I * 16;
     uint4 w[4];
     DecodeAdaTile<base>(packed, w);
-    q4sm120::project32(acc, w, __ldg(x + I * 4));
+    mma16816::project32(acc, w, __ldg(x + I * 4));
     if constexpr (I < 3) ProjectAda13<I + 1>(acc, packed, x);
 }
 
@@ -5877,8 +5877,8 @@ template<int I = 0>
 __device__ __forceinline__ void DotAda13(float *frag, const uint4 *w, const uint4 *src, bool valid) {
     constexpr int k = I * 4;
     const uint4 a = valid ? __ldg(src + k) : make_uint4(0, 0, 0, 0);
-    q4sm120::mma(frag, a.x, 0, a.y, 0, AdaPair<k>(w), AdaPair<k + 1>(w));
-    q4sm120::mma(frag, a.z, 0, a.w, 0, AdaPair<k + 2>(w), AdaPair<k + 3>(w));
+    mma16816::mma(frag, a.x, 0, a.y, 0, AdaPair<k>(w), AdaPair<k + 1>(w));
+    mma16816::mma(frag, a.z, 0, a.w, 0, AdaPair<k + 2>(w), AdaPair<k + 3>(w));
     if constexpr (I < 15) DotAda13<I + 1>(frag, w, src, valid);
 }
 
@@ -6143,12 +6143,12 @@ __device__ __forceinline__ void Sm70HyperMixOutProj(
             for (int s = 0; s + 1 < stepsPerWarp; ++s) {
                 const uint4 wN = LoadGlobalCsU4(wWarp + (s + 1) * 32);
                 const uint4 aN = validRow ? __ldg(reinterpret_cast<const uint4 *>(xRow + (s + 1) * 8)) : make_uint4(0, 0, 0, 0);
-                fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
-                fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
+                fp16_mma884::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
+                fp16_mma884::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
                 w0 = wN; a0 = aN;
             }
-            fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
-            fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
+            fp16_mma884::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
+            fp16_mma884::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
         }
     }
 #pragma unroll
@@ -6259,12 +6259,12 @@ void Qwen4Sm70FusedHyperMixTp4Kernel(
             for (int s = 0; s + 1 < stepsPerWarp; ++s) {
                 const uint4 wN = LoadGlobalCsU4(wWarp + (s + 1) * 32);
                 const uint4 aN = validRow ? __ldg(reinterpret_cast<const uint4 *>(xRow + (s + 1) * 8)) : make_uint4(0, 0, 0, 0);
-                fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
-                fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
+                fp16_mma884::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
+                fp16_mma884::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
                 w0 = wN; a0 = aN;
             }
-            fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
-            fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
+            fp16_mma884::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
+            fp16_mma884::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
         }
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -6413,8 +6413,8 @@ void Qwen4Sm70FusedHyperMixTp4Kernel(
         for (int st = 0; st < 4; ++st) {
             uint4 a = make_uint4(0u, 0u, 0u, 0u);
             if (validRow) a = *reinterpret_cast<const uint4 *>(&sXNorm[rLane][stream][st * 8]);
-            fp16sm70::Mma884(acc, a.x, a.y, wdArr[st].x, wdArr[st].y);
-            fp16sm70::Mma884(acc, a.z, a.w, wdArr[st].z, wdArr[st].w);
+            fp16_mma884::Mma884(acc, a.x, a.y, wdArr[st].x, wdArr[st].y);
+            fp16_mma884::Mma884(acc, a.z, a.w, wdArr[st].z, wdArr[st].w);
         }
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -6604,8 +6604,8 @@ void Qwen4Sm70FusedHyperMixTp4Kernel(
         for (int st = 0; st < 4; ++st) {
             uint4 a = make_uint4(0u, 0u, 0u, 0u);
             if (validRow) a = *reinterpret_cast<const uint4 *>(&smem.p3.lowRank[rLane][wu * 32 + st * 8]);
-            fp16sm70::Mma884(uAcc, a.x, a.y, wuArr[st].x, wuArr[st].y);
-            fp16sm70::Mma884(uAcc, a.z, a.w, wuArr[st].z, wuArr[st].w);
+            fp16_mma884::Mma884(uAcc, a.x, a.y, wuArr[st].x, wuArr[st].y);
+            fp16_mma884::Mma884(uAcc, a.z, a.w, wuArr[st].z, wuArr[st].w);
         }
         const int rwEv = ((lane & 16) ? 4 : 0) | (lane & 1);
         const int rwOd = rwEv | 2;
@@ -6890,12 +6890,12 @@ void Qwen4Sm70FusedHyperMixTp2Kernel(
             for (int s = 0; s + 1 < stepsPerWarp; ++s) {
                 const uint4 wN = DirectOutput ? __ldg(wWarp + s + 1) : LoadGlobalCsU4(wWarp + (s + 1) * 32);
                 const uint4 aN = validRow ? __ldg(reinterpret_cast<const uint4 *>(xRow + (s + 1) * 8)) : make_uint4(0, 0, 0, 0);
-                fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
-                fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
+                fp16_mma884::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
+                fp16_mma884::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
                 w0 = wN; a0 = aN;
             }
-            fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
-            fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
+            fp16_mma884::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
+            fp16_mma884::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
         }
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -7018,8 +7018,8 @@ void Qwen4Sm70FusedHyperMixTp2Kernel(
         for (int st = 0; st < 4; ++st) {
             uint4 a = make_uint4(0u, 0u, 0u, 0u);
             if (validRow) a = *reinterpret_cast<const uint4 *>(&sXNorm[rLane][stream][st * 8]);
-            fp16sm70::Mma884(acc, a.x, a.y, wdArr[st].x, wdArr[st].y);
-            fp16sm70::Mma884(acc, a.z, a.w, wdArr[st].z, wdArr[st].w);
+            fp16_mma884::Mma884(acc, a.x, a.y, wdArr[st].x, wdArr[st].y);
+            fp16_mma884::Mma884(acc, a.z, a.w, wdArr[st].z, wdArr[st].w);
         }
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -7246,8 +7246,8 @@ void Qwen4Sm70FusedHyperMixTp2Kernel(
         for (int st = 0; st < 4; ++st) {
             uint4 a = make_uint4(0u, 0u, 0u, 0u);
             if (validRow) a = *reinterpret_cast<const uint4 *>(&smem.p3.lowRank[rLane][kGroup * 32 + st * 8]);
-            fp16sm70::Mma884(uAcc, a.x, a.y, wuArr[st].x, wuArr[st].y);
-            fp16sm70::Mma884(uAcc, a.z, a.w, wuArr[st].z, wuArr[st].w);
+            fp16_mma884::Mma884(uAcc, a.x, a.y, wuArr[st].x, wuArr[st].y);
+            fp16_mma884::Mma884(uAcc, a.z, a.w, wuArr[st].z, wuArr[st].w);
         }
         const int rwEv = ((lane & 16) ? 4 : 0) | (lane & 1);
         const int rwOd = rwEv | 2;
@@ -7357,7 +7357,7 @@ __device__ __forceinline__ unsigned VerifyCohort(unsigned *counter) {
     __syncthreads();
     return ticket[0];
 }
-#include "qwen4-sm120-hc.cuh"
+#include "qwen4-hc-verify.cuh"
 #undef Q4_GRID_CONSTANT
 template <bool HasBlock, bool HasOutProj, bool HasInject, typename MixedOutT, bool Ordered,
           bool Fp8Out = false, bool Compact = false, bool CompactMix = false, typename BlockT>
@@ -7455,7 +7455,7 @@ void Qwen4Sm70FusedHyperMixLocalKernel(
     #pragma unroll
                 for (int j=0; j<4; ++j) w[j] = LoadGlobalCsU4(wWarp + (s+j) * 32);
                 const uint4 a = pos < rows ? __ldg(x+s+(lane & 3)) : make_uint4(0,0,0,0);
-                q4sm120::project32(acc, w, a);
+                mma16816::project32(acc, w, a);
             }
         }
 #pragma unroll
@@ -7471,12 +7471,12 @@ void Qwen4Sm70FusedHyperMixLocalKernel(
             for (int s = 0; s + 1 < stepsPerWarp; ++s) {
                 const uint4 wN = LoadGlobalCsU4(wWarp + (s + 1) * 32);
                 const uint4 aN = validRow ? __ldg(reinterpret_cast<const uint4 *>(xRow + (s + 1) * 8)) : make_uint4(0, 0, 0, 0);
-                fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
-                fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
+                fp16_mma884::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
+                fp16_mma884::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
                 w0 = wN; a0 = aN;
             }
-            fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
-            fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
+            fp16_mma884::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
+            fp16_mma884::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
         }
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -7586,7 +7586,7 @@ void Qwen4Sm70FusedHyperMixLocalKernel(
 #if QWEN4_VERIFY_MMA
         float acc[8] = {};
         const uint4 a = (lane >> 2) < rows ? *reinterpret_cast<const uint4 *>(&sXNorm[lane >> 2][stream][(lane & 3) * 8]) : make_uint4(0,0,0,0);
-        q4sm120::project32(acc, wdArr, a);
+        mma16816::project32(acc, wdArr, a);
 #pragma unroll
         for (int i=0; i<8; ++i)
             smem.p2.downPart[stream][2 * (lane & 3) + (i & 1)][tileD * 32 + (lane >> 2) + 8 * (i >> 1)] = acc[i];
@@ -7596,8 +7596,8 @@ void Qwen4Sm70FusedHyperMixLocalKernel(
         for (int st = 0; st < 4; ++st) {
             uint4 a = make_uint4(0u, 0u, 0u, 0u);
             if (validRow) a = *reinterpret_cast<const uint4 *>(&sXNorm[rLane][stream][st * 8]);
-            fp16sm70::Mma884(acc, a.x, a.y, wdArr[st].x, wdArr[st].y);
-            fp16sm70::Mma884(acc, a.z, a.w, wdArr[st].z, wdArr[st].w);
+            fp16_mma884::Mma884(acc, a.x, a.y, wdArr[st].x, wdArr[st].y);
+            fp16_mma884::Mma884(acc, a.z, a.w, wdArr[st].z, wdArr[st].w);
         }
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -7802,7 +7802,7 @@ void Qwen4Sm70FusedHyperMixLocalKernel(
 #if QWEN4_VERIFY_MMA
         float acc[8] = {};
         const uint4 a = (lane >> 2) < rows ? *reinterpret_cast<const uint4 *>(&smem.p3.lowRank[lane >> 2][kGroup * 32 + (lane & 3) * 8]) : make_uint4(0,0,0,0);
-        q4sm120::project32(acc, wuArr, a);
+        mma16816::project32(acc, wuArr, a);
 #pragma unroll
         for (int i=0; i<8; ++i)
             smem.p3.upPart[kGroup][2 * (lane & 3) + (i & 1)][ht * 32 + (lane >> 2) + 8 * (i >> 1)] = acc[i];
@@ -7812,8 +7812,8 @@ void Qwen4Sm70FusedHyperMixLocalKernel(
         for (int st = 0; st < 4; ++st) {
             uint4 a = make_uint4(0u, 0u, 0u, 0u);
             if (validRow) a = *reinterpret_cast<const uint4 *>(&smem.p3.lowRank[rLane][kGroup * 32 + st * 8]);
-            fp16sm70::Mma884(uAcc, a.x, a.y, wuArr[st].x, wuArr[st].y);
-            fp16sm70::Mma884(uAcc, a.z, a.w, wuArr[st].z, wuArr[st].w);
+            fp16_mma884::Mma884(uAcc, a.x, a.y, wuArr[st].x, wuArr[st].y);
+            fp16_mma884::Mma884(uAcc, a.z, a.w, wuArr[st].z, wuArr[st].w);
         }
         const int rwEv = ((lane & 16) ? 4 : 0) | (lane & 1);
         const int rwOd = rwEv | 2;
@@ -8468,7 +8468,7 @@ bool TryFusedDecodeHyperMix(
                     using ScaleTable = std::decay_t<decltype(scaleTable)>;
                     constexpr bool pdl = std::is_same_v<ScaleTable, HcVerifyScales>;
                     return LaunchVerifyKernel<pdl>(
-                        Qwen4Sm120HyperMix<decltype(tile)::value, decltype(native)::value, ScaleTable>,
+                        Qwen4VerifyHyperMix<decltype(tile)::value, decltype(native)::value, ScaleTable>,
                         dim3(64, groups), dim3(512), stream,
                         hIn, bIn, opP, pInj, nW, wdP, wuP, injP, rOut, mixedOut.cudaData,
                         iOut, pool, rows, outProjK, eps, mixedType == FLOAT16, floatBlock,
@@ -8700,8 +8700,8 @@ void Qwen4Sm70MultiLinear4Packed8ContigKernel(
             const uint4 w = __ldg(wPtr + (RowMajor ? 4 : 128) * i);
             const uint4 a = validRow ? __ldg(src + 4*i) : make_uint4(0, 0, 0, 0);
             const uint4 b = rLane+8 < rows ? __ldg(src + 2048 + 4*i) : make_uint4(0, 0, 0, 0);
-            q4sm120::mma(frag, a.x, b.x, a.y, b.y, w.x, w.y);
-            q4sm120::mma(frag, a.z, b.z, a.w, b.w, w.z, w.w);
+            mma16816::mma(frag, a.x, b.x, a.y, b.y, w.x, w.y);
+            mma16816::mma(frag, a.z, b.z, a.w, b.w, w.z, w.w);
         }
     }
     *reinterpret_cast<float2 *>(&smem[warp][lane*2]) = make_float2(frag[0], frag[1]);
@@ -8741,12 +8741,12 @@ void Qwen4Sm70MultiLinear4Packed8ContigKernel(
             const uint4 wN = LoadGlobalCsU4(wPtr + (st + 1) * 128);
             const uint4 aN = validRow ? __ldg(reinterpret_cast<const uint4 *>(xRow + (st + 1) * 32))
                                       : make_uint4(0u, 0u, 0u, 0u);
-            fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
-            fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
+            fp16_mma884::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
+            fp16_mma884::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
             w0 = wN; a0 = aN;
         }
-        fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
-        fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
+        fp16_mma884::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
+        fp16_mma884::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
     }
 
 #pragma unroll
@@ -8918,18 +8918,18 @@ void Qwen4Sm70MultiLinear4Kernel(
             a0 = MultiLinLoadA8(xRow + kOff0);
             a1 = MultiLinLoadA8(xRow + kOff0 + 32);
         }
-        fp16sm70::Mma884(acc, a0.x, a0.y, wv0.x, wv0.y);
-        fp16sm70::Mma884(acc, a0.z, a0.w, wv0.z, wv0.w);
-        fp16sm70::Mma884(acc, a1.x, a1.y, wv1.x, wv1.y);
-        fp16sm70::Mma884(acc, a1.z, a1.w, wv1.z, wv1.w);
+        fp16_mma884::Mma884(acc, a0.x, a0.y, wv0.x, wv0.y);
+        fp16_mma884::Mma884(acc, a0.z, a0.w, wv0.z, wv0.w);
+        fp16_mma884::Mma884(acc, a1.x, a1.y, wv1.x, wv1.y);
+        fp16_mma884::Mma884(acc, a1.z, a1.w, wv1.z, wv1.w);
     }
     for (; s < sEnd; ++s) {
         const int kOff = (s << 5) + (qp << 3);
         const uint4 wv = loadWeight(reinterpret_cast<const uint4 *>(wRow + kOff));
         uint4 a = make_uint4(0, 0, 0, 0);
         if (validRow) a = MultiLinLoadA8(xRow + kOff);
-        fp16sm70::Mma884(acc, a.x, a.y, wv.x, wv.y);
-        fp16sm70::Mma884(acc, a.z, a.w, wv.z, wv.w);
+        fp16_mma884::Mma884(acc, a.x, a.y, wv.x, wv.y);
+        fp16_mma884::Mma884(acc, a.z, a.w, wv.z, wv.w);
     }
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -9601,16 +9601,16 @@ void Qwen4Sm70DFlashGatherFcNormKernel(
             }
             const uint4 w00 = __ldg(reinterpret_cast<const uint4 *>(wf0 + k0));
             const uint4 w01 = __ldg(reinterpret_cast<const uint4 *>(wf0 + k0 + 32));
-            fp16sm70::Mma884(acc0, a0.x, a0.y, w00.x, w00.y);
-            fp16sm70::Mma884(acc0, a0.z, a0.w, w00.z, w00.w);
-            fp16sm70::Mma884(acc0, a1.x, a1.y, w01.x, w01.y);
-            fp16sm70::Mma884(acc0, a1.z, a1.w, w01.z, w01.w);
+            fp16_mma884::Mma884(acc0, a0.x, a0.y, w00.x, w00.y);
+            fp16_mma884::Mma884(acc0, a0.z, a0.w, w00.z, w00.w);
+            fp16_mma884::Mma884(acc0, a1.x, a1.y, w01.x, w01.y);
+            fp16_mma884::Mma884(acc0, a1.z, a1.w, w01.z, w01.w);
             const uint4 w10 = __ldg(reinterpret_cast<const uint4 *>(wf1 + k0));
             const uint4 w11 = __ldg(reinterpret_cast<const uint4 *>(wf1 + k0 + 32));
-            fp16sm70::Mma884(acc1, a0.x, a0.y, w10.x, w10.y);
-            fp16sm70::Mma884(acc1, a0.z, a0.w, w10.z, w10.w);
-            fp16sm70::Mma884(acc1, a1.x, a1.y, w11.x, w11.y);
-            fp16sm70::Mma884(acc1, a1.z, a1.w, w11.z, w11.w);
+            fp16_mma884::Mma884(acc1, a0.x, a0.y, w10.x, w10.y);
+            fp16_mma884::Mma884(acc1, a0.z, a0.w, w10.z, w10.w);
+            fp16_mma884::Mma884(acc1, a1.x, a1.y, w11.x, w11.y);
+            fp16_mma884::Mma884(acc1, a1.z, a1.w, w11.z, w11.w);
         }
     };
     accumFeat(f0, s0, 0);
@@ -9713,18 +9713,18 @@ void Qwen4Sm70LinearFp16ToBf16Kernel(
             a0 = __ldg(reinterpret_cast<const uint4 *>(xRow + kOff0));
             a1 = __ldg(reinterpret_cast<const uint4 *>(xRow + kOff1));
         }
-        fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
-        fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
-        fp16sm70::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
-        fp16sm70::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
+        fp16_mma884::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
+        fp16_mma884::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
+        fp16_mma884::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
+        fp16_mma884::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
     }
     for (; s < sEnd; ++s) {
         const int kOff = (s << 5) + (qp << 3);
         const uint4 w = LoadGlobalCsU4(reinterpret_cast<const uint4 *>(wRow + kOff));
         uint4 a = make_uint4(0, 0, 0, 0);
         if (validRow) a = __ldg(reinterpret_cast<const uint4 *>(xRow + kOff));
-        fp16sm70::Mma884(acc, a.x, a.y, w.x, w.y);
-        fp16sm70::Mma884(acc, a.z, a.w, w.z, w.w);
+        fp16_mma884::Mma884(acc, a.x, a.y, w.x, w.y);
+        fp16_mma884::Mma884(acc, a.z, a.w, w.z, w.w);
     }
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -10042,8 +10042,8 @@ void Qwen4PleProjectKV8(const float *input, const half *key, const half *value,
             return unsigned(__half_as_ushort(__float2half_rz(v))) |
                   (unsigned(__half_as_ushort(__float2half_rz(u))) << 16);
         };
-        q4sm120::mma(frag, a.x, b.x, a.y, b.y, pair(lo.x,lo.y), pair(lo.z,lo.w));
-        q4sm120::mma(frag, a.z, b.z, a.w, b.w, pair(hi.x,hi.y), pair(hi.z,hi.w));
+        mma16816::mma(frag, a.x, b.x, a.y, b.y, pair(lo.x,lo.y), pair(lo.z,lo.w));
+        mma16816::mma(frag, a.z, b.z, a.w, b.w, pair(hi.x,hi.y), pair(hi.z,hi.w));
     }
     __shared__ float partial[4][8][16];
 #pragma unroll
@@ -10339,10 +10339,10 @@ void Qwen4Sm70DFlashFcPeerShardKernel(
             }
             const uint4 w0 = LoadGlobalCsU4(reinterpret_cast<const uint4 *>(wf + k0));
             const uint4 w1 = LoadGlobalCsU4(reinterpret_cast<const uint4 *>(wf + k0 + 32));
-            fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
-            fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
-            fp16sm70::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
-            fp16sm70::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
+            fp16_mma884::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
+            fp16_mma884::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
+            fp16_mma884::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
+            fp16_mma884::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
         }
     };
     accumFeat(f0, s0, 0);
@@ -10445,10 +10445,10 @@ void Qwen4Sm70DFlashGatherFcNormTp2RootKernel(
             }
             const uint4 w0 = LoadGlobalCsU4(reinterpret_cast<const uint4 *>(wf + k0));
             const uint4 w1 = LoadGlobalCsU4(reinterpret_cast<const uint4 *>(wf + k0 + 32));
-            fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
-            fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
-            fp16sm70::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
-            fp16sm70::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
+            fp16_mma884::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
+            fp16_mma884::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
+            fp16_mma884::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
+            fp16_mma884::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
         }
     };
     accumFeat(f0, s0, 0);
@@ -10584,10 +10584,10 @@ void Qwen4Sm70DFlashGatherFcNormTp4RootKernel(
             }
             const uint4 w0 = LoadGlobalCsU4(reinterpret_cast<const uint4 *>(wf + k0));
             const uint4 w1 = LoadGlobalCsU4(reinterpret_cast<const uint4 *>(wf + k0 + 32));
-            fp16sm70::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
-            fp16sm70::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
-            fp16sm70::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
-            fp16sm70::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
+            fp16_mma884::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
+            fp16_mma884::Mma884(acc, a0.z, a0.w, w0.z, w0.w);
+            fp16_mma884::Mma884(acc, a1.x, a1.y, w1.x, w1.y);
+            fp16_mma884::Mma884(acc, a1.z, a1.w, w1.z, w1.w);
         }
     };
     accumFeat(f0, s0, 0);
@@ -11195,18 +11195,18 @@ void Qwen4Sm70PleProjShardKernel(
             a0 = __ldg(reinterpret_cast<const uint4 *>(xRow + kOff0));
             a1 = __ldg(reinterpret_cast<const uint4 *>(xRow + kOff0 + 32));
         }
-        fp16sm70::Mma884(acc, a0.x, a0.y, wv0.x, wv0.y);
-        fp16sm70::Mma884(acc, a0.z, a0.w, wv0.z, wv0.w);
-        fp16sm70::Mma884(acc, a1.x, a1.y, wv1.x, wv1.y);
-        fp16sm70::Mma884(acc, a1.z, a1.w, wv1.z, wv1.w);
+        fp16_mma884::Mma884(acc, a0.x, a0.y, wv0.x, wv0.y);
+        fp16_mma884::Mma884(acc, a0.z, a0.w, wv0.z, wv0.w);
+        fp16_mma884::Mma884(acc, a1.x, a1.y, wv1.x, wv1.y);
+        fp16_mma884::Mma884(acc, a1.z, a1.w, wv1.z, wv1.w);
     }
     for (; s < sEnd; ++s) {
         const int kOff = (s << 5) + (qp << 3);
         const uint4 wv = LoadGlobalCsU4(reinterpret_cast<const uint4 *>(wRow + kOff));
         uint4 a = make_uint4(0, 0, 0, 0);
         if (validRow) a = __ldg(reinterpret_cast<const uint4 *>(xRow + kOff));
-        fp16sm70::Mma884(acc, a.x, a.y, wv.x, wv.y);
-        fp16sm70::Mma884(acc, a.z, a.w, wv.z, wv.w);
+        fp16_mma884::Mma884(acc, a.x, a.y, wv.x, wv.y);
+        fp16_mma884::Mma884(acc, a.z, a.w, wv.z, wv.w);
     }
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -13762,28 +13762,28 @@ bool FastllmSm70DraftEmbedRmsNormBf16(const Data &tokenIds, const Data &embedWei
 }
 
 // =========================================================================
-// SM70 optional lm_head screening and FP16 candidate rescoring (2 kernels)
+// Optional Qwen4 lm_head screening and FP16 candidate rescoring (2 kernels)
 // =========================================================================
 namespace {
 
-struct __align__(8) Sm70BoundedCand {
+struct __align__(8) BoundedHeadCandidate {
     float score;
     int token;
 };
 
-struct Sm70BoundedHeadScratch {
-    Sm70BoundedCand top8[8][160][8];
+struct BoundedHeadScratch {
+    BoundedHeadCandidate top8[8][160][8];
     float prunedUb[8][160];
-    Sm70BoundedCand exactBuf[8][256];
+    BoundedHeadCandidate exactBuf[8][256];
     float slicePrunedUb[8][16];
     int arrive[8];
 };
 
-struct Sm70BoundedHeadPack {
+struct BoundedHeadPack {
     uint4 *qPack = nullptr;
     half *scPack = nullptr;
     float *errNorm = nullptr;
-    Sm70BoundedHeadScratch *scratch = nullptr;
+    BoundedHeadScratch *scratch = nullptr;
 };
 
 __device__ __forceinline__ uint64_t PackBoundedUbKey(float val, int tok) {
@@ -13808,7 +13808,7 @@ __device__ __forceinline__ int UnpackBoundedUbTok(uint64_t key) {
 //   qPack: [numTiles, 32_ksteps, 32_lanes] uint4 (unsigned u = q + 128 in [1,255] -> ZERO xor in Stage1!)
 //   scPack: [numTiles, 32_ksteps, 8_rLanes] half  (stored_scale = maxAbs / 127 * 128)
 //   errNorm: [V] float  exact ||w_fp16 - (half(q * scPack) / 128)||_2 * 1.001
-__global__ void PackSm70BoundedHeadQ8Kernel(
+__global__ void PackBoundedHeadQ8Kernel(
         const half * __restrict__ wFp16,
         uint4 * __restrict__ qPack,
         half * __restrict__ scPack,
@@ -13887,12 +13887,12 @@ __device__ __forceinline__ half2 BoundedHeadInputPair(float a, float b) {
 }
 
 __global__ __launch_bounds__(256, 2)
-void Qwen4Sm70BoundedHeadStage1Kernel(
+void Qwen4BoundedHeadStage1Kernel(
         const float * __restrict__ xFp32,
         const uint4 * __restrict__ qPack,
         const half * __restrict__ scPack,
         const float * __restrict__ errNorm,
-        Sm70BoundedHeadScratch * __restrict__ out,
+        BoundedHeadScratch * __restrict__ out,
         int rows, int V) {
 #if QWEN4_LOCAL_FUSION_IMAGE
     const int tid = threadIdx.x;
@@ -13973,9 +13973,9 @@ void Qwen4Sm70BoundedHeadStage1Kernel(
                     half2 bh0 = __hmul2(__hsub2(*reinterpret_cast<half2 *>(&b0), *reinterpret_cast<const half2 *>(&halfSubVal)), sc2);
                     half2 bh1 = __hmul2(__hsub2(*reinterpret_cast<half2 *>(&b1), *reinterpret_cast<const half2 *>(&halfSubVal)), sc2);
 #if QWEN4_VERIFY_MMA
-                    q4sm120::mma(acc, *reinterpret_cast<uint32_t *>(&bh0), 0, *reinterpret_cast<uint32_t *>(&bh1), 0, ax0, ax1);
+                    mma16816::mma(acc, *reinterpret_cast<uint32_t *>(&bh0), 0, *reinterpret_cast<uint32_t *>(&bh1), 0, ax0, ax1);
 #else
-                    fp16sm70::Mma884(acc, ax0, ax1, *reinterpret_cast<uint32_t *>(&bh0), *reinterpret_cast<uint32_t *>(&bh1));
+                    fp16_mma884::Mma884(acc, ax0, ax1, *reinterpret_cast<uint32_t *>(&bh0), *reinterpret_cast<uint32_t *>(&bh1));
 #endif
                 };
                 mma4(qCur.x, a0.x, a0.y);
@@ -14059,8 +14059,8 @@ void Qwen4Sm70BoundedHeadStage1Kernel(
     if (warp < rows) {
         if (lane < 8) {
             out->top8[warp][bid][lane] = (myRun != 0ull)
-                ? Sm70BoundedCand{UnpackBoundedUbVal(myRun), UnpackBoundedUbTok(myRun)}
-                : Sm70BoundedCand{-1e30f, -1};
+                ? BoundedHeadCandidate{UnpackBoundedUbVal(myRun), UnpackBoundedUbTok(myRun)}
+                : BoundedHeadCandidate{-1e30f, -1};
         } else if (lane == 8) {
             out->prunedUb[warp][bid] = (myRun != 0ull) ? UnpackBoundedUbVal(myRun) : -1e30f;
         }
@@ -14069,11 +14069,11 @@ void Qwen4Sm70BoundedHeadStage1Kernel(
 }
 
 __global__ __launch_bounds__(256, 3)
-void Qwen4Sm70BoundedHeadStage2Kernel(
+void Qwen4BoundedHeadStage2Kernel(
         const float * __restrict__ xFp32,
         const half * __restrict__ wFp16,
-        Sm70BoundedHeadScratch * __restrict__ buf,
-        Sm70BoundedCand * __restrict__ outTop64,
+        BoundedHeadScratch * __restrict__ buf,
+        BoundedHeadCandidate * __restrict__ outTop64,
         int rows, int V) {
 #if QWEN4_LOCAL_FUSION_IMAGE
     constexpr int kSlices = 16;
@@ -14107,7 +14107,7 @@ void Qwen4Sm70BoundedHeadStage2Kernel(
     if (tid < 80) {
         const int c = slice + (tid >> 3) * kSlices;
         const int slot = tid & 7;
-        const Sm70BoundedCand cp = buf->top8[row][c][slot];
+        const BoundedHeadCandidate cp = buf->top8[row][c][slot];
         sCand[tid] = (cp.token >= 0) ? PackBoundedUbKey(cp.score, cp.token) : 0ull;
     } else if (tid < 128) {
         sCand[tid] = 0ull;
@@ -14321,9 +14321,9 @@ void Qwen4Sm70BoundedHeadStage2Kernel(
     // on EVERY non-returned token on this rank (max(sGlobalPruned, exact[63])) in slot 63 (token = -3)!
     if (tid < 63) {
         const uint64_t kv = sExact[tid];
-        Sm70BoundedCand res = (kv != 0ull)
-            ? Sm70BoundedCand{UnpackBoundedUbVal(kv), UnpackBoundedUbTok(kv)}
-            : Sm70BoundedCand{-1e30f, -1};
+        BoundedHeadCandidate res = (kv != 0ull)
+            ? BoundedHeadCandidate{UnpackBoundedUbVal(kv), UnpackBoundedUbTok(kv)}
+            : BoundedHeadCandidate{-1e30f, -1};
         outTop64[row * 64 + tid] = res;
     } else if (tid == 63) {
         const uint64_t k63 = sExact[63];
@@ -14334,39 +14334,31 @@ void Qwen4Sm70BoundedHeadStage2Kernel(
 #endif
 }
 
-static bool Sm70BoundedHeadEnvEnabled() {
-    static bool enabled = []() {
-        const char *env = std::getenv("FASTLLM_SM70_BOUNDED_HEAD");
-        return (env && std::atoi(env) != 0);
-    }();
-    return enabled;
-}
-
-static Sm70BoundedHeadPack GetOrPackSm70BoundedHead(const Data &weight, int vocab, int device) {
-    if (!Sm70BoundedHeadEnvEnabled() || !weight.cudaData || vocab < 64 || device < 0 || device >= 8) return {};
+static BoundedHeadPack GetOrPackBoundedHead(const Data &weight, int vocab, int device) {
+    if (!weight.cudaData || vocab < 64 || device < 0 || device >= 8) return {};
     auto align256 = [](size_t n) { return (n + 255) & ~size_t(255); };
     const size_t tiles = (size_t(vocab) + 7) / 8;
     const size_t qBytes = align256(tiles * 32 * 32 * sizeof(uint4));
     const size_t scaleBytes = align256(tiles * 32 * 8 * sizeof(half));
     const size_t errorBytes = align256(size_t(vocab) * sizeof(float));
-    const size_t totalBytes = qBytes + scaleBytes + errorBytes + align256(sizeof(Sm70BoundedHeadScratch));
+    const size_t totalBytes = qBytes + scaleBytes + errorBytes + align256(sizeof(BoundedHeadScratch));
     auto view = [&](void *storage) {
         auto *base = static_cast<uint8_t *>(storage);
-        return Sm70BoundedHeadPack{
+        return BoundedHeadPack{
             reinterpret_cast<uint4 *>(base), reinterpret_cast<half *>(base + qBytes),
             reinterpret_cast<float *>(base + qBytes + scaleBytes),
-            reinterpret_cast<Sm70BoundedHeadScratch *>(base + qBytes + scaleBytes + errorBytes)};
+            reinterpret_cast<BoundedHeadScratch *>(base + qBytes + scaleBytes + errorBytes)};
     };
     const Sm70WeightPackKey key{Sm70PackKind::Head, device, {&weight}, {vocab}};
     void *buffer = GetSm70WeightPack(key, totalBytes, [&](void *dst, cudaStream_t stream) {
         auto out = view(dst);
-        if (cudaMemsetAsync(out.scratch, 0, sizeof(Sm70BoundedHeadScratch), stream) != cudaSuccess) return false;
-        PackSm70BoundedHeadQ8Kernel<<<tiles, 256, 0, stream>>>(
+        if (cudaMemsetAsync(out.scratch, 0, sizeof(BoundedHeadScratch), stream) != cudaSuccess) return false;
+        PackBoundedHeadQ8Kernel<<<tiles, 256, 0, stream>>>(
             static_cast<const half *>(weight.cudaData), out.qPack, out.scPack, out.errNorm, vocab);
-        cudaFuncSetAttribute(Qwen4Sm70BoundedHeadStage1Kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(Qwen4BoundedHeadStage1Kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         return cudaGetLastError() == cudaSuccess;
     });
-    return buffer ? view(buffer) : Sm70BoundedHeadPack{};
+    return buffer ? view(buffer) : BoundedHeadPack{};
 }
 
 __global__ __launch_bounds__(32)
@@ -14463,15 +14455,21 @@ bool TrySyncPeerProposals(
 }
 
 bool IsBoundedHeadEnabled() {
-    return Sm70BoundedHeadEnvEnabled();
+    static const bool enabled = []() {
+        const char *value = std::getenv("FASTLLM_QWEN4_BOUNDED_HEAD");
+        // An explicit 0 must override an older launcher's SM70 setting.
+        if (!value) value = std::getenv("FASTLLM_SM70_BOUNDED_HEAD");
+        return value && std::atoi(value) != 0;
+    }();
+    return enabled;
 }
 
 void PrewarmBoundedHead(const Data &weight, int deviceId) {
-    if (!Sm70BoundedHeadEnvEnabled()) return;
+    if (!IsBoundedHeadEnabled()) return;
     if (!DecodeFusion::Current().hasLocalKernels()) return;
     if (weight.dataDevice != CUDA || weight.dataType != FLOAT16 || !weight.cudaData ||
         weight.dims.size() != 2 || weight.dims[1] != 2048) return;
-    GetOrPackSm70BoundedHead(weight, weight.dims[0], deviceId);
+    GetOrPackBoundedHead(weight, weight.dims[0], deviceId);
 }
 
 bool TryBoundedExactHeadTopK(
@@ -14482,7 +14480,7 @@ bool TryBoundedExactHeadTopK(
         int vocabShard,
         int certK,
         int deviceId) {
-    if (!Sm70BoundedHeadEnvEnabled()) return false;
+    if (!IsBoundedHeadEnabled()) return false;
     // Once wider GEMMs are enabled, do not rescan the head in eight-row tiles.
     if (PreferWideVerifyGemm(rows)) return false;
     if (!DecodeFusion::Current().hasLocalKernels()) return false;
@@ -14495,16 +14493,16 @@ bool TryBoundedExactHeadTopK(
     const auto *xPtr = static_cast<const float *>(hidden.cudaData);
     const auto *wPtr = static_cast<const half *>(weight.cudaData);
     if ((uintptr_t(xPtr) & 15) || (uintptr_t(wPtr) & 15)) return false;
-    const auto pack = GetOrPackSm70BoundedHead(weight, vocabShard, deviceId);
+    const auto pack = GetOrPackBoundedHead(weight, vocabShard, deviceId);
     if (!pack.qPack) return false;
     cudaStream_t stream = cudaStreamPerThread;
     const int tiles = (rows + 7) / 8;
-    auto *scratch = tiles > 1 ? VerifyTiles<Sm70BoundedHeadScratch>(deviceId, tiles) : pack.scratch;
+    auto *scratch = tiles > 1 ? VerifyTiles<BoundedHeadScratch>(deviceId, tiles) : pack.scratch;
     if (!scratch) return false;
-    Qwen4Sm70BoundedHeadStage1Kernel<<<dim3(tiles, 160), 256, 0, stream>>>(
+    Qwen4BoundedHeadStage1Kernel<<<dim3(tiles, 160), 256, 0, stream>>>(
         xPtr, pack.qPack, pack.scPack, pack.errNorm, scratch, rows, vocabShard);
-    Qwen4Sm70BoundedHeadStage2Kernel<<<rows * 16, 256, 0, stream>>>(
-        xPtr, wPtr, scratch, static_cast<Sm70BoundedCand *>(outCandidates), rows, vocabShard);
+    Qwen4BoundedHeadStage2Kernel<<<rows * 16, 256, 0, stream>>>(
+        xPtr, wPtr, scratch, static_cast<BoundedHeadCandidate *>(outCandidates), rows, vocabShard);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 

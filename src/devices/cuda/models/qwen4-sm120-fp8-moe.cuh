@@ -1,12 +1,12 @@
 #pragma once
 
-#include "devices/cuda/qwen4-sm120-mma.cuh"
+#include "devices/cuda/fastllm-mma16816.cuh"
 #include "../linear/fastllm-fp8-fused-primitives.cuh"
 
 // W8A16 expert projection for the local Qwen4 verification graph.
 // Keep the checkpoint's row-major E4M3 bytes and FP32 block scales. Each
 // warp computes 32 channels by up to eight rows in one expert group.
-namespace fastllm::q4sm120 {
+namespace fastllm::mma16816 {
 __device__ __forceinline__ void fp8Mma(float *d, unsigned a, unsigned b, unsigned x, unsigned y) {
     using fp8_fused::DecodeE4m3LowPairU32;
     using fp8_fused::DecodeE4m3HighPairU32;
@@ -47,4 +47,4 @@ __device__ __forceinline__ void fp8Expert(float *acc, const uint8_t *weights, co
         for (int i = 0; i < 8; ++i) acc[i] = fmaf(frag[i], scale, acc[i]);
     }
 }
-} // namespace fastllm::q4sm120
+} // namespace fastllm::mma16816

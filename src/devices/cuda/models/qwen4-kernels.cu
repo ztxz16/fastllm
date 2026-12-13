@@ -3,7 +3,7 @@
 #include "qwen4-kernel-image.cuh"
 #include "devices/cuda/fastllm-splitk-workspace.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
-#include "devices/cuda/qwen4-sm70-fusion.h"
+#include "devices/cuda/qwen4-fusion-kernels.h"
 #include "devices/cuda/attention/fastllm-fp4-kv.cuh"
 #include "devices/cuda/qwen4-qsa-workspace.h"
 #include "devices/cuda/fastllm-cuda-hybrid-dsa.h"

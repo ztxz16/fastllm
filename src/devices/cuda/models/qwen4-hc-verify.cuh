@@ -9,8 +9,8 @@ struct alignas(128) HcBatch {
 };
 
 __device__ __forceinline__ void TileMma(float *d, uint4 x, uint4 y, uint4 w) {
-    q4sm120::mma(d, x.x, y.x, x.y, y.y, w.x, w.y);
-    q4sm120::mma(d, x.z, y.z, x.w, y.w, w.z, w.w);
+    mma16816::mma(d, x.x, y.x, x.y, y.y, w.x, w.y);
+    mma16816::mma(d, x.z, y.z, x.w, y.w, w.z, w.w);
 }
 
 __device__ __forceinline__ void HcSignal(int *arrived) {
@@ -54,7 +54,7 @@ __device__ __forceinline__ uint4 LoadFp8Fragment(const void *base, int offset) {
 
 template<int Rows, bool RowMajor, class Scales>
 __global__ __launch_bounds__(512, 1)
-void Qwen4Sm120HyperMix(const float *__restrict__ hyper, const half *__restrict__ block,
+void Qwen4VerifyHyperMix(const float *__restrict__ hyper, const half *__restrict__ block,
         const uint4 *__restrict__ op, const float *__restrict__ inject, const float *__restrict__ norm,
         const uint4 *__restrict__ wd, const uint4 *__restrict__ wu, const half *__restrict__ wi,
         float *__restrict__ residual, void *__restrict__ out, float *__restrict__ gates,

@@ -13,7 +13,7 @@
 | 纯 GPU 专家 | `PrepareTpExpert`、`TryFusedDecodeMoe`、`TryDecodeExpertsWithShared` | 检查权重布局、路由、共享专家与归约类型。只提供某个投影时仍允许逐段回退。 |
 | Prefill | [融合接口](../../include/devices/cuda/qwen4-fusion-backend.h) 和 [分派实现](../../src/devices/cuda/models/qwen4-fusion-backend.cpp) | HC 与 GDN 的 `CanFuse` 先检查能力，`Try` 再检查本次张量。GDN 的 `projectionDone` 表示是否已完成输出投影。 |
 
-当前有些 SM70 和 SM120 实现共享 [CUDA 源文件](../../src/devices/cuda/models/qwen4-sm70-fusion.cu)。文件名和符号中的历史架构标签不能用来判断实际命中的设备。新增专用实现可放在独立编译单元，将编译条件限制在后端和 CMake。
+SM70、SM75、SM89 和 SM120 共用 [解码融合核](../../src/devices/cuda/models/qwen4-fusion-kernels.cu)。`DecodeFusion::Current()` 根据当前设备和已编译的内核选择可用路径。SM89 和 SM120 的 [常驻 GDN 预填充](../../src/devices/cuda/models/qwen4-resident-gdn.cu) 由 CMake 单独编译。新增专用实现可放在独立编译单元，将编译条件限制在后端和 CMake。
 
 ## 纯 GPU 与混推
 

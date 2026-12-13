@@ -1,5 +1,5 @@
 #include "devices/cuda/fastllm-cuda.cuh"
-#include "devices/cuda/qwen4-sm70-fusion.h"
+#include "devices/cuda/qwen4-fusion-kernels.h"
 #include "fastllm.h"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

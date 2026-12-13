@@ -11,7 +11,7 @@
 #include <cuda_runtime.h>
 
 namespace fastllm {
-namespace sm70gate {
+namespace s884gate {
 
 constexpr int kSplitWarps = 8;
 constexpr int kThreads = 2 * kSplitWarps * 32;
@@ -104,5 +104,5 @@ __global__ void GateUpSwiglu(const uint32_t *__restrict__ weights, const half *_
     }
 #endif
 }
-} // namespace sm70gate
+} // namespace s884gate
 } // namespace fastllm

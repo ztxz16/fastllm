@@ -1,12 +1,12 @@
 #include "devices/cuda/fastllm-dflash-graph.h"
-#include "devices/cuda/qwen4-sm120-mma.cuh"
+#include "devices/cuda/fastllm-mma16816.cuh"
 #include <atomic>
 #include <mutex>
 #include <unordered_map>
 // SPDX-License-Identifier: Apache-2.0
 // Volta quad-pair tiling follows the FastLLM SM70 FP8 backend and 1Cat-vLLM
 // (Apache-2.0, csrc/sm70_turbomind/ops/fp8_qpn8_sm70.cu).
-namespace fastllm_dflash_sm70 {
+namespace fastllm_dflash_linear {
 #ifndef USE_ROCM
 __device__ __forceinline__ __nv_bfloat16 FastFloatToBf16Rne(float f) {
     uint32_t u = __float_as_uint(f);
@@ -273,8 +273,8 @@ __global__ void ProjectSwiglu(const __nv_bfloat16 * __restrict__ input, const ui
 #endif
 }
 #endif
-} // namespace fastllm_dflash_sm70
-namespace fastllm_dflash_sm70 {
+} // namespace fastllm_dflash_linear
+namespace fastllm_dflash_linear {
 inline half *GetFp16InputScratch(size_t inBytes, bool capturing) {
     static std::mutex mu;
     static std::unordered_map<int, std::pair<half *, size_t>> bufs;
@@ -292,7 +292,7 @@ inline half *GetFp16InputScratch(size_t inBytes, bool capturing) {
     }
     return (entry.first && entry.second >= inBytes) ? entry.first : nullptr;
 }
-} // namespace fastllm_dflash_sm70
+} // namespace fastllm_dflash_linear
 
 bool FastllmCudaDFlashPackSm70(const fastllm::Data &w, fastllm::Data &p) {
 #ifndef USE_ROCM
@@ -314,7 +314,7 @@ bool FastllmCudaDFlashPackSm70(const fastllm::Data &w, fastllm::Data &p) {
         free < bytes + minHeadroom)
         return false;
     cudaFuncAttributes attributes{};
-    const auto probe = cudaFuncGetAttributes(&attributes, fastllm_dflash_sm70::Project<8, 32, 1, __nv_bfloat16, __nv_bfloat16>);
+    const auto probe = cudaFuncGetAttributes(&attributes, fastllm_dflash_linear::Project<8, 32, 1, __nv_bfloat16, __nv_bfloat16>);
     if (probe == cudaErrorInvalidDeviceFunction || probe == cudaErrorNoKernelImageForDevice)
         cudaGetLastError();
     if (probe != cudaSuccess || (attributes.ptxVersion != 70 && attributes.ptxVersion != 120))
@@ -328,7 +328,7 @@ bool FastllmCudaDFlashPackSm70(const fastllm::Data &w, fastllm::Data &p) {
     if (status == FASTLLM_CUDA_TRY_MALLOC_CAPACITY_FAILURE)
         return false;
     if (status != FASTLLM_CUDA_TRY_MALLOC_SUCCESS)
-        throw std::runtime_error("DFlash SM70 weight allocation failed");
+        throw std::runtime_error("DFlash weight allocation failed");
     p.directMemory = true;
     p.expansionSize = p.expansionBytes = bytes;
     auto *data = static_cast<uint8_t *>(p.cudaData);
@@ -337,12 +337,12 @@ bool FastllmCudaDFlashPackSm70(const fastllm::Data &w, fastllm::Data &p) {
         checkCudaErrors("DFlash FP8 scale upload",
                         cudaMemcpyAsync(scales, w.scales.data(), n * sizeof(float), cudaMemcpyHostToDevice,
                                         cudaStreamPerThread));
-    fastllm_dflash_sm70::Pack<<<n, 128, 0, cudaStreamPerThread>>>(
+    fastllm_dflash_linear::Pack<<<n, 128, 0, cudaStreamPerThread>>>(
         dense ? static_cast<const half *>(w.cudaData) : nullptr,
         dense ? nullptr : static_cast<const uint8_t *>(w.cudaData), data, scales, k);
-    checkCudaErrors("DFlash SM70 weight preparation", cudaGetLastError());
-    checkCudaErrors("DFlash SM70 weight preparation", cudaStreamSynchronize(cudaStreamPerThread));
-    fastllm_dflash_sm70::GetFp16InputScratch(512 * 1024, false);
+    checkCudaErrors("DFlash weight preparation", cudaGetLastError());
+    checkCudaErrors("DFlash weight preparation", cudaStreamSynchronize(cudaStreamPerThread));
+    fastllm_dflash_linear::GetFp16InputScratch(512 * 1024, false);
     return true;
 #else
     return false;
@@ -384,10 +384,10 @@ bool FastllmCudaDFlashProjectSm70(const fastllm::Data &x, const fastllm::Data &p
         cudaStreamCaptureStatus capSt = cudaStreamCaptureStatusNone;
         const bool capturing = (cudaStreamIsCapturing(cudaStreamPerThread, &capSt) == cudaSuccess &&
                                 capSt != cudaStreamCaptureStatusNone);
-        fp16In = fastllm_dflash_sm70::GetFp16InputScratch(inBytes, capturing);
+        fp16In = fastllm_dflash_linear::GetFp16InputScratch(inBytes, capturing);
         if (fp16In) {
             const int vecs = int((rows * size_t(k)) / 8);
-            fastllm_dflash_sm70::ConvertBf16ToHalfVec<<<(vecs + 255) / 256, 256, 0, cudaStreamPerThread>>>(
+            fastllm_dflash_linear::ConvertBf16ToHalfVec<<<(vecs + 255) / 256, 256, 0, cudaStreamPerThread>>>(
                 static_cast<const uint4 *>(x.cudaData), reinterpret_cast<uint4 *>(fp16In), vecs);
         }
     }
@@ -397,26 +397,26 @@ bool FastllmCudaDFlashProjectSm70(const fastllm::Data &x, const fastllm::Data &p
         constexpr int RT = decltype(rowTiles)::value;
         if (fp16In != nullptr) {
             if (outputHalf) {
-                fastllm_dflash_sm70::Project<W, T, RT, half, half>
+                fastllm_dflash_linear::Project<W, T, RT, half, half>
                     <<<n / T, 32 * W, 0, cudaStreamPerThread>>>(
                         fp16In, packed,
                         reinterpret_cast<const float *>(packed + size_t(n) * k),
                         static_cast<half *>(y.cudaData), n, k, int(rows));
             } else {
-                fastllm_dflash_sm70::Project<W, T, RT, half, __nv_bfloat16>
+                fastllm_dflash_linear::Project<W, T, RT, half, __nv_bfloat16>
                     <<<n / T, 32 * W, 0, cudaStreamPerThread>>>(
                         fp16In, packed,
                         reinterpret_cast<const float *>(packed + size_t(n) * k),
                         static_cast<__nv_bfloat16 *>(y.cudaData), n, k, int(rows));
             }
         } else if (outputHalf) {
-            fastllm_dflash_sm70::Project<W, T, RT, __nv_bfloat16, half>
+            fastllm_dflash_linear::Project<W, T, RT, __nv_bfloat16, half>
                 <<<n / T, 32 * W, 0, cudaStreamPerThread>>>(
                     static_cast<const __nv_bfloat16 *>(x.cudaData), packed,
                     reinterpret_cast<const float *>(packed + size_t(n) * k),
                     static_cast<half *>(y.cudaData), n, k, int(rows));
         } else {
-            fastllm_dflash_sm70::Project<W, T, RT, __nv_bfloat16, __nv_bfloat16>
+            fastllm_dflash_linear::Project<W, T, RT, __nv_bfloat16, __nv_bfloat16>
                 <<<n / T, 32 * W, 0, cudaStreamPerThread>>>(
                     static_cast<const __nv_bfloat16 *>(x.cudaData), packed,
                     reinterpret_cast<const float *>(packed + size_t(n) * k),
@@ -446,7 +446,7 @@ bool FastllmCudaDFlashProjectSm70(const fastllm::Data &x, const fastllm::Data &p
         launch(W8{}, T16{});
     else
         launch(W8{}, T32{});
-    checkCudaErrors("DFlash SM70 projection", cudaGetLastError());
+    checkCudaErrors("DFlash projection", cudaGetLastError());
     return true;
 #else
     return false;
@@ -483,24 +483,24 @@ bool FastllmCudaDFlashProjectSwigluSm70(const fastllm::Data &x, const fastllm::D
     y.Allocate(false);
     const auto *packed = static_cast<const uint8_t *>(p.cudaData);
     if (k % 512 == 0) {
-        fastllm_dflash_sm70::ProjectSwiglu<16, 16><<<halfN / 16, 512, 0, cudaStreamPerThread>>>(
+        fastllm_dflash_linear::ProjectSwiglu<16, 16><<<halfN / 16, 512, 0, cudaStreamPerThread>>>(
             static_cast<const __nv_bfloat16 *>(x.cudaData), packed,
             reinterpret_cast<const float *>(packed + size_t(n) * k),
             static_cast<__nv_bfloat16 *>(y.cudaData), halfN, k, int(rows));
     } else {
-        fastllm_dflash_sm70::ProjectSwiglu<8, 16><<<halfN / 16, 256, 0, cudaStreamPerThread>>>(
+        fastllm_dflash_linear::ProjectSwiglu<8, 16><<<halfN / 16, 256, 0, cudaStreamPerThread>>>(
             static_cast<const __nv_bfloat16 *>(x.cudaData), packed,
             reinterpret_cast<const float *>(packed + size_t(n) * k),
             static_cast<__nv_bfloat16 *>(y.cudaData), halfN, k, int(rows));
     }
-    checkCudaErrors("DFlash SM70 fused projection swiglu", cudaGetLastError());
+    checkCudaErrors("DFlash fused projection swiglu", cudaGetLastError());
     return true;
 #else
     return false;
 #endif
 }
 
-namespace fastllm_dflash_sm70 {
+namespace fastllm_dflash_linear {
 #ifndef USE_ROCM
 __device__ __forceinline__ uint4 LoadBf16As8Half(const __nv_bfloat16 * __restrict__ ptr) {
     const uint4 v = __ldg(reinterpret_cast<const uint4 *>(ptr));
@@ -554,8 +554,8 @@ void ProjectDenseFp16(const __nv_bfloat16 * __restrict__ X,
         const uint4 a = LoadGlobalCsU4DFlash(reinterpret_cast<const uint4 *>(wRow+k));
         const uint4 b = make_uint4(0,0,0,0);
         const uint4 x = validRow ? LoadBf16As8Half(xRow+k) : make_uint4(0,0,0,0);
-        fastllm::q4sm120::mma(frag,a.x,b.x,a.y,b.y,x.x,x.y);
-        fastllm::q4sm120::mma(frag,a.z,b.z,a.w,b.w,x.z,x.w);
+        fastllm::mma16816::mma(frag,a.x,b.x,a.y,b.y,x.x,x.y);
+        fastllm::mma16816::mma(frag,a.z,b.z,a.w,b.w,x.z,x.w);
     }
     __shared__ float smem[KWarps][MWarps*64];
     float *slot = &smem[kWarp][mWarp*64 + qp*16 + r];
@@ -658,8 +658,8 @@ void ProjectDenseFp16NT2(const __nv_bfloat16 * __restrict__ X,
         const uint4 a = LoadGlobalCsU4DFlash(reinterpret_cast<const uint4 *>(wRow0+k));
         const uint4 b = LoadGlobalCsU4DFlash(reinterpret_cast<const uint4 *>(wRow1+k));
         const uint4 x = validRow ? LoadBf16As8Half(xRow+k) : make_uint4(0,0,0,0);
-        fastllm::q4sm120::mma(frag,a.x,b.x,a.y,b.y,x.x,x.y);
-        fastllm::q4sm120::mma(frag,a.z,b.z,a.w,b.w,x.z,x.w);
+        fastllm::mma16816::mma(frag,a.x,b.x,a.y,b.y,x.x,x.y);
+        fastllm::mma16816::mma(frag,a.z,b.z,a.w,b.w,x.z,x.w);
     }
     __shared__ float smem[KWarps][128];
 #pragma unroll
@@ -774,8 +774,8 @@ void ProjectSwigluDenseFp16(const __nv_bfloat16 * __restrict__ X,
         const uint4 a = LoadGlobalCsU4DFlash(reinterpret_cast<const uint4 *>(wGateRow+k));
         const uint4 b = LoadGlobalCsU4DFlash(reinterpret_cast<const uint4 *>(wUpRow+k));
         const uint4 x = validRow ? LoadBf16As8Half(xRow+k) : make_uint4(0,0,0,0);
-        fastllm::q4sm120::mma(frag,a.x,b.x,a.y,b.y,x.x,x.y);
-        fastllm::q4sm120::mma(frag,a.z,b.z,a.w,b.w,x.z,x.w);
+        fastllm::mma16816::mma(frag,a.x,b.x,a.y,b.y,x.x,x.y);
+        fastllm::mma16816::mma(frag,a.z,b.z,a.w,b.w,x.z,x.w);
     }
     __shared__ float smemG[KWarps][64], smemU[KWarps][64];
 #pragma unroll
@@ -879,7 +879,7 @@ inline bool DenseFp16Ready(int device) {
     return ok;
 }
 #endif
-} // namespace fastllm_dflash_sm70
+} // namespace fastllm_dflash_linear
 
 bool FastllmCudaDFlashProjectDenseFp16Sm70(const fastllm::Data &x, const fastllm::Data &w,
                                            fastllm::Data &y, bool outputHalf) {
@@ -888,7 +888,7 @@ bool FastllmCudaDFlashProjectDenseFp16Sm70(const fastllm::Data &x, const fastllm
     if (w.dataType == NVFP4_BLOCK_16 && (!outputHalf || x.dataType == FLOAT16))
         return FastllmCudaDFlashNvfp4Sm75(x, w, y);
     int device = 0;
-    if (cudaGetDevice(&device) != cudaSuccess || !fastllm_dflash_sm70::DenseFp16Ready(device))
+    if (cudaGetDevice(&device) != cudaSuccess || !fastllm_dflash_linear::DenseFp16Ready(device))
         return false;
     if (x.dataDevice != DataDevice::CUDA || x.dataType != BFLOAT16 || x.dims.empty() ||
         !x.cudaData || (uintptr_t(x.cudaData) & 15) != 0 ||
@@ -933,11 +933,11 @@ bool FastllmCudaDFlashProjectDenseFp16Sm70(const fastllm::Data &x, const fastllm
         constexpr int MW = decltype(mwTag)::value;
         constexpr int KW = decltype(kwTag)::value;
         if (outputHalf) {
-            fastllm_dflash_sm70::ProjectDenseFp16<MW, KW, half>
+            fastllm_dflash_linear::ProjectDenseFp16<MW, KW, half>
                 <<<n / 8, MW * KW * 32, 0, cudaStreamPerThread>>>(
                     xPtr, wPtr, static_cast<half *>(y.cudaData), m, k, n);
         } else {
-            fastllm_dflash_sm70::ProjectDenseFp16<MW, KW, __nv_bfloat16>
+            fastllm_dflash_linear::ProjectDenseFp16<MW, KW, __nv_bfloat16>
                 <<<n / 8, MW * KW * 32, 0, cudaStreamPerThread>>>(
                     xPtr, wPtr, static_cast<__nv_bfloat16 *>(y.cudaData), m, k, n);
         }
@@ -945,11 +945,11 @@ bool FastllmCudaDFlashProjectDenseFp16Sm70(const fastllm::Data &x, const fastllm
     auto launchNT2 = [&](auto kwTag) {
         constexpr int KW = decltype(kwTag)::value;
         if (outputHalf) {
-            fastllm_dflash_sm70::ProjectDenseFp16NT2<KW, half>
+            fastllm_dflash_linear::ProjectDenseFp16NT2<KW, half>
                 <<<n / 16, KW * 32, 0, cudaStreamPerThread>>>(
                     xPtr, wPtr, static_cast<half *>(y.cudaData), m, k, n);
         } else {
-            fastllm_dflash_sm70::ProjectDenseFp16NT2<KW, __nv_bfloat16>
+            fastllm_dflash_linear::ProjectDenseFp16NT2<KW, __nv_bfloat16>
                 <<<n / 16, KW * 32, 0, cudaStreamPerThread>>>(
                     xPtr, wPtr, static_cast<__nv_bfloat16 *>(y.cudaData), m, k, n);
         }
@@ -970,7 +970,7 @@ bool FastllmCudaDFlashProjectDenseFp16Sm70(const fastllm::Data &x, const fastllm
     } else {
         launch8(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
     }
-    checkCudaErrors("DFlash SM70 dense FP16 projection", cudaGetLastError());
+    checkCudaErrors("DFlash dense FP16 projection", cudaGetLastError());
     return true;
 #else
     (void)x; (void)w; (void)y; (void)outputHalf;
@@ -984,7 +984,7 @@ bool FastllmCudaDFlashProjectSwigluDenseFp16Sm70(const fastllm::Data &x, const f
     using namespace fastllm;
     if (w.dataType == NVFP4_BLOCK_16) return FastllmCudaDFlashNvfp4SwigluSm75(x, w, y);
     int device = 0;
-    if (cudaGetDevice(&device) != cudaSuccess || !fastllm_dflash_sm70::DenseFp16Ready(device))
+    if (cudaGetDevice(&device) != cudaSuccess || !fastllm_dflash_linear::DenseFp16Ready(device))
         return false;
     if (x.dataDevice != DataDevice::CUDA || x.dataType != BFLOAT16 || x.dims.empty() ||
         !x.cudaData || (uintptr_t(x.cudaData) & 15) != 0 ||
@@ -1027,13 +1027,13 @@ bool FastllmCudaDFlashProjectSwigluDenseFp16Sm70(const fastllm::Data &x, const f
     const auto *wPtr = static_cast<const half *>(w.cudaData);
     auto *yPtr = static_cast<__nv_bfloat16 *>(y.cudaData);
     if (k >= 256) {
-        fastllm_dflash_sm70::ProjectSwigluDenseFp16<8><<<halfN / 8, 256, 0, cudaStreamPerThread>>>(
+        fastllm_dflash_linear::ProjectSwigluDenseFp16<8><<<halfN / 8, 256, 0, cudaStreamPerThread>>>(
             xPtr, wPtr, yPtr, int(rows), k, halfN);
     } else {
-        fastllm_dflash_sm70::ProjectSwigluDenseFp16<4><<<halfN / 8, 128, 0, cudaStreamPerThread>>>(
+        fastllm_dflash_linear::ProjectSwigluDenseFp16<4><<<halfN / 8, 128, 0, cudaStreamPerThread>>>(
             xPtr, wPtr, yPtr, int(rows), k, halfN);
     }
-    checkCudaErrors("DFlash SM70 dense FP16 fused projection swiglu", cudaGetLastError());
+    checkCudaErrors("DFlash dense FP16 fused projection swiglu", cudaGetLastError());
     return true;
 #else
     (void)x; (void)w; (void)y;

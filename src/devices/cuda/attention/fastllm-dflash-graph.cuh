@@ -1,5 +1,5 @@
 #include "../models/qwen4-kernel-image.cuh"
-#include "devices/cuda/qwen4-sm120-mma.cuh"
+#include "devices/cuda/fastllm-mma16816.cuh"
 #include <math_constants.h>
 
 // Fixed graph topology over FlashInfer's DFlash prefill math. Only the active
@@ -141,14 +141,14 @@ void Sm70DFlashMmaAttn128(
 
             float sAcc[8] = {};
 #if __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200
-            fastllm::q4sm120::mma(sAcc,k0.x,0,k0.y,0,q0.x,q0.y);
-            fastllm::q4sm120::mma(sAcc,k0.z,0,k0.w,0,q0.z,q0.w);
-            fastllm::q4sm120::mma(sAcc,k1.x,0,k1.y,0,q1.x,q1.y);
-            fastllm::q4sm120::mma(sAcc,k1.z,0,k1.w,0,q1.z,q1.w);
-            fastllm::q4sm120::mma(sAcc,k2.x,0,k2.y,0,q2.x,q2.y);
-            fastllm::q4sm120::mma(sAcc,k2.z,0,k2.w,0,q2.z,q2.w);
-            fastllm::q4sm120::mma(sAcc,k3.x,0,k3.y,0,q3.x,q3.y);
-            fastllm::q4sm120::mma(sAcc,k3.z,0,k3.w,0,q3.z,q3.w);
+            fastllm::mma16816::mma(sAcc,k0.x,0,k0.y,0,q0.x,q0.y);
+            fastllm::mma16816::mma(sAcc,k0.z,0,k0.w,0,q0.z,q0.w);
+            fastllm::mma16816::mma(sAcc,k1.x,0,k1.y,0,q1.x,q1.y);
+            fastllm::mma16816::mma(sAcc,k1.z,0,k1.w,0,q1.z,q1.w);
+            fastllm::mma16816::mma(sAcc,k2.x,0,k2.y,0,q2.x,q2.y);
+            fastllm::mma16816::mma(sAcc,k2.z,0,k2.w,0,q2.z,q2.w);
+            fastllm::mma16816::mma(sAcc,k3.x,0,k3.y,0,q3.x,q3.y);
+            fastllm::mma16816::mma(sAcc,k3.z,0,k3.w,0,q3.z,q3.w);
 #else
             DFlashMma884(sAcc, q0.x, q0.y, k0.x, k0.y); DFlashMma884(sAcc, q0.z, q0.w, k0.z, k0.w);
             DFlashMma884(sAcc, q1.x, q1.y, k1.x, k1.y); DFlashMma884(sAcc, q1.z, q1.w, k1.z, k1.w);
@@ -643,7 +643,7 @@ void FastllmCudaDFlashGraphAttention(const fastllm::Data &q, const fastllm::Data
                 static_cast<const half *>(q.cudaData), cache, partials, counters,
                 static_cast<__nv_bfloat16 *>(output.cudaData),
                 heads, kvHeads, rows, activeRows, window, scale, outHalf);
-            if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("DFlash SM70 MMA graph attention launch failed");
+            if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("DFlash MMA graph attention launch failed");
             return;
         }
         if (batch == 1 && heads * rows <= 128) {

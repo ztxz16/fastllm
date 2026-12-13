@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <mma.h>
 
-namespace fastllm { namespace sm70gate {
+namespace fastllm { namespace s884gate {
 // TurboMind's s884 layout packs adjacent K elements four nibbles apart.
 // Construct two FP16 operands at once, then apply the existing FP16 scale.
 template<int Pair>

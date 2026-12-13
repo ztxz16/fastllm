@@ -1,6 +1,6 @@
 #ifndef USE_ROCM
 #include "devices/cuda/qwen4-fusion-backend.h"
-#include "devices/cuda/qwen4-sm70-fusion.h"
+#include "devices/cuda/qwen4-fusion-kernels.h"
 #endif
 /* #include <thrust/device_vector.h>
 #include <thrust/sort.h>

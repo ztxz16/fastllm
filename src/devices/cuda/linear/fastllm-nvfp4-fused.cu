@@ -1,7 +1,7 @@
 #include "devices/cuda/fastllm-cuda-nvfp4-fused.h"
 #include "devices/cuda/fastllm-nvfp4-fused.cuh"
 #include "fastllm-cuda.cuh"
-#include "fastllm-nvfp4-gate-sm70.cuh"
+#include "fastllm-nvfp4-gate-s884.cuh"
 #include "utils.h"
 #include <cstdlib>
 #include <cstring>
@@ -76,7 +76,7 @@ bool TrySm70Nvfp4Swiglu(const Data &input, const Data &weight, const Data &bias,
         return false;
     const uint64_t rows = input.Count(0) / k;
     if (rows < 1 || rows > INT32_MAX || output.Count(0) != rows * (n / 2)) return false;
-    if (rows > 8 && !sm70gate::UseTiledS884(int(rows), k, n)) return false;
+    if (rows > 8 && !s884gate::UseTiledS884(int(rows), k, n)) return false;
     if (!FusionEnabled("FASTLLM_CUDA_NVFP4_SWIGLU") || (rows > 1 && !MultirowSwigluEnabled()))
         return false;
 
@@ -94,14 +94,14 @@ bool TrySm70Nvfp4Swiglu(const Data &input, const Data &weight, const Data &bias,
     const auto *x = static_cast<const half *>(input.cudaData);
     auto *y = static_cast<half *>(output.cudaData);
     if (rows > 8)
-        sm70gate::LaunchTiledS884<true>(words, scales, x, y, int(rows), k, n, cudaStreamPerThread);
+        s884gate::LaunchTiledS884<true>(words, scales, x, y, int(rows), k, n, cudaStreamPerThread);
     else if (rows == 1)
-        sm70gate::GateUpSwiglu<1><<<n / 64, sm70gate::kThreads, 0, cudaStreamPerThread>>>(
+        s884gate::GateUpSwiglu<1><<<n / 64, s884gate::kThreads, 0, cudaStreamPerThread>>>(
             words, scales, x, y, k, n, rows);
     else
-        sm70gate::GateUpSwiglu<8><<<n / 64, sm70gate::kThreads, 0, cudaStreamPerThread>>>(
+        s884gate::GateUpSwiglu<8><<<n / 64, s884gate::kThreads, 0, cudaStreamPerThread>>>(
             words, scales, x, y, k, n, rows);
-    AssertInFastLLM(cudaGetLastError() == cudaSuccess, "SM70 NVFP4 gate/up launch failed.\n");
+    AssertInFastLLM(cudaGetLastError() == cudaSuccess, "S884 NVFP4 gate/up launch failed.\n");
     return true;
 }
 } // namespace

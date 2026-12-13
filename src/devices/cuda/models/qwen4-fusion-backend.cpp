@@ -18,7 +18,7 @@
 #include "devices/cuda/fastllm-fp8-small-sm120.h"
 #endif
 #include "devices/cuda/fastllm-fp8-fused.h"
-#include "devices/cuda/qwen4-sm70-fusion.h"
+#include "devices/cuda/qwen4-fusion-kernels.h"
 #include "devices/cuda/fastllm-nvfp4-prefill.h"
 #include "devices/cuda/fastllm-cuda-gguf-projections.h"
 #include "../moe/fastllm-moe-gguf-resident.h"

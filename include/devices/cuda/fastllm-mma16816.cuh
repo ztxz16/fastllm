@@ -3,7 +3,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-namespace fastllm::q4sm120 {
+namespace fastllm::mma16816 {
 // Per-quad register order for a warp tile W[16,K] * X[8,K]^T.
 // Each lane holds two adjacent tokens from each of two output channels.
 __device__ __forceinline__ void mma(float *d, unsigned a0, unsigned a1, unsigned a2, unsigned a3,
@@ -78,4 +78,4 @@ __device__ __forceinline__ void dot8(float *d,const uint4 *w,int stride,const ha
         mma(d,u.z,0,u.w,0,a.z,a.w);
     }
 }
-} // namespace fastllm::q4sm120
+} // namespace fastllm::mma16816

@@ -12,7 +12,7 @@
 #include "fastllm.h"
 #include "utils.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
-#include "devices/cuda/qwen4-sm70-fusion.h"
+#include "devices/cuda/qwen4-fusion-kernels.h"
 #include "devices/cuda/fastllm-cuda-device-scope.h"
 #include "devices/cuda/fastllm-fp8-fused.h"
 #ifdef FASTLLM_ENABLE_QWEN4_W8A16_SM120
@@ -128,14 +128,14 @@ struct SplitKWorkspace {
 } // namespace
 
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
-#include "devices/cuda/fastllm-fp16-sm70.cuh"
+#include "devices/cuda/fastllm-fp16-mma884.cuh"
 namespace {
 template <typename InT, typename OutT, bool AddTo>
 static bool TryLaunchFp16Sm70(const InT *X, const half *W, OutT *Y, const OutT *bias,
                               int M, int K, int N) {
     if (FastllmCudaRuntimeArch() != 70) return false;
     SplitKWorkspace scratch;
-    return fastllm::fp16sm70::TryLaunchWithWorkspace<InT, OutT, AddTo>(
+    return fastllm::fp16_mma884::TryLaunchWithWorkspace<InT, OutT, AddTo>(
         X, W, Y, bias, M, K, N, FastllmCudaGetDevice(), cudaStreamPerThread,
         [&](int tiles, int splits, int tileFloats, float *&partials, int *&counters) -> bool {
             if (!scratch.Prepare(tiles, splits, tileFloats)) return false;
@@ -8739,7 +8739,7 @@ __global__ __launch_bounds__(MWarps * (MWarps <= 2 ? 2 : 1) * 32)
 void Sm70HyperProject(const half *input, const half *packedWeight, half *activated,
                       float *injection, float *partials, int *counters, int rows, int inner) {
     constexpr int down = 256, groups = 4, stride = 264;
-    fastllm::fp16sm70::MWarpFp16Project<MWarps, MWarps <= 2 ? 2 : 1, 8>(
+    fastllm::fp16_mma884::MWarpFp16Project<MWarps, MWarps <= 2 ? 2 : 1, 8>(
         input, packedWeight, partials, counters, rows, inner, stride,
         [=](int row, int col, float value) {
             const float scaled = __half2float(__float2half_rn(value)) * 0.25f;
@@ -8871,7 +8871,7 @@ bool RunHyperProject(void *opaque,int impl) {
         if (packedHalfHc && rows >= 8 && rows <= 32 &&
             rows >= FastllmCudaGetLinearExactBatchThreshold() &&
             (reinterpret_cast<uintptr_t>(c.input->cudaData) & 15) == 0 &&
-            (FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120) && fp16sm70::IsSm70BinaryReady(FastllmCudaGetDevice()) &&
+            (FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120) && fp16_mma884::IsBinaryReady(FastllmCudaGetDevice()) &&
             !qwen4::SharesStorage(*c.input, *c.activated) && !qwen4::SharesStorage(*c.input, *c.injection)) {
             const int mWarps = (rows + 7) / 8;
             SplitKWorkspace scratch;
@@ -8885,10 +8885,10 @@ bool RunHyperProject(void *opaque,int impl) {
                         scratch.partials, scratch.counters, rows, inner);
                 };
                 switch (mWarps) {
-                    case 1: launch(fp16sm70::TileDim<1>); break;
-                    case 2: launch(fp16sm70::TileDim<2>); break;
-                    case 3: launch(fp16sm70::TileDim<3>); break;
-                    case 4: launch(fp16sm70::TileDim<4>); break;
+                    case 1: launch(fp16_mma884::TileDim<1>); break;
+                    case 2: launch(fp16_mma884::TileDim<2>); break;
+                    case 3: launch(fp16_mma884::TileDim<3>); break;
+                    case 4: launch(fp16_mma884::TileDim<4>); break;
                 }
                 return cudaPeekAtLastError() == cudaSuccess;
             }

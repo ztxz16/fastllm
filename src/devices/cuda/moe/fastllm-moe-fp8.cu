@@ -1,4 +1,4 @@
-#include "devices/cuda/qwen4-sm70-fusion.h"
+#include "devices/cuda/qwen4-fusion-kernels.h"
 //
 // FP8 MoE CUDA kernels and runtime helpers.
 //

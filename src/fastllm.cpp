@@ -69,7 +69,7 @@ namespace py = pybind11;
 #include "basalt-i8.h"
 
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-#include "devices/cuda/qwen4-sm70-fusion.h"
+#include "devices/cuda/qwen4-fusion-kernels.h"
 #endif
 
 namespace fastllm {

@@ -5,8 +5,8 @@
 #ifdef FASTLLM_ENABLE_NVFP4_TMA_MOE_SM120
 #include "fastllm-nvfp4-s884-prefill.h"
 #endif
-#include "../linear/fastllm-nvfp4-gate-sm70.cuh"
-#include "devices/cuda/qwen4-sm120-mma.cuh"
+#include "../linear/fastllm-nvfp4-gate-s884.cuh"
+#include "devices/cuda/fastllm-mma16816.cuh"
 #include "devices/cuda/fastllm-cuda-moe-prefill.h"
 
 namespace fastllm {
@@ -331,7 +331,7 @@ void Sm70GateUpSwigluE4M3IndexedKernel(
             for(int j=0;j<8;j++) tmp[j]=__float2half_rn(float(src[j]));
             memcpy(&x,tmp,sizeof(x));
         }
-        q4sm120::block(acc,__ldg(words128+tile*k+pg*32+lane),
+        mma16816::block(acc,__ldg(words128+tile*k+pg*32+lane),
             __ldg(reinterpret_cast<const unsigned*>(scales16)+(tile*k+pg*32)/2+2*(lane>>2)+(seg>>1)),g,x);
     }
     __shared__ float partial[Gate?2:1][kSplitWarps][32];
@@ -360,14 +360,14 @@ void Sm70GateUpSwigluE4M3IndexedKernel(
         }
         half2 scA, scB;
         Decode2E4M3Scale14Moe(sv, gPow8, kPow14, scA, scB);
-        sm70gate::Accumulate(make_uint2(a.x, a.y), DecodePairE4M3Fast<0>(wv.x, scA), DecodePairE4M3Fast<1>(wv.x, scA), acc);
-        sm70gate::Accumulate(make_uint2(a.z, a.w), DecodePairE4M3Fast<2>(wv.x, scA), DecodePairE4M3Fast<3>(wv.x, scA), acc);
-        sm70gate::Accumulate(make_uint2(b.x, b.y), DecodePairE4M3Fast<0>(wv.y, scA), DecodePairE4M3Fast<1>(wv.y, scA), acc);
-        sm70gate::Accumulate(make_uint2(b.z, b.w), DecodePairE4M3Fast<2>(wv.y, scA), DecodePairE4M3Fast<3>(wv.y, scA), acc);
-        sm70gate::Accumulate(make_uint2(c.x, c.y), DecodePairE4M3Fast<0>(wv.z, scB), DecodePairE4M3Fast<1>(wv.z, scB), acc);
-        sm70gate::Accumulate(make_uint2(c.z, c.w), DecodePairE4M3Fast<2>(wv.z, scB), DecodePairE4M3Fast<3>(wv.z, scB), acc);
-        sm70gate::Accumulate(make_uint2(d.x, d.y), DecodePairE4M3Fast<0>(wv.w, scB), DecodePairE4M3Fast<1>(wv.w, scB), acc);
-        sm70gate::Accumulate(make_uint2(d.z, d.w), DecodePairE4M3Fast<2>(wv.w, scB), DecodePairE4M3Fast<3>(wv.w, scB), acc);
+        s884gate::Accumulate(make_uint2(a.x, a.y), DecodePairE4M3Fast<0>(wv.x, scA), DecodePairE4M3Fast<1>(wv.x, scA), acc);
+        s884gate::Accumulate(make_uint2(a.z, a.w), DecodePairE4M3Fast<2>(wv.x, scA), DecodePairE4M3Fast<3>(wv.x, scA), acc);
+        s884gate::Accumulate(make_uint2(b.x, b.y), DecodePairE4M3Fast<0>(wv.y, scA), DecodePairE4M3Fast<1>(wv.y, scA), acc);
+        s884gate::Accumulate(make_uint2(b.z, b.w), DecodePairE4M3Fast<2>(wv.y, scA), DecodePairE4M3Fast<3>(wv.y, scA), acc);
+        s884gate::Accumulate(make_uint2(c.x, c.y), DecodePairE4M3Fast<0>(wv.z, scB), DecodePairE4M3Fast<1>(wv.z, scB), acc);
+        s884gate::Accumulate(make_uint2(c.z, c.w), DecodePairE4M3Fast<2>(wv.z, scB), DecodePairE4M3Fast<3>(wv.z, scB), acc);
+        s884gate::Accumulate(make_uint2(d.x, d.y), DecodePairE4M3Fast<0>(wv.w, scB), DecodePairE4M3Fast<1>(wv.w, scB), acc);
+        s884gate::Accumulate(make_uint2(d.z, d.w), DecodePairE4M3Fast<2>(wv.w, scB), DecodePairE4M3Fast<3>(wv.w, scB), acc);
     }
 
     __shared__ float partial[Gate ? 2 : 1][kSplitWarps][32];
@@ -618,14 +618,14 @@ void Sm70GroupedE4M3Kernel(
                 const int off = 4 * pg + (lane & 3);
                 const uint4 lo = __ldg(reinterpret_cast<const uint4 *>(x) + off);
                 const uint4 hi = y ? __ldg(reinterpret_cast<const uint4 *>(y) + off) : make_uint4(0, 0, 0, 0);
-                q4sm120::block(acc, v, sf, gPow8, lo);
-                q4sm120::block(second, v, sf, gPow8, hi);
+                mma16816::block(acc, v, sf, gPow8, lo);
+                mma16816::block(second, v, sf, gPow8, hi);
             }
 #pragma unroll
             for (int j = 0; j < 8; ++j)
                 partial[side][split][8 + (lane & 3) * 2 + (j & 1)][token + 8 * (j >> 1)] = second[j];
         } else {
-            q4sm120::expert<0, 0, kSplitWarps>(acc, basePtr, tile, x, split, k, n);
+            mma16816::expert<0, 0, kSplitWarps>(acc, basePtr, tile, x, split, k, n);
         }
 #pragma unroll
         for (int j = 0; j < 8; ++j)
@@ -646,14 +646,14 @@ void Sm70GroupedE4M3Kernel(
             }
             half2 scA, scB;
             Decode2E4M3Scale14Moe(sv, gPow8, kPow14, scA, scB);
-            sm70gate::Accumulate(make_uint2(a.x, a.y), DecodePairE4M3Fast<0>(wv.x, scA), DecodePairE4M3Fast<1>(wv.x, scA), acc);
-            sm70gate::Accumulate(make_uint2(a.z, a.w), DecodePairE4M3Fast<2>(wv.x, scA), DecodePairE4M3Fast<3>(wv.x, scA), acc);
-            sm70gate::Accumulate(make_uint2(b.x, b.y), DecodePairE4M3Fast<0>(wv.y, scA), DecodePairE4M3Fast<1>(wv.y, scA), acc);
-            sm70gate::Accumulate(make_uint2(b.z, b.w), DecodePairE4M3Fast<2>(wv.y, scA), DecodePairE4M3Fast<3>(wv.y, scA), acc);
-            sm70gate::Accumulate(make_uint2(c.x, c.y), DecodePairE4M3Fast<0>(wv.z, scB), DecodePairE4M3Fast<1>(wv.z, scB), acc);
-            sm70gate::Accumulate(make_uint2(c.z, c.w), DecodePairE4M3Fast<2>(wv.z, scB), DecodePairE4M3Fast<3>(wv.z, scB), acc);
-            sm70gate::Accumulate(make_uint2(d.x, d.y), DecodePairE4M3Fast<0>(wv.w, scB), DecodePairE4M3Fast<1>(wv.w, scB), acc);
-            sm70gate::Accumulate(make_uint2(d.z, d.w), DecodePairE4M3Fast<2>(wv.w, scB), DecodePairE4M3Fast<3>(wv.w, scB), acc);
+            s884gate::Accumulate(make_uint2(a.x, a.y), DecodePairE4M3Fast<0>(wv.x, scA), DecodePairE4M3Fast<1>(wv.x, scA), acc);
+            s884gate::Accumulate(make_uint2(a.z, a.w), DecodePairE4M3Fast<2>(wv.x, scA), DecodePairE4M3Fast<3>(wv.x, scA), acc);
+            s884gate::Accumulate(make_uint2(b.x, b.y), DecodePairE4M3Fast<0>(wv.y, scA), DecodePairE4M3Fast<1>(wv.y, scA), acc);
+            s884gate::Accumulate(make_uint2(b.z, b.w), DecodePairE4M3Fast<2>(wv.y, scA), DecodePairE4M3Fast<3>(wv.y, scA), acc);
+            s884gate::Accumulate(make_uint2(c.x, c.y), DecodePairE4M3Fast<0>(wv.z, scB), DecodePairE4M3Fast<1>(wv.z, scB), acc);
+            s884gate::Accumulate(make_uint2(c.z, c.w), DecodePairE4M3Fast<2>(wv.z, scB), DecodePairE4M3Fast<3>(wv.z, scB), acc);
+            s884gate::Accumulate(make_uint2(d.x, d.y), DecodePairE4M3Fast<0>(wv.w, scB), DecodePairE4M3Fast<1>(wv.w, scB), acc);
+            s884gate::Accumulate(make_uint2(d.z, d.w), DecodePairE4M3Fast<2>(wv.w, scB), DecodePairE4M3Fast<3>(wv.w, scB), acc);
         }
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -828,13 +828,13 @@ static bool TryRunCudaSm70PackedMoe(const Data &input, const Data &indices, cons
                 a, p, inter, hidden, table->downWeights, ids, top);
         } else {
             auto gate = [&](auto *src) {
-                sm70gate::GateUpSwiglu<1, true, true><<<gateGrid, sm70gate::kThreads, 0, stream>>>(
+                s884gate::GateUpSwiglu<1, true, true><<<gateGrid, s884gate::kThreads, 0, stream>>>(
                     nullptr, nullptr, src, a, hidden, 2 * inter, 1, table->gateWeights, ids, top);
             };
             if (input.dataType == FLOAT16) gate(static_cast<const half *>(input.cudaData));
             else if (input.dataType == FLOAT32) gate(static_cast<const float *>(input.cudaData));
             else gate(static_cast<const __nv_bfloat16 *>(input.cudaData));
-            sm70gate::GateUpSwiglu<1, false, true><<<downGrid, sm70gate::kThreads / 2, 0, stream>>>(
+            s884gate::GateUpSwiglu<1, false, true><<<downGrid, s884gate::kThreads / 2, 0, stream>>>(
                 nullptr, nullptr, a, p, inter, hidden, 1, table->downWeights, ids, top);
         }
     } else {

@@ -591,7 +591,7 @@ if (USE_CUDA)
         src/devices/cuda/models/clover-attention.cu
         src/devices/cuda/models/qwen4-hc-q8.cu
         src/devices/cuda/models/qwen4-kernels.cu
-        src/devices/cuda/models/qwen4-sm70-fusion.cu)
+        src/devices/cuda/models/qwen4-fusion-kernels.cu)
 
     # The published E4M3 checkpoint uses cuda_fp8.h from CUDA 11.8.
     if (NOT USE_ROCM AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 11.8)
@@ -1090,7 +1090,7 @@ if (USE_CUDA AND NOT USE_ROCM AND NOT CUDA_NO_TENSOR_CORE)
     list(REMOVE_DUPLICATES FASTLLM_QWEN4_GDN_PREFILL_ARCHS)
 endif()
 if (FASTLLM_QWEN4_GDN_PREFILL_ARCHS)
-    add_library(fastllm_qwen4_gdn_prefill OBJECT src/devices/cuda/models/qwen4-gdn-prefill-sm120.cu)
+    add_library(fastllm_qwen4_gdn_prefill OBJECT src/devices/cuda/models/qwen4-resident-gdn.cu)
     set_target_properties(fastllm_qwen4_gdn_prefill PROPERTIES
         CUDA_ARCHITECTURES "${FASTLLM_QWEN4_GDN_PREFILL_ARCHS}"
         POSITION_INDEPENDENT_CODE ON)

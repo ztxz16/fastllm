@@ -46,10 +46,10 @@ void Qwen4Fp8RouteShared(const float *__restrict__ input, const half *__restrict
             for (int t = 0; t < 4; ++t) {
                 const int k = b * 128 + t * 32 + (lane & 3) * 8;
                 const uint2 w = __ldg(reinterpret_cast<const uint2 *>(up + col * 2048 + k));
-                const uint4 x = row < rows ? fp16sm70::LoadInput8Half<float>(input + row * 2048 + k)
+                const uint4 x = row < rows ? fp16_mma884::LoadInput8Half<float>(input + row * 2048 + k)
                                            : make_uint4(0,0,0,0);
-                q4sm120::fp8Mma(acc, w.x, 0, x.x, x.y);
-                q4sm120::fp8Mma(acc, w.y, 0, x.z, x.w);
+                mma16816::fp8Mma(acc, w.x, 0, x.x, x.y);
+                mma16816::fp8Mma(acc, w.y, 0, x.z, x.w);
             }
             const float scale = scales.gateUp[(col / 128) * 16 + b];
             sum[0] = fmaf(acc[0], scale, sum[0]);
@@ -76,7 +76,7 @@ void Qwen4Fp8RouteShared(const float *__restrict__ input, const half *__restrict
     if (tid < rows * 4) {
         const int k = bid * 32 + (tid & 3) * 8;
         *reinterpret_cast<uint4 *>(meta->inputHalf[tid/4] + k) =
-            fp16sm70::LoadInput8Half<float>(input + (tid/4)*2048 + k);
+            fp16_mma884::LoadInput8Half<float>(input + (tid/4)*2048 + k);
     }
     const int expert = (bid & 31) * 8 + warp, split = bid >> 5;
     float dot[8] = {};
@@ -178,8 +178,8 @@ void Qwen4GroupedDownSharedFp8(
                     const auto *w=weight + (tile*32+col+16*j)*512+k;
                     const uint2 a=__ldg(reinterpret_cast<const uint2 *>(w));
                     const uint2 b=__ldg(reinterpret_cast<const uint2 *>(w+8*512));
-                    q4sm120::fp8Mma(d+4*j,a.x,b.x,x.x,x.y);
-                    q4sm120::fp8Mma(d+4*j,a.y,b.y,x.z,x.w);
+                    mma16816::fp8Mma(d+4*j,a.x,b.x,x.x,x.y);
+                    mma16816::fp8Mma(d+4*j,a.y,b.y,x.z,x.w);
                 }
             }
 #pragma unroll
@@ -188,7 +188,7 @@ void Qwen4GroupedDownSharedFp8(
     } else {
         valid = job->count;
         const half *x = col < valid ? routed + job->slots[col]*512 : nullptr;
-        q4sm120::expert<512, 2048, 2>(frag, table[job->expert], tile, x, split);
+        mma16816::expert<512, 2048, 2>(frag, table[job->expert], tile, x, split);
     }
 #pragma unroll
     for (int i=0; i<8; ++i) partial[split][sub][token+(i&1)][col+(i/2)*8]=frag[i];

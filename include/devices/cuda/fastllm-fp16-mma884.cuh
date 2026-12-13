@@ -1,5 +1,5 @@
 #pragma once
-// Native SM70 (Volta) HMMA m8n8k4 skinny-M FP16 GEMM (M <= 32).
+// Skinny-M FP16 GEMM using the m8n8k4 fragment layout (M <= 32).
 // Computes Y[M, N] = X[M, K] * W[N, K]^T (+ bias) (+ Y if AddTo),
 // with FP32 Tensor Core accumulation, coalesced row-major FP16 weight reads
 // (zero weight repacking), in-register FP32->FP16 input conversion when InT == float,
@@ -10,7 +10,7 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace fastllm { namespace fp16sm70 {
+namespace fastllm { namespace fp16_mma884 {
 
 #if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 750 || __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200)
 __device__ __forceinline__ void Mma884(float (&d)[8], uint32_t a0, uint32_t a1,
@@ -437,7 +437,7 @@ void MWarpFp16NT2Kernel(const InT * __restrict__ X,
 #endif
 }
 
-inline bool IsSm70BinaryReady(int device) {
+inline bool IsBinaryReady(int device) {
     static constexpr int kMaxDevs = 16;
     static std::atomic<int8_t> cached[kMaxDevs]{};
     if (device < 0 || device >= kMaxDevs) return false;
@@ -500,7 +500,7 @@ inline bool TryLaunchWithWorkspace(const InT *X, const half *W, OutT *Y, const O
     const size_t yBytes = size_t(M) * N * sizeof(OutT);
     if ((yp < xp + xBytes && xp < yp + yBytes) || (yp < wp + wBytes && wp < yp + yBytes))
         return false;
-    if (!IsSm70BinaryReady(device)) return false;
+    if (!IsBinaryReady(device)) return false;
 
     const int nTiles = N >> 3;
     const int kSteps = K >> 5;
@@ -605,4 +605,4 @@ inline bool TryLaunchWithWorkspace(const InT *X, const half *W, OutT *Y, const O
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
-} } // namespace fastllm::fp16sm70
+} } // namespace fastllm::fp16_mma884

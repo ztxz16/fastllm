@@ -1,6 +1,6 @@
 #include "fastllm-cuda-gguf-projections.h"
 #ifndef USE_ROCM
-#include "devices/cuda/qwen4-sm120-mma.cuh"
+#include "devices/cuda/fastllm-mma16816.cuh"
 #endif
 #include "devices/cuda/fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-device-scope.h"
@@ -2331,8 +2331,8 @@ static __global__ void __launch_bounds__(128) pack_q8_with_gate_pair(
         const int off = k + 32 * i;
         const uint4 lo = r < rows ? __ldg(reinterpret_cast<const uint4 *>(x + r * 2048 + off)) : make_uint4(0,0,0,0);
         const uint4 hi = r + 8 < rows ? __ldg(reinterpret_cast<const uint4 *>(x + (r+8) * 2048 + off)) : make_uint4(0,0,0,0);
-        fastllm::q4sm120::mma(frag, lo.x, hi.x, lo.y, hi.y, weight.x, weight.y);
-        fastllm::q4sm120::mma(frag, lo.z, hi.z, lo.w, hi.w, weight.z, weight.w);
+        fastllm::mma16816::mma(frag, lo.x, hi.x, lo.y, hi.y, weight.x, weight.y);
+        fastllm::mma16816::mma(frag, lo.z, hi.z, lo.w, hi.w, weight.z, weight.w);
     }
     __shared__ __align__(8) float partial[4][128];
     *reinterpret_cast<float2 *>(&partial[warp][lane * 2]) = make_float2(frag[0], frag[1]);
