@@ -49,7 +49,9 @@ inline uint64_t AvailableHost(bool audit, const fs::path &systemRoot = "/") {
         if (!v2 && ("," + controllers + ",").find(",memory,") == std::string::npos)
             continue;
         fs::path root = systemRoot / (v2 ? "sys/fs/cgroup" : "sys/fs/cgroup/memory");
-        fs::path dir = root / fs::path(line.substr(b + 1)).lexically_normal().relative_path();
+        // 根组的相对路径为空。拼接空路径会多一个尾斜杠，导致向上遍历时重复读取根组。
+        const auto relative = fs::path(line.substr(b + 1)).lexically_normal().relative_path();
+        fs::path dir = relative.empty() ? root : root / relative;
         // cgroup namespace 可能只挂载当前容器的根，宿主路径在挂载点内不可见。
         if (!fs::is_directory(dir))
             dir = root;
