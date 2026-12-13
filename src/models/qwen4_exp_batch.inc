@@ -4980,9 +4980,11 @@ struct MtpDraftDeviceChainState {
     float temperature = 1.0f;
     float topP = 1.0f;
     int32_t topK = 0;
-    float temperatures[8] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
-    float topPs[8] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
-    int32_t topKs[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float temperatures[16] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+                              1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    float topPs[16] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+                       1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    int32_t topKs[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     int32_t batchSize = 1;
     Data *outHiddenPtr = nullptr;
     const Data *outTokenFloatPtr = nullptr;
@@ -5178,7 +5180,7 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
         table->dataDeviceIds == std::vector<int>{graph->device};
     const bool useDc = (dc != nullptr && graph != nullptr && threadTpRank >= 0 &&
                         executionMode == ExecutionMode::Gpu &&
-                        requests.size() >= 1 && requests.size() <= 8 &&
+                        requests.size() >= 1 && requests.size() <= 16 &&
                         (requests.size() == 1 || !dc->sampled || dc->sparseSampled));
     if (useDc) {
         const int batchB = static_cast<int>(requests.size());
@@ -5196,7 +5198,7 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
                 "Qwen4 TP4 multi-request draft device-chain scratch alloc failed");
         }
         if (dc->prevTokenFloat != nullptr) {
-            AssertInFastLLM(rows <= 8 && FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(
+            AssertInFastLLM(rows <= 16 && FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(
                 graph->draftTokenIds.cudaData, dc->prevTokenFloat->cudaData, size_t(rows) * sizeof(float)),
                 "Qwen4 TP4 draft device-chain token copy failed");
         } else {
@@ -5207,7 +5209,7 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
             const int shardVocab = range.second - range.first;
             const size_t scratchBytes = FastllmCudaLogitsTopKWorkspaceBytes(batchB, shardVocab);
             graph->draftSampleCtrlUpload.device = graph->device;
-            const int ctrlInts = (batchB == 1) ? 10 : 32;
+            const int ctrlInts = (batchB == 1) ? 10 : 56;
             AssertInFastLLM(
                 scratchBytes > 0 &&
                 Qwen4PrepareDecodeGraphWorkspace(graph->draftSampleCtrl, INT32, {ctrlInts}, graph->device) &&
@@ -5232,22 +5234,23 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
                     int32_t *rank0SparseIds;
                     float *rank0SparseProbs;
                     int32_t *rank0TokOut;
-                    float temperature[8];
-                    float topP[8];
-                    int32_t topK[8];
+                    float temperature[16];
+                    float topP[16];
+                    int32_t topK[16];
                     int32_t batchSize;
                     int32_t _pad;
-                } ctrlPkt{
-                    dc->rank0SparseIds, dc->rank0SparseProbs, dc->rank0TokOut,
-                    {dc->temperatures[0], dc->temperatures[1], dc->temperatures[2], dc->temperatures[3],
-                     dc->temperatures[4], dc->temperatures[5], dc->temperatures[6], dc->temperatures[7]},
-                    {dc->topPs[0], dc->topPs[1], dc->topPs[2], dc->topPs[3],
-                     dc->topPs[4], dc->topPs[5], dc->topPs[6], dc->topPs[7]},
-                    {dc->topKs[0], dc->topKs[1], dc->topKs[2], dc->topKs[3],
-                     dc->topKs[4], dc->topKs[5], dc->topKs[6], dc->topKs[7]},
-                    batchB, 0
-                };
-                static_assert(sizeof(SparseSampleCtrlPacket4) == 128, "SparseSampleCtrlPacket4 size mismatch");
+                } ctrlPkt{};
+                ctrlPkt.rank0SparseIds = dc->rank0SparseIds;
+                ctrlPkt.rank0SparseProbs = dc->rank0SparseProbs;
+                ctrlPkt.rank0TokOut = dc->rank0TokOut;
+                for (int bi = 0; bi < 16; ++bi) {
+                    ctrlPkt.temperature[bi] = dc->temperatures[bi];
+                    ctrlPkt.topP[bi] = dc->topPs[bi];
+                    ctrlPkt.topK[bi] = dc->topKs[bi];
+                }
+                ctrlPkt.batchSize = batchB;
+                ctrlPkt._pad = 0;
+                static_assert(sizeof(SparseSampleCtrlPacket4) == 224, "SparseSampleCtrlPacket4 size mismatch");
                 graph->draftSampleCtrlUpload.Upload(graph->draftSampleCtrl, &ctrlPkt, sizeof(ctrlPkt));
             }
         } else if (dc->sampled) {
@@ -5488,7 +5491,7 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         const bool canDeferDraftAr = flatDraft && graph && threadTpRank >= 0 && threadTpOwner &&
             threadTpOwner->AttnWidth() == 4 && FastllmCudaGraphIsCapturingFast() &&
-            requests.size() >= 1 && requests.size() <= 8 && !Qwen4TensorDumpDirectory();
+            requests.size() >= 1 && requests.size() <= 16 && !Qwen4TensorDumpDirectory();
         allowDeferPrefillAllReduce = canDeferDraftAr;
         deferredPrefillAllReduceData = nullptr;
         deferredPrefillAllReduceIsMoe = false;
@@ -5562,7 +5565,7 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
             const int shardVocab = logits.dims.back();
             const size_t scratchBytes = FastllmCudaLogitsTopKWorkspaceBytes(batchB, shardVocab);
             const float *logitsBase = static_cast<const float *>(logits.cudaData);
-            FastllmCudaTopKRow rowDescs[8];
+            FastllmCudaTopKRow rowDescs[16];
             for (int bi = 0; bi < batchB; ++bi) {
                 rowDescs[bi] = {logitsBase + size_t(bi) * shardVocab, 1.0f};
             }
@@ -5620,7 +5623,7 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
 #if !defined(USE_ROCM)
             const bool canDeferDraftMoeAr = threadTpRank >= 0 && threadTpOwner &&
                 threadTpOwner->AttnWidth() == 4 && FastllmCudaGraphIsCapturingFast() &&
-                requests.size() >= 1 && requests.size() <= 8 && !Qwen4TensorDumpDirectory();
+                requests.size() >= 1 && requests.size() <= 16 && !Qwen4TensorDumpDirectory();
             allowDeferPrefillAllReduce = canDeferDraftMoeAr;
             deferredPrefillAllReduceData = nullptr;
             deferredPrefillAllReduceIsMoe = false;
@@ -5951,7 +5954,7 @@ void Qwen4ExpModel::GenerateMtpProposalBatch(const std::vector<BatchedRequest*> 
         [](const BatchedRequest *r) { return !r->state->mtpState->sampleProposal; });
     const bool allSparseSampledChain = !active.empty() && std::all_of(active.begin(), active.end(), isSparseSampleEligible);
     const bool batchOkChain = (active.size() == 1) ||
-        (enableMultiDeviceChain && active.size() >= 2 && active.size() <= 8 &&
+        (enableMultiDeviceChain && active.size() >= 2 && active.size() <= 16 &&
          (allGreedyChain || allSparseSampledChain));
     if (enableMtpDeviceChain && count > 1 && batchOkChain &&
         threadTpRank >= 0 && threadTpOwner != nullptr &&

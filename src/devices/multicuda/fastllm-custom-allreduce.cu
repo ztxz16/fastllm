@@ -2434,9 +2434,9 @@ struct CustomArSparseSampleCtrl4 {
     int32_t *rank0SparseIds;   // row bi at + bi * 64
     float *rank0SparseProbs;   // row bi at + bi * 64
     int32_t *rank0TokOut;      // row bi at + bi
-    float temperature[8];
-    float topP[8];
-    int32_t topK[8];
+    float temperature[16];
+    float topP[16];
+    int32_t topK[16];
     int32_t batchSize;
     int32_t _pad;
 };
@@ -2662,7 +2662,7 @@ void FastllmCustomPushTop64SampleMergeBatchKernel4(
     __shared__ float sScore[256];
     __shared__ int32_t sTok[256];
     __shared__ float sProbs[64];
-    __shared__ int32_t sWinners[8];
+    __shared__ int32_t sWinners[16];
 
     if (tid >= 1 && tid <= 3) {
         while (CustomArLoadAcquire(&selfFlag->arrive[frame][0][tid]) != tag) {}
@@ -8006,7 +8006,7 @@ bool FastllmCudaCustomPushSampleMerge4(const void *localPartial16B, const void *
 bool FastllmCudaCustomPushTop64SampleMerge4(
         const void *localTop64, int vocabOffset, const void *ctrlDevice,
         void *outTokenId, void *outTokenFloat, int deviceId, int rows) {
-    if (!localTop64 || !ctrlDevice || (!outTokenId && !outTokenFloat) || rows < 1 || rows > 8) return false;
+    if (!localTop64 || !ctrlDevice || (!outTokenId && !outTokenFloat) || rows < 1 || rows > 16) return false;
     CustomArState &state = GetCustomArState();
     if (!state.initialized || !state.hcPushReady || state.devices.size() != 4) {
         return false;
