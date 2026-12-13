@@ -69,20 +69,13 @@ def probe_health(role, port, token):
     return health
 
 
-def service(stack, root, model, build, role, devices, tp, flags, expected_error, timeout):
-    path = root / role
-    path.mkdir(parents=True)
+def local_port():
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
-        port = sock.getsockname()[1]
-    cmd = [sys.executable, '-m', 'fastllm_pytools.cli', 'serve', str(model), '--role', role,
-           '--host', '127.0.0.1', '--port', str(port), '--tp-backend', 'process', '--tp', str(tp),
-           '--moe-parallel-mode', 'tp', '--tp-binary', str(build / 'fastllm_tp_generate'),
-           '--tp-worker', str(build / 'fastllm_tp_worker'), '--tp-output', str(path),
-           '--instance', role, *flags]
-    env = dict(os.environ, CUDA_VISIBLE_DEVICES=','.join(devices), FT_PD_TOKEN='offload-fixture',
-               FASTLLM_WEIGHT_OFFLOAD_TRACE='1', FASTLLM_WEIGHT_OFFLOAD_CHECK_WEIGHTS=EXPERT+','+ATTENTION)
-    env['PYTHONPATH'] = os.pathsep.join([str(ROOT / 'tools'), env.get('PYTHONPATH', '')])
+        return sock.getsockname()[1]
+
+
+def start_process(stack, path, cmd, env):
     (path / 'command.txt').write_text(shlex.join(cmd))
     stdout = stack.enter_context((path / 'stdout.log').open('wb'))
     stderr = stack.enter_context((path / 'stderr.log').open('wb'))
@@ -96,6 +89,26 @@ def service(stack, root, model, build, role, devices, tp, flags, expected_error,
         (path / 'exit_code').write_text(str(wait_case(process, 60)))
 
     stack.callback(stop_service)
+    return process
+
+
+def service(stack, root, model, build, role, devices, tp, flags, expected_error, timeout,
+            *, extra_env=None, prefix=None):
+    path = root / role
+    path.mkdir(parents=True)
+    port = local_port()
+    (path / 'endpoint.txt').write_text(f'http://127.0.0.1:{port}')
+    prefix = prefix or [sys.executable, '-m', 'fastllm_pytools.cli']
+    cmd = [*prefix, 'serve', str(model), '--role', role,
+           '--host', '127.0.0.1', '--port', str(port), '--tp-backend', 'process', '--tp', str(tp),
+           '--moe-parallel-mode', 'tp', '--tp-binary', str(build / 'fastllm_tp_generate'),
+           '--tp-worker', str(build / 'fastllm_tp_worker'), '--tp-output', str(path),
+           '--instance', role, *flags]
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES=','.join(devices), FT_PD_TOKEN='offload-fixture',
+               FASTLLM_WEIGHT_OFFLOAD_TRACE='1', FASTLLM_WEIGHT_OFFLOAD_CHECK_WEIGHTS=EXPERT+','+ATTENTION)
+    env['PYTHONPATH'] = os.pathsep.join([str(ROOT / 'tools'), env.get('PYTHONPATH', '')])
+    env.update(extra_env or {})
+    process = start_process(stack, path, cmd, env)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         exited = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
