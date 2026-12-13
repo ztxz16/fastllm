@@ -1,11 +1,57 @@
 #pragma once
 
 #include "fastllm-nvfp4-exchange-gemm.cuh"
+#include "fastllm-exchange-block-fp8.cuh"
 #ifdef USE_NUMAS
 #include "devices/numas/numasdevice.h"
 #endif
 
 namespace {
+bool InitExchangeUpload(ExpertExchange &x, int buffers) {
+    if (!x.prefillCopyStream &&
+        cudaStreamCreateWithFlags(&x.prefillCopyStream, cudaStreamNonBlocking) != cudaSuccess) return false;
+    for (int i = 0; i < buffers; ++i) {
+        if (!x.prefillStageReady[i] &&
+            cudaEventCreateWithFlags(&x.prefillStageReady[i], cudaEventDisableTiming) != cudaSuccess) return false;
+        if (!x.prefillComputeDone[i] &&
+            cudaEventCreateWithFlags(&x.prefillComputeDone[i], cudaEventDisableTiming) != cudaSuccess) return false;
+    }
+    return true;
+}
+
+bool TryGroupedExchangeFp8(ExpertExchange &x, DeviceCache &cache, const OffloadLayout &l,
+        const fastllm::Data &in, const fastllm::Data &scores, fastllm::Data &out,
+        const std::vector<std::vector<int>> &byExpert, const std::unordered_set<int> &selected) {
+    using namespace fastllm;
+    // Match the resident block FP8 crossover. Keep decode, draft and
+    // verification on their existing operators, even for large batches.
+    if (l.weightType != FP8_E4M3 || in.dims[0] <= 64 ||
+        (routePhase != FastllmMoeRoutePhase::Unspecified && routePhase != FastllmMoeRoutePhase::SmallPrefill) ||
+        l.gateBlockK != 128 || l.gateBlockM != 128 ||
+        l.downBlockK != 128 || l.downBlockM != 128 || l.swigluLimit != 0 ||
+        !cache.pageableSource || !cache.pageableSource->compact.blockScales ||
+        FastllmCudaRuntimeArch() < 70 || !cache.prefillWorkspace.expired())
+        return false;
+    if (!InitExchangeUpload(x, 2)) {
+        cudaGetLastError();
+        return false;
+    }
+    std::vector<exchange_fp8::Expert> order;
+    order.reserve(selected.size());
+    int resident = 0;
+    for (bool local : {true, false}) {
+        for (int e = 0; e < l.experts; ++e) {
+            if ((x.prefillHomes[e] < 0) != local || !selected.count(e + 1)) continue;
+            order.push_back({&x.prefillViews[2 * e], &x.prefillViews[2 * e + 1], &byExpert[e]});
+        }
+        if (local) resident = int(order.size());
+    }
+    return exchange_fp8::run(in, scores, out, order, resident, x.prefillCopyStream, x.prefillStageReady, x.prefillComputeDone,
+        [&](void *dst, const void *src, size_t bytes, cudaStream_t stream) {
+            return cache.pageableSource->compact.CopyToDeviceAsync(dst, src, bytes, stream);
+        });
+}
+
 template<typename T>
 __global__ void MergeExchangePartial(T *output, const float *cpu, size_t elements) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -31,11 +77,13 @@ void RunCanonicalExchangePrefill(OffloadGroup &group, DeviceCache &cache, int ta
     checkCudaErrors("exchange prefill scores", cudaMemcpyAsync(score.cpuData, scores.cudaData, scores.GetBytes(), cudaMemcpyDeviceToHost, stream));
     checkCudaErrors("exchange prefill route ready", cudaStreamSynchronize(stream));
     std::unordered_set<int> selected;
+    std::vector<std::vector<int>> byExpert(experts);
     const auto *routes = reinterpret_cast<const int *>(index.cpuData);
     for (int r = 0; r < ids.Count(0); ++r) {
         if (routes[r] == -1) continue; // A different EP rank owns this route.
         if (unsigned(routes[r]) >= unsigned(experts)) throw std::runtime_error("Invalid exchange prefill route");
-        selected.insert(routes[r] + 1);
+        if (byExpert[routes[r]].empty()) selected.insert(routes[r] + 1);
+        byExpert[routes[r]].push_back(r);
     }
     if (x.prefillViews.empty()) {
         x.prefillViews.resize(2 * experts);
@@ -72,11 +120,16 @@ void RunCanonicalExchangePrefill(OffloadGroup &group, DeviceCache &cache, int ta
     const int rows = input.dims[0];
     const bool small = rows <= FASTLLM_CUDA_MOE_CACHE_MAX_BATCH;
     auto &cost = small ? x.verifyCost : x.bulkCost;
+    const int topk = ids.dims[1], hidden = l.hidden;
     auto submitGpu = [&] {
         if (selected.empty()) {
             checkCudaErrors("empty exchange subset", cudaMemsetAsync(out.cudaData, 0, out.GetBytes(), stream));
-        } else DoCudaMergeMOEFromCPU(in, out, index, score, w1, w2, w3, x.prefillWeights.data(), nullptr,
-            0, true, selected, false, MoeGateSwiglu, false, 0, 0, false, false);
+        } else if (TryGroupedExchangeFp8(x, cache, l, in, scores, out, byExpert, selected)) {
+            return;
+        } else {
+            DoCudaMergeMOEFromCPU(in, out, index, score, w1, w2, w3, x.prefillWeights.data(), nullptr,
+                0, true, selected, false, MoeGateSwiglu, false, 0, 0, false, false);
+        }
         checkCudaErrors("exchange prefill readers", cudaStreamSynchronize(stream));
     };
     const auto &weight = *x.tensors[2*base];
@@ -85,10 +138,7 @@ void RunCanonicalExchangePrefill(OffloadGroup &group, DeviceCache &cache, int ta
         submitGpu();
         return;
     }
-    const int topk = ids.dims[1], hidden = l.hidden;
-    std::vector<std::vector<int>> byExpert(experts);
     std::vector<int> cold;
-    for (int r = 0; r < rows*topk; ++r) if (routes[r] >= 0) byExpert[routes[r]].push_back(r);
     for (int e = 0; e < experts; ++e) if (x.prefillHomes[e] >= 0 && !byExpert[e].empty()) cold.push_back(e);
     if (cold.empty()) { submitGpu(); return; }
     // Each cold upload costs one record independently of the number of rows.
@@ -213,9 +263,9 @@ int RunTypedExchangePrefill(OffloadGroup &group, DeviceCache &cache, int table, 
     if (!x.prefillChecked) {
         x.prefillChecked = true;
         cudaFuncAttributes attr{};
-        if (cudaFuncGetAttributes(&attr, ExchangePrefillGemm<T, true>) == cudaSuccess &&
+        const bool ready = cudaFuncGetAttributes(&attr, ExchangePrefillGemm<T, true>) == cudaSuccess &&
             (x.prefillArch = std::min(attr.binaryVersion, attr.ptxVersion)) >= 70 &&
-            cudaStreamCreateWithFlags(&x.prefillCopyStream, cudaStreamNonBlocking) == cudaSuccess &&
+            InitExchangeUpload(x, 4) &&
             cudaStreamCreateWithFlags(&x.prefillD2hStream, cudaStreamNonBlocking) == cudaSuccess &&
             cudaEventCreate(&x.prefillStart) == cudaSuccess &&
             cudaEventCreate(&x.prefillEnd) == cudaSuccess &&
@@ -223,17 +273,8 @@ int RunTypedExchangePrefill(OffloadGroup &group, DeviceCache &cache, int table, 
             cudaEventCreate(&x.prefillResEnd) == cudaSuccess &&
             cudaEventCreateWithFlags(&x.prefillInputReady, cudaEventDisableTiming) == cudaSuccess &&
             cudaEventCreateWithFlags(&x.prefillMetaDone, cudaEventDisableTiming) == cudaSuccess &&
-            cudaEventCreateWithFlags(&x.prefillInputDone, cudaEventDisableTiming) == cudaSuccess) {
-            bool ok = true;
-            for (int i = 0; i < 4 && ok; ++i) {
-                ok &= cudaEventCreateWithFlags(&x.prefillStageReady[i], cudaEventDisableTiming) == cudaSuccess;
-                ok &= cudaEventCreateWithFlags(&x.prefillComputeDone[i], cudaEventDisableTiming) == cudaSuccess;
-            }
-            if (!ok) {
-                cudaGetLastError();
-                x.prefillArch = 0;
-            }
-        } else {
+            cudaEventCreateWithFlags(&x.prefillInputDone, cudaEventDisableTiming) == cudaSuccess;
+        if (!ready) {
             cudaGetLastError();
             x.prefillArch = 0;
         }

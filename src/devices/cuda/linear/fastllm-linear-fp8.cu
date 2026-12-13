@@ -2031,17 +2031,19 @@ bool FastllmCudaTryFp8DraftScores(const Data &input, Data &weight, const Data &b
 
 void FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(fastllm::Data &weight, const fastllm::Data &bias, int k) {
     FastllmCudaFP8E4M3EnsureScalesOnDevice(weight);
-    if (weight.extraCudaData[1] == nullptr) {
-        float *cudaBiasData;
-        cudaError_t state = cudaMalloc(&cudaBiasData, k * sizeof(float));
-        if (bias.dims.size() > 0) {
-            state = cudaMemcpy(cudaBiasData, (uint8_t*)bias.cudaData, k * sizeof(float), cudaMemcpyDeviceToDevice);
-        } else {
-            state = cudaMemset(cudaBiasData, 0, k * sizeof(float));
-        }
-        checkCudaErrors("Error: CUDA error when moving bias to device!", state);
-        weight.extraCudaData[1] = cudaBiasData;
+    // Bias-free kernels accept nullptr. Exchange rebinds borrowed expert
+    // views on every layer, so a synthetic zero bias would lose its owner.
+    if (bias.dims.empty() || weight.extraCudaData[1]) return;
+    float *cudaBiasData = nullptr;
+    const size_t bytes = size_t(k) * sizeof(float);
+    auto status = cudaMalloc(&cudaBiasData, bytes);
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    status = cudaMemcpy(cudaBiasData, bias.cudaData, bytes, cudaMemcpyDeviceToDevice);
+    if (status != cudaSuccess) {
+        cudaFree(cudaBiasData);
+        throw std::runtime_error(cudaGetErrorString(status));
     }
+    weight.extraCudaData[1] = cudaBiasData;
 }
 
 static void FastllmCudaFP8E4M3EnsureHalfBiasOnDevice(fastllm::Data &weight, const fastllm::Data &bias, int k) {
@@ -2171,7 +2173,7 @@ bool FastllmCudaMatMulFloatFP8E4M3(const fastllm::Data &input, fastllm::Data &we
     }
 
     float *cudaScales = (float*)weight.extraCudaData[0];
-    float *cudaBiasData = (float*)weight.extraCudaData[1];
+    float *cudaBiasData = bias.dims.empty() ? nullptr : static_cast<float *>(weight.extraCudaData[1]);
 
     float *cudaInput = (float*)FastllmCudaPrepareInput(input);
     float *cudaOutput = (float*)FastllmCudaPrepareOutput(output);

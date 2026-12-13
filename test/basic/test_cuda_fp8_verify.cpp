@@ -69,6 +69,42 @@ void RunCase(int rows, int inputDim, int outputDim, bool withBias) {
     std::printf("FP8 n=%d K=%d N=%d bias=%d bitwise PASS\n", rows, inputDim, outputDim, withBias);
 }
 
+// Exchange rebinds the scales for every expert and has no bias storage.
+// A later biased call must still work, and its cached bias must not leak
+// into a subsequent bias-free GEMV.
+void RunFloatBiasCase(int device) {
+    using namespace fastllm;
+    constexpr int width = 128;
+    Data weight(FP8_E4M3, {width, width}), empty;
+    weight.blockM = weight.blockK = width;
+    weight.scales = {1.f};
+    weight.ToDevice(CUDA, {device}, false);
+    weight.Allocate(false);
+    Check(cudaMemset(weight.cudaData, 0x38, weight.GetBytes())); // E4M3 1.0
+    Data bias(FLOAT32, {width}, std::vector<float>(width, 2.f));
+    bias.ToDevice(CUDA, {device}, true);
+    for (int rows : {1, 65}) {
+        std::vector<float> values(rows * width, 1.f);
+        Data x(FLOAT32, {rows, width}, values), y(FLOAT32, {rows, width});
+        x.ToDevice(CUDA, {device}, true);
+        y.ToDevice(CUDA, {device}, false);
+        y.Allocate(false);
+        auto project = [&](const Data &b, float expected) {
+            if (!FastllmCudaMatMulFloatFP8E4M3(x, weight, b, y, rows, width, width))
+                throw std::runtime_error("FP8 float projection failed");
+            Check(cudaMemcpy(values.data(), y.cudaData, y.GetBytes(), cudaMemcpyDeviceToHost));
+            for (float v : values)
+                if (v != expected) throw std::runtime_error("FP8 float bias mismatch");
+        };
+        project(empty, width);
+        if (rows == 1 && (!weight.extraCudaData.at(0) || weight.extraCudaData.at(1)))
+            throw std::runtime_error("Bias-free FP8 allocated a dummy bias");
+        project(bias, width + 2);
+        project(empty, width);
+    }
+    std::puts("FP8 float optional bias PASS");
+}
+
 // A different batch may execute between replays of an already captured
 // graph. Check both the borrowed scale pointer and the original matrix layout.
 void RunSm70GraphCase(int device) {
@@ -209,6 +245,7 @@ int main(int argc, char **argv) {
                 std::puts("SM70 FP8 graph replay and batch transitions passed");
                 return 0;
             }
+            RunFloatBiasCase(device);
             if (prop.major == 12 && prop.minor == 0) {
                 RunBf16VerifyCase(device, 4096, 24576);
                 RunBf16VerifyCase(device, 12288, 4096);
