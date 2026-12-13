@@ -196,36 +196,50 @@ Pull、Push 共 24 项，每项串行提交两个固定提示，各生成 4 个 
 
 ## 第八轮 P/D 显存压力与批内复用
 
-固定种子生成本地 FP16 Qwen3 权重和词表，约占 5.5 GiB 磁盘。两组串行运行，沿用 CUDA 12.6、SM70、Eager。
+固定种子生成本地 FP16 Qwen3 权重和词表，约占 6.6 GiB 磁盘。两组串行运行，沿用 CUDA 12.6、SM70、Eager。
 Python 负责输入、施压、正式入口调用与取证。C++ 和 CUDA C++ 沿用正式权重存储、KV 交接和前向路径。
 
 | 组别 | 组合与数量 | 必查结果 |
 | --- | --- | --- |
 | 单卡线程 | 4 种输入 × 全显存、copy、单槽预取，共 12 项 | 逐请求比生成。实测目标权重恰好 1 GiB，两个卸载后端各核对 Decode 合批与串行 1、8 GiB，Prefill 整块与分块 1、4 GiB |
 | P/D 普通卸载 | Pull、Push 各 9 项 | 每个方向独立全显存基线。P、D 分别在空闲和受限卡运行 copy 与 UVA，目标 768 MiB，受限余量 576 MiB |
-| P/D 预取 | Pull、Push 各 9 项 | 每个方向独立全显存基线。P、D 分别在空闲和受限卡运行步长 1、2，每槽 609239296 字节，受限余量 1056 MiB |
+| P/D 预取 | Pull、Push 各 9 项 | 每个方向独立全显存基线。P、D 分别在空闲和受限卡运行步长 1、2，每槽 1213219072 字节，受限余量 2112 MiB |
 
 [线程入口 run_weight_offload_batch.py:188](../../test/distributed/run_weight_offload_batch.py#L188)
 传入 `--gib --build "$b"`，生成两层独立的 Gate/Up 权重，各为 [131072,4096]。
 [搬运核对 run_weight_offload_batch.py:151](../../test/distributed/run_weight_offload_batch.py#L151)
 追踪每个前向消费的第 0 层权重，核对预取时第 1 层交替使用同一地址。每项采用相同输入形状的全显存基线。
 
-[P/D 入口 run_weight_offload_pd_capacity.py:238](../../test/distributed/run_weight_offload_pd_capacity.py#L238)
+[P/D 入口 run_weight_offload_pd_capacity.py:251](../../test/distributed/run_weight_offload_pd_capacity.py#L251)
 传入 `--build "$b"`，P、D 各 TP1，使用前两张物理卡，按 UUID 指定计算设备。
 可按 `--family module|pool`、`--role p|d`、`--direction pull|push` 复测，保留基线和对应空闲卡校准。
-[执行 run_weight_offload_pd_capacity.py:52](../../test/distributed/run_weight_offload_pd_capacity.py#L52)
+[执行 run_weight_offload_pd_capacity.py:53](../../test/distributed/run_weight_offload_pd_capacity.py#L53)
 走正式服务和 Router。28 项成功路径各用 4 个输入 Token 生成 4 个 Token，核对两端权重摘要、实际读取和单 KV 头传输。
-[失败与回收 run_weight_offload_pd_capacity.py:109](../../test/distributed/run_weight_offload_pd_capacity.py#L109)
+[失败与回收 run_weight_offload_pd_capacity.py:118](../../test/distributed/run_weight_offload_pd_capacity.py#L118)
 要求 4 项 copy 在首次申请完整副本时失败，4 项双槽在初始化建池时失败。超时、只有断连、错误阶段或残余 worker 均失败。
-[容量判据 run_weight_offload_pd_capacity.py:175](../../test/distributed/run_weight_offload_pd_capacity.py#L175)
+[容量判据 run_weight_offload_pd_capacity.py:188](../../test/distributed/run_weight_offload_pd_capacity.py#L188)
 要求首个实测值在校准目标上下 64 MiB 内，UVA 全程放不下完整副本，预取只能容纳一个槽。保留原始 6 GiB 副本和 3 GiB 槽位专项。
+
+第八轮复测保留空 EOS 列表和相同的 1 GiB 权重。C++ 以
+[basellm.h:501](../../include/models/basellm.h#L501) 的 -1 表示没有单值 EOS。
+[CPU 掩码 basellm.cpp:3882](../../src/models/basellm.cpp#L3882) 和 CUDA C++ 的
+[逐行掩码 fastllm-cuda.cu:16811](../../src/devices/cuda/fastllm-cuda.cu#L16811)、
+[共享掩码 fastllm-cuda.cu:16851](../../src/devices/cuda/fastllm-cuda.cu#L16851)
+只写入当前行的有效词表下标。线程子进程即使返回 0，检测到 CUDA 执行错误也判失败。
+
+P/D 预取组两层各用 768 MiB Gate/Up，给 D 端建池后的 KV 和解码工作区留足空间。
+copy 负例要求 HTTP 503、故障服务不健康且占用请求数归零、服务有界退出。
+[Python 会话 qwen3_process_session.py:184](../../tools/fastllm_pytools/qwen3_process_session.py#L184)
+仅在进程组回收完成后写入标志。[C++ 副本 pd_execution.cpp:24](../../src/distributed/pd_execution.cpp#L24)
+同时确认会话失败与进程组回收后关闭准入，在原有租约与身份检查之后清理本地导出和执行记录。
+正常会话仍向 worker 发送释放和结束命令。
 
 ## 判定与报告
 
 - PD 通过 [Python 控制客户端 http.py:14](../../tools/fastllm_pytools/pd/http.py#L14) 携带本次服务的凭据访问健康接口。[启动检查 run_weight_offload_pd.py:49](../../test/distributed/run_weight_offload_pd.py#L49) 允许连接尚未建立、超时或 HTTP 503 时重试，认证失败直接报告状态码。先确认 P 就绪，再启动 D。D 端两个负例必须在加载权重前按预期拒绝。
 - 开启专家分页时，[C++ worker tp_worker.cpp:185](../../tools/src/tp_worker.cpp#L185) 在加载阶段创建执行器，普通 TP 的 [CUDA 页池 qwen3_layer.cu:1137](../../src/distributed/qwen3_layer.cu#L1137) 可提前预留容量。[Python 会话 qwen3_process_session.py:152](../../tools/fastllm_pytools/qwen3_process_session.py#L152) 区分首次就绪与卸载。[资源检查 tp_graph.py:120](../../tools/fastllm_pytools/tp_graph.py#L120) 要求首次就绪时活动页、缓存页和历史计数均为零，卸载后还要求页池容量为零。
 - 单卡线程用例请求完整 logits。[全显存路径 qwen3.cpp:3081](../../src/models/qwen3.cpp#L3081) 调用 [C++ 全词表采样 fastllm.cpp:3612](../../src/fastllm.cpp#L3612)，温度为 0 时直接选取允许范围内的最大值，同分取较小 token ID。[卸载路径 qwen3.cpp:3254](../../src/models/qwen3.cpp#L3254) 走 [C++ 采样块 llmsamplingblock.cpp:935](../../src/blocks/llmsamplingblock.cpp#L935) 的 Top-1 分支。两条路径均用实际返回的 token 参加比较。
-- [Python 检查器 run_weight_offload_batch.py:255](../../test/distributed/run_weight_offload_batch.py#L255) 分别记录目标权重搬运量和生成结果。只有通过自身校验的全显存输出才能用作同形状对照。基线无效时仍核对卸载输出和搬运证据，依赖该基线的用例判 FAIL。修复后重跑原 12 项，保留旧报告。
+- [Python 检查器 run_weight_offload_batch.py:260](../../test/distributed/run_weight_offload_batch.py#L260) 分别记录目标权重搬运量和生成结果。只有通过自身校验的全显存输出才能用作同形状对照。基线无效时仍核对卸载输出和搬运证据，依赖该基线的用例判 FAIL。修复后重跑原 12 项，保留旧报告。
 - 正向生成按同模型、同拓扑、同后端的全显存 Eager 对照。固定输入 token、输出长度、EOS、采样、KV 类型、前缀缓存和 Graph 关闭状态。逐请求按 `exact → top5 → top5_near_tie` 比较，保留已失败等级的 WARNING，首次通过后的等级记 SKIP。[IMPLEMENTATION_CHECKLIST.md:111](IMPLEMENTATION_CHECKLIST.md#L111)
 - 打开 `FASTLLM_WEIGHT_OFFLOAD_TRACE=1`，保存各 rank 的权重名、字节数、地址、读取/搬运或专家换入事件。所有请求通过、每个预期 rank 证据完整且路径正确，正向 case 才通过。负向 case 须在指定阶段按预期原因拒绝并正常收尾。崩溃、超时、错路由、证据缺失和非预期 OOM 均计 FAIL。
 - 每次记录 GPU/驱动、CUDA、编译架构、Git 提交、模型版本或夹具参数、完整命令、预热/迭代/重复次数、原始输出。保留 Markdown、CSV、JSON、XLSX 汇总及退出码。将证据关联到已覆盖的 LOAD 条目；性能比较另立实验。[IMPLEMENTATION_PLAN.md:45](IMPLEMENTATION_PLAN.md#L45) · [run_process_tp.py:36](../../test/distributed/run_process_tp.py#L36)

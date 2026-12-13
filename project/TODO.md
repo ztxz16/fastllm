@@ -370,7 +370,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [LOAD-33](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#paged-host-hit) | 磁盘分页的 CPU 缓存命中 | 已接入 CPU 命中换入 | [第四轮](#load-v100-paging)C 命中 CPU 既有槽，零补读，复制源、目的、权重内容及生成均通过 | 验收成功 | 单卡普通路由、磁盘分页、两槽 |
 | [LOAD-34](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#paged-host-replace) | 磁盘分页双未命中时按 LRU 复用 CPU 满槽 | 已接入按需补读及 CPU LRU | [第四轮](#load-v100-paging)先选 C、D 再选 E。E 读入 C 原槽后上传，保留 D，再选 E 无补读或 H2D | 验收成功 | CPU 和 GPU 各两槽，逐步对照地址与完整内容 |
 | [LOAD-35](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#batch-weight-reuse) | 普通 copy 与分组预取在同一批内共用稠密层 GPU 权重副本 | 单卡稠密 Qwen3 批量 Eager 已接入 | [用户回传](#load-v100-batch-retry) Qwen3-0.6B，生成与搬运复测 12/12，目标权重 12 MiB | 验收成功 | 限 V100 功能计划的批内复用，清单中 1 GiB 权重规模见 LOAD-35A |
-| [LOAD-35A](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#batch-weight-reuse) | 批内复用清单中的 1 GiB 单张量规模 | 沿用单卡线程 Eager | 首轮使用 12 MiB，另设[第八轮](#load-v100-pd-capacity) 12 项 | 未验收 | 单列 1 GiB 规模验证 |
+| [LOAD-35A](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#batch-weight-reuse) | 批内复用清单中的 1 GiB 单张量规模 | 沿用单卡线程 Eager | [第八轮](#load-v100-pd-capacity)首跑 1/12，待修复复测 | 未验收 | 单列 1 GiB 规模验证 |
 | [LOAD-V01](#load-v100-first) | V100 初始化检查器与进程 worker 构建 | C++ / CUDA，CUDA 12.6、SM70 | 用户回传构建成功，worker 加载 CUDA 12 版 NCCL | 验收成功 | 推理阶段构建见 LOAD-V04 |
 | [LOAD-V02](#load-v100-first) | CPU 卸载命令行配置校验 | Python 正式解析器 | 用户回传首轮总退出码 0，按串行命令确认 23 项通过 | 验收成功 | 仅涵盖参数解析及拒绝逻辑 |
 | [LOAD-V03](#load-v100-first) | V100 单卡稠密 Qwen3 初始化放置回归 | 进程后端，FP16 双分片小模型 | 用户回传 GPU 0 汇总 PASS，9/9，总退出码 0 | 验收成功 | 四卡放置见 LOAD-06 |
@@ -420,24 +420,32 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [LOAD-V47](#load-v100-pd-forward) | 第七轮 显式 copy | P 与 D 分开核对副本 | 用户回传 **4/4** | 验收成功 | Pull 与 Push 各 2 项 |
 | [LOAD-V48](#load-v100-pd-forward) | 第七轮 显式 UVA | P 与 D 分开核对映射直读 | 用户回传 **4/4** | 验收成功 | Pull 与 Push 各 2 项 |
 | [LOAD-V49](#load-v100-pd-forward) | 第七轮 专家分页 | P 分页时 D 单卡或双卡，D 分页时单卡 | 用户回传 **6/6** | 验收成功 | Pull 与 Push 各 3 项 |
-| [LOAD-V50](#load-v100-pd-capacity) | 第八轮 线程全显存基线 | 两层 FP16 Qwen3 | 待服务器验证 4 项 | 未验收 | 四种输入的生成自检 |
-| [LOAD-V51](#load-v100-pd-capacity) | 第八轮 线程 copy 批内复用 | 1 GiB 融合权重 | 待服务器验证 4 项 | 未验收 | 核对 1、8、1、4 GiB |
-| [LOAD-V52](#load-v100-pd-capacity) | 第八轮 线程预取批内复用 | 两层交替复用同址单槽 | 待服务器验证 4 项 | 未验收 | 核对 1、8、1、4 GiB |
-| [LOAD-V53](#load-v100-pd-capacity) | 第八轮 P/D 全显存基线 | 两种模型 × 两个方向 | 待服务器验证 4 项 | 未验收 | 生成、权重摘要及 KV 交接 |
-| [LOAD-V54](#load-v100-pd-capacity) | 第八轮 P/D 空闲 copy | P 与 D 分开校准 | 待服务器验证 4 项 | 未验收 | 核对首次及逐步复制 |
-| [LOAD-V55](#load-v100-pd-capacity) | 第八轮 P/D 受限 copy | 目标 768 MiB | 待服务器验证 4 项 | 未验收 | 首次申请副本时 OOM |
-| [LOAD-V56](#load-v100-pd-capacity) | 第八轮 P/D 空闲 UVA | P 与 D 分开校准 | 待服务器验证 4 项 | 未验收 | 核对映射地址与读取 |
-| [LOAD-V57](#load-v100-pd-capacity) | 第八轮 P/D 受限 UVA | 可用显存小于目标副本 | 待服务器验证 4 项 | 未验收 | 映射直读与生成 |
-| [LOAD-V58](#load-v100-pd-capacity) | 第八轮 P/D 空闲双槽 | P 与 D 分开校准 | 待服务器验证 4 项 | 未验收 | 两槽分配与生成 |
-| [LOAD-V59](#load-v100-pd-capacity) | 第八轮 P/D 受限双槽 | 可用显存仅够单槽 | 待服务器验证 4 项 | 未验收 | 初始化建池时 OOM |
-| [LOAD-V60](#load-v100-pd-capacity) | 第八轮 P/D 空闲单槽 | P 与 D 分开校准 | 待服务器验证 4 项 | 未验收 | 两层交替读取与生成 |
-| [LOAD-V61](#load-v100-pd-capacity) | 第八轮 P/D 受限单槽 | 可用显存仅够单槽 | 待服务器验证 4 项 | 未验收 | 同一槽位交替读取与生成 |
+| [LOAD-V50](#load-v100-pd-capacity) | 第八轮 线程全显存基线 | 两层 FP16 Qwen3 | 首跑 1/4 | 部分验收 | 四种输入的生成自检 |
+| [LOAD-V51](#load-v100-pd-capacity) | 第八轮 线程 copy 批内复用 | 1 GiB 融合权重 | 首跑 0/4 | 未验收 | 核对 1、8、1、4 GiB |
+| [LOAD-V52](#load-v100-pd-capacity) | 第八轮 线程预取批内复用 | 两层交替复用同址单槽 | 首跑 0/4 | 未验收 | 核对 1、8、1、4 GiB |
+| [LOAD-V53](#load-v100-pd-capacity) | 第八轮 P/D 全显存基线 | 两种模型 × 两个方向 | 首跑 4/4 | 验收成功 | 生成、权重摘要及 KV 交接 |
+| [LOAD-V54](#load-v100-pd-capacity) | 第八轮 P/D 空闲 copy | P 与 D 分开校准 | 首跑 4/4 | 验收成功 | 核对首次及逐步复制 |
+| [LOAD-V55](#load-v100-pd-capacity) | 第八轮 P/D 受限 copy | 目标 768 MiB | 首跑 0/4 | 未验收 | 首次申请副本时 OOM |
+| [LOAD-V56](#load-v100-pd-capacity) | 第八轮 P/D 空闲 UVA | P 与 D 分开校准 | 首跑 4/4 | 验收成功 | 核对映射地址与读取 |
+| [LOAD-V57](#load-v100-pd-capacity) | 第八轮 P/D 受限 UVA | 可用显存小于目标副本 | 首跑 4/4 | 验收成功 | 映射直读与生成 |
+| [LOAD-V58](#load-v100-pd-capacity) | 第八轮 P/D 空闲双槽 | P 与 D 分开校准 | 首跑 4/4 | 验收成功 | 两槽分配与生成 |
+| [LOAD-V59](#load-v100-pd-capacity) | 第八轮 P/D 受限双槽 | 可用显存仅够单槽 | 首跑 4/4 | 验收成功 | 初始化建池时 OOM |
+| [LOAD-V60](#load-v100-pd-capacity) | 第八轮 P/D 空闲单槽 | P 与 D 分开校准 | 首跑 4/4 | 验收成功 | 两层交替读取与生成 |
+| [LOAD-V61](#load-v100-pd-capacity) | 第八轮 P/D 受限单槽 | 可用显存仅够单槽 | 首跑 2/4 | 部分验收 | 同一槽位交替读取与生成 |
 
 <a id="load-v100-pd-capacity"></a>
 
-**2026-12-13，第八轮准备。** 用户回传服务器 `cd72ef81` 四卡空闲、磁盘可用 22 GiB。
+**2026-12-13，第八轮首跑。** 用户回传服务器 `cd72ef81` 四卡空闲、磁盘可用 22 GiB。
 按[第八轮方案](../docs/cpu_offload/V100_TEST_PLAN.md#第八轮-pd-显存压力与批内复用)串行执行线程 12 项和 P/D 36 项。
-只按各自服务器报告与退出码验收。P/D 使用缩比权重，原始容量示例单独记录。
+用户回传服务器 `b8e90e355f0d71f61d9109e0b2415671a5600e7c` 首跑 **31/48**，退出码 1。
+原始目录为 `test/distributed/results/20261213T025728Z_offload_round8_c87b2189`。
+
+- `20261213T025734Z_offload_batch_73cba905` 为 1/12，出现段错误、CUDA 700 和无效输出。
+  空 EOS 列表让单值编号缺少初始化，旧掩码缺少下标检查。保留原模型配置复测。
+- `20261213T025931Z_offload_pd_capacity_d1617544` 为 30/36，26 条生成 exact。
+  4 条 copy 预期 OOM 均命中 805306368 字节副本申请失败，但服务在进程组回收后仍向其发送结束指令，关闭超时。
+  2 条 D 端单槽用例建池后出现 FT paged cache OOM，建池前实测 1107558400 字节，每槽 609239296 字节。
+  复测扩大预取权重与显存预算，仍要求只能容纳一个槽。原始 6 GiB 副本与 3 GiB 单槽另验。
 
 <a id="load-v100-pd-forward"></a>
 
