@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <fstream>
 #include <future>
 #include <cstring>
 #include <cstdlib>
@@ -205,6 +206,16 @@ Qwen3DeviceWeights::Qwen3DeviceWeights(const Qwen3ShardLoader &loader, cudaStrea
         // PD 的不同服务可能在不同拓扑上启动。仅对显式点名的张量读回实际存储取证。
         if (const char *selected = std::getenv("FASTLLM_WEIGHT_OFFLOAD_CHECK_WEIGHTS")) {
             std::istringstream input(selected);
+            // 可选的逐字节验收只消费本 rank 持有的张量，按点名顺序拼接，不含对齐填充。
+            const char *directory = std::getenv("FASTLLM_WEIGHT_OFFLOAD_REFERENCE_DIR");
+            std::ifstream reference;
+            uint64_t compared = 0;
+            size_t count = 0;
+            if (directory) {
+                reference.open(std::string(directory) + "/rank-" + std::to_string(plan.rank) + ".bin",
+                               std::ios::binary);
+                if (!reference) throw std::runtime_error("cannot open rank weight reference");
+            }
             std::string name;
             while (std::getline(input, name, ',')) {
                 const auto *tensor = Find(name);
@@ -213,7 +224,16 @@ Qwen3DeviceWeights::Qwen3DeviceWeights(const Qwen3ShardLoader &loader, cudaStrea
                 uint32_t index = static_cast<uint32_t>(tensor - tensors.data());
                 for (uint64_t offset = 0; offset < tensor->bytes;) {
                     uint32_t bytes = std::min<uint64_t>(1 << 20, tensor->bytes - offset);
-                    for (auto byte : Read(index, offset, bytes))
+                    auto actual = Read(index, offset, bytes);
+                    if (directory) {
+                        std::vector<uint8_t> expected(bytes);
+                        if (!reference.read(reinterpret_cast<char *>(expected.data()), bytes) || actual != expected) {
+                            throw std::runtime_error("rank weight reference mismatch: " + name +
+                                                     " at chunk offset " + std::to_string(offset));
+                        }
+                        compared += bytes;
+                    }
+                    for (auto byte : actual)
                         digest = (digest ^ byte) * 1099511628211ULL;
                     offset += bytes;
                 }
@@ -221,6 +241,13 @@ Qwen3DeviceWeights::Qwen3DeviceWeights(const Qwen3ShardLoader &loader, cudaStrea
                 WriteWeightTrace("[weight-check] rank=%d name=%s place=%s bytes=%llu fnv1a=%016llx\n",
                                  plan.rank, name.c_str(), placement, static_cast<unsigned long long>(tensor->bytes),
                                  static_cast<unsigned long long>(digest));
+                ++count;
+            }
+            if (directory) {
+                if (reference.peek() != std::ifstream::traits_type::eof() || reference.bad() || !count)
+                    throw std::runtime_error("invalid rank weight reference length");
+                WriteWeightTrace("[weight-compare] rank=%d bytes=%llu tensors=%zu\n", plan.rank,
+                                 static_cast<unsigned long long>(compared), count);
             }
         }
     } catch (...) {
