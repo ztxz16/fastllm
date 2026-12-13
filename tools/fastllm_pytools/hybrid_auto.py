@@ -1996,6 +1996,12 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
             if full_draft:
                 candidate["draft_gpu_resident"] = True
                 candidate["draft_gpu_reserved_bytes"] = draft_reserve
+            # This is a startup budget. Reclaim only measured slack after KV
+            # reservation, preserving both the ratio and any absolute limit.
+            if (cache_auto and model.family == "qwen4" and args.moe_device in ("numa", "cpu")
+                    and host_experts and cuda_cache > 0):
+                candidate["moe_cuda_cache_growth_reserve"] = {
+                    d: gpu[d]["free"] - gpu_limit[d] for d in mapping if cache[d] > 0}
             if independent and host_experts:
                 candidate["moe_cuda_cache_per_device"] = cache
             if model.family == "deepseek_v41":

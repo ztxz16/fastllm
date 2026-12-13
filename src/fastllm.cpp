@@ -345,7 +345,7 @@ namespace fastllm {
     static int cudaSlabMB = 0;
     static std::atomic<uint64_t> moeCudaCacheBytes{0};
     static std::mutex moeCudaCacheDeviceMutex;
-    static std::map<int, uint64_t> moeCudaCacheDeviceBytes;
+    static std::map<int, uint64_t> moeCudaCacheDeviceBytes, moeCudaCacheReserve;
     static std::atomic<uint64_t> moeCpuCacheBytes{0};
     static bool enableAMX = false;
     static int maxTokens = -1;
@@ -497,6 +497,7 @@ namespace fastllm {
         {
             std::lock_guard<std::mutex> lock(moeCudaCacheDeviceMutex);
             moeCudaCacheDeviceBytes.clear();
+            moeCudaCacheReserve.clear();
             moeCudaCacheBytes = bytes;
         }
         TrimDiskMoeCache();
@@ -509,6 +510,20 @@ namespace fastllm {
     void SetMoeCudaCacheDeviceBytes(int device, uint64_t bytes) {
         std::lock_guard<std::mutex> lock(moeCudaCacheDeviceMutex);
         moeCudaCacheDeviceBytes[device] = bytes;
+        moeCudaCacheReserve.erase(device);
+    }
+
+    void SetMoeCudaCacheReserve(int device, uint64_t bytes) {
+        std::lock_guard<std::mutex> lock(moeCudaCacheDeviceMutex);
+        moeCudaCacheReserve[device] = bytes;
+    }
+
+    bool GetMoeCudaCacheReserve(int device, uint64_t &bytes) {
+        std::lock_guard<std::mutex> lock(moeCudaCacheDeviceMutex);
+        auto it = moeCudaCacheReserve.find(device);
+        if (it == moeCudaCacheReserve.end()) return false;
+        bytes = it->second;
+        return true;
     }
 
     uint64_t GetMoeCudaCacheDeviceBytes(int device) {

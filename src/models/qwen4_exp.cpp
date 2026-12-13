@@ -30,6 +30,7 @@
 #include "gguf.h"
 #include "json11.hpp"
 #include "utils.h"
+#include "moe_cache_config.h"
 #include "utils/cuda_cache_budget.h"
 #include "utils/recurrent_prefix_cache.h"
 
@@ -13267,6 +13268,7 @@ namespace fastllm {
         };
         struct DeviceBudget {
             long long kv = 0, fixed = 0, additional = 0, continuedPrefill = 0;
+            long long expertSlack = 0, expertHeadroom = 0;
             long long privateGraphRow = 0, sharedGraphRow = 0;
             long long linearRecordRow = 0, linearUpdateRow = 0;
         };
@@ -13564,6 +13566,17 @@ namespace fastllm {
             }
             budget.continuedPrefill = capacity > chunkRows
                 ? std::clamp(spareAfterKV(capacity), 0LL, budget.continuedPrefill) : 0;
+#ifndef USE_ROCM
+            uint64_t floor;
+            if (autoWarmupRunning.load() && GetMoeCudaCacheReserve(device, floor)) {
+                // Keep the solver's token target and all reservations intact.
+                // The remaining ranks may lower capacity, never increase it.
+                budget.expertHeadroom = std::max(runtimeHeadroom, qsaWorkspace(capacity)) +
+                    budget.continuedPrefill + graphBytes + sharedQsaBytes(capacity);
+                budget.expertSlack = spareAfterKV(capacity) - budget.continuedPrefill -
+                    std::max(0LL, static_cast<long long>(floor) - configuredReserve);
+            }
+#endif
             if (reserveVerify)
                 std::printf("[Fastllm] Qwen4 GPU %d DFlash serving reserve: %.2f MiB, shared target QSA: %.2f MiB, retained graph rows: %lld.\n",
                     device, graphBytes / 1048576.0, sharedQsaBytes(capacity) / 1048576.0, retainedRows);
@@ -13676,6 +13689,28 @@ namespace fastllm {
         admission->requestOwners.resize(linearSlots);
         maxBatch = linearSlots;
         FinishQsaKvMemWarmup();
+#ifndef USE_ROCM
+        // The physical KV pool is now committed. Drop stale warmup graphs
+        // before changing the slot counts captured by cache lookup kernels.
+        if (std::any_of(budgets.begin(), budgets.end(),
+                        [](const auto &item) { return item.second.expertSlack > 0; })) {
+            for (const auto &target : targets) target.first->ClearServingBatchGraphs();
+            for (const auto &item : budgets) {
+                if (item.second.expertSlack <= 0) continue;
+                const int dev = item.first;
+                const auto *tables = &weights;
+                if (threadTpState && threadTpState->hybrid.hybridEp) {
+                    const auto &devices = threadTpState->devices;
+                    auto rank = std::find(devices.begin(), devices.end(), dev) - devices.begin();
+                    const auto &ep = threadTpState->hybrid.hybridEpWeights;
+                    if (size_t(rank) >= ep.size()) continue;
+                    tables = &ep[rank];
+                }
+                FastllmCudaSetDevice(dev);
+                FastllmCudaGrowMoeCache(*tables, dev, item.second.expertSlack, item.second.expertHeadroom);
+            }
+        }
+#endif
         std::printf("[Fastllm] Qwen4-Exp startup KV capacity: %d tokens, %d fixed linear slots, page size %d, %.2f MiB CUDA storage.\n",
             tokensLimit, linearSlots, GetPageLen(), allocatedBytes / 1048576.0);
         std::fflush(stdout);

@@ -769,7 +769,7 @@ struct NativeMoeMailbox {
             layout.gateBlockM == 128 && layout.gateBlockK == 128 &&
             layout.downBlockM == 128 && layout.downBlockK == 128 &&
             w.hidden % 256 == 0 && layout.inter % 256 == 0) {
-            const auto view = resident ? FP8CacheView(layout, cache.fp8Pointers, cache.slots)
+            const auto view = resident ? FP8CacheView(layout, cache.fp8Pointers, cache.PointerStride())
                                        : FP8CacheView(layout, fullCopy->fp8Pointers, fullCopy->expertReady.size());
             const size_t offset = size_t(branch) * w.routes;
             return FastllmCudaMoeFP8IndexedProjections(
@@ -833,6 +833,7 @@ struct NativeMoeMailbox {
                 if (layout.standardFp8Graph) {
                     const auto *staging = resident ? nullptr : fullCopy.get();
                     view.slots = resident ? cache.slots : staging->expertReady.size();
+                    view.metadataSlots = resident ? cache.metadataSlots : 0;
                     view.fp8Pointers = resident ? cache.fp8Pointers : staging->fp8Pointers;
                     fastllm::Data output(fastllm::FLOAT32, {1, w.hidden}, fastllm::CUDA, partial);
                     if (!ComputeFP8Cache(input, gate, output, layout, view, scores + row * w.topk, w.topk,

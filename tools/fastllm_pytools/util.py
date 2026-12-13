@@ -2282,8 +2282,12 @@ def make_normal_llm_model(args, startup_progress = None):
         if (args.moe_device_layers != 0 and cache_bytes <= 0 and
                 any(kind in str(args.moe_device) for kind in ("cpu", "numa", "disk"))):
             raise ValueError("--draft-gpu-resident 1 requires a GPU expert cache; use --auto or --moe_cuda_cache")
-    if hybrid_auto_plan and "moe_cuda_cache_per_device" in hybrid_auto_plan:
-        llm.set_moe_cuda_cache(cache_bytes, hybrid_auto_plan["moe_cuda_cache_per_device"])
+    device_cache = (hybrid_auto_plan or {}).get("moe_cuda_cache_per_device")
+    growth_reserve = (hybrid_auto_plan or {}).get("moe_cuda_cache_growth_reserve")
+    if growth_reserve:
+        llm.set_moe_cuda_cache(cache_bytes, device_cache, growth_reserve=growth_reserve)
+    elif device_cache is not None:
+        llm.set_moe_cuda_cache(cache_bytes, device_cache)
     else:
         llm.set_moe_cuda_cache(cache_bytes)
     llm.set_moe_cache_policy(

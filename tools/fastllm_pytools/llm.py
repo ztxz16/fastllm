@@ -776,7 +776,7 @@ def set_cuda_graph(cuda_graph):
 def set_cuda_slab(mb: int):
     fastllm_lib.set_cuda_slab(ctypes.c_int(mb));
 
-def set_moe_cuda_cache(bytes_: int, device_bytes=None):
+def set_moe_cuda_cache(bytes_: int, device_bytes=None, *, growth_reserve=None):
     """Set cache budgets before loading; a scalar call clears device overrides."""
     bytes_ = int(bytes_)
     if bytes_ < 0 or bytes_ > (1 << 64) - 1:
@@ -784,6 +784,9 @@ def set_moe_cuda_cache(bytes_: int, device_bytes=None):
     budgets = {} if device_bytes is None else {int(d): int(b) for d, b in device_bytes.items()}
     if any(d < 0 or d > (1 << 31) - 1 or b < 0 or b > bytes_ for d, b in budgets.items()):
         raise ValueError("Per-device cache budgets must be nonnegative and within the scalar ceiling")
+    reserves = {int(d): int(b) for d, b in (growth_reserve or {}).items()}
+    if any(d < 0 or d > (1 << 31) - 1 or b < 0 or b >= (1 << 64) for d, b in reserves.items()):
+        raise ValueError("MoE cache growth reserves must be nonnegative uint64 values on valid devices")
     setter = getattr(fastllm_lib, "set_moe_cuda_cache_device", None)
     if budgets and setter is None:
         raise RuntimeError("Per-device cache planning requires a matching native library")
@@ -793,6 +796,15 @@ def set_moe_cuda_cache(bytes_: int, device_bytes=None):
         setter.restype = None
         for device, budget in budgets.items():
             setter(device, budget)
+
+    if reserves:
+        reserve = getattr(fastllm_lib, "set_moe_cuda_cache_reserve", None)
+        if reserve is not None:
+            reserve.argtypes = [ctypes.c_int, ctypes.c_uint64]
+            reserve.restype = None
+            for device, floor in reserves.items():
+                reserve(device, floor)
+
 
 def get_cuda_memory_info(device: int):
     """Return free/total CUDA bytes for a visible ordinal, or fail closed."""

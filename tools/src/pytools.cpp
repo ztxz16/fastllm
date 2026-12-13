@@ -184,6 +184,10 @@ extern "C" {
         fastllm::SetMoeCudaCacheBytes(bytes);
     }
 
+    DLL_EXPORT void set_moe_cuda_cache_reserve(int device, uint64_t bytes) {
+        fastllm::SetMoeCudaCacheReserve(device, bytes);
+    }
+
     DLL_EXPORT void set_moe_cuda_cache_device(int device, uint64_t bytes) {
         fastllm::SetMoeCudaCacheDeviceBytes(device, bytes);
     }

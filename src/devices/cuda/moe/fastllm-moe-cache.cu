@@ -81,6 +81,7 @@
 #endif
 #include "fastllm-moe-deepseekv41-cache.cuh"
 #include "fastllm-moe-mxfp4-batch.cuh"
+#include "fastllm-moe-cache-storage.cuh"
 #include "fastllm-moe-cache-publication.cuh"
 #include "fastllm-moe-glm5-cache.cuh"
 #include "fastllm-moe-fp8-scored.cuh"
@@ -406,6 +407,12 @@ struct DeviceCache {
     uint8_t *records = nullptr;
     size_t recordBytes = 0;
     bool borrowedRecords = false;
+    std::unique_ptr<fastllm::cuda::MoeCacheStorage> storage;
+    uint64_t reserveBytes = 0;
+    // Graphs and FP8 views retain pointers into these tables. Their pitch
+    // remains fixed even when a later mapping makes more slots usable.
+    int metadataSlots = 0;
+    int PointerStride() const { return metadataSlots ? metadataSlots : slots; }
     uint64_t *slotOffsets = nullptr;
     std::vector<fastllm::cuda::CacheSlotSpan> layerSlots;
     std::vector<uint64_t> hostSlotOffsets;
@@ -1323,7 +1330,8 @@ void ReleaseDeviceCache(DeviceCache &cache) {
     cache.batchHybrid.reset();
     cache.decode.reset();
     cache.pageableSource.reset();
-    if (!cache.borrowedRecords) cudaFree(cache.records);
+    if (cache.storage) cache.storage.reset();
+    else if (!cache.borrowedRecords) cudaFree(cache.records);
     cudaFree(cache.slotOffsets);
     cudaFree(cache.keyToSlot);
     cudaFreeHost(cache.hostKeyToSlot);
@@ -1398,7 +1406,7 @@ bool AllocateOne(void **pointer, size_t bytes) {
 bool PrepareFp8SlotPointers(DeviceCache &cache, const OffloadLayout &layout) {
     const int tables = Fp8PointerTableCount(layout.weightType);
     if (tables == 0 || cache.slots == 0) return true;
-    const size_t slots = cache.slots;
+    const size_t slots = cache.PointerStride();
     std::vector<void *> pointers(slots * tables);
     for (size_t slot = 0; slot < slots; ++slot) {
         uint8_t *record = cache.records + size_t(slot) * layout.recordStride;
@@ -1543,6 +1551,20 @@ void PreloadCompleteNativeCache(OffloadGroup &group, DeviceCache &cache) {
     cache.completeNative = true;
 }
 
+// Initial allocation and post-warmup growth must use the same layer and expert ownership.
+fastllm::cuda::CacheSlotPlan PlanExpertSlots(const OffloadGroup &group, const DeviceCache &cache,
+                                            int device, uint64_t budget, int minimumSlots) {
+    std::vector<size_t> strides;
+    strides.reserve(group.tableKeys.size());
+    for (size_t layer = 0; layer < group.tableKeys.size(); ++layer)
+        strides.push_back(group.LayerLayout(layer).recordStride);
+    const int owned = (group.layout.experts + cache.prefillOwnerCount - 1 -
+                       cache.prefillOwnerRank) / cache.prefillOwnerCount;
+    if (!group.expertDevices.empty())
+        return fastllm::cuda::PlanCacheSlots(strides, owned, budget, minimumSlots);
+    return fastllm::cuda::PlanDeviceCacheSlots(strides, group.cacheDevices, device, owned, budget, minimumSlots);
+}
+
 DeviceCache *GetDeviceCache(OffloadGroup &group, bool waitForAdmission = true) {
     if (group.tensorParallelRequested) return nullptr;
     int device = -1;
@@ -1647,14 +1669,7 @@ DeviceCache *GetDeviceCache(OffloadGroup &group, bool waitForAdmission = true) {
     if (streamOnly) {
         cache.layerSlots.resize(group.layerLayouts.size(), {0, 0});
     } else if ((!group.layerLayouts.empty() && !group.exchange) || ppPlacement) {
-        std::vector<size_t> strides;
-        for (size_t layer = 0; layer < group.tableKeys.size(); ++layer)
-            strides.push_back(group.LayerLayout(layer).recordStride);
-        const int ownedExperts = (group.layout.experts + cache.prefillOwnerCount - 1 -
-            cache.prefillOwnerRank) / cache.prefillOwnerCount;
-        slotPlan = fastllm::cuda::PlanDeviceCacheSlots(strides,
-            group.expertDevices.empty() ? group.cacheDevices : std::vector<int>{}, device, ownedExperts,
-            std::min(uint64_t(usableBytes), budgetBytes), minimumSlots);
+        slotPlan = PlanExpertSlots(group, cache, device, std::min(uint64_t(usableBytes), budgetBytes), minimumSlots);
         slots = slotPlan.offsets.size();
         cache.recordBytes = slotPlan.bytes;
         cache.layerSlots = slotPlan.layers;
@@ -1696,18 +1711,31 @@ DeviceCache *GetDeviceCache(OffloadGroup &group, bool waitForAdmission = true) {
     cache.copyLaunch = fastllm::cuda::RecordCopyConfiguration(
         group.layout.recordStride, kMaxTopK, properties);
 
+    // Exchange stores the only copy of some experts on the GPU. Its home
+    // directory cannot be resized as an ordinary host-backed cache.
+    if (slots && slots < group.totalRecords && !group.exchange &&
+        !cache.borrowedRecords && !group.fullyResident && group.budgetFraction == 1.0 &&
+        fastllm::GetMoeCudaCacheReserve(device, cache.reserveBytes)) {
+        auto storage = std::make_unique<fastllm::cuda::MoeCacheStorage>();
+        cache.records = storage->Init(device, cache.recordBytes, group.totalRecords * group.layout.recordStride);
+        if (cache.records) {
+            cache.storage = std::move(storage);
+            cache.metadataSlots = int(group.totalRecords);
+        }
+    }
+    const size_t metadataSlots = cache.PointerStride();
     const int cacheRoutes = group.layout.deepSeekV41 ? kPureBatchRoutes : kMaxTopK;
     bool initialized =
         (cache.ggufWorkspaceBytes == 0 ||
             AllocateOne(&cache.ggufWorkspace, cache.ggufWorkspaceBytes)) &&
-        (streamOnly || cache.borrowedRecords || AllocateOne(reinterpret_cast<void **>(&cache.records),
+        (streamOnly || cache.records || AllocateOne(reinterpret_cast<void **>(&cache.records),
                     cache.recordBytes)) &&
         AllocateOne(reinterpret_cast<void **>(&cache.keyToSlot),
                     group.totalRecords * sizeof(int32_t)) &&
         (streamOnly || AllocateOne(reinterpret_cast<void **>(&cache.slotKeys),
-                    slots * sizeof(int32_t))) &&
+                    metadataSlots * sizeof(int32_t))) &&
         (streamOnly || AllocateOne(reinterpret_cast<void **>(&cache.lastUsed),
-                    slots * sizeof(unsigned long long))) &&
+                    metadataSlots * sizeof(unsigned long long))) &&
         AllocateOne(reinterpret_cast<void **>(&cache.step),
                     sizeof(unsigned long long)) &&
         AllocateOne(reinterpret_cast<void **>(&cache.routeSlots),
@@ -1725,9 +1753,9 @@ DeviceCache *GetDeviceCache(OffloadGroup &group, bool waitForAdmission = true) {
         cudaMemsetAsync(cache.keyToSlot, 0xff,
             group.totalRecords * sizeof(int32_t), cudaStreamPerThread) == cudaSuccess &&
         (streamOnly || cudaMemsetAsync(cache.slotKeys, 0xff,
-            slots * sizeof(int32_t), cudaStreamPerThread) == cudaSuccess) &&
+            metadataSlots * sizeof(int32_t), cudaStreamPerThread) == cudaSuccess) &&
         (streamOnly || cudaMemsetAsync(cache.lastUsed, 0,
-            slots * sizeof(unsigned long long), cudaStreamPerThread) == cudaSuccess) &&
+            metadataSlots * sizeof(unsigned long long), cudaStreamPerThread) == cudaSuccess) &&
         cudaMemsetAsync(cache.step, 0,
             sizeof(unsigned long long), cudaStreamPerThread) == cudaSuccess &&
         cudaMemsetAsync(cache.hitCount, 0,
@@ -1737,7 +1765,7 @@ DeviceCache *GetDeviceCache(OffloadGroup &group, bool waitForAdmission = true) {
         PrepareFp8SlotPointers(cache, group.layout);
     if (initialized && !slotPlan.offsets.empty()) {
         const size_t bytes = slots * sizeof(uint64_t);
-        initialized = AllocateOne(reinterpret_cast<void **>(&cache.slotOffsets), bytes) &&
+        initialized = AllocateOne(reinterpret_cast<void **>(&cache.slotOffsets), metadataSlots * sizeof(uint64_t)) &&
             cudaMemcpy(cache.slotOffsets, slotPlan.offsets.data(), bytes, cudaMemcpyHostToDevice) == cudaSuccess;
     }
     if (initialized && !group.numaPointers.empty() && group.mappedWeights) {
@@ -2475,6 +2503,63 @@ bool LaunchNVFP4Cache(const fastllm::Data &input, fastllm::Data &gateOutput,
 }
 
 } // namespace
+
+void FastllmCudaGrowMoeCache(const std::vector<std::vector<fastllm::Data *>> &weights,
+                            int device, uint64_t extraBytes, uint64_t headroom) {
+    // This is a startup-only operation. Restrict it to this model, never
+    // iterate the global cache registry or charge one GPU's slack twice.
+    for (const auto &table : weights) {
+        auto *group = FindGroup(table.data(), int(table.size()));
+        if (!group) continue;
+        std::lock_guard<std::mutex> guard(group->mutex);
+        auto it = group->deviceCaches.find(device);
+        if (it == group->deviceCaches.end() || !it->second || !it->second->storage) continue;
+        auto &cache = *it->second;
+        if (!cache.ready || cache.frequencyActive || !cache.prefillWorkspace.expired()) return;
+        size_t free = 0, total = 0;
+        if (cudaMemGetInfo(&free, &total) != cudaSuccess || free <= cache.reserveBytes ||
+            free - cache.reserveBytes <= headroom) return;
+        const uint64_t limit = cache.storage->Limit(std::min(extraBytes, free - cache.reserveBytes - headroom));
+        if (limit <= cache.recordBytes) return;
+
+        auto plan = PlanExpertSlots(*group, cache, device, limit, kMaxTopK);
+        const int slots = int(plan.offsets.size());
+        if (slots <= cache.slots || slots > cache.metadataSlots || plan.bytes <= cache.recordBytes) return;
+        cudaDeviceProp prop;
+        if (cudaGetDeviceProperties(&prop, device) != cudaSuccess ||
+            cudaDeviceSynchronize() != cudaSuccess || !cache.storage->Grow(plan.bytes)) return;
+
+        // Uniform layouts append slots without moving any records. Different
+        // GGUF strides can move partition boundaries, invalidating warmup keys.
+        bool preserve = std::equal(cache.hostSlotOffsets.begin(), cache.hostSlotOffsets.end(), plan.offsets.begin());
+        for (size_t i = 0; preserve && i < cache.layerSlots.size(); ++i) {
+            const auto old = cache.layerSlots[i], next = plan.layers[i];
+            if (old.count && (old.begin != next.begin || old.count > next.count)) preserve = false;
+        }
+        if (!preserve) {
+            checkCudaErrors("MoE reset warmup slots", cudaMemset(cache.slotKeys, 0xff, slots * sizeof(int32_t)));
+            checkCudaErrors("MoE reset warmup keys", cudaMemset(cache.keyToSlot, 0xff, group->totalRecords * sizeof(int32_t)));
+            checkCudaErrors("MoE reset warmup ages", cudaMemset(cache.lastUsed, 0, slots * sizeof(unsigned long long)));
+            if (cache.hostKeyToSlot) std::fill_n(cache.hostKeyToSlot, group->totalRecords, -1);
+        }
+        if (cache.slotOffsets)
+            checkCudaErrors("MoE expanded offsets", cudaMemcpy(cache.slotOffsets, plan.offsets.data(),
+                            slots * sizeof(uint64_t), cudaMemcpyHostToDevice));
+        checkCudaErrors("MoE growth fence", cudaDeviceSynchronize());
+        std::printf("[Fastllm] GPU %d MoE cache after warmup: %d -> %d slots, %.2f -> %.2f MiB.\n",
+            device, cache.slots, slots, cache.recordBytes / 1048576.0, plan.bytes / 1048576.0);
+        cache.slots = slots;
+        cache.recordBytes = plan.bytes;
+        cache.layerSlots = std::move(plan.layers);
+        cache.hostSlotOffsets = std::move(plan.offsets);
+        cache.ensureThreads = fastllm::cuda::ExpertCacheThreads(slots, prop.maxThreadsPerBlock);
+        cache.decode.reset();
+        cache.frequency.reset();
+        cache.frequencyResidencyDirty = true;
+        ResetEpResidency(cache);
+        return;
+    }
+}
 
 bool FastllmCudaMoeCacheRequested() {
     return fastllm::GetMoeCudaCacheBytes() > 0;
@@ -3375,7 +3460,7 @@ bool ComputeFP8Cache(const fastllm::Data &input, fastllm::Data &gateOutput,
     if (layout.glm5 || layout.deepSeekV41)
         return ComputeScoredFP8Experts(input, gateOutput, layout, cache.records,
             cache.routeSlots, scores, topk, perExpert);
-    const auto view = FP8CacheView(layout, cache.fp8Pointers, cache.slots);
+    const auto view = FP8CacheView(layout, cache.fp8Pointers, cache.PointerStride());
     return FastllmCudaMoeFP8CacheComputeLimited(input, gateOutput, output, view, cache.routeSlots,
         scores, topk, perExpert, {}, layout.standardFp8Graph ? layout.swigluLimit : 0.f);
 }
@@ -5260,7 +5345,9 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
                     // Repeated experts consequently keep one owner across all rows and
                     // CPU rows can share weight reads in the grouped NUMA path.
                     DeviceCache residentView;
-                    residentView.records = work.cache->records; residentView.slots = work.cache->slots;
+                    residentView.records = work.cache->records;
+                    residentView.slots = work.cache->slots;
+                    residentView.metadataSlots = work.cache->metadataSlots;
                     residentView.fp8Pointers = work.cache->fp8Pointers;
                     for (int row = 0; row < rows; ++row) {
                         if (std::none_of(work.Selected() + row * topk,

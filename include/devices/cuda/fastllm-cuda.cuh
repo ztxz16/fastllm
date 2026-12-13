@@ -2390,6 +2390,9 @@ inline bool FastllmCudaMoePackedFp8Candidate(const std::vector<fastllm::Data *> 
         gate.dims[1] > 0 && down.dims[1] > 0 && gate.dims[1] % 256 == 0 && down.dims[1] % 256 == 0;
 }
 
+// Startup only, once warmup users have quiesced and before serving graphs.
+void FastllmCudaGrowMoeCache(const std::vector<std::vector<fastllm::Data *>> &weights,
+                            int device, uint64_t extraBytes, uint64_t headroom);
 bool FastllmCudaMoeCacheRequested();
 // With a registration callback, retain only original metadata and borrow the
 // registered pinned NUMA weights through byte-layout views. No duplicate
