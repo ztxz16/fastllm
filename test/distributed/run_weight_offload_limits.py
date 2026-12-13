@@ -44,7 +44,7 @@ def matrix():
      * @return 按独立模型和边界类型分组的用例列表。
      */"""
     planner = [
-        dict(name='auto_16', available=16 * GIB, rows=4),
+        dict(name='auto_16', available=16 * GIB, rows=4, root=True),
         dict(name='auto_below_16', available=16 * GIB - 1, error=SLOT_ERROR),
         dict(name='auto_14_reject_two', available=14 * GIB, error=SLOT_ERROR),
         dict(name='auto_14_one', available=14 * GIB, k=1, rows=1),
@@ -91,10 +91,12 @@ def snapshot(folder, case):
     v1 = case.get('v1')
     if v1:
         root = root / 'memory'
-    (root / 'worker').mkdir(parents=True)
-    (proc / 'self/cgroup').write_text(('2:memory:' if v1 else '0::') + '/worker\n')
-    for path in (root, root / 'worker'):
-        limited = not case.get('host') and ((path == root) == bool(case.get('parent')))
+    current = root if case.get('root') else root / 'worker'
+    current.mkdir(parents=True)
+    group = '/' if current == root else '/worker'
+    (proc / 'self/cgroup').write_text(('2:memory:' if v1 else '0::') + group + '\n')
+    for path in ([root] if current == root else [root, current]):
+        limited = not case.get('host') and path == (root if case.get('parent') else current)
         limit = (available if limited else 48 * GIB) + GIB
         (path / ('memory.limit_in_bytes' if v1 else 'memory.max')).write_text(str(limit))
         if case.get('missing') != 'usage':
@@ -125,6 +127,9 @@ def probe(build, folder, case, row):
     values = {key: int(v) for key, v in re.findall(r'(\w+)=(\d+)', stdout)}
     row['observed'] = values
     if not case.get('missing'):
+        if 'available' in case:
+            limits = row['cgroups'] = select(records(stderr), 'cgroup')
+            require(len(limits) == (1 if case.get('root') else 2), f'wrong cgroup depth {limits}')
         available = case.get('available', 0)
         budget = case.get('budget_bytes', 16 * GIB if available >= 16 * GIB else max(0, available - 10 * GIB))
         require(values.get('budget') == budget, f'{values} expected budget {budget} {stderr}')
@@ -281,6 +286,22 @@ def model_case(build, out, family, case, row, state):
         state['reference'] = outputs
 
 
+def forward_margin(row):
+    """/**
+     * 按空闲卡专家执行时的最低剩余显存测量权重和 KV 之外的开销。
+     * @param row 四槽自动模式的完整路由日志与建槽前的容量证据。
+     * @return 实测开销向上取整到 16 MiB 后加 32 MiB 余量。容不下计算或可能放下第三槽均报错。
+     */"""
+    cap = row['capacity']
+    free = min(e['free'] for step in row['routes'] for e in select(step['events'], 'memory'))
+    used = cap['free'] - free - cap['nonpaged'] - row['gpu_slots'] * row['slot_bytes'] - cap['kv']
+    unit = 16 * MIB
+    margin = (used + unit - 1) // unit * unit + 32 * MIB
+    require(0 <= used < margin <= BIG - 8 * MIB, f'cannot isolate two slots: {used=} {margin=}')
+    row.update(observed_forward_bytes=used, forward_margin_bytes=margin)
+    return margin
+
+
 def run_group(build, out, family, cases, rows, meta):
     """/**
      * 每组只生成一次权重。显存施压只在子进程运行期间持有，并在每项退出时检查回收。
@@ -315,14 +336,15 @@ def run_group(build, out, family, cases, rows, meta):
                 overhead = None
                 if case.get('tight'):
                     require('calibration' in state, 'missing top2 idle calibration')
-                    overhead, nonpaged = state['calibration']
-                    margin = 224 * MIB if case.get('error') else KV + 256 * MIB
+                    overhead, nonpaged, forward = state['calibration']
+                    # 手动 K 的负例只为装入专家留空间，须在实际申请 KV 时失败。
+                    margin = 224 * MIB if case.get('error') else KV + forward
                     row['target_free_bytes'] = nonpaged + 2 * BIG + margin
                 with pressure(cuda, row, overhead) if cuda else nullcontext():
                     model_case(build, out, family, case, row, state)
                 if name == 'top2_idle_auto':
                     cap = row['capacity']
-                    state['calibration'] = row['idle_bytes'] - cap['free'], cap['nonpaged']
+                    state['calibration'] = row['idle_bytes'] - cap['free'], cap['nonpaged'], forward_margin(row)
             row['status'] = 'PASS'
         except (Exception, SystemExit) as exc:
             row.update(reason=f'{type(exc).__name__}: {exc}', traceback=traceback.format_exc())
@@ -336,10 +358,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build', type=Path, required=True)
     parser.add_argument('--output', type=Path, default=ROOT / 'test/distributed/results')
-    parser.add_argument('--family', choices=['all', *groups], default='all')
+    parser.add_argument('--family', choices=['all', *groups], action='append', help='可重复指定，省略时运行全部组')
     args = parser.parse_args()
-    if args.family != 'all':
-        groups = {args.family: groups[args.family]}
+    if args.family and 'all' not in args.family:
+        groups = {name: cases for name, cases in groups.items() if name in args.family}
     names = [c['name'] for group in groups.values() for c in group]
     require(len(set(names)) == len(names) <= 50, 'invalid case count')
     out = args.output.resolve() / (datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') +
