@@ -1089,43 +1089,51 @@ template<int Rows>
 __global__ __launch_bounds__(128)
 void Sm70Fp8HeadKernel(const float *input, const uint8_t *weights,
                       float *output, const float *bias, const float *scales, int cols) {
-    const int col = blockIdx.x * 2 + (threadIdx.x >> 6);
+    // Eight verification rows reuse each input vector across four output
+    // channels. The aligned group never crosses a 128-channel scale block.
+    constexpr int Outputs = Rows == 8 ? 4 : 1;
+    constexpr int Accumulators = Rows * Outputs;
+    constexpr int Unroll = Rows == 8 ? 2 : 8;
+    const int col = (blockIdx.x * 2 + (threadIdx.x >> 6)) * Outputs;
     const int lane = threadIdx.x & 63;
-    float sums[Rows] = {};
-    const uint32_t *row = reinterpret_cast<const uint32_t *>(weights) + col * 512;
-#pragma unroll 4
+    float sums[Accumulators] = {};
+#pragma unroll Unroll
     for (int s = 0; s < 8; ++s) {
         const int offset = s * 64 + lane;
-        const uint32_t bits = __ldg(row + offset);
         const float scale = __ldg(scales + (col / 128) * 16 + offset / 32);
-        float w[4];
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const unsigned v = bits >> (8 * j);
-            w[j] = __uint_as_float(((v & 128u) << 24) | ((v & 127u) << 20)) * scale;
-        }
+        for (int p = 0; p < Outputs; ++p) {
+            const uint32_t bits = reinterpret_cast<const uint32_t *>(weights)[(col + p) * 512 + offset];
+            float w[4];
 #pragma unroll
-        for (int r = 0; r < Rows; ++r) {
-            const float4 x = __ldg(reinterpret_cast<const float4 *>(input) + r * 512 + offset);
-            sums[r] += x.x * w[0];
-            sums[r] += x.y * w[1];
-            sums[r] += x.z * w[2];
-            sums[r] += x.w * w[3];
+            for (int j = 0; j < 4; ++j) {
+                const unsigned v = bits >> (8 * j);
+                w[j] = __uint_as_float(((v & 128u) << 24) | ((v & 127u) << 20)) * scale;
+            }
+#pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                const float4 x = reinterpret_cast<const float4 *>(input)[r * 512 + offset];
+                float &sum = sums[p * Rows + r];
+                sum += x.x * w[0];
+                sum += x.y * w[1];
+                sum += x.z * w[2];
+                sum += x.w * w[3];
+            }
         }
     }
-    __shared__ float high[Rows][64];
+    __shared__ float high[Accumulators][64];
     const int index = (threadIdx.x >> 6) * 32 + (lane & 31);
     if (lane >= 32) {
 #pragma unroll
-        for (int r = 0; r < Rows; ++r) high[r][index] = sums[r];
+        for (int r = 0; r < Accumulators; ++r) high[r][index] = sums[r];
     }
     __syncthreads();
     if (lane >= 32) return;
-    float diff[Rows] = {};
+    float diff[Accumulators] = {};
 #pragma unroll
     for (int step = 32; step; step >>= 1) {
 #pragma unroll
-        for (int r = 0; r < Rows; ++r) {
+        for (int r = 0; r < Accumulators; ++r) {
             const float peer = step == 32 ? high[r][index] : __shfl_down_sync(0xffffffff, sums[r], step);
             const float add = peer - diff[r];
             const float next = sums[r] + add;
@@ -1135,8 +1143,8 @@ void Sm70Fp8HeadKernel(const float *input, const uint8_t *weights,
     }
     if (lane == 0) {
 #pragma unroll
-        for (int r = 0; r < Rows; ++r)
-            output[r * cols + col] = sums[r] * 0x1p120f + (bias ? bias[col] : 0.f);
+        for (int r = 0; r < Accumulators; ++r)
+            output[(r % Rows) * cols + col + r / Rows] = sums[r] * 0x1p120f + (bias ? bias[col + r / Rows] : 0.f);
     }
 }
 #endif
@@ -1150,7 +1158,7 @@ void LaunchFastllmGemmFp32FP8E4M3(float *input, uint8_t *weight, float *output, 
             case 1: Sm70Fp8HeadKernel<1><<<k / 2, 128>>>(input, weight, output, bias, scales, k); return;
             case 4: Sm70Fp8HeadKernel<4><<<k / 2, 128>>>(input, weight, output, bias, scales, k); return;
             case 6: Sm70Fp8HeadKernel<6><<<k / 2, 128>>>(input, weight, output, bias, scales, k); return;
-            case 8: Sm70Fp8HeadKernel<8><<<k / 2, 128>>>(input, weight, output, bias, scales, k); return;
+            case 8: Sm70Fp8HeadKernel<8><<<k / 8, 128>>>(input, weight, output, bias, scales, k); return;
         }
     }
 #endif
