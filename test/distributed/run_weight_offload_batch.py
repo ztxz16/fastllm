@@ -250,6 +250,11 @@ def main():
                         (folder / 'exit_code').write_text(str(code))
                 if code:
                     raise RuntimeError(f'worker exited {code}, see {folder / "stderr"}')
+                for stream in ('stdout', 'stderr'):
+                    failure = re.search(r'CUDA error = [1-9]\d*.*|cudaErrorIllegalAddress.*',
+                                        (folder / stream).read_text(errors='replace'))
+                    if failure:
+                        raise RuntimeError(f'{stream}: {failure[0]}')
 
                 # 搬运与生成独立取证，任一失败都不能放行。
                 if mode != 'baseline' or args.gib:
