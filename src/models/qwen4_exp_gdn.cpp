@@ -764,7 +764,7 @@ namespace fastllm {
                     weight[prefix + "norm.weight"],
                     indirectConvSpec, indirectGdnSpec, core,
                     num_k_heads, num_v_heads, 1e-6f, rms_norm_eps, gdnDev, int(batch.size()))) {
-                if (deferredOutProjInput && qwen4::DecodeFusion::deferAttention(outProjWeight.dataType, &core)) {
+                if (deferredOutProjInput && qwen4::DecodeFusion::deferredCoreReady(core)) {
                     return;
                 }
                 RunGdnOutputProjection(core, outProjWeight, output);
@@ -884,7 +884,7 @@ namespace fastllm {
             Qwen4BatchPack(parts, core);
         }
 #ifdef USE_CUDA
-        if (deferredOutProjInput && !coreAlreadyTiled && qwen4::DecodeFusion::deferAttention(outProjWeight.dataType, &core))
+        if (deferredOutProjInput && !coreAlreadyTiled && qwen4::DecodeFusion::deferredCoreReady(core))
             return;
 #endif
         if (coreAlreadyTiled) {

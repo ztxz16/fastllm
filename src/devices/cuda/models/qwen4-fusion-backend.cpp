@@ -628,10 +628,10 @@ bool TryHyperRead(const Data &input, const Data *block, const Data *previousInje
                   const std::function<void()> &reference) {
 #if !defined(USE_ROCM)
 #ifndef CUDA_NO_TENSOR_CORE
-    // GGUF output projections stay packed and run before this call. Reuse
+    // GGUF and FP8 output projections stay packed and run before this call. Reuse
     // the local HC epilogue on the materialized block without packing any
     // extra matrices or depending on the token embedding layout.
-    if (referenceMode && down.isGGUFData && block && residual && &input != residual &&
+    if (referenceMode && (down.isGGUFData || down.dataType == FP8_E4M3) && block && residual && &input != residual &&
         input.cudaData != residual->cudaData && input.dataDevice == CUDA && input.dataDeviceIds.size() == 1 &&
         !input.dims.empty() && input.dims.back() == 8192 && input.Count(0) / 8192 <= 64 &&
         FastllmCudaRuntimeArch() == 120) {

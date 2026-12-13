@@ -6,6 +6,7 @@
 #include "devices/cpu/alivethreadpool.h"
 #ifdef USE_CUDA
 #include "devices/cuda/qwen4-fusion-backend.h"
+#include "devices/cuda/qwen4-decode-fusion.h"
 #include "fastllm-cuda.cuh"
 #endif
 #include <algorithm>
@@ -1708,9 +1709,7 @@ namespace fastllm {
             }
             if (RunFullAttentionBatchGraph(layer, prefix, typed, requests, projections, unprojected,
                                            false, pagedMeta, indirectQsaPack, indirectQsaMaxCap)) {
-                if (deferredOutProjInput && unprojected.dataType == FLOAT16 &&
-                    weight[prefix + "o_proj.weight"].dataType == FLOAT16 &&
-                    unprojected.dataDevice == CUDA && unprojected.cudaData) {
+                if (deferredOutProjInput && qwen4::DecodeFusion::deferredCoreReady(unprojected)) {
                     return;
                 }
                 if (!qwen4MtpDecodeEquivalentTarget ||
@@ -1759,11 +1758,11 @@ namespace fastllm {
             parts.push_back(&contexts[i]);
         }
         Qwen4BatchPack(parts, unprojected);
-        if (deferredOutProjInput && unprojected.dataType == FLOAT16 &&
-            weight[prefix + "o_proj.weight"].dataType == FLOAT16 &&
-            unprojected.dataDevice == CUDA && unprojected.cudaData) {
+#ifdef USE_CUDA
+        if (deferredOutProjInput && qwen4::DecodeFusion::deferredCoreReady(unprojected)) {
             return;
         }
+#endif
         Linear(unprojected, weight[prefix + "o_proj.weight"], Data(), output);
         ThreadTpAllReduce(output);
     }

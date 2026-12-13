@@ -103,6 +103,27 @@ void HcFp8DownPartial(const __grid_constant__ CUtensorMap aMap, const __grid_con
             }
         }
 }
+
+template<int Splits>
+__device__ __forceinline__ void FinishHcDown(const float2 *partial, half2 *out, int pairs, int i) {
+    float2 sum = {};
+    #pragma unroll
+    for (int s = 0; s < Splits; ++s) {
+        const auto v = partial[size_t(s) * pairs + i];
+        sum.x += v.x;
+        sum.y += v.y;
+    }
+    const auto rounded = __half22float2(__floats2half2_rn(sum.x, sum.y));
+    const float x = rounded.x * 0.25f, y = rounded.y * 0.25f;
+    out[i] = __floats2half2_rn(x * sigmoid_tanh(x), y * sigmoid_tanh(y));
+}
+
+__device__ __forceinline__ void FinishHcInjection(const float *partials, float *next, int i) {
+    const float4 p = reinterpret_cast<const float4 *>(partials)[i];
+    const float d = (p.x + p.y) + (p.z + p.w);
+    next[i] = 2.0f / (1.0f + expf(-d * 0.25f));
+}
+
 template<int Splits>
 __global__ void HcFp8DownSilu(const float2 *partial, half2 *out, int pairs) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -110,16 +131,7 @@ __global__ void HcFp8DownSilu(const float2 *partial, half2 *out, int pairs) {
     cudaGridDependencySynchronize();
 #endif
     if (i < pairs) {
-        float2 sum = {};
-        #pragma unroll
-        for (int s = 0; s < Splits; ++s) {
-            const auto v = partial[size_t(s) * pairs + i];
-            sum.x += v.x;
-            sum.y += v.y;
-        }
-        const auto rounded = __half22float2(__floats2half2_rn(sum.x, sum.y));
-        const float x = rounded.x * 0.25f, y = rounded.y * 0.25f;
-        out[i] = __floats2half2_rn(x * sigmoid_tanh(x), y * sigmoid_tanh(y));
+        FinishHcDown<Splits>(partial, out, pairs, i);
     }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
     asm volatile("fence.proxy.async.global;" ::: "memory");
@@ -200,31 +212,17 @@ void HcFp8DownSiluThin(const float2 *partial, half2 *out, int pairs,
 #endif
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < pairs) {
-        float2 sum = {};
-        #pragma unroll
-        for (int s = 0; s < Splits; ++s) {
-            const auto v = partial[size_t(s) * pairs + i];
-            sum.x += v.x;
-            sum.y += v.y;
-        }
-        const auto rounded = __half22float2(__floats2half2_rn(sum.x, sum.y));
-        const float x = rounded.x * 0.25f, y = rounded.y * 0.25f;
-        out[i] = __floats2half2_rn(x * sigmoid_tanh(x), y * sigmoid_tanh(y));
+        FinishHcDown<Splits>(partial, out, pairs, i);
     }
-    if (nextInj && i < rows * HC) {
-        const float4 p = reinterpret_cast<const float4 *>(injPart)[i];
-        const float d = (p.x + p.y) + (p.z + p.w);
-        nextInj[i] = (1.0f / (1.0f + expf(-d * 0.25f))) * 2.0f;
-    }
+    if (nextInj && i < rows * HC) FinishHcInjection(injPart, nextInj, i);
 }
 
 template<int Splits, int MTiles>
 __global__ __launch_bounds__(128, 2)
 void HcFp8DownThin(const half *x, const uint8_t *weight, const __grid_constant__ HcBlockScales scales,
-                   float *partials, int rows) {
+                   float *partials, int rows, int *counters, half *low, const float *injPart, float *nextInj) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
-    // Trigger DownSiluThin (and transitively UpMixThin weight prefetch) as soon
-    // as all DownThin CTAs are resident.
+    // Let the up-projection prefetch its weights while the split-K tiles run.
     cudaTriggerProgrammaticLaunchCompletion();
 #endif
     constexpr int Warps = 4;
@@ -297,6 +295,27 @@ void HcFp8DownThin(const half *x, const uint8_t *weight, const __grid_constant__
         if (token0 < rows) { partials[dst] = v.x; partials[dst + 8] = v.z; }
         if (token0 + 1 < rows) { partials[dst + LR] = v.y; partials[dst + LR + 8] = v.w; }
     }
+    // Each group of splits owns one 16-column tile. Reuse the graph's
+    // zeroed counters, and let its last CTA publish SiLU in split order.
+    if (!counters) return;
+    __shared__ int last;
+    __syncthreads();
+    if (!threadIdx.x) {
+        auto *counter = counters + blockIdx.y * (LR / 16) + blockIdx.x;
+        asm volatile("fence.acq_rel.gpu;" ::: "memory");
+        last = atomicInc(reinterpret_cast<unsigned *>(counter), Splits - 1) == Splits - 1;
+        if (last) asm volatile("fence.acq_rel.gpu;" ::: "memory");
+    }
+    __syncthreads();
+    if (!last) return;
+    const int valid = min(MTiles * 8, rows - rowBase);
+    for (int i = threadIdx.x; i < valid * 8; i += blockDim.x) {
+        const int j = (rowBase + i / 8) * (LR / 2) + blockIdx.x * 8 + (i & 7);
+        FinishHcDown<Splits>(reinterpret_cast<const float2 *>(partials),
+                             reinterpret_cast<half2 *>(low), rows * (LR / 2), j);
+    }
+    if (!blockIdx.x && nextInj && threadIdx.x < valid * HC)
+        FinishHcInjection(injPart, nextInj, rowBase * HC + threadIdx.x);
 }
 
 template<class Out, int MTiles>
@@ -307,7 +326,7 @@ void HcFp8UpMixThin(const half *low, const uint8_t *weight, const half *input, O
     const int feature = blockIdx.x * 16 + lane / 4, col = stream * N + feature;
     const int rowBase = blockIdx.y * (MTiles * 8);
 
-    // Prefetch all read-only up weights and scales before waiting on DownSiluThin.
+    // Prefetch read-only weights and scales while the down projection finishes.
     constexpr int KB = LR / 128;
     static_assert(KB == 2);
     const uint8_t *w0 = weight + size_t(col) * LR;

@@ -1560,7 +1560,8 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         Data &attnOutProjW = weight[prefix + (isLinear ? "linear_attn.out_proj.weight" : "self_attn.o_proj.weight")];
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         const bool tryDeferAttnProj = (peerMix || (threadTpRank < 0 && canReadMix)) &&
-            fusion.deferAttention(attnOutProjW.dataType) && (!isLinear || !GdnOutputUsesTiledLayout(attnOutProjW));
+            fusion.deferAttention(attnOutProjW.dataType, rows, threadTpRank < 0) &&
+            (!isLinear || !GdnOutputUsesTiledLayout(attnOutProjW));
 #else
         constexpr bool tryDeferAttnProj = false;
 #endif
@@ -1917,7 +1918,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                     const std::string mlpPfx = pfx + "mlp_hyper_connection.";
                     const bool isLin = IsLinearAttentionLayer(l);
                     const Data &outProjW = weight[pfx + (isLin ? "linear_attn.out_proj.weight" : "self_attn.o_proj.weight")];
-                    const bool canDeferOp = fusion.deferAttention(outProjW.dataType) &&
+                    const bool canDeferOp = fusion.deferAttention(outProjW.dataType, rows, false) &&
                         (!isLin || !GdnOutputUsesTiledLayout(outProjW));
                     qwen4::PreparePeerHyperMixWeights(
                         dev, true,

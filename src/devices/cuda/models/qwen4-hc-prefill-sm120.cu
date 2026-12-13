@@ -4,6 +4,7 @@
 // Stage C: warp-specialized SM120 TMA fused up projection + sigmoid + 4-stream mix (zero [T, 8192] materialization).
 #include "devices/cuda/qwen4-hc-prefill-sm120.h"
 #include "utils.h"
+#include "devices/cuda/fastllm-splitk-workspace.h"
 #include "fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-device-scope.h"
 #include <cuda.h>
@@ -1241,13 +1242,17 @@ static bool RunSm120HcPrefill(const Data &residualIn, const Data *block, const D
             auto launchThin = [&](auto mtTag) {
                 constexpr int MT = decltype(mtTag)::value;
                 const int mBlocks = (cnt + MT * 8 - 1) / (MT * 8);
+                int *counter = FastllmCudaSplitKGraphCounters::Scope::Take(mBlocks * (LR/16));
                 LaunchHcPdl(HcFp8DownThin<splits, MT>, dim3(LR / 16, mBlocks, splits), dim3(128), 0, stream, true,
                     normH, static_cast<const uint8_t *>(downWeight.cudaData), downScales,
-                    static_cast<float *>(ltWs), cnt);
-                const int pairs = cnt * LR / 2;
-                LaunchHcPdl(HcFp8DownSiluThin<splits>, dim3((pairs + 255) / 256), dim3(256), 0, stream, true,
-                    static_cast<const float2 *>(ltWs), reinterpret_cast<half2 *>(lowRank), pairs,
-                    injPart, injPart ? nextInjTile : static_cast<float *>(nullptr), cnt);
+                    static_cast<float *>(ltWs), cnt, counter, lowRank, injPart,
+                    injPart ? nextInjTile : static_cast<float *>(nullptr));
+                if (!counter) {
+                    const int pairs = cnt * LR / 2;
+                    LaunchHcPdl(HcFp8DownSiluThin<splits>, dim3((pairs + 255) / 256), dim3(256), 0, stream, true,
+                        static_cast<const float2 *>(ltWs), reinterpret_cast<half2 *>(lowRank), pairs,
+                        injPart, injPart ? nextInjTile : static_cast<float *>(nullptr), cnt);
+                }
                 auto finish = [&](auto *out) {
                     using Out = std::remove_pointer_t<decltype(out)>;
                     LaunchHcPdl(HcFp8UpMixThin<Out, MT>, dim3(N / 16, mBlocks), dim3(128), 0, stream, true,

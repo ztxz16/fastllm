@@ -72,6 +72,50 @@ __device__ __forceinline__ void project32(float *d, const uint4 *w, uint4 x) {
 namespace fastllm::qwen4 {
 namespace {
 
+// The FP8 HC and router kernels can prefetch weights before their input
+// is ready. Fall back to an ordinary launch only if the launch mode is rejected.
+template<bool Pdl = true, class Kernel, class... Args>
+static bool LaunchVerifyKernel(Kernel kernel, dim3 grid, dim3 block, cudaStream_t stream, Args... args) {
+#if CUDART_VERSION >= 12000
+    if constexpr (Pdl) {
+        cudaLaunchAttribute attr{};
+        attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr.val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = grid;
+        cfg.blockDim = block;
+        cfg.stream = stream;
+        cfg.attrs = &attr;
+        cfg.numAttrs = 1;
+        const auto err = cudaLaunchKernelEx(&cfg, kernel, args...);
+        if (err == cudaSuccess) return true;
+        if (err != cudaErrorNotSupported && err != cudaErrorInvalidValue) return false;
+        cudaGetLastError();
+    }
+#endif
+    kernel<<<grid, block, 0, stream>>>(args...);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+// Use the original E4M3 bytes with FP32 128x128 scales. CUDA Graph nodes
+// own a copy of the small scale tables, so no secondary weight layout or
+// asynchronous host staging is needed on replay.
+struct NoBlockScales {};
+template<int N>
+static bool ReadBlockScales(const Data &w, int out, int k, int device, float (&scales)[N]) {
+    if (w.dataType != FP8_E4M3 || w.dataDevice != CUDA || !w.cudaData || w.multiDeviceData ||
+        w.dataDeviceIds.size() != 1 || w.dataDeviceIds.front() != device ||
+        w.dims.size() != 2 || w.dims[0] != out || w.dims[1] != k || (uintptr_t(w.cudaData) & 15) ||
+        w.IsRepacked || w.blockM != 128 || w.blockK < std::min(128, out) ||
+        (out > 128 && w.blockK != 128) || k % 128 || ((out+127)/128)*(k/128) != N ||
+        w.scales.size() != N || FastllmCudaHasFp8MarlinLayout(w)) return false;
+    for (int i = 0; i < N; ++i) {
+        if (!std::isfinite(w.scales[i]) || w.scales[i] < 0.f) return false;
+        scales[i] = w.scales[i];
+    }
+    return true;
+}
+
 // The flag is process-wide: graph capture and the cached per-device workspaces
 // must agree on the reduction policy for their entire lifetime.
 static bool Sm70StrictReduction() {
@@ -3046,7 +3090,6 @@ void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
 #endif
 }
 
-#undef Q4_GRID_CONSTANT
 
 // Kernel 3: Zero-Spill 16-Warp (1,024 warps/GPU!) Grouped Skinny SM70 NVFP4 W2 + Reduce + Shared Down.
 // Grid: dim3(hidden / 32, 1, 1) = 64 CTAs, Block: 512 threads (2 expert-halves x 8 K-warps).
@@ -5963,6 +6006,7 @@ __device__ __forceinline__ unsigned VerifyCohort(unsigned *counter) {
     return ticket[0];
 }
 #include "qwen4-sm120-hc.cuh"
+#undef Q4_GRID_CONSTANT
 template <bool HasBlock, bool HasOutProj, bool HasInject, typename MixedOutT, bool Ordered>
 __global__ __launch_bounds__(512, 1)
 void Qwen4Sm70FusedHyperMixLocalKernel(
@@ -6518,17 +6562,23 @@ bool TryFusedDecodeHyperMix(
                (reinterpret_cast<uintptr_t>(w.cudaData) & 15) == 0;
     };
     if (normWeight.dataDevice != CUDA || normWeight.dataType != FLOAT32 || !normWeight.cudaData ||
-        normWeight.Count(0) != 8192 || normWeight.dataDeviceIds != std::vector<int>{deviceId} ||
-        !checkHalf2D(downWeight, 256, 8192) || !checkHalf2D(upWeight, 8192, 256)) {
-        return false;
-    }
-    if (injectWeight && !checkHalf2D(*injectWeight, 4, 8192)) return false;
+        normWeight.Count(0) != 8192 || normWeight.dataDeviceIds != std::vector<int>{deviceId}) return false;
+    const bool local = !allowPeerShard && !arPrepushed && FastllmCudaRuntimeArch() == 120 &&
+                       !Sm70StrictReduction();
+    const bool fp8 = downWeight.dataType == FP8_E4M3;
+    HcVerifyScales scales{};
+    if (fp8) {
+        if (!local || rows > DecodeFusion::fp8HcRows || !fp8_fused::Fp8FusedImageSupports(120) ||
+            (outProjWeight && !ReadBlockScales(*outProjWeight, 2048, 4096, deviceId, scales.outProj)) ||
+            !ReadBlockScales(downWeight, 256, 8192, deviceId, scales.down) ||
+            !ReadBlockScales(upWeight, 8192, 256, deviceId, scales.up) ||
+            (injectWeight && !ReadBlockScales(*injectWeight, 4, 8192, deviceId, scales.inject))) return false;
+    } else if (!checkHalf2D(downWeight, 256, 8192) || !checkHalf2D(upWeight, 8192, 256) ||
+               (injectWeight && !checkHalf2D(*injectWeight, 4, 8192))) return false;
 
     // The output precision of the expert backend is independent of HC
     // weight packing. Both FP8 and hybrid experts can produce FP32 here.
-    const bool local = !allowPeerShard && !arPrepushed && FastllmCudaRuntimeArch() == 120 &&
-        !Sm70StrictReduction();
-    bool direct = local && DirectVerifyWeights::Enabled();
+    bool direct = fp8 || (local && DirectVerifyWeights::Enabled());
     const bool floatBlock = local && blockInput && !outProjWeight && blockInput->dataType == FLOAT32;
     if (sharedBlock && (!floatBlock || sharedBlock->dataDevice != CUDA || sharedBlock->dataType != FLOAT32 ||
         !sharedBlock->cudaData || sharedBlock->Count(0) != uint64_t(rows) * 2048 ||
@@ -6542,7 +6592,7 @@ bool TryFusedDecodeHyperMix(
             return false;
         }
         if (outProjWeight) {
-            if (outProjWeight->dataDevice != CUDA || outProjWeight->dataType != FLOAT16 ||
+            if (outProjWeight->dataDevice != CUDA || outProjWeight->dataType != (fp8 ? FP8_E4M3 : FLOAT16) ||
                 !outProjWeight->cudaData || outProjWeight->dims.size() != 2 ||
                 outProjWeight->dims[0] != 2048 || outProjWeight->dims[1] < 128 ||
                 (outProjWeight->dims[1] % 32) != 0 ||
@@ -6678,19 +6728,23 @@ bool TryFusedDecodeHyperMix(
                 const int groups = (rows + 31) / 32;
                 auto *pool = VerifyTiles<HcBatch>(deviceId, groups);
                 if (!pool) return false;
-                auto launch = [&](auto tile, auto native) {
-                    Qwen4Sm120HyperMix<decltype(tile)::value, decltype(native)::value><<<dim3(64, groups), 512, 0, stream>>>(
-                        hIn, bIn, opP, pInj, nW, wdP, wuP, injP, rOut,
-                        mixedOut.cudaData, iOut, pool, rows, outProjK, eps, mixedType == FLOAT16, floatBlock,
-                        sharedBlock ? static_cast<const float *>(sharedBlock->cudaData) : nullptr);
+                auto launch = [&](auto tile, auto native, const auto &scaleTable) {
+                    using ScaleTable = std::decay_t<decltype(scaleTable)>;
+                    constexpr bool pdl = std::is_same_v<ScaleTable, HcVerifyScales>;
+                    return LaunchVerifyKernel<pdl>(
+                        Qwen4Sm120HyperMix<decltype(tile)::value, decltype(native)::value, ScaleTable>,
+                        dim3(64, groups), dim3(512), stream,
+                        hIn, bIn, opP, pInj, nW, wdP, wuP, injP, rOut, mixedOut.cudaData,
+                        iOut, pool, rows, outProjK, eps, mixedType == FLOAT16, floatBlock,
+                        sharedBlock ? static_cast<const float *>(sharedBlock->cudaData) : nullptr, scaleTable);
                 };
                 auto dispatch = [&](auto tile) {
-                    if (direct) launch(tile, std::true_type{});
-                    else launch(tile, std::false_type{});
+                    if (fp8) return launch(tile, std::true_type{}, scales);
+                    if (direct) return launch(tile, std::true_type{}, NoBlockScales{});
+                    return launch(tile, std::false_type{}, NoBlockScales{});
                 };
-                if (rows <= 16) dispatch(std::integral_constant<int, 16>{});
-                else dispatch(std::integral_constant<int, 32>{});
-                return cudaGetLastError() == cudaSuccess;
+                if (rows <= 16) return dispatch(std::integral_constant<int, 16>{});
+                return dispatch(std::integral_constant<int, 32>{});
             }
             auto launchLocal = [&](auto hbTag, auto hoTag, auto hiTag) {
                 constexpr bool HB = decltype(hbTag)::value;

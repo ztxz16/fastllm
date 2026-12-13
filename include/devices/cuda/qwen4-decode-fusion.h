@@ -12,6 +12,10 @@ class DecodeFusion {
     bool hasLocalKernels() const { return arch == 70 || arch == 120; }
 public:
     static DecodeFusion Current();
+    // A local HC cohort owns at most two M16 fragments. Grouped down
+    // can reuse the routes of up to eight M8 tiles in one launch.
+    static constexpr int fp8HcRows = 32;
+    static constexpr int fp8SharedRows = 64;
 
     // Only the peer transport needs agreement across ranks before launching.
     bool peerTransport() const { return arch == 70; }
@@ -46,8 +50,12 @@ public:
         return hasLocalKernels() && (rows <= 8 || localVerify);
     }
     // Both the producer and consumer must agree before skipping o_proj.
-    static bool deferAttention(DataType weight, const Data *core = nullptr) {
-        return weight == FLOAT16 && (!core || (core->dataType == FLOAT16 && core->dataDevice == CUDA && core->cudaData));
+    bool deferAttention(DataType weight, int rows, bool local) const {
+        return weight == FLOAT16 ||
+               (local && arch == 120 && weight == FP8_E4M3 && rows > 0 && rows <= fp8HcRows);
+    }
+    static bool deferredCoreReady(const Data &core) {
+        return core.dataType == FLOAT16 && core.dataDevice == CUDA && core.cudaData;
     }
     bool halfExpertOutput(DataType activation, DataType input) const {
         return activation == FLOAT16 && (input == FLOAT32 || input == FLOAT16);
@@ -117,7 +125,7 @@ bool CanFuseDecodeHyperMix(int deviceId, DataType activation, int rows, int hcCo
 bool TryFusedDecodeHyperMix(
     const Data &hyperInput,
     const Data *blockInput,       // nullptr -> GroupedRMSNorm+HyperProject+HyperMix only (no AllReduce/Combine)
-    const Data *outProjWeight,    // non-null -> deferred [2048, K] FP16 o_proj before 1-hop TP4 push
+    const Data *outProjWeight,    // non-null -> deferred [2048, K] output projection
     const Data *prevInjection,
     const Data &normWeight,
     const Data &downWeight,
