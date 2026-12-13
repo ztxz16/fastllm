@@ -292,7 +292,7 @@ def verify_lifetime(log, mode, local, forwards):
         check_module(items, backend, len(local[name]), False, target=name, forwards=calls)
 
 
-def start_router(stack, root, model, endpoints, direction, token):
+def start_router(stack, root, model, endpoints, direction, token, *, model_id=None):
     folder = root / 'router'
     folder.mkdir()
     port = local_port()
@@ -300,6 +300,8 @@ def start_router(stack, root, model, endpoints, direction, token):
     cmd = [sys.executable, '-m', 'fastllm_pytools.cli', 'router', str(model),
            '--prefill', endpoints['p'], '--decode', endpoints['d'], '--kv-mode', direction,
            '--host', '127.0.0.1', '--port', str(port), '--request-timeout', '120']
+    if model_id:
+        cmd.extend(['--pd-model-id', model_id])
     env = dict(os.environ, FT_PD_TOKEN=token)
     process = start_process(stack, folder, cmd, env)
     deadline = time.monotonic() + 120
@@ -340,7 +342,7 @@ def handoff(before, after, direction, devices, world, cfg, length):
      * @param direction pull 由 D 端搬运，push 由 P 端搬运。
      * @param devices 依次分配给 P 和 D 的物理 UUID。
      * @param world D 端本地 TP 数，两个 rank 时各需要同一 KV 头的一份副本。
-     * @param cfg 六层 FP16 夹具配置。
+     * @param cfg 单 KV 头的 FP16 夹具配置。
      * @param length 提示词 Token 数。
      * @return 本请求的标识、交接标识及新完成的拷贝字节数。
      */"""

@@ -28,7 +28,7 @@ from run_qwen3_shards import reference
 from run_weight_offload import ENABLE, args_for
 from run_weight_offload_capacity import (
     MIB, TARGET, check_module, check_pool, check_storage, cuda_call, flags_for, model_config,
-    pressure, rank_records, rank_sizes, require, write_model)
+    pressure, rank_records, rank_sizes, require, save_tokenizer, write_model)
 from run_weight_offload_paging import digest, large_fixture
 
 # 每组元组为独立原生会话数和每会话的 worker 数。EP4 的四个 Attention 副本共用一组专家。
@@ -121,12 +121,7 @@ def prepare(model, topology, family):
         sizes = [rank_sizes(cfg, world) for _ in range(world)]
 
     if not ep:
-        from tokenizers import Tokenizer, models
-        from transformers import PreTrainedTokenizerFast
-        vocab = {f'w{i}': i for i in range(cfg['vocab_size'])}
-        tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(models.WordLevel(vocab, unk_token='w0')),
-                                            unk_token='w0')
-        tokenizer.save_pretrained(model)
+        tokenizer = save_tokenizer(model, cfg)
     return cfg, sizes, hashes, tokenizer
 
 
@@ -230,7 +225,7 @@ def verify_oom(row, error, outputs, log, ready):
     row.update(fault_pid=int(found[1]), failure_phase='module' if copy else 'pool', observed_error=found[0])
 
 
-def verify_rank(row, rank, sizes, log, hashes, baseline):
+def verify_rank(row, rank, sizes, log, hashes, baseline, *, forwards=None):
     """/**
      * 独立核对一个本地分片的内容、卸载位置和实际执行事件。
      * @param row 当前用例，只有故障组的 rank 0 接受指定 OOM。
@@ -239,6 +234,7 @@ def verify_rank(row, rank, sizes, log, hashes, baseline):
      * @param log 该会话原生记录，可能包含多个 rank。
      * @param hashes 小模型按独立参考生成的摘要。大模型为 None。
      * @param baseline 同副本同分片的全显存摘要，基线自身为 None。
+     * @param forwards 分离推理时该端的前向次数。其余场景沿用各自的输入轮数。
      * @return 逐张量摘要和容量记录。建池失败时尚未完成加载，无权重摘要。
      */"""
     records = rank_records(log, rank)
@@ -278,7 +274,8 @@ def verify_rank(row, rank, sizes, log, hashes, baseline):
             require(actual == baseline, f'rank {rank} differs from GPU baseline')
         info['hashes'] = actual
 
-    forwards = 4 if ep else 3
+    if forwards is None:
+        forwards = 4 if ep else 3
     if mode == 'prefetch':
         info['free'] = [check_pool(records, sizes, row['step'], oom, forwards=forwards,
                                    attention_rank=rank if ep else None)]

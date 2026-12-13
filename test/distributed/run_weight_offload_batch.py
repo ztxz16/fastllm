@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import shlex
 import sys
+import traceback
 import uuid
 
 from generation_alignment import compare_generation_all, validate_output
@@ -18,24 +19,53 @@ from run_process_tp import ROOT, capture, case_process, save_report, wait_case
 from fastllm_pytools.util import make_normal_llm_model, make_normal_parser
 
 WEIGHT = 'model.layers.3.mlp.gateup_proj.weight'
+GIB_WEIGHT = 'model.layers.0.mlp.gateup_proj.weight'
+GIB = 1 << 30
 SHAPES = ('decode_batch', 'decode_serial', 'prefill_whole', 'prefill_chunks')
 
 
+def gib_config():
+    """/** 两层独立的 FP16 Gate/Up 融合权重均为 [131072,4096]，每层恰好 1 GiB。 */"""
+    from run_weight_offload_capacity import model_config, rank_sizes
+    cfg = dict(model_config(1, 'pool'), architectures=['Qwen3ForCausalLM'], torch_dtype='float16',
+               num_attention_heads=32, num_key_value_heads=8, head_dim=128, intermediate_size=65536,
+               max_position_embeddings=4096, eos_token_id=[])
+    if rank_sizes(cfg, 1)[GIB_WEIGHT] != GIB:
+        raise AssertionError('invalid 1 GiB configuration')
+    return cfg
+
+
 def generate(args):
-    from fastllm_pytools.llm import fastllm_lib
+    if args.gib:
+        tools = args.build.resolve() / 'tools'
+        sys.path.insert(0, str(tools))
+        from ftllm.llm import fastllm_lib
+        if Path(fastllm_lib._name).resolve() != (tools / 'ftllm/libfastllm_tools.so').resolve():
+            raise RuntimeError(f'unexpected thread library {fastllm_lib._name}')
+        print('thread library', fastllm_lib._name, flush=True)
+    else:
+        from fastllm_pytools.llm import fastllm_lib
     decode = args.shape.startswith('decode')
     batched = args.shape == 'decode_batch'
     config = json.loads((args.model / 'config.json').read_text())
-    if config['num_hidden_layers'] < 8 or config['vocab_size'] < 17:
+    if args.gib and config != gib_config():
+        raise ValueError('unexpected 1 GiB fixture')
+    if not args.gib and (config['num_hidden_layers'] < 8 or config['vocab_size'] < 17):
         raise ValueError('requires dense Qwen3 with at least eight layers and seventeen vocabulary entries')
     flags = [str(args.model), '--tp-backend', 'thread', '--dtype', 'float16', '--atype', 'float16',
              '--device', 'cuda:0', '--cuda_embedding', '--max_batch', '8' if batched else '1',
              '--chunked_prefill_size', '256' if args.shape == 'prefill_chunks' else '1024',
              '--prefix-cache', 'false']
+    if args.gib:
+        flags += ['--tokens', '4096']
     if args.mode == 'copy':
-        flags += ['--enable-cpu-weight-offload', '--cpu-offload-gb', '20', '--cpu-offload-params', WEIGHT]
+        flags += ['--enable-cpu-weight-offload', '--cpu-offload-gb', '20',
+                  '--cpu-offload-params', GIB_WEIGHT if args.gib else WEIGHT]
     if args.mode == 'prefetch':
-        flags += ['--enable-cpu-weight-offload', '--offload-group-size', '4']
+        flags += ['--enable-cpu-weight-offload', '--offload-group-size', '1' if args.gib else '4']
+        if args.gib:
+            flags += ['--offload-num-in-group', '1', '--offload-prefetch-step', '1']
+    (args.result.parent / 'flags.json').write_text(json.dumps(flags))
     model = make_normal_llm_model(make_normal_parser('batch reuse').parse_args(flags))
     try:
         print('[offload-batch] requests begin', file=sys.stderr, flush=True)
@@ -77,8 +107,8 @@ def generate(args):
         model.release_memory()
 
 
-def check_transfers(log, shape):
-    size = re.search(r'event=host name=' + re.escape(WEIGHT) + r' bytes=(\d+)', log)
+def check_transfers(log, shape, weight=WEIGHT):
+    size = re.search(r'event=host name=' + re.escape(weight) + r' bytes=(\d+)', log)
     if not size:
         raise AssertionError('target weight is absent from CPU')
     draws = []
@@ -95,7 +125,7 @@ def check_transfers(log, shape):
         if boundary:
             current = (int(boundary[1]), int(boundary[2]))
             actual.append(current)
-        event = re.search(r'event=(use|h2d) name=' + re.escape(WEIGHT) + r' bytes=(\d+) ptr=(\S+)', line)
+        event = re.search(r'event=(use|h2d) name=' + re.escape(weight) + r' bytes=(\d+) ptr=(\S+)', line)
         if event:
             key = (int(event[2]), event[3])
             if event[1] == 'h2d':
@@ -118,25 +148,82 @@ def check_transfers(log, shape):
     return sum(selected)
 
 
+def check_gib(log, shape, mode):
+    """/**
+     * 按实际前向核对两层权重的搬入与读取，预取槽在第二层结束后再次装入第一层。
+     * @param log 含预热、请求分界和实际前向的线程记录。
+     * @param shape 本次 Decode 或 Prefill 形状。
+     * @param mode 全显存基线、普通复制或单槽预取。
+     * @return 仅统计目标前向消费的第一层权重字节数，排除下一轮预取。
+     */"""
+    from run_weight_offload_capacity import rank_records, require
+    _, active = log.split('[offload-batch] requests begin')
+    if mode == 'baseline':
+        require(not rank_records(log, 0) and '[weight-forward]' not in log, 'baseline offloaded')
+        return 0
+
+    names = [GIB_WEIGHT, GIB_WEIGHT.replace('.0.', '.1.')] if mode == 'prefetch' else [GIB_WEIGHT]
+    hosts, pointers = [], set()
+    for kind, item in rank_records(log, 0):
+        if kind != 'offload' or item['name'] not in names:
+            continue
+        require(item['mode'] == mode and int(item['bytes']) == GIB and int(item['ptr'], 16) > 0, item)
+        if item['event'] == 'host':
+            hosts.append(item['name'])
+        else:
+            pointers.add(item['ptr'])
+    require(sorted(hosts) == names, f'wrong host weights {hosts}')
+    if mode == 'prefetch':
+        require(len(pointers) == 1, f'expected one shared GPU address, saw {pointers}')
+        check_transfers(log, shape, names[1])
+    for block in active.split('[weight-forward]')[1:]:
+        actual = [(item['event'], names.index(item['name'])) for kind, item in rank_records(block, 0)
+                  if kind == 'offload' and item['name'] in names]
+        expected = ([('h2d', 0), ('use', 0)] if mode == 'copy' else
+                    [('use', 0), ('h2d', 1), ('use', 1), ('h2d', 0)])
+        require(actual == expected, f'{block.splitlines()[0]}: wrong order {actual}')
+    return check_transfers(log, shape, names[0])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--model', required=True, type=Path, help='本地未量化稠密 Qwen3 HF checkpoint')
+    parser.add_argument('--model', type=Path, help='本地未量化稠密 Qwen3 HF checkpoint')
+    parser.add_argument('--gib', action='store_true', help='自动生成两层各 1 GiB 融合权重的模型')
+    parser.add_argument('--build', type=Path, help='包含线程推理库的构建目录')
     parser.add_argument('--output', type=Path, default=ROOT / 'test/distributed/results')
     parser.add_argument('--mode', choices=('baseline', 'copy', 'prefetch'))
     parser.add_argument('--shape', choices=SHAPES)
     parser.add_argument('--result', type=Path)
     args = parser.parse_args()
+    if args.gib and (not args.build or (args.model and not args.mode)):
+        parser.error('--gib requires --build and generates its own model')
+    if not args.model and (not args.gib or args.mode):
+        parser.error('missing --model')
     if args.mode:
         generate(args)
         return 0
     root = args.output.resolve() / (datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
                                     + '_offload_batch_' + uuid.uuid4().hex[:8])
     root.mkdir(parents=True)
+    print(root, flush=True)
     rows = []
     metadata = dict(expected_case_count=12, command=shlex.join([sys.executable, *sys.argv]),
                     git=capture(['git', 'rev-parse', 'HEAD']), cuda=capture(['nvcc', '--version']),
                     gpu=capture(['nvidia-smi', '--query-gpu=name,uuid', '--format=csv,noheader']),
                     warmup='model default', iterations=1, repeats=1, report_title='线程 Eager 批内权重复用')
+    if args.gib:
+        try:
+            from run_weight_offload_capacity import SEED, save_tokenizer, write_model
+            cache = (args.build / 'CMakeCache.txt').read_text()
+            metadata.update(arch=re.search(r'^CUDA_ARCH:[^=]+=(.+)$', cache, re.M)[1], seed=SEED,
+                            config=gib_config(), report_title='线程 Eager 单张量 1 GiB 批内权重复用')
+            args.model = root / 'model'
+            write_model(args.model, metadata['config'])
+            save_tokenizer(args.model, metadata['config'])
+        except Exception:
+            metadata['exception'] = traceback.format_exc()
+            save_report(root, rows, metadata)
+            raise
     for shape in SHAPES:
         baseline = None
         for mode in ('baseline', 'copy', 'prefetch'):
@@ -147,20 +234,29 @@ def main():
             folder.mkdir()
             command = [sys.executable, str(Path(__file__).resolve()), '--model', str(args.model.resolve()),
                        '--mode', mode, '--shape', shape, '--result', str(folder / 'outputs.json')]
+            if args.gib:
+                command += ['--gib', '--build', str(args.build.resolve())]
+                row.update(weight_bytes=GIB, model='Qwen3-1GiB', dtype='FP16')
             row['command'] = shlex.join(command)
+            (folder / 'command.txt').write_text(row['command'])
+            print(name, 'START', flush=True)
             errors = []
             try:
                 env = dict(os.environ, FASTLLM_WEIGHT_OFFLOAD_TRACE='1', FASTLLM_CUDA_GRAPH='0')
                 with (folder / 'stdout').open('wb') as stdout, (folder / 'stderr').open('wb') as stderr:
                     with case_process(command, stdout=stdout, stderr=stderr, env=env) as child:
+                        (folder / 'pid').write_text(str(child.pid))
                         code = wait_case(child, 1800)
+                        (folder / 'exit_code').write_text(str(code))
                 if code:
                     raise RuntimeError(f'worker exited {code}, see {folder / "stderr"}')
 
                 # 搬运与生成独立取证，任一失败都不能放行。
-                if mode != 'baseline':
+                if mode != 'baseline' or args.gib:
                     try:
-                        row['consumed_h2d_bytes'] = check_transfers((folder / 'stderr').read_text(), shape)
+                        log = (folder / 'stderr').read_text()
+                        row['consumed_h2d_bytes'] = (check_gib(log, shape, mode) if args.gib
+                                                     else check_transfers(log, shape))
                     except Exception as error:
                         errors.append(f'transfer: {type(error).__name__}: {error}')
 
@@ -184,8 +280,11 @@ def main():
             row['reason'] = ' | '.join(errors)
             if not errors:
                 row['status'] = 'PASS'
+            print(name, row['status'], row['reason'][:300], flush=True)
             save_report(root, rows, metadata)
-    return int(any(row['status'] != 'PASS' for row in rows))
+    status = save_report(root, rows, metadata)
+    print(f'{status} {sum(r["status"] == "PASS" for r in rows)}/12', flush=True)
+    return int(status != 'PASS')
 
 
 if __name__ == '__main__':
