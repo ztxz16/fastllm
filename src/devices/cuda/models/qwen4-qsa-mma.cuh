@@ -102,9 +102,9 @@ void AttentionTC(Batch batch, Geometry g, const T * __restrict__ query,
     }
 
     __shared__ __align__(16) uint4 sKV[2][16][D / 8];
-    __shared__ float sRed[WARPS][16][H];
-    __shared__ float sScores[H][Chunk];
-    __shared__ T     sProb[H][Chunk];
+    __shared__ float sRed[WARPS][16][H + 1];
+    __shared__ float sScores[H][Chunk + 1];
+    __shared__ T     sProb[H][Chunk + 8];
 
     auto loadTile = [&](const Row *ptrs, int tBase, int buf) {
         constexpr int TOTAL_VECS = 16 * (D / 8);
@@ -262,7 +262,8 @@ void AttentionTC(Batch batch, Geometry g, const T * __restrict__ query,
     }
 
     __syncthreads();
-    float (*sOut)[D] = reinterpret_cast<float (*)[D]>(&sKV[0][0][0]);
+    constexpr int OUT_STRIDE = (H * (D + 4) * sizeof(float) <= sizeof(sKV)) ? (D + 4) : D;
+    float (*sOut)[OUT_STRIDE] = reinterpret_cast<float (*)[OUT_STRIDE]>(&sKV[0][0][0]);
 #pragma unroll
     for (int mt = 0; mt < M_TILES; ++mt) {
         const int d0 = dWarpBase + mt * 16;

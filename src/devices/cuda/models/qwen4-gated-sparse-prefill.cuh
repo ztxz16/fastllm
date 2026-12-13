@@ -719,7 +719,7 @@ __device__ __forceinline__ void MmaF32Full(float d[4], const unsigned a[4], unsi
 // Eliminates cross-warp qkPartF32 & shP shared memory, reduces barriers 4x, overlaps V cp.async
 // behind in-register online softmax, skips accO rescaling when alpha==1, and uses ldmatrix.x4.
 // Exact 49,152 B static SMEM (2 CTAs/SM on SM120) with 0 local spills.
-template <bool FP8, bool FusedGate, bool QuantFp8 = false, typename T = half>
+template <bool FP8, bool FusedGate, bool QuantFp8 = false, typename T = half, bool Pipeline = false>
 __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
         const T * __restrict__ query,
         const void * __restrict__ key,
@@ -737,9 +737,9 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
 #if __CUDA_ARCH__ == 1200
     constexpr bool warpPlan = !FP8 && FusedGate && QuantFp8;
 #else
-    constexpr bool warpPlan = false;
+    constexpr bool warpPlan = Pipeline;
 #endif
-    // Longest-job-first scheduling on SM120 causal prefill avoids heavy tail waves.
+    // Longest-job-first scheduling on causal prefill avoids heavy tail waves.
     const int g = warpPlan ? ((gridDim.x - 1) - blockIdx.x) : blockIdx.x;
     const int kvHead = blockIdx.y;
     const int pageCount = planCounts[g];
@@ -1281,9 +1281,19 @@ static void LaunchUnionPrefill(const T *query, const void *key, const void *valu
         const int32_t *overflowGroups = nullptr, const int32_t *overflowCount = nullptr) {
     const dim3 grid((rows + 7) / 8, kvHeads);
     if ((FusedGate || !FP8) && !address.residentSlots) {
-        UnionPage4FullDSm80<FP8, FusedGate, false, T><<<grid, 128, 0, cudaStreamPerThread>>>(
-            query, key, value, planPages, planMasks, planCounts, gate, output,
-            rows, heads, keyLength, maxPlanPages, keyStride, valueStride, scale, address, gateHeadStride, gateHeadOffset);
+        auto launch = [&](auto pipeline) {
+            UnionPage4FullDSm80<FP8, FusedGate, false, T, decltype(pipeline)::value>
+                <<<grid, 128, 0, cudaStreamPerThread>>>(
+                    query, key, value, planPages, planMasks, planCounts, gate, output,
+                    rows, heads, keyLength, maxPlanPages, keyStride, valueStride, scale, address, gateHeadStride, gateHeadOffset);
+        };
+        if constexpr (!FP8 && FusedGate && std::is_same_v<T, half>) {
+            const char *mode = std::getenv("FASTLLM_QWEN4_SM89_QSA_PREFILL");
+            const bool usePipeline = mode ? std::strcmp(mode, "1") == 0 :
+                rows == 8192 && heads == 16 && kvHeads == 2;
+            if (usePipeline && FastllmCudaRuntimeArch() == 89) launch(std::true_type{});
+            else launch(std::false_type{});
+        } else launch(std::false_type{});
     } else {
         UnionPage4Sm80<FP8, FusedGate, T><<<grid, 256, 0, cudaStreamPerThread>>>(
             query, key, value, planPages, planMasks, planCounts, gate, output,

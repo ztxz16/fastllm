@@ -1610,12 +1610,18 @@ namespace fastllm {
                                                       "Disk embedding reader invalid row.\n");
             struct DedupSlot { int32_t key; uint32_t idx; };
             constexpr size_t kStackCap = 1024;
+            constexpr size_t kMaxTlsCap = 65536;
             DedupSlot stackTable[kStackCap];
+            static thread_local std::vector<DedupSlot> tlsHeapTable;
             std::vector<DedupSlot> heapTable;
             size_t cap = 16;
             while (cap < rlist.size() * 2) cap <<= 1;
             DedupSlot *table = stackTable;
-            if (cap > kStackCap) {
+            if (cap > kStackCap && cap <= kMaxTlsCap) {
+                if (tlsHeapTable.size() < cap) tlsHeapTable.resize(cap);
+                table = tlsHeapTable.data();
+                std::memset(table, 0xff, cap * sizeof(DedupSlot));
+            } else if (cap > kMaxTlsCap) {
                 heapTable.assign(cap, {-1, 0});
                 table = heapTable.data();
             } else {

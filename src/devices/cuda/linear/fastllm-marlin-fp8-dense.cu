@@ -459,6 +459,68 @@ static bool SelectFp4Tile(int sizeM, int sizeN, int sizeK,
     return false;
 }
 
+template<int Stages> static KernelFn Sm89Nvfp4SplitKernel(bool small) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    return nullptr;
+#else
+    if (small) return MARLIN_NAMESPACE_NAME::Marlin<
+        vllm::kFloat16.id(), vllm::kFE2M1f.id(), vllm::kFloat16.id(), vllm::kFE4M3fn.id(),
+        128, 1, 4, 8, true, Stages, 1, false, true, false, false, false, true>;
+    return MARLIN_NAMESPACE_NAME::Marlin<
+        vllm::kFloat16.id(), vllm::kFE2M1f.id(), vllm::kFloat16.id(), vllm::kFE4M3fn.id(),
+        128, 2, 8, 4, false, Stages, 1, false, true, false, false, false, true>;
+#endif
+}
+
+// DFlash verification on the 128-SM Ada device. Mode 1 reserves
+// only the shared storage in Marlin's layout. Modes 2..4 also try the
+// half-width tile with the indicated number of cp.async pipeline stages.
+static void TuneSm89Nvfp4Launch(int rows, int n, int k, int threadN, int threadK,
+                                KernelFn &kernel, int &threads, int &blocks, int &shared) {
+    if (blocks != 128 || (rows != 7 && rows != 8 && rows != 28 && rows != 32)) return;
+    const char *mode = std::getenv("FASTLLM_CUDA_NVFP4_SM89_DENSE");
+    const bool small = rows <= 8;
+    if (!mode) {
+        // At M=7/8 the extra CTAs regress the longest K projection.
+        if (!((n == 512 && k == 2048) ||
+              (n == 2048 && (k == 2048 || k == 6144 || (!small && k == 10240))))) return;
+        mode = "3";
+    }
+    if (*mode < '1' || *mode > '4' || mode[1]) return;
+    if (threadN != (small ? 128 : 256) || threadK != (small ? 128 : 64)) return;
+    if (k <= 0 || n <= 0 || k % threadK != 0 || n % threadN != 0) return;
+
+    // Doubling both the number of output tiles and the grid leaves the
+    // K partitions unchanged only if no stripe crosses a column boundary.
+    // Within each CTA, halving threads with N preserves the warp K reduction.
+    const int kt = k / threadK, nt = n / threadN;
+    const int iters = (1LL * kt * nt + blocks - 1) / blocks;
+    const bool split = *mode >= '2' && nt <= blocks && kt % iters == 0;
+    const int stages = split ? *mode - '0' : 4;
+    const int tileN = split ? threadN / 2 : threadN;
+    const int b = stages * tileN * threadK / 2;
+    const int red = (2 * (tileN / 16) + 1) * 16 * (small ? 1 : 2) * 16;
+    const int bRedBias = std::max(std::max(b, red), std::min(b, red) + tileN * 2);
+    const int scales = stages * (threadK / 16) * tileN;
+    const int bytes = bRedBias + scales + stages * (small ? 8 : 32) * threadK * 2;
+    if (bytes > shared) return;
+    if (split) {
+        KernelFn candidate = stages == 2 ? Sm89Nvfp4SplitKernel<2>(small) :
+                             stages == 3 ? Sm89Nvfp4SplitKernel<3>(small) :
+                                           Sm89Nvfp4SplitKernel<4>(small);
+        if (!candidate) return;
+        cudaFuncAttributes attr{};
+        if (cudaFuncGetAttributes(&attr, candidate) != cudaSuccess || attr.binaryVersion < 80) {
+            cudaGetLastError();
+            return;
+        }
+        kernel = candidate;
+        threads = 128;
+        blocks *= 2;
+    }
+    shared = bytes;
+}
+
 // The original launch reserves all 64 KiB of SM75 shared memory for one
 // resident CTA. These measured M=1..8 shapes can use two resident CTAs without
 // changing the weight layout or growing the per-weight reduction scratch.
@@ -1448,6 +1510,10 @@ extern "C" bool FastllmCudaMarlinHalfNVFP4Gemm(
         if (kernel == nullptr) return false;
 
         int launchShared = maxShared;
+        if (arch == 89 && chunkM == size_m) {
+            TuneSm89Nvfp4Launch(chunkM, size_n, size_k, threadN, threadK,
+                                kernel, threads, blocks, launchShared);
+        }
         bool tunedSm75 = false;
         if (size_m <= 8) {
             tunedSm75 = TuneSm75Nvfp4DecodeLaunch(

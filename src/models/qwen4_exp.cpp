@@ -74,6 +74,7 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <optional>
 #include <set>
@@ -1354,7 +1355,8 @@ namespace fastllm {
                 destination.cudaData, host, bytes), "Qwen4 input staging copy failed.");
             FastllmCudaEventRecordCurrentThread(ready);
         }
-        bool DecodePLE(Data &destination, size_t bytes, float scale, int device, bool overlapUpload) {
+        bool DecodePLE(Data &destination, size_t bytes, float scale, int device, bool overlapUpload,
+                       int inverseOffset = 0) {
             // A cold or growing buffer is acquired on the compute stream. Upload
             // there once. Subsequent transfers can reuse it on the copy stream as
             // soon as the previous lookup kernel has finished reading it.
@@ -1375,8 +1377,12 @@ namespace fastllm {
             static const FP8E4M3ToFP32Manager decoder;
             float table[256];
             for (int i = 0; i < 256; ++i) table[i] = decoder.dict[i] * scale;
-            AssertInFastLLM(FastllmCudaDecodeFp8Lookup(static_cast<uint8_t*>(storage.cudaData),
-                static_cast<float*>(destination.cudaData), int(bytes), table), "Qwen PLE lookup failed");
+            const auto *src = static_cast<const uint8_t*>(storage.cudaData);
+            auto *dst = static_cast<float*>(destination.cudaData);
+            const bool decoded = inverseOffset
+                ? qwen4::DecodeCompactPle(src, dst, int(destination.Count(0) / 2048), inverseOffset, table)
+                : FastllmCudaDecodeFp8Lookup(src, dst, int(bytes), table);
+            AssertInFastLLM(decoded, "Qwen PLE lookup failed");
             if (overlapUpload) {
                 if (!rawConsumed) rawConsumed = FastllmCudaEventCreate();
                 FastllmCudaEventRecordCurrentThread(rawConsumed);
@@ -3431,6 +3437,16 @@ namespace fastllm {
     }
 
 #ifdef USE_CUDA
+    static bool TracePle() {
+        static const bool trace = Qwen4EnvInt("FASTLLM_QWEN4_PLE_TRACE", 0) != 0;
+        return trace;
+    }
+
+    static int PackedPleMode() {
+        static const int mode = Qwen4EnvInt("FASTLLM_QWEN4_PACKED_PLE", 2);
+        return mode;
+    }
+
 #if !defined(USE_ROCM)
     bool Qwen4ExpModel::EnsurePinnedPleContext(int device) {
         if (pinnedPleCtx && pinnedPleDevice == device) return true;
@@ -3503,7 +3519,11 @@ namespace fastllm {
             auto scaleIt = weight.weight.find(base + "weight_scale");
             if (scaleIt == weight.weight.end()) return false;
             const Data &scaleW = scaleIt->second;
-            if (scaleW.dataType != FLOAT32 || scaleW.dataDevice != CPU || !scaleW.cpuData) return false;
+            if (scaleW.dataType != FLOAT32 || scaleW.dataDevice != CPU || !scaleW.cpuData) {
+                if (TracePle()) fprintf(stderr, "PLE pinned ineligible scale dtype=%d device=%d\n",
+                                        int(scaleW.dataType), int(scaleW.dataDevice));
+                return false;
+            }
             static const FP8E4M3ToFP32Manager decoder;
             const float scale = *reinterpret_cast<const float *>(scaleW.cpuData);
             for (int i = 0; i < 256; ++i) lut[i] = decoder.dict[i] * scale;
@@ -3514,6 +3534,8 @@ namespace fastllm {
             rowsPerShard, ngramHeads, headsPerNgram, ngramHeadDim, eosToken,
             pleMultipliers.data(), int(pleMultipliers.size()),
             pleHeadVocabSizes.data(), pleHeadOffsets.data(), pleFormat, rowBytes, lutPtr);
+        if (TracePle()) fprintf(stderr, "PLE pinned registration=%d shards=%d format=%d\n",
+                                pinnedPleCtx != nullptr, ngramShardCount, pleFormat);
         return pinnedPleCtx != nullptr;
     }
 #endif
@@ -3559,16 +3581,45 @@ namespace fastllm {
             pleScale = &it->second;
             pleShards.swap(shards);
         }
-        if (pleScale->dataType != FLOAT32 || pleScale->dataDevice != CPU || !pleScale->cpuData) return false;
+        if (pleScale->dataType != FLOAT32 || pleScale->dataDevice != CPU || !pleScale->cpuData ||
+            pleScale->Count(0) != 1) return false;
         const size_t bytes = keys.size() * size_t(pleEmbedDim);
         if (keys.empty() || bytes > INT_MAX || int64_t(ngramHeads) * ngramHeadDim != pleEmbedDim ||
             (destination.cudaData && destination.Count(0) != bytes)) return false;
-        staging.ReserveHost(bytes);
+        // Only identical (token, previous, previous-previous) tuples share
+        // rows. History was already advanced in token order by the caller.
+        std::vector<int> sources, inverse;
+        const bool trace = overlapUpload && TracePle();
+        using Clock = std::chrono::steady_clock;
+        const auto start = trace ? Clock::now() : Clock::time_point{};
+        if (overlapUpload && !threadTpOwner && !threadTpState && deviceMap.size() <= 1 &&
+            PackedPleMode() == 2 && pleEmbedDim == 2048 && keys.size() >= 1024 &&
+            FastllmCudaRuntimeArch() == 89) {
+            std::map<std::array<int,3>, int> indices;
+            inverse.reserve(keys.size());
+            for (size_t i = 0; i < keys.size(); ++i) {
+                auto entry = indices.emplace(keys[i], int(sources.size()));
+                if (entry.second) sources.push_back(int(i));
+                inverse.push_back(entry.first->second);
+                // Keep high-entropy prompts on the contiguous upload path.
+                if ((i == 127 || i + 1 == keys.size()) && sources.size() * 4 > (i + 1) * 3) {
+                    sources.clear();
+                    inverse.clear();
+                    break;
+                }
+            }
+        }
+        const size_t rows = sources.empty() ? keys.size() : sources.size();
+        const size_t rawBytes = rows * pleEmbedDim;
+        const size_t uploadBytes = rawBytes + inverse.size() * sizeof(int);
+        const auto indexed = trace ? Clock::now() : Clock::time_point{};
+        staging.ReserveHost(uploadBytes);
         auto *raw = static_cast<uint8_t*>(staging.host);
         const int rowsPerShard = pleShards.front()->dims[0];
-        for (size_t i = 0; i < keys.size(); ++i) {
+        for (size_t i = 0; i < rows; ++i) {
+            const auto &key = keys[sources.empty() ? i : sources[i]];
             for (int h = 0; h < ngramHeads; ++h) {
-                const auto row = PLEHashRow(keys[i].data(), h);
+                const auto row = PLEHashRow(key.data(), h);
                 if (row < 0 || size_t(row/rowsPerShard) >= pleShards.size()) return false;
                 const Data &shard = *pleShards[row/rowsPerShard];
                 const int local = row % rowsPerShard;
@@ -3581,8 +3632,18 @@ namespace fastllm {
             if (destination.dims != dims || destination.dataType != FLOAT32 ||
                 destination.dataDeviceIds != std::vector<int>{device}) return false;
         } else if (!Qwen4PrepareDecodeGraphWorkspace(destination, FLOAT32, dims, device)) return false;
-        return staging.DecodePLE(destination, bytes, *reinterpret_cast<const float*>(pleScale->cpuData),
-                                 device, overlapUpload);
+        if (!inverse.empty()) std::memcpy(raw + rawBytes, inverse.data(), inverse.size() * sizeof(int));
+        const auto staged = trace ? Clock::now() : Clock::time_point{};
+        const bool decoded = staging.DecodePLE(destination, uploadBytes,
+            *reinterpret_cast<const float*>(pleScale->cpuData), device, overlapUpload,
+            inverse.empty() ? 0 : int(rawBytes));
+        if (trace) {
+            using Us = std::chrono::duration<double, std::micro>;
+            fprintf(stderr, "PLE packed tokens=%zu rows=%zu bytes=%zu index_us=%.1f stage_us=%.1f submit_us=%.1f\n",
+                keys.size(), rows, uploadBytes, Us(indexed-start).count(), Us(staged-indexed).count(),
+                Us(Clock::now()-staged).count());
+        }
+        return decoded;
     }
 #endif
 
@@ -3907,6 +3968,8 @@ namespace fastllm {
             Qwen4CudaDeviceGuard guard({device});
             if (StagePackedPrefillPLE(*hostInputTokens, state, state.pleRawFp8Staging, embeddingData, device)) return;
         }
+        if (cudaPrefill && TracePle()) fprintf(stderr, "PLE fallback tokens=%d host=%d devices=%zu\n",
+            inputIds.dims[1], hostInputTokens != nullptr, deviceMap.size());
 #endif
         auto embeddings = PLEEmbeddingRows(inputIds, state, hostInputTokens, prefetched);
         const int batch = inputIds.dims[0], sequence = inputIds.dims[1];
@@ -5282,8 +5345,11 @@ namespace fastllm {
             Qwen4CudaOnlyDeviceMap(this->deviceMap) &&
             // Mixed placement is supported. Each graph entry independently
             // requires CUDA-resident experts or a usable GPU expert cache.
-            Qwen4CudaOrNumaOnlyDeviceMap(this->moeDeviceMap) &&
-            Qwen4CudaOrNumaOnlyDeviceMap(this->layeredMoeDeviceMap);
+            // ResolveExecutionMode only selects ExecutionMode::Gpu when every
+            // layer's main and MoE placement resolves to a GPU device.
+            (executionMode == ExecutionMode::Gpu ||
+             (Qwen4CudaOrNumaOnlyDeviceMap(this->moeDeviceMap) &&
+              Qwen4CudaOrNumaOnlyDeviceMap(this->layeredMoeDeviceMap)));
     }
 
 #ifdef USE_CUDA
@@ -11792,6 +11858,7 @@ namespace fastllm {
                 this->hcCount == 4 && this->embed_dim == 2048 && this->pleConvKernel == 4) {
                 Data localEmbedding;
                 bool consumedAsyncPle = false;
+                bool packedCpu = false;
                 Data *embPtr = f.pleGraphEmbedding.dims.empty() ? nullptr : &f.pleGraphEmbedding;
                 if (!embPtr && f.pleAsyncPending) {
                     const bool asyncOk = FastllmCudaQwen4WaitPinnedPleAsync(pinnedPleCtx);
@@ -11807,6 +11874,28 @@ namespace fastllm {
                     } else {
                         f.pleAsyncTokens.clear();
                         f.pleAsyncEmbedding.FreeSpace();
+                    }
+                }
+                // Only replace the long, single-device host gather. Short prompts,
+                // verification, TP/PP and directly mapped PLE keep their own paths.
+                if (!embPtr && !pleDiskReader && !threadTpOwner && !threadTpState &&
+                    deviceMap.size() <= 1 && !hiddenStates->multiDeviceData && PackedPleMode() > 0 &&
+                    inputIds.dims.size() == 2 && inputIds.dims[0] == 1 && inputIds.dims[1] >= 1024 &&
+                    hostInputTokens && hostInputTokens->size() == size_t(inputIds.dims[1])) {
+                    const int dev = hiddenStates->dataDeviceIds.empty()
+                        ? FastllmCudaGetDevice() : hiddenStates->dataDeviceIds[0];
+                    Qwen4CudaDeviceGuard guard({dev});
+                    if (FastllmCudaRuntimeArch() == 89 && !EnsurePinnedPleContext(dev)) {
+                        // Refill the alternate pinned buffer while the GPU consumes
+                        // this one. DecodePLE fences the host and device buffers
+                        // separately. Do not retain oversized chunks on the model.
+                        std::lock_guard<std::mutex> lock(plePrefillMutex);
+                        auto &buffer = hostInputTokens->size() <= 8192 && pleEmbedDim == 2048
+                            ? plePrefillBuffers[nextPlePrefillBuffer++ % 2]
+                            : requestState->pleRawFp8Staging;
+                        packedCpu = StagePackedPrefillPLE(*hostInputTokens, *requestState,
+                                                          buffer, localEmbedding, dev);
+                        if (packedCpu) embPtr = &localEmbedding;
                     }
                 }
                 if (!embPtr) {
@@ -11866,7 +11955,13 @@ namespace fastllm {
                 nkW.ToDevice(DataDevice::CUDA, targetDeviceIds);
                 nqW.ToDevice(DataDevice::CUDA, targetDeviceIds);
                 ncW.ToDevice(DataDevice::CUDA, targetDeviceIds);
-                if (qwen4::TryFusedPlePrefillInplace(
+                if (packedCpu) {
+                    // GPU residency alone must not switch the CPU weight path to
+                    // a different GEMM partition or half-precision fused projection.
+                    Data value, keyNormed, queryNormed;
+                    ProjectPLEInputs(ple, *embPtr, *hiddenStates, keyNormed, queryNormed, value);
+                    RunPLEFromProjected(keyNormed, queryNormed, value, *hiddenStates, *requestState, pleOutput);
+                } else if (qwen4::TryFusedPlePrefillInplace(
                         *embPtr, *hiddenStates, keyW, valW, nkW, nqW, ncW, convWeight,
                         *requestState->pleConvHistoryTensors[requestState->pleConvHistoryIndex],
                         *requestState->pleConvHistoryTensors[nextIndex],

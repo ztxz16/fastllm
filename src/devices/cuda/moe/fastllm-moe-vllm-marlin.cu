@@ -45,6 +45,7 @@ void SetW4A4Mode(Nvfp4PrefillMode mode) { w4a4Mode = mode; }
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -674,6 +675,56 @@ static void ConfigureSm75Nvfp4DecodeKernels() {
     }
 }
 
+// The SM89 candidates keep the original K tile, warp reduction and half
+// rounding. Only direct eight-row verification has a route-independent,
+// unsplit K dimension, so only that path can freely regroup experts.
+enum class Sm89Tile { Prefill, NarrowGate, GateTail, Decode, Grouped, Paired, SwizzledDown };
+
+template<bool Gate, int Stages, Sm89Tile Tile = Sm89Tile::Prefill>
+static __global__ void Sm89Nvfp4(
+        const int4 *a, const int4 *b, int4 *c, int4 *tmp, const int4 *, const float *,
+        const int4 *scales, const float *global, const int4 *, const int *,
+        const int *sorted, const int *expertIds, const int *padded, const float *scores,
+        int, bool, int, int rows, int, int, int *locks, bool, bool, bool) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800 && __CUDA_ARCH__ <= 890)
+    constexpr bool paired = Tile == Sm89Tile::Paired;
+    constexpr bool decode = Tile == Sm89Tile::Decode || Tile == Sm89Tile::Grouped || paired;
+    constexpr bool wide = Gate && !decode && Tile != Sm89Tile::NarrowGate;
+    constexpr bool fullK = Tile == Sm89Tile::Grouped || paired || Tile == Sm89Tile::NarrowGate;
+    constexpr int n = Gate ? 1024 : 2048, k = Gate ? 2048 : 512;
+    int4 gate[1];
+#pragma unroll 1
+    for (int phase = 0; phase < (paired ? 2 : 1); ++phase) {
+        // One CTA owns corresponding 128-column tiles in both halves.
+        unsigned tile = paired ? blockIdx.x / 4 * 8 + blockIdx.x % 4 + phase * 4 : blockIdx.x;
+        marlin_kernel::MarlinBody<marlin_types::kFloat16.id(), marlin_types::kFE2M1f.id(),
+            marlin_types::kFloat16.id(), marlin_types::kFE4M3fn.id(),
+            wide || decode ? 256 : 128, decode ? 1 : (wide ? 4 : 2), wide ? 16 : 8,
+            decode ? 8 : 4, decode, Stages, 1, false, false, fullK, false, false, 0,
+            decode, false, Tile == Sm89Tile::GateTail, paired, false, false, Tile == Sm89Tile::SwizzledDown>(
+            a, b, c, tmp, nullptr, nullptr, scales, global, nullptr, nullptr,
+            sorted, expertIds, padded, scores, Gate ? 8 : 1, !Gate, k / 16,
+            rows, n, k, locks, false, false, true, tile, gridDim.x * (paired ? 2 : 1),
+            0, {}, gate, phase == 0);
+    }
+#endif
+}
+
+static MarlinMoeKernelFn Sm89PrefillKernel(bool gate, int mode) {
+    if (mode == 1 && gate) return Sm89Nvfp4<true, 4, Sm89Tile::GateTail>;
+    if (mode == 2) return gate ? Sm89Nvfp4<true, 2> : Sm89Nvfp4<false, 2>;
+    if (mode == 3) return gate ? Sm89Nvfp4<true, 3> : Sm89Nvfp4<false, 3>;
+    if (mode == 5 && !gate) return Sm89Nvfp4<false, 4, Sm89Tile::SwizzledDown>;
+    return gate ? Sm89Nvfp4<true, 4> : Sm89Nvfp4<false, 4>;
+}
+
+static int Sm89PrefillSharedBytes(bool gate, int mode) {
+    // B aliases the reduction tile. For the wide gate it fits even at four stages.
+    if (mode == 2) return gate ? 53248 : 18432;
+    if (mode == 3) return gate ? 62464 : 26624;
+    return gate ? 71680 : 35328;
+}
+
 static bool LaunchNvfp4E4M3MarlinMoe(
         bool gate, bool smallBatch, const void *activation,
         const void *weight, void *output, float *temporaryOutput,
@@ -684,7 +735,7 @@ static bool LaunchNvfp4E4M3MarlinMoe(
         int inputColumns, int *workspace, cudaStream_t stream, int sms,
         bool bf16, bool narrowPrefill, bool singleToken,
         bool groupedRows, bool sm75Decode, int sm75PrefillRowTiles, const int32_t *row32Experts,
-        bool useSplitKTail, bool fuseGate = false) {
+        bool useSplitKTail, int sm89Mode, bool fuseGate = false) {
     int threads = 0;
     MarlinMoeKernelFn kernel = GetNvfp4E4M3MarlinMoeKernel(
         gate, smallBatch, threads, bf16, narrowPrefill);
@@ -754,6 +805,25 @@ static bool LaunchNvfp4E4M3MarlinMoe(
             false, false, true);
         return cudaPeekAtLastError() == cudaSuccess;
     };
+    if (sm89Mode && smallBatch) {
+        if (fuseGate) {
+            // One pair per CTA, even when every route uses a different expert.
+            return launch(Sm89Nvfp4<true, 4, Sm89Tile::Paired>, rows * 8 * 4, 256, sharedMemory, expertIds);
+        }
+        if ((gate ? rows : rows / 8) == 8) {
+            kernel = gate ? Sm89Nvfp4<true, 4, Sm89Tile::Grouped> : Sm89Nvfp4<false, 4, Sm89Tile::Grouped>;
+            blocks = 2 * sms;
+        } else {
+            kernel = gate ? Sm89Nvfp4<true, 4, Sm89Tile::Decode> : Sm89Nvfp4<false, 4, Sm89Tile::Decode>;
+        }
+    } else if (sm89Mode) {
+        // The M32/N128 gate has the same two-way warp reduction as M64/N256.
+        // Recompute the original split-K tail to retain the exact FP32 tree.
+        if (sm89Mode == 1 && gate &&
+            !launch(Sm89Nvfp4<true, 4, Sm89Tile::NarrowGate>, 2 * sms, 128, 35328, row32Experts)) return false;
+        kernel = Sm89PrefillKernel(gate, sm89Mode);
+        sharedMemory = Sm89PrefillSharedBytes(gate, sm89Mode);
+    }
     if (sm75PrefillRowTiles) {
         const int tiles = static_cast<int>(std::min<int64_t>(INT_MAX,
             int64_t(sm75PrefillRowTiles) * (outputColumns / 128)));
@@ -4323,6 +4393,9 @@ public:
 
 struct Nvfp4E4M3MarlinLayerCache {
     bool sm75SplitKTailReady = false;
+    int sm89Prefill = 0;
+    int sm89Decode = 0;
+    bool sm89AutoPrefill = false;
     int fp4PrefillMinBatch = 0;
     const DirectMarlinRows *directRows = nullptr;
     bool bf16 = false;
@@ -4709,6 +4782,32 @@ static bool BuildNvfp4E4M3LayerCache(
         cache.sm75SplitKTailReady = cudaFuncSetAttribute(Sm75Nvfp4Prefill<true, 512, true>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, GetNvfp4E4M3MarlinMoeSharedMemorySize(true, false)) == cudaSuccess;
         if (!cache.sm75SplitKTailReady) cudaGetLastError();
+    }
+    if (!bf16 && hidden == 2048 && intermediate == 512 && epOwnerCount == 1 &&
+        sms == 128 && FastllmCudaRuntimeArch() == 89) {
+        // Guard against PTX-JIT binaries compiled only for SM75/SM90+ where
+        // Sm89Nvfp4's device body is compiled out.
+        cudaFuncAttributes sm89Attr{};
+        const bool sm89BinaryReady =
+            cudaFuncGetAttributes(&sm89Attr, Sm89Nvfp4<true, 4>) == cudaSuccess &&
+            sm89Attr.binaryVersion >= 80 && sm89Attr.binaryVersion <= 89;
+        if (!sm89BinaryReady) cudaGetLastError();
+        if (sm89BinaryReady) {
+            const char *prefill = std::getenv("FASTLLM_QWEN4_SM89_MOE_PREFILL");
+            const char *decode = std::getenv("FASTLLM_QWEN4_SM89_MOE_DECODE");
+            // Restrict automatic selection to the measured Qwen4 shapes. Explicit
+            // overrides are also used by the small expert-bank regression tests.
+            cache.sm89AutoPrefill = !prefill && experts == 256;
+            const int mode = prefill ? std::atoi(prefill) : (cache.sm89AutoPrefill ? 4 : 0);
+            if (mode >= 1 && mode <= 5) {
+                if (cudaFuncSetAttribute(Sm89PrefillKernel(true, mode), cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                         Sm89PrefillSharedBytes(true, mode)) == cudaSuccess)
+                    cache.sm89Prefill = mode;
+                else cudaGetLastError();
+            }
+            const int decodeMode = decode ? std::atoi(decode) : (experts == 256 ? 2 : 0);
+            if (decodeMode == 1 || decodeMode == 2) cache.sm89Decode = decodeMode;
+        }
     }
     const char *minBatch = std::getenv("FASTLLM_NVFP4_PREFILL_MMA4_MIN_BATCH");
     cache.fp4PrefillMinBatch = minBatch && *minBatch ? std::atoi(minBatch) : (basaltExperts ? 1024 : 0);
@@ -5443,19 +5542,27 @@ static bool RunNvfp4E4M3MarlinMoe(
     const bool packDecodeRows = sm75Decode && batch == 4 && !skipAbsent && !isEp;
     const bool sm75GroupedRoutes = sm75Decode && !packDecodeRows && !groupedRows &&
         !skipAbsent && !isEp && batch >= 2 && routes <= 256 && gateBlock == 8 && downBlock == 8;
+    const bool sm89Eligible = !customActivation && !groupedRows && !skipAbsent && !isEp && topk == 8;
+    const int sm89Mode = sm89Eligible && !smallBatch && (!cache->sm89AutoPrefill || batch == 8192)
+        ? cache->sm89Prefill :
+        (sm89Eligible && smallBatch && (batch == 8 || batch == 32) ? cache->sm89Decode : 0);
+    const bool sm89Group = sm89Mode && smallBatch && batch == 8;
+    const bool sm89Pair = sm89Group && sm89Mode == 2 && swigluLimit == 0.f;
     const bool convertDecodeInput = packDecodeRows && input.dataType == fastllm::FLOAT32;
     const void *marlinInput = input.cudaData;
     if (input.dataType == fastllm::DataType::FLOAT32 && !convertDecodeInput && !useSm120Fp4Prefill) {
+        // Paired SwiGLU writes activation directly. The otherwise unused
+        // gate buffer holds the much smaller converted input until down.
+        half *converted = static_cast<half *>(sm89Pair ? gateOutput.cudaData : activation.cudaData);
         FastllmCudaFloat2HalfKernel<<<
             (inputElements + threads - 1) / threads,
             threads, 0, stream>>>(
-            (float *)input.cudaData, (half *)activation.cudaData,
-            inputElements);
+            (float *)input.cudaData, converted, inputElements);
         if (cudaPeekAtLastError() != cudaSuccess) {
             FailNvfp4E4M3MarlinAfterRepack(
                 "input FP16 conversion launch", cache.get());
         }
-        marlinInput = activation.cudaData;
+        marlinInput = converted;
     }
     // Reuse weights across ordinary BF16 decode rows that select an expert
     // in common. The existing stable scatter preserves route order. Below
@@ -5472,7 +5579,7 @@ static bool RunNvfp4E4M3MarlinMoe(
             routeStorage->gateExpertIds, routeStorage->numTokensPadded, cache->experts,
             static_cast<const float *>(input.cudaData), static_cast<half *>(activation.cudaData));
         if (convertDecodeInput) marlinInput = activation.cudaData;
-    } else if (sm75GroupedRoutes) {
+    } else if (sm75GroupedRoutes || sm89Group) {
         downExperts = gateExperts;
         if (routes <= 128) {
             BuildGroupedMoeRowsKernel<<<1, 128, 0, stream>>>(
@@ -5525,8 +5632,8 @@ static bool RunNvfp4E4M3MarlinMoe(
         if (skipAbsent && cudaMemsetAsync(gateOutput.cudaData, 0,
                 size_t(routes) * 2 * cache->intermediate * sizeof(half), stream) != cudaSuccess)
             FailNvfp4E4M3MarlinAfterRepack("local gate initialization", cache.get());
-        const bool fuseGate = sm75Prefill && fp16SharedOutput && sharedGate && !isEp && cache->intermediate == 256 &&
-            !useSplitKTail && swigluLimit == 0.f && marlinInput != activation.cudaData;
+        const bool fuseGate = sm89Pair || (sm75Prefill && fp16SharedOutput && sharedGate && !isEp &&
+            cache->intermediate == 256 && !useSplitKTail && swigluLimit == 0.f && marlinInput != activation.cudaData);
         if (!LaunchNvfp4E4M3MarlinMoe(
                 true, smallBatch, marlinInput, cache->gateWeight,
                 fuseGate ? activation.cudaData : gateOutput.cudaData, cache->temporaryOutput,
@@ -5536,7 +5643,7 @@ static bool RunNvfp4E4M3MarlinMoe(
                 batch, cache->intermediate * 2, cache->hidden,
                 cache->workspace, stream, cache->sms,
                 bf16, narrowPrefill, batch == 1, groupedRows, sm75Decode,
-                sm75PrefillRowTiles, downExperts, useSplitKTail, fuseGate)) {
+                sm75PrefillRowTiles, downExperts, useSplitKTail, sm89Mode, fuseGate)) {
             FailNvfp4E4M3MarlinAfterRepack(
                 "gate/up Marlin launch", cache.get());
         }
@@ -5581,7 +5688,7 @@ static bool RunNvfp4E4M3MarlinMoe(
                 routes, cache->hidden, cache->intermediate,
                 cache->workspace, stream, cache->sms,
                 bf16, narrowPrefill, batch == 1, groupedRows, sm75Decode,
-                sm75PrefillRowTiles, downExperts, useSplitKTail)) {
+                sm75PrefillRowTiles, downExperts, useSplitKTail, sm89Mode)) {
             FailNvfp4E4M3MarlinAfterRepack(
                 "down Marlin launch", cache.get());
         }
