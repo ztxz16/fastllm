@@ -55,6 +55,21 @@ namespace {
         if (i < count) output[i] = table[input[i]];
     }
 
+    // Each compact row contains all n-gram heads. Restore token order while
+    // decoding, without materializing a second full-size FP8 matrix.
+    __global__ void DecodeCompactPleKernel(const uint8_t *rows, const int *inverse, float *output, Fp8Lookup lookup) {
+        __shared__ float table[256];
+        table[threadIdx.x] = lookup.values[threadIdx.x];
+        const uint8_t *src = rows + inverse[blockIdx.x] * 2048;
+        float *dst = output + blockIdx.x * 2048;
+        __syncthreads();
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int j = i * 256 + threadIdx.x;
+            dst[j] = table[src[j]];
+        }
+    }
+
     struct PageTableTile {
         static constexpr int capacity = 192;
         FastllmPageTableEntry entries[capacity];
@@ -253,6 +268,15 @@ bool FastllmCudaDecodeFp8Lookup(const uint8_t *input, float *output, int count, 
     Fp8Lookup table;
     std::copy_n(lookup, 256, table.values);
     DecodeFp8Lookup<<<(count-1)/256+1,256,0,cudaStreamPerThread>>>(input, output, count, table);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool fastllm::qwen4::DecodeCompactPle(const uint8_t *input, float *output, int count, int offset, const float *lookup) {
+    if (!input || !output || !lookup || count <= 0 || offset <= 0 || offset % 2048 != 0) return false;
+    Fp8Lookup table;
+    std::copy_n(lookup, 256, table.values);
+    DecodeCompactPleKernel<<<count, 256, 0, cudaStreamPerThread>>>(
+        input, reinterpret_cast<const int*>(input + offset), output, table);
     return cudaGetLastError() == cudaSuccess;
 }
 
