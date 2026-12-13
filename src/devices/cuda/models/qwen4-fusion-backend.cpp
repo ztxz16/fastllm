@@ -4,7 +4,7 @@
 #ifdef FASTLLM_ENABLE_QWEN4_HC_SM120
 #include "devices/cuda/qwen4-hc-prefill-sm120.h"
 #endif
-#ifdef FASTLLM_ENABLE_QWEN4_GDN_SM120
+#if defined(FASTLLM_ENABLE_QWEN4_GDN_SM120) || defined(FASTLLM_ENABLE_QWEN4_GDN_SM89)
 #include "devices/cuda/qwen4-resident-gdn.h"
 #endif
 #include "devices/cuda/qwen4-fusion-backend.h"
@@ -67,7 +67,7 @@ bool TryPackedHyperPrefill(const Data &input, const Data &block, const Data &pre
 }
 
 bool CanFuseGdnPrefill(const Data &qkv, DataType activation, GdnHeads heads, int sequence) {
-#ifdef FASTLLM_ENABLE_QWEN4_GDN_SM120
+#if defined(FASTLLM_ENABLE_QWEN4_GDN_SM120) || defined(FASTLLM_ENABLE_QWEN4_GDN_SM89)
     return (activation == FLOAT16 || activation == BFLOAT16) &&
            CanUseSm120GdnPrompt(qkv, heads.keys, heads.values, heads.keyDim, heads.valueDim, sequence);
 #else
@@ -80,7 +80,7 @@ bool TryFusedGdnPrefill(const Data &qkv, const Data &conv, Data &history, const 
                          Data &output, int sequence, float eps, bool tiled,
                          Data *projection, Data &projected, bool &projectionDone) {
     projectionDone = false;
-#ifdef FASTLLM_ENABLE_QWEN4_GDN_SM120
+#if defined(FASTLLM_ENABLE_QWEN4_GDN_SM120) || defined(FASTLLM_ENABLE_QWEN4_GDN_SM89)
     const bool fuse = projection && projection->dataType == FP8_E4M3;
     return TrySm120GdnPrompt(qkv, conv, history, decay, beta, z, norm, state, output,
                              sequence, eps, tiled, fuse ? projection : nullptr,

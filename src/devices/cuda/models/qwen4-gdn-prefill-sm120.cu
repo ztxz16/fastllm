@@ -1,4 +1,4 @@
-// SM120 Qwen4 GDN. Adapted from Basalt v0.7.0 gdn_prompt.cu (MIT) and Infernix
+// SM89/SM120 Qwen4 GDN. Adapted from Basalt v0.7.0 gdn_prompt.cu (MIT) and Infernix
 // (Apache-2.0). License texts and attribution are in third_party/basalt_i8.
 // Each CTA carries its FP32 state across 16-token chunks. The grouped FP16 Q/K,
 // convolution history and [value head, key, value] state follow fastllm's layout.
@@ -14,6 +14,7 @@
 #include <type_traits>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 
 namespace fastllm {
@@ -333,6 +334,7 @@ __device__ __forceinline__ void mbar_init(uint64_t* b, unsigned count) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_addr(b)), "r"(count) : "memory");
 }
 __device__ __forceinline__ void mbar_wait(uint64_t* b, unsigned parity) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("{\n"
                  ".reg .pred done;\n"
                  "wait_%=:\n"
@@ -341,6 +343,16 @@ __device__ __forceinline__ void mbar_wait(uint64_t* b, unsigned parity) {
                  "}" ::"r"(smem_addr(b)),
                  "r"(parity)
                  : "memory");
+#else
+    asm volatile("{\n"
+                 ".reg .pred done;\n"
+                 "wait_%=:\n"
+                 "mbarrier.test_wait.parity.shared::cta.b64 done, [%0], %1;\n"
+                 "@!done bra wait_%=;\n"
+                 "}" ::"r"(smem_addr(b)),
+                 "r"(parity)
+                 : "memory");
+#endif
 }
 __device__ __forceinline__ void mbar_arrive(uint64_t* b) {
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(smem_addr(b)) : "memory");
@@ -543,7 +555,9 @@ __global__ void __launch_bounds__((DV / 8 + 1) * 32) gdn_chunk_kernel(float* __r
             mbar_init(&sm.full[i], 32);   // the producer's cp.async arrivals
             mbar_init(&sm.empty[i], NC);
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
     }
     __syncthreads();
     if (warp == NC) produce<In, HV, DV, Stages, HK_T>(sm, qkv, qk, ctl, head, vstart, chunks, T, lane, segStart);
@@ -603,7 +617,9 @@ __global__ void __launch_bounds__(7 * 32, 1) gdn_chunk_kernel_3way(float* __rest
             mbar_init(&sm.full[i], 32);
             mbar_init(&sm.empty[i], nc);
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
     }
     __syncthreads();
     if (warp == MaxNC) produce_var<In, HV, MaxDV, HK_T>(sm, qkv, qk, ctl, head, vstart, dv, chunks, T, lane);
@@ -819,6 +835,35 @@ bool Dense(const Data &tensor, DataType type, const std::vector<int> &devices, s
     }
     return stride == count;
 }
+
+bool ResidentGdnEnabledForArch(int arch) {
+#ifdef FASTLLM_ENABLE_QWEN4_GDN_SM89
+    if (arch == 89) {
+        const char *env = std::getenv("FASTLLM_QWEN4_SM89_GDN_PREFILL");
+        if (env != nullptr && std::strcmp(env, "0") == 0) return false;
+        return true;
+    }
+#endif
+#ifdef FASTLLM_ENABLE_QWEN4_GDN_SM120
+    if (arch == 120) return true;
+#endif
+    return false;
+}
+
+bool ResidentGdnKernelAvailable(int deviceId, int arch) {
+    if (deviceId < 0 || deviceId >= 64) return false;
+    static std::atomic<int> availability[64]{};
+    const int cached = availability[deviceId].load(std::memory_order_acquire);
+    if (cached != 0) return cached > 0;
+    cudaFuncAttributes attr{};
+    const int minVersion = (arch >= 120) ? 120 : 89;
+    const bool ok =
+        cudaFuncGetAttributes(&attr, gdn_chunk_kernel<half, valueHeads, 32>) == cudaSuccess &&
+        attr.binaryVersion >= minVersion;
+    if (!ok) cudaGetLastError();
+    availability[deviceId].store(ok ? 1 : -1, std::memory_order_release);
+    return ok;
+}
 }  // namespace
 
 bool CanUseSm120GdnPrompt(const Data &qkv, int keyHeads, int vHeads,
@@ -829,7 +874,10 @@ bool CanUseSm120GdnPrompt(const Data &qkv, int keyHeads, int vHeads,
         !headsOk || keyDim != S || valueDim != S ||
         tokens < 64) return false;
     CudaDeviceScope device(qkv.dataDeviceIds);
-    return FastllmCudaRuntimeArch() == 120 && !FastllmCudaGraphIsCapturingFast();
+    const int arch = FastllmCudaRuntimeArch();
+    return !FastllmCudaGraphIsCapturingFast() &&
+           ResidentGdnEnabledForArch(arch) &&
+           ResidentGdnKernelAvailable(qkv.dataDeviceIds.front(), arch);
 }
 
 bool TrySm120GdnPrompt(const Data &qkv, const Data &conv, Data &history, const Data &decay,
@@ -840,7 +888,10 @@ bool TrySm120GdnPrompt(const Data &qkv, const Data &conv, Data &history, const D
     const auto &devices = qkv.dataDeviceIds;
     if (devices.size() != 1 || tokens < 64 || !std::isfinite(eps) || eps < 0) return false;
     CudaDeviceScope device(devices);
-    if (FastllmCudaRuntimeArch() != 120 || FastllmCudaGraphIsCapturingFast()) return false;
+    const int arch = FastllmCudaRuntimeArch();
+    if (FastllmCudaGraphIsCapturingFast() ||
+        !ResidentGdnEnabledForArch(arch) ||
+        !ResidentGdnKernelAvailable(devices.front(), arch)) return false;
     const int vHeads = beta.dims.empty() ? 0 : beta.dims.back();
     const int qkvDim = qkv.dims.empty() ? 0 : qkv.dims.back();
     const int kHeads = (qkvDim > vHeads * S && (qkvDim - vHeads * S) % (2 * S) == 0)
@@ -886,8 +937,12 @@ bool TrySm120GdnPrompt(const Data &qkv, const Data &conv, Data &history, const D
                                  int(sizeof(ChunkShared<half, 64>))) == cudaSuccess &&
             cudaFuncSetAttribute(gdn_chunk_kernel_3way<half, valueHeads>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  int(sizeof(ChunkShared<half, 48>))) == cudaSuccess;
-        cudaFuncSetAttribute(gdn_chunk_kernel<half, valueHeads, 32, 8>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                             int(sizeof(ChunkShared<half, 32, 8>)));
+        if (sms >= 160 &&
+            cudaFuncSetAttribute(gdn_chunk_kernel<half, valueHeads, 32, 8>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 int(sizeof(ChunkShared<half, 32, 8>))) != cudaSuccess) {
+            cudaGetLastError();
+        }
         if (!ok) {
             cudaGetLastError();
             return false;
