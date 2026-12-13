@@ -414,6 +414,19 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [LOAD-V41](#load-v100-multi) | 第六轮 Attention DP4×EP4 权重放置 | 逐分片内容、预算筛选与实际读写 | 用户回传 **6/6** | 验收成功 | 含同拓扑全显存基线 |
 | [LOAD-V42](#load-v100-multi) | 第六轮 Attention DP4×EP4 模块显存边界 | copy 副本 OOM 与 UVA 直读 | 用户回传 **5/5** | 验收成功 | 含同拓扑全显存基线 |
 | [LOAD-V43](#load-v100-multi) | 第六轮 Attention DP4×EP4 预取池显存边界 | 双槽 OOM 与单槽复用 | 用户回传 **5/5** | 验收成功 | 含同拓扑全显存基线 |
+| [LOAD-V44](#load-v100-pd-forward) | 第七轮 全显存 P/D 基线 | D 单卡与双卡 | 待服务器回传 4 项 | 待验收 | Pull 与 Push 各 2 项 |
+| [LOAD-V45](#load-v100-pd-forward) | 第七轮 分组预取 | 仅 P 或仅 D 开启 | 待服务器回传 4 项 | 待验收 | Pull 与 Push 各 2 项 |
+| [LOAD-V46](#load-v100-pd-forward) | 第七轮 两端独立策略 | P 仅专家，D 仅第 3 层 | 待服务器回传 2 项 | 待验收 | Pull 与 Push 各 1 项 |
+| [LOAD-V47](#load-v100-pd-forward) | 第七轮 显式 copy | P 与 D 分开核对副本 | 待服务器回传 4 项 | 待验收 | Pull 与 Push 各 2 项 |
+| [LOAD-V48](#load-v100-pd-forward) | 第七轮 显式 UVA | P 与 D 分开核对映射直读 | 待服务器回传 4 项 | 待验收 | Pull 与 Push 各 2 项 |
+| [LOAD-V49](#load-v100-pd-forward) | 第七轮 专家分页 | P 分页时 D 单卡或双卡，D 分页时单卡 | 待服务器回传 6 项 | 待验收 | Pull 与 Push 各 3 项 |
+
+<a id="load-v100-pd-forward"></a>
+
+**2026-12-13，第七轮准备。** 用户回传 `3b9acf1d` 上的四卡 V100 均空闲，P2P 读写全通，剩余磁盘 22 GB。
+[第七轮方案](../docs/cpu_offload/V100_TEST_PLAN.md#第七轮-pd-分离推理)在正式服务上补 LOAD-14、17A 和 22。
+本轮用相同模型核对每个 rank 的完整内容与位置、逐请求的实际读取及 KV 交接、生成结果和资源释放。
+独立于早期 P/D 性能项目与首轮五项启动检查，受限显存另验。
 
 <a id="load-v100-multi"></a>
 
@@ -617,12 +630,12 @@ copy 和分组预取共 68 步均选中本步最高分，但缺少有效的全�
 
 **2026-12-12，V100 PD 卸载启动复测。** 用户回传服务器更新至 `origin/master` 的 `b5b317ad`，
 P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端该合并提交与 `sk` 的 `005c41e4` 文件树相同。
-本次回传未附复测目录名。按[原用例矩阵 run_weight_offload_pd.py:146](../test/distributed/run_weight_offload_pd.py#L146)核对范围如下。
+本次回传未附复测目录名。按[原用例矩阵 run_weight_offload_pd.py:159](../test/distributed/run_weight_offload_pd.py#L159)核对范围如下。
 
 - `p_paging`、`d_group`、`independent_modes` 核对两端就绪及模型标识一致。
   [逐 rank 校验 run_weight_offload_pd.py:35](../test/distributed/run_weight_offload_pd.py#L35)覆盖第 0 层专家 0 的 Down 权重和第 3 层 Attention 输出投影的放置、字节数与内容摘要。
 - `d_missing_switch` 和 `d_paging_tp2` 分别验证 D 缺少总开关和 TP=2 开启专家分页时按预期拒绝。
-  [拒绝检查 run_weight_offload_pd.py:106](../test/distributed/run_weight_offload_pd.py#L106)要求 D 非零退出、错误原因匹配，且无就绪、读权重或原生 worker 日志。
+  [拒绝检查 run_weight_offload_pd.py:119](../test/distributed/run_weight_offload_pd.py#L119)要求 D 非零退出、错误原因匹配，且无就绪、读权重或原生 worker 日志。
 
 本组覆盖启动隔离。完整 P→D 请求生成、显存压力和性能测量均在本轮 91 项范围之外。
 
