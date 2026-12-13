@@ -55,6 +55,15 @@ inline int RecurrentPrefixMaxRecords(int concurrency = 0) {
     return RecurrentPrefixLimit("FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_RECORDS", capacity);
 }
 
+inline int RecurrentPrefixMinContextTokens() {
+    const char *value = std::getenv("FASTLLM_PREFIX_CACHE_MIN_CONTEXT_TOKENS");
+    if (!value || !*value) return 0;
+    char *end = nullptr;
+    long parsed = std::strtol(value, &end, 10);
+    if (end == value || *end) return 0;
+    return int(std::max(0L, std::min(long(std::numeric_limits<int>::max()), parsed)));
+}
+
 template<class Pointer, class Compatible>
 typename Pointer::element_type *FindRecurrentPrefix(const std::vector<Pointer> &items,
         const std::vector<int> &tokens, int maxLength, int exactLength, Compatible compatible) {
