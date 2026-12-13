@@ -45,6 +45,7 @@ def save_report(output, rows, metadata):
     for key in ('model', 'dtype', 'attention_dp', 'ep', 'cuda_graph', 'cache_state', 'legacy_backend',
                 'custom_calls', 'nccl_calls', 'prefix_hits', 'reused_tokens', 'evictions', 'prefix_bytes',
                 'consumed_h2d_bytes', 'weight_bytes', 'slot_bytes', 'held_bytes', 'free_bytes', 'recovered_bytes',
+                'numeric_status', 'compared_elements', 'verified_bytes', 'pool_bytes', 'max_tensor_bytes',
                 'token_mismatches', 'compared_steps', 'first_divergence_token_1based',
                 'alignment_policy', 'configuration_scope', 'topk', 'near_tie_tol', 'exact_match',
                 'token_match', 'text_match', 'candidate_match', 'near_tie_accepted_directions',
