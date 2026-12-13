@@ -7256,8 +7256,74 @@ void FastllmCudaClearBigBufferCurrentDevice() {
     FastllmCudaClearBigBufferWithRetain(300ULL * 1024ULL * 1024ULL, true);
 }
 
+namespace {
+// Only cache completed staging transfers. Other pinned allocations can still
+// belong to a CUDA graph or be in use on an unrelated stream when freed.
+struct PrefillHostPool {
+    struct Buffer { int device; void *ptr; size_t bytes; };
+    static constexpr size_t minBytes = 64ULL << 10;
+    static constexpr size_t maxBytes = 64ULL << 20;
+    std::mutex mutex;
+    std::vector<Buffer> idle;
+    size_t bytes = 0;
+
+    void clear() {
+        std::vector<Buffer> buffers;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            buffers.swap(idle);
+            bytes = 0;
+        }
+        for (const auto &buffer : buffers) FastllmCudaHostFreeSafe(buffer.ptr);
+    }
+};
+
+PrefillHostPool &GetPrefillHostPool() {
+    static auto *pool = new PrefillHostPool;
+    return *pool;
+}
+} // namespace
+
+void *fastllm::AcquirePrefillHostBuffer(size_t bytes) {
+    if (bytes < PrefillHostPool::minBytes || bytes > PrefillHostPool::maxBytes ||
+        FastllmCudaRuntimeArch() != 89) return FastllmCudaHostMalloc(bytes);
+    auto &pool = GetPrefillHostPool();
+    const int device = FastllmCudaGetDevice();
+    {
+        std::lock_guard<std::mutex> lock(pool.mutex);
+        for (auto &buffer : pool.idle) {
+            if (buffer.device != device || buffer.bytes != bytes) continue;
+            void *ptr = buffer.ptr;
+            buffer = pool.idle.back();
+            pool.idle.pop_back();
+            pool.bytes -= bytes;
+            return ptr;
+        }
+    }
+    if (void *ptr = FastllmCudaTryHostMalloc(bytes)) return ptr;
+    pool.clear();
+    return FastllmCudaHostMalloc(bytes);
+}
+
+void fastllm::ReleasePrefillHostBuffer(void *ptr, size_t bytes) {
+    if (!ptr) return;
+    if (bytes >= PrefillHostPool::minBytes && bytes <= PrefillHostPool::maxBytes &&
+        FastllmCudaRuntimeArch() == 89) {
+        auto &pool = GetPrefillHostPool();
+        const int device = FastllmCudaGetDevice();
+        std::lock_guard<std::mutex> lock(pool.mutex);
+        if (pool.idle.size() < 16 && pool.bytes + bytes <= PrefillHostPool::maxBytes) {
+            pool.idle.push_back({device, ptr, bytes});
+            pool.bytes += bytes;
+            return;
+        }
+    }
+    FastllmCudaHostFree(ptr);
+}
+
 void FastllmCudaClearBigBufferAll() {
     FastllmCudaClearBigBufferWithRetain(0, false);
+    GetPrefillHostPool().clear();
 }
 
 void FastllmCudaCopyFromHostToDevice(void *dst, void *src, size_t size) {

@@ -765,7 +765,14 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
     const int qBit0 = warp * 2;
     const int qBit1 = warp * 2 + 1;
 
-    // Load Q[64, 256] once into XOR-swizzled shQ.
+    // On SM89 put the two K128 halves of Q in separate 16 KiB regions.
+    // Once the upper half is in registers, its region can be reused for V.
+    auto qAt = [&](int r, int col8) {
+        if constexpr (Pipeline) {
+            return &shQ[(r >> 1) + (col8 >> 4) * 32][((r & 1) * 16 + (col8 & 15)) << 3];
+        }
+        return &shQ[r][col8 << 3];
+    };
 #pragma unroll
     for (int s = 0; s < 16; ++s) {
         const int i = tid + s * 128;
@@ -777,7 +784,7 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
             ? *reinterpret_cast<const uint4 *>(
                   query + (uint64_t(firstHead + h) * sequence + (qStart + q)) * 256 + (col8 << 3))
             : make_uint4(0, 0, 0, 0);
-        *reinterpret_cast<uint4 *>(&shQ[r][SwizzleCol8(r, col8) << 3]) = qVec;
+        *reinterpret_cast<uint4 *>(qAt(r, SwizzleCol8(r, col8))) = qVec;
     }
 
     float accO[32][4];
@@ -838,6 +845,13 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
         return LanePage{mask, valid ? resolveOff(false,tok) : 0, valid ? resolveOff(true,tok) : 0, valid};
     };
     if constexpr (warpPlan) {
+        unsigned cachedQ[8][4];
+        if constexpr (Pipeline) {
+#pragma unroll
+            for (int d = 0; d < 8; ++d)
+                LdMatrixX4(cachedQ[d], qAt(qLdRow, (16 + d * 2 + qLdCol8Off) ^ qSwMask));
+        }
+        auto *shV = Pipeline ? shQ + 32 : shKV;
         const uint32_t warpBitMask = 0x03030303u << (warp * 2);
         auto issueHalf = [&](bool isVal, int sStart, uint64_t laneOff, unsigned validPages) {
             const T *basePtr = static_cast<const T *>(isVal ? value : key);
@@ -848,7 +862,7 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
                 const bool valid = (validPages & (1u << s)) != 0;
                 const uint64_t off = __shfl_sync(0xffffffffu, laneOff, s) + kvCol;
                 const T *ptr = valid ? (basePtr + off) : basePtr;
-                CpAsync16Cg(&shKV[r][SwizzleCol8(r, kvCol8) << 3], ptr, valid);
+                CpAsync16Cg(&(isVal ? shV : shKV)[r][SwizzleCol8(r, kvCol8) << 3], ptr, valid);
             }
             CpAsyncCommitGroup();
         };
@@ -871,34 +885,55 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
             for (int nt = 0; nt < 4; ++nt) {
                 qk[nt][0] = 0.f; qk[nt][1] = 0.f; qk[nt][2] = 0.f; qk[nt][3] = 0.f;
             }
-            CpAsyncWaitGroup<1>();
+            // Stage V while computing QK. Each wait and CTA barrier also
+            // protects the previous tile from reuse by the next copy.
+            if constexpr (Pipeline) CpAsyncWaitGroup<0>();
+            else CpAsyncWaitGroup<1>();
             __syncthreads();
-            if (hasLo) {
-#pragma unroll 2
+            if constexpr (Pipeline) {
+                issueHalf(true, 0, laneVal, validPages);
+                issueHalf(true, 4, laneVal, validPages);
+            }
+            if (Pipeline || hasLo) {
+                constexpr int Unroll = Pipeline ? 16 : 2;
+#pragma unroll Unroll
                 for (int d8 = 0; d8 < 32; d8 += 2) {
-                    unsigned qa[4], kb01[4];
-                    LdMatrixX4(qa, &shQ[qLdRow][((d8 + qLdCol8Off) ^ qSwMask) << 3]);
+                    unsigned qa[4], kb01[4], kb23[4];
+                    if (Pipeline && d8 >= 16) {
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) qa[j] = cachedQ[d8 / 2 - 8][j];
+                    } else {
+                        LdMatrixX4(qa, qAt(qLdRow, (d8 + qLdCol8Off) ^ qSwMask));
+                    }
                     LdMatrixX4(kb01, &shKV[kLdRow01][((d8 + kLdCol8Off) ^ kSwMask) << 3]);
+                    if constexpr (Pipeline)
+                        LdMatrixX4(kb23, &shKV[kLdRow23][((d8 + kLdCol8Off) ^ kSwMask) << 3]);
                     MmaF32Full<T>(qk[0], qa, kb01[0], kb01[1]);
                     MmaF32Full<T>(qk[1], qa, kb01[2], kb01[3]);
+                    if constexpr (Pipeline) {
+                        MmaF32Full<T>(qk[2], qa, kb23[0], kb23[1]);
+                        MmaF32Full<T>(qk[3], qa, kb23[2], kb23[3]);
+                    }
                 }
             }
-            __syncthreads();
-            issueHalf(true, 0, laneVal, validPages);
-            CpAsyncWaitGroup<1>();
-            __syncthreads();
-            if (hasHi) {
+            if constexpr (!Pipeline) {
+                __syncthreads();
+                issueHalf(true, 0, laneVal, validPages);
+                CpAsyncWaitGroup<1>();
+                __syncthreads();
+                if (hasHi) {
 #pragma unroll 2
-                for (int d8 = 0; d8 < 32; d8 += 2) {
-                    unsigned qa[4], kb23[4];
-                    LdMatrixX4(qa, &shQ[qLdRow][((d8 + qLdCol8Off) ^ qSwMask) << 3]);
-                    LdMatrixX4(kb23, &shKV[kLdRow23][((d8 + kLdCol8Off) ^ kSwMask) << 3]);
-                    MmaF32Full<T>(qk[2], qa, kb23[0], kb23[1]);
-                    MmaF32Full<T>(qk[3], qa, kb23[2], kb23[3]);
+                    for (int d8 = 0; d8 < 32; d8 += 2) {
+                        unsigned qa[4], kb23[4];
+                        LdMatrixX4(qa, &shQ[qLdRow][((d8 + qLdCol8Off) ^ qSwMask) << 3]);
+                        LdMatrixX4(kb23, &shKV[kLdRow23][((d8 + kLdCol8Off) ^ kSwMask) << 3]);
+                        MmaF32Full<T>(qk[2], qa, kb23[0], kb23[1]);
+                        MmaF32Full<T>(qk[3], qa, kb23[2], kb23[3]);
+                    }
                 }
+                __syncthreads();
+                issueHalf(true, 4, laneVal, validPages);
             }
-            __syncthreads();
-            issueHalf(true, 4, laneVal, validPages);
 
             const bool hasNext = (pBase + 8 < pageCount);
             if (hasNext) current = readPage(pBase + 8);
@@ -906,7 +941,7 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
 
             unsigned pa[2][4];
             bool any0 = false, any1 = false;
-            if (hasLo || hasHi) {
+            if (Pipeline || hasLo || hasHi) {
                 float s0[8], s1[8];
                 float tm0 = -1.0e38f, tm1 = -1.0e38f;
                 uint32_t m0Bits = 0u, m1Bits = 0u;
@@ -914,15 +949,13 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
                 for (int nt = 0; nt < 4; ++nt) {
                     const int pIdx = nt * 2 + (t >> 1);
                     const uint32_t pm = __shfl_sync(0xffffffffu, laneMask, pIdx);
-                    const int shift0 = (t & 1) * 16;
-                    const uint8_t mk0 = static_cast<uint8_t>((pm >> shift0) & 0xffu);
-                    const uint8_t mk1 = static_cast<uint8_t>((pm >> (shift0 + 8)) & 0xffu);
-                    const bool a00 = ((mk0 >> qBit0) & 1u) != 0u;
-                    const bool a01 = ((mk1 >> qBit0) & 1u) != 0u;
-                    const bool a10 = ((mk0 >> qBit1) & 1u) != 0u;
-                    const bool a11 = ((mk1 >> qBit1) & 1u) != 0u;
-                    m0Bits |= (uint32_t(a00) << (nt * 2)) | (uint32_t(a01) << (nt * 2 + 1));
-                    m1Bits |= (uint32_t(a10) << (nt * 2)) | (uint32_t(a11) << (nt * 2 + 1));
+                    const unsigned bits = pm >> ((t & 1) * 16 + qBit0);
+                    const bool a00 = bits & 1u, a01 = bits & 256u;
+                    const bool a10 = bits & 2u, a11 = bits & 512u;
+                    if constexpr (!Pipeline) {
+                        m0Bits |= (uint32_t(a00) << (nt * 2)) | (uint32_t(a01) << (nt * 2 + 1));
+                        m1Bits |= (uint32_t(a10) << (nt * 2)) | (uint32_t(a11) << (nt * 2 + 1));
+                    }
                     s0[nt * 2 + 0] = a00 ? (qk[nt][0] * scaleLog2) : -1.0e38f;
                     s0[nt * 2 + 1] = a01 ? (qk[nt][1] * scaleLog2) : -1.0e38f;
                     s1[nt * 2 + 0] = a10 ? (qk[nt][2] * scaleLog2) : -1.0e38f;
@@ -942,13 +975,17 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
                 const float al0 = (!any0) ? 1.0f : ((rowMax0 <= -1.0e30f) ? 0.0f : exp2f(rowMax0 - nm0));
                 const float al1 = (!any1) ? 1.0f : ((rowMax1 <= -1.0e30f) ? 0.0f : exp2f(rowMax1 - nm1));
 
+                // Masked scores underflow to zero. On an entirely masked
+                // row subtract zero so that two sentinel values never cancel.
+                const float shift0 = Pipeline && !any0 ? 0.f : nm0;
+                const float shift1 = Pipeline && !any1 ? 0.f : nm1;
                 float ts0 = 0.f, ts1 = 0.f;
 #pragma unroll
                 for (int nt = 0; nt < 4; ++nt) {
-                    const float p00 = (m0Bits & (1u << (nt * 2 + 0))) ? exp2f(s0[nt * 2 + 0] - nm0) : 0.f;
-                    const float p01 = (m0Bits & (1u << (nt * 2 + 1))) ? exp2f(s0[nt * 2 + 1] - nm0) : 0.f;
-                    const float p10 = (m1Bits & (1u << (nt * 2 + 0))) ? exp2f(s1[nt * 2 + 0] - nm1) : 0.f;
-                    const float p11 = (m1Bits & (1u << (nt * 2 + 1))) ? exp2f(s1[nt * 2 + 1] - nm1) : 0.f;
+                    const float p00 = (Pipeline || (m0Bits & (1u << (nt * 2 + 0)))) ? exp2f(s0[nt * 2 + 0] - shift0) : 0.f;
+                    const float p01 = (Pipeline || (m0Bits & (1u << (nt * 2 + 1)))) ? exp2f(s0[nt * 2 + 1] - shift0) : 0.f;
+                    const float p10 = (Pipeline || (m1Bits & (1u << (nt * 2 + 0)))) ? exp2f(s1[nt * 2 + 0] - shift1) : 0.f;
+                    const float p11 = (Pipeline || (m1Bits & (1u << (nt * 2 + 1)))) ? exp2f(s1[nt * 2 + 1] - shift1) : 0.f;
                     ts0 += p00 + p01;
                     ts1 += p10 + p11;
                     const Vec2 h0 = E::Floats2Vec2(p00, p01);
@@ -974,17 +1011,22 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
                 }
             }
 
-            CpAsyncWaitGroup<1>();
+            if constexpr (Pipeline) CpAsyncWaitGroup<0>();
+            else CpAsyncWaitGroup<1>();
             __syncthreads();
-            if ((any0 || any1) && hasLo) {
+            if (Pipeline && hasNext) {
+                issueHalf(false, 0, current.key, nextValid);
+                issueHalf(false, 4, current.key, nextValid);
+            }
+            if (Pipeline || ((any0 || any1) && hasLo)) {
                 const int vr = vLdRow;
                 unsigned vbCur[4];
-                LdMatrixX4Trans(vbCur, &shKV[vr][(vLdCol8Off ^ vSwMask) << 3]);
+                LdMatrixX4Trans(vbCur, &shV[vr][(vLdCol8Off ^ vSwMask) << 3]);
 #pragma unroll
                 for (int j = 0; j < 32; j += 2) {
                     unsigned vbNext[4];
                     if (j + 2 < 32) {
-                        LdMatrixX4Trans(vbNext, &shKV[vr][(((j + 2) + vLdCol8Off) ^ vSwMask) << 3]);
+                        LdMatrixX4Trans(vbNext, &shV[vr][(((j + 2) + vLdCol8Off) ^ vSwMask) << 3]);
                     }
                     MmaF32Full<T>(accO[j + 0], pa[0], vbCur[0], vbCur[1]);
                     MmaF32Full<T>(accO[j + 1], pa[0], vbCur[2], vbCur[3]);
@@ -994,23 +1036,25 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
                     }
                 }
             }
-            __syncthreads();
-            if (hasNext) {
-                issueHalf(false, 0, current.key, nextValid);
-                CpAsyncWaitGroup<1>();
-            } else {
-                CpAsyncWaitGroup<0>();
+            if constexpr (!Pipeline) {
+                __syncthreads();
+                if (hasNext) {
+                    issueHalf(false, 0, current.key, nextValid);
+                    CpAsyncWaitGroup<1>();
+                } else {
+                    CpAsyncWaitGroup<0>();
+                }
+                __syncthreads();
             }
-            __syncthreads();
-            if ((any0 || any1) && hasHi) {
+            if (Pipeline || ((any0 || any1) && hasHi)) {
                 const int vr = 16 + vLdRow;
                 unsigned vbCur[4];
-                LdMatrixX4Trans(vbCur, &shKV[vr][(vLdCol8Off ^ vSwMask) << 3]);
+                LdMatrixX4Trans(vbCur, &shV[vr][(vLdCol8Off ^ vSwMask) << 3]);
 #pragma unroll
                 for (int j = 0; j < 32; j += 2) {
                     unsigned vbNext[4];
                     if (j + 2 < 32) {
-                        LdMatrixX4Trans(vbNext, &shKV[vr][(((j + 2) + vLdCol8Off) ^ vSwMask) << 3]);
+                        LdMatrixX4Trans(vbNext, &shV[vr][(((j + 2) + vLdCol8Off) ^ vSwMask) << 3]);
                     }
                     MmaF32Full<T>(accO[j + 0], pa[1], vbCur[0], vbCur[1]);
                     MmaF32Full<T>(accO[j + 1], pa[1], vbCur[2], vbCur[3]);
@@ -1020,9 +1064,9 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
                     }
                 }
             }
-            __syncthreads();
-            if (hasNext) {
-                issueHalf(false, 4, current.key, nextValid);
+            if constexpr (!Pipeline) {
+                __syncthreads();
+                if (hasNext) issueHalf(false, 4, current.key, nextValid);
             }
         }
     } else {

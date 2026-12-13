@@ -633,16 +633,20 @@ constexpr int hidden = valueHeads * headSize;
 template <typename T = half, int HK_T = HK, int HV_T = valueHeads>
 __global__ __launch_bounds__(256, 6)
 void NormalizeAndGate(const T *__restrict__ core, const T *__restrict__ z,
-                      const float *__restrict__ weight, float eps, T *__restrict__ out, bool tiledOutput) {
+                      const float *__restrict__ weight, float eps, T *__restrict__ out, bool tiledOutput,
+                      int segStart = 0) {
+    const int localTok = blockIdx.x;
+    const int tok = segStart + localTok;
     const int lane = threadIdx.x & 31;
     const int col4 = lane << 2;
     const float4 w4 = *reinterpret_cast<const float4 *>(weight + col4);
     for (int head = threadIdx.x >> 5; head < HV_T; head += blockDim.x >> 5) {
-        const size_t base = (size_t(blockIdx.x) * HV_T + head) * headSize;
+        const size_t cBase = (size_t(localTok) * HV_T + head) * headSize;
+        const size_t zBase = (size_t(tok) * HV_T + head) * headSize;
         const int outputHead = tiledOutput ? (head % (HV_T / HK_T)) * HK_T + head / (HV_T / HK_T) : head;
-        const size_t outputBase = (size_t(blockIdx.x) * HV_T + outputHead) * headSize;
-        const uint2 cRaw = __ldcs(reinterpret_cast<const uint2 *>(core + base + col4));
-        const uint2 zRaw = __ldcs(reinterpret_cast<const uint2 *>(z + base + col4));
+        const size_t outputBase = (size_t(tok) * HV_T + outputHead) * headSize;
+        const uint2 cRaw = __ldcs(reinterpret_cast<const uint2 *>(core + cBase + col4));
+        const uint2 zRaw = __ldcs(reinterpret_cast<const uint2 *>(z + zBase + col4));
         const float2 c01 = ld2(reinterpret_cast<const T *>(&cRaw.x));
         const float2 c23 = ld2(reinterpret_cast<const T *>(&cRaw.y));
         const float2 z01 = ld2(reinterpret_cast<const T *>(&zRaw.x));
@@ -912,7 +916,7 @@ bool TryResidentGdnPrompt(const Data &qkv, const Data &conv, Data &history, cons
 
     static std::atomic<int> deviceSms[64]{};
     // Cache the optional deep pipeline separately from the ordinary kernels.
-    enum { Unconfigured, Standard, Overlap };
+    enum { Unconfigured, Standard, Overlap, Sm89DeepRing };
     static std::atomic<int> configured[64]{};
     const int id = devices.front();
     if (id < 0 || id >= 64) return false;
@@ -941,6 +945,13 @@ bool TryResidentGdnPrompt(const Data &qkv, const Data &conv, Data &history, cons
                                      cudaFuncAttributeMaxDynamicSharedMemorySize,
                                      int(sizeof(ChunkShared<half, 32, 8>))) == cudaSuccess)
                 config = Overlap;
+            else
+                cudaGetLastError();
+        } else if (arch == 89 && mode == 32) {
+            if (cudaFuncSetAttribute(gdn_chunk_kernel<half, valueHeads, 32, 7>,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     int(sizeof(ChunkShared<half, 32, 7>))) == cudaSuccess)
+                config = Sm89DeepRing;
             else
                 cudaGetLastError();
         }
@@ -1125,6 +1136,44 @@ bool TryResidentGdnPrompt(const Data &qkv, const Data &conv, Data &history, cons
                 output.dataDevice = CUDA; output.dataDeviceIds = devices; output.Allocate(false);
                 fuseOutProj = false;
             }
+        }
+    }
+
+    if (arch == 89 && mode == 32 && !fuseOutProj) {
+        constexpr int kSm89SegTokens = 2048; // multiple of CK=16; 41 MiB working set fits in 72 MiB SM89 L2
+        const int segCap = std::min(tokens, kSm89SegTokens);
+        const size_t segChunksCap = (size_t(segCap) + CK - 1) / CK;
+        const size_t segPacketBytes = segChunksCap * (HK * sizeof(QkChunk) + valueHeads * sizeof(Control));
+        struct SegL2Workspace {
+            void *data = nullptr;
+            ~SegL2Workspace() { if (data) FastllmCudaFree(data); }
+        } segScratch;
+        if (FastllmCudaTryMalloc(&segScratch.data, segPacketBytes + size_t(segCap) * hidden * sizeof(half)) ==
+            FASTLLM_CUDA_TRY_MALLOC_SUCCESS) {
+            auto *qk = static_cast<QkChunk *>(segScratch.data);
+            auto *control = reinterpret_cast<Control *>(qk + HK * segChunksCap);
+            auto *core = reinterpret_cast<half *>(static_cast<char *>(segScratch.data) + segPacketBytes);
+            const bool deepRing = (config == Sm89DeepRing);
+            for (int sStart = 0; sStart < tokens; sStart += kSm89SegTokens) {
+                const int sT = std::min(kSm89SegTokens, tokens - sStart);
+                const size_t sChunks = (size_t(sT) + CK - 1) / CK;
+                gdn_prepare_kernel<half, valueHeads><<<HK * sChunks, NTH, 0, stream>>>(
+                    previous, input, convWeights, static_cast<const half *>(decay.cudaData),
+                    static_cast<const half *>(beta.cudaData), 1e-6f, sT, qk, control, sStart);
+                if (deepRing) {
+                    gdn_chunk_kernel<half, valueHeads, 32, 7><<<valueHeads * 4, 5 * 32, sizeof(ChunkShared<half, 32, 7>), stream>>>(
+                        static_cast<float *>(state.cudaData), previous, input, convWeights, qk, control, core, sT, sStart);
+                } else {
+                    gdn_chunk_kernel<half, valueHeads, 32, ST><<<valueHeads * 4, 5 * 32, sizeof(ChunkShared<half, 32, ST>), stream>>>(
+                        static_cast<float *>(state.cudaData), previous, input, convWeights, qk, control, core, sT, sStart);
+                }
+                NormalizeAndGate<half, HK, valueHeads><<<sT, 8 * 32, 0, stream>>>(
+                    core, static_cast<const half *>(z.cudaData), static_cast<const float *>(norm.cudaData),
+                    eps, static_cast<half *>(output.cudaData), tiledOutput, sStart);
+            }
+            SaveConvHistory<<<(channels + 255) / 256, 256, 0, stream>>>(input, convState, tokens);
+            AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen4 resident GDN SM89 segmented prefill failed.");
+            return true;
         }
     }
 

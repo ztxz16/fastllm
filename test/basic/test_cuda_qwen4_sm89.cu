@@ -1,8 +1,10 @@
 // Check tiled HC prefill and fused combine-RMSNorm against their reference paths.
+#include "devices/cuda/qwen4-decode-fusion.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "fastllm-cuda.cuh"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <cmath>
 #include <cstdio>
 #include <random>
 #include <stdexcept>
@@ -85,6 +87,52 @@ static void HyperPrefillTiles() {
     }
 }
 
+// One full tile and one tail row. Exercise the real fused operator, including
+// in-place residuals, four split-K partials and the large-logit gate fallback.
+static void FusedHyperPrefillTail() {
+    constexpr int rows = 1025, groups = 4, width = 2048, full = groups * width, rank = 256;
+    Data x(FLOAT32, {1, rows, full}), block(FLOAT16, {1, rows, width});
+    Data norm(FLOAT32, {full}), previous(FLOAT32, {rows, groups}), mixed(FLOAT16, block.dims);
+    Data down(FLOAT16, {rank, full}), up(FLOAT16, {full, rank});
+    Data inject(FLOAT16, {groups, full}), injection(FLOAT32, previous.dims);
+    for (auto *d : {&x, &block, &norm, &previous, &mixed, &down, &up, &inject, &injection}) Init(*d);
+    auto put = [](Data &dst, const auto &v) {
+        Cuda(cudaMemcpy(dst.cudaData, v.data(), dst.GetBytes(), cudaMemcpyHostToDevice));
+    };
+    std::vector<float> residual(x.Count(0), 1.f);
+    for (int i = 0; i < full; ++i) residual[(rows - 1) * full + i] = -3.f;
+    put(x, residual);
+    put(block, std::vector<half>(block.Count(0), __float2half(1.f)));
+    put(previous, std::vector<float>(previous.Count(0), 1.f));
+    put(norm, std::vector<float>(full, 1.f));
+    put(down, std::vector<half>(down.Count(0), __float2half(4.f / full)));
+    Cuda(cudaMemset(inject.cudaData, 0, inject.GetBytes()));
+    std::vector<half> weights(up.Count(0), __float2half(0.f));
+    for (int i = 0; i < full; ++i)
+        weights[i * rank + i % rank] = __float2half(i % 2 ? -128.f : 128.f);
+    put(up, weights);
+
+    Check(qwen4::TryFusedHyperPrefill(x, &block, &previous, norm, down, up, &inject,
+                                       groups, 0.f, x, mixed, &injection), "SM89 fused HC dispatch");
+    Cuda(cudaStreamSynchronize(cudaStreamPerThread));
+    std::vector<half> out(mixed.Count(0));
+    std::vector<float> gates(injection.Count(0));
+    Cuda(cudaMemcpy(out.data(), mixed.cudaData, mixed.GetBytes(), cudaMemcpyDeviceToHost));
+    Cuda(cudaMemcpy(gates.data(), injection.cudaData, injection.GetBytes(), cudaMemcpyDeviceToHost));
+    Cuda(cudaMemcpy(residual.data(), x.cudaData, x.GetBytes(), cudaMemcpyDeviceToHost));
+    for (float g : gates) Check(g == 1.f, "HC zero injection");
+    for (int r = 0; r < rows; ++r) {
+        const float sign = r + 1 == rows ? -1.f : 1.f;
+        for (int i = 0; i < full; ++i)
+            Check(residual[r * full + i] == 2.f * sign, "HC residual updated twice");
+        for (int i = 0; i < width; ++i) {
+            const float expected = (i % 2 == (sign < 0.f)) ? sign : 0.f;
+            Check(std::fabs(__half2float(out[r * width + i]) - expected) < .001f,
+                  "HC mixed activation mismatch");
+        }
+    }
+}
+
 static void CombineRMSNormUnrollExact() {
     // Verify the compile-time register-tile unroll matches the unfused
     // HyperCombine + GroupedRMSNorm sequence byte for byte on FP32 residual.
@@ -122,8 +170,13 @@ int main() {
         FastllmCudaSetDevice(0);
         if (FastllmCudaRuntimeArch() != 89) return 77;
         HyperPrefillTiles();
+        if (qwen4::DecodeFusion::Current().hasLocalKernels()) {
+            FusedHyperPrefillTail();
+        } else {
+            puts("SKIP fused HC tail without native SM89 fusion support");
+        }
         CombineRMSNormUnrollExact();
-        puts("PASS SM89 HC outputs match byte for byte");
+        puts("PASS SM89 HC projection and RMSNorm checks");
         return 0;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "FAIL %s\n", e.what());

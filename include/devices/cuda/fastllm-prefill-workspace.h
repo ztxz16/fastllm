@@ -5,6 +5,10 @@
 #include "devices/cuda/cudaworkspace.h"
 
 namespace fastllm {
+// Return only after the upload event has completed on this device.
+void *AcquirePrefillHostBuffer(size_t bytes);
+void ReleasePrefillHostBuffer(void *ptr, size_t bytes);
+
 // Reuse idle, unpinned warmup storage across prefill shapes.
 std::shared_ptr<CudaWorkspace> TakeIdleCudaPrefillWorkspace(size_t continuationBytes = 0);
 void *TryAllocatePrefillTemporary(int device, size_t bytes);

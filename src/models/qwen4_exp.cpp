@@ -1341,8 +1341,8 @@ namespace fastllm {
             if (ready) FastllmCudaEventSynchronize(ready);
             else ready = FastllmCudaEventCreate();
             if (hostBytes < bytes) {
-                if (host) FastllmCudaHostFree(host);
-                host = FastllmCudaHostMalloc(bytes);
+                ReleasePrefillHostBuffer(host, hostBytes);
+                host = AcquirePrefillHostBuffer(bytes);
                 hostBytes = bytes;
             }
             AssertInFastLLM(host && ready, "Qwen4 input staging allocation failed.");
@@ -1401,7 +1401,7 @@ namespace fastllm {
                 FastllmCudaEventSynchronize(ready);
                 FastllmCudaEventDestroy(ready);
             }
-            if (host) FastllmCudaHostFree(host);
+            ReleasePrefillHostBuffer(host, hostBytes);
             storage.FreeSpace();
             if (previousDevice >= 0) FastllmCudaSetDevice(previousDevice);
 #endif
@@ -11865,6 +11865,7 @@ namespace fastllm {
                 this->hcCount == 4 && this->embed_dim == 2048 && this->pleConvKernel == 4) {
                 Data localEmbedding;
                 bool consumedAsyncPle = false;
+                bool stagedFp8 = false;
                 Data *embPtr = f.pleGraphEmbedding.dims.empty() ? nullptr : &f.pleGraphEmbedding;
                 if (!embPtr && f.pleAsyncPending) {
                     const bool asyncOk = FastllmCudaQwen4WaitPinnedPleAsync(pinnedPleCtx);
@@ -11880,6 +11881,20 @@ namespace fastllm {
                     } else {
                         f.pleAsyncTokens.clear();
                         f.pleAsyncEmbedding.FreeSpace();
+                    }
+                }
+                // When the host table cannot be mapped, upload just the selected FP8 rows.
+                if (!embPtr && !pleDiskReader && !threadTpOwner && !threadTpState && deviceMap.size() <= 1 &&
+                    !hiddenStates->multiDeviceData && hostInputTokens && inputIds.dims.size() == 2 &&
+                    inputIds.dims[0] == 1 && inputIds.dims[1] >= 32 &&
+                    hostInputTokens->size() == size_t(inputIds.dims[1])) {
+                    const int dev = hiddenStates->dataDeviceIds.empty()
+                        ? FastllmCudaGetDevice() : hiddenStates->dataDeviceIds.front();
+                    Qwen4CudaDeviceGuard guard({dev});
+                    if (!EnsurePinnedPleContext(dev) && StagePackedPrefillPLE(*hostInputTokens, *requestState,
+                            requestState->pleRawFp8Staging, localEmbedding, dev)) {
+                        stagedFp8 = true;
+                        embPtr = &localEmbedding;
                     }
                 }
                 if (!embPtr) {
@@ -11939,7 +11954,12 @@ namespace fastllm {
                 nkW.ToDevice(DataDevice::CUDA, targetDeviceIds);
                 nqW.ToDevice(DataDevice::CUDA, targetDeviceIds);
                 ncW.ToDevice(DataDevice::CUDA, targetDeviceIds);
-                if (qwen4::TryFusedPlePrefillInplace(
+                if (stagedFp8) {
+                    // Keep the original FP32 projection partition and rounding of host PLE.
+                    Data value, keyNormed, queryNormed;
+                    ProjectPLEInputs(ple, *embPtr, *hiddenStates, keyNormed, queryNormed, value);
+                    RunPLEFromProjected(keyNormed, queryNormed, value, *hiddenStates, *requestState, pleOutput);
+                } else if (qwen4::TryFusedPlePrefillInplace(
                         *embPtr, *hiddenStates, keyW, valW, nkW, nqW, ncW, convWeight,
                         *requestState->pleConvHistoryTensors[requestState->pleConvHistoryIndex],
                         *requestState->pleConvHistoryTensors[nextIndex],

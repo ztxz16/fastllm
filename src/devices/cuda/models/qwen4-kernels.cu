@@ -13527,6 +13527,9 @@ bool FastllmCudaQwen4LastValidRow(const fastllm::Data &input,
 #include "qwen4-hyper-read.cuh"
 
 #include "qwen4-qsa-batch.cuh"
+#ifndef USE_ROCM
+#include "qwen4-hc-prefill-sm89.cuh"
+#endif
 
 
 #if !defined(USE_ROCM)

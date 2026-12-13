@@ -11,6 +11,7 @@
 #include "devices/cuda/qwen4-resident-gdn.h"
 #endif
 #include "devices/cuda/qwen4-fusion-backend.h"
+#include "devices/cuda/qwen4-hc-prefill-sm89.h"
 #ifdef FASTLLM_ENABLE_QWEN4_W8A16_SM120
 #include "devices/cuda/qwen4-w8a16-prefill-sm120.h"
 #endif
@@ -39,12 +40,16 @@ bool KeepPackedQsaGate() { return FastllmCudaRuntimeArch() == 75; }
 bool SupportsGdnConvPrefill() { return FastllmCudaRuntimeArch() >= 70; }
 
 bool CanFuseHyperPrefill(const Data &input, int groups) {
+    if (input.dims.size() != 3 || input.dataDeviceIds.empty()) return false;
 #ifdef FASTLLM_ENABLE_QWEN4_HC_SM120
-    return input.dims.size() == 3 && !input.dataDeviceIds.empty() &&
-           CanUseSm120HcPrefill(input.dims[1], input.dims[2], groups, input.dataDeviceIds.front());
-#else
-    return false;
+    if (CanUseSm120HcPrefill(input.dims[1], input.dims[2], groups, input.dataDeviceIds.front()))
+        return true;
 #endif
+#ifndef USE_ROCM
+    if (CanUseSm89HcPrefill(input.dims[1], input.dims[2], groups, input.dataDeviceIds.front()))
+        return true;
+#endif
+    return false;
 }
 
 bool TryFusedHyperPrefill(const Data &input, const Data *block, const Data *previous,
@@ -52,11 +57,16 @@ bool TryFusedHyperPrefill(const Data &input, const Data *block, const Data *prev
                           int groups, float eps, Data &residual, Data &mixed, Data *injection,
                           Data *mixedHalf) {
 #ifdef FASTLLM_ENABLE_QWEN4_HC_SM120
-    return TrySm120HcPrefill(input, block, previous, norm, down, up, inject,
-                            groups, eps, residual, mixed, injection, mixedHalf);
-#else
-    return false;
+    if (TrySm120HcPrefill(input, block, previous, norm, down, up, inject,
+                          groups, eps, residual, mixed, injection, mixedHalf))
+        return true;
 #endif
+#ifndef USE_ROCM
+    if (TrySm89HcPrefill(input, block, previous, norm, down, up, inject,
+                         groups, eps, residual, mixed, injection, mixedHalf))
+        return true;
+#endif
+    return false;
 }
 
 bool TryPackedHyperPrefill(const Data &input, const Data &block, const Data &previous, float eps,
