@@ -3022,7 +3022,7 @@ struct alignas(32) FastllmU32x8 { uint32_t v[8]; };
 
 __device__ __forceinline__ FastllmU32x8 FastllmFp16LdV8EvictBoth(const void *ptr) {
     FastllmU32x8 r;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && CUDART_VERSION >= 12090
     asm volatile("ld.global.L1::no_allocate.L2::evict_first.v8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
                  : "=r"(r.v[0]), "=r"(r.v[1]), "=r"(r.v[2]), "=r"(r.v[3]),
                    "=r"(r.v[4]), "=r"(r.v[5]), "=r"(r.v[6]), "=r"(r.v[7])
@@ -3038,7 +3038,7 @@ __device__ __forceinline__ FastllmU32x8 FastllmFp16LdV8EvictBoth(const void *ptr
 
 __device__ __forceinline__ FastllmU32x8 FastllmFp16LdV8CacheA(const void *ptr) {
     FastllmU32x8 r;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && CUDART_VERSION >= 12090
     asm volatile("ld.global.L1::evict_last.v8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
                  : "=r"(r.v[0]), "=r"(r.v[1]), "=r"(r.v[2]), "=r"(r.v[3]),
                    "=r"(r.v[4]), "=r"(r.v[5]), "=r"(r.v[6]), "=r"(r.v[7])
@@ -3987,11 +3987,9 @@ struct PackedHalfKey {
     }
 };
 std::mutex packedHalfMutex;
-struct PackedHalfWeight {
-    half *data;
-    bool ownsCopy;
-};
-std::map<PackedHalfKey, PackedHalfWeight> packedHalfWeights;
+// Only views installed by FastllmCudaCoalesceHalfWeights may be reused here.
+// A lookup during prefill or graph capture must never duplicate model weights.
+std::map<PackedHalfKey, half *> packedHalfWeights;
 
 bool CopyPackedHalfWeights(const PackedHalfKey &key, half *packed) {
     size_t rows = 0;
@@ -4010,7 +4008,7 @@ bool CopyPackedHalfWeights(const PackedHalfKey &key, half *packed) {
     return cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess && status == cudaSuccess;
 }
 
-half *GetPackedHalfWeights(int device, int columns, int paddedRows,
+half *FindCoalescedHalfWeights(int device, int columns, int paddedRows,
                            const fastllm::Data *const *weights, int count) {
     PackedHalfKey key{device, columns, paddedRows, {}};
     for (int i = 0; i < count; ++i) {
@@ -4020,21 +4018,7 @@ half *GetPackedHalfWeights(int device, int columns, int paddedRows,
     }
     std::lock_guard<std::mutex> lock(packedHalfMutex);
     auto existing = packedHalfWeights.find(key);
-    if (existing != packedHalfWeights.end()) return existing->second.data;
-    if (FastllmCudaGraphIsCapturingFast()) return nullptr;
-
-    half *packed = nullptr;
-    if (cudaMalloc(&packed, size_t(paddedRows) * columns * sizeof(half)) != cudaSuccess) {
-        cudaGetLastError();
-        return nullptr;
-    }
-    if (!CopyPackedHalfWeights(key, packed)) {
-        cudaFree(packed);
-        cudaGetLastError();
-        return nullptr;
-    }
-    packedHalfWeights.emplace(std::move(key), PackedHalfWeight{packed, true});
-    return packed;
+    return existing == packedHalfWeights.end() ? nullptr : existing->second;
 }
 } // namespace
 
@@ -4080,7 +4064,7 @@ bool FastllmCudaCoalesceHalfWeights(fastllm::Data *const *weights, int count) {
     auto *packed = static_cast<half *>(slices[0].cudaData);
     if (!CopyPackedHalfWeights(key, packed)) return false;
     std::lock_guard<std::mutex> lock(packedHalfMutex);
-    if (!packedHalfWeights.emplace(std::move(key), PackedHalfWeight{packed, false}).second) return false;
+    if (!packedHalfWeights.emplace(std::move(key), packed).second) return false;
     for (int i = 0; i < count; ++i) {
         FastllmCudaForceFree(weights[i]->cudaData);
         weights[i]->cudaData = slices[i].cudaData;
@@ -4089,25 +4073,12 @@ bool FastllmCudaCoalesceHalfWeights(fastllm::Data *const *weights, int count) {
     return true;
 }
 
-#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
-static void ReleaseSharedWeightFp16(const fastllm::Data *weight);
-void FastllmCudaReleasePackedHcQ8(const fastllm::Data *weight);
-void FastllmCudaReleasePackedQ6KWeight(const void *source);
-#endif
 #ifdef FASTLLM_ENABLE_BASALT_I8_SM120
 #include "basalt-i8.h"
 #endif
 void FastllmCudaReleasePackedHalfWeights(const fastllm::Data *weight) {
 #ifdef FASTLLM_ENABLE_BASALT_I8_SM120
     if (weight->isBasaltWeight) fastllm::ReleaseBasaltI8DeviceCopies(*weight);
-#endif
-#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
-    if (weight->dataType == fastllm::DATA_GGUF_FORMAT) {
-        ReleaseSharedWeightFp16(weight);
-        FastllmCudaReleasePackedHcQ8(weight);
-        if (weight->ggmlType == GGML_TYPE_Q6_K) FastllmCudaReleasePackedQ6KWeight(weight->cudaData);
-        return;
-    }
 #endif
     std::lock_guard<std::mutex> lock(packedHalfMutex);
     for (auto it = packedHalfWeights.begin(); it != packedHalfWeights.end();) {
@@ -4116,7 +4087,6 @@ void FastllmCudaReleasePackedHalfWeights(const fastllm::Data *weight) {
             ++it;
             continue;
         }
-        if (it->second.ownsCopy) cudaFree(it->second.data);
         it = packedHalfWeights.erase(it);
     }
 }
@@ -4376,7 +4346,7 @@ bool FastllmCudaHalfMultiLinear(
             if ((operation.widths[i] % 8) != 0 || ((uintptr_t(operation.outputs[i]) & 15) != 0)) aligned = false;
         }
         if (aligned) {
-            half *packedW = GetPackedHalfWeights(inputDevice, columns, operation.total, weights, count);
+            half *packedW = FindCoalescedHalfWeights(inputDevice, columns, operation.total, weights, count);
             if (packedW) {
                 if (arch == 75 && !(uintptr_t(packedW) & 15) &&
                     TrySm75MultiLinear(operation, packedW)) return true;
@@ -4795,7 +4765,7 @@ bool FastllmCudaHalfMultiLinearFusedConv1DSeq(
             if (reinterpret_cast<uintptr_t>(spec.out[j]) & 15u) return false;
         }
         const int stride = spec.tileOff[4] * 16;
-        half *w = GetPackedHalfWeights(device, columns, stride, weights, count);
+        half *w = FindCoalescedHalfWeights(device, columns, stride, weights, count);
         if (!w) return false;
         void *buffer = nullptr;
         if (FastllmCudaTryMalloc(&buffer, size_t(rows) * stride * sizeof(half)) !=
@@ -6436,93 +6406,11 @@ __global__ void SharedSigmoidMulFloat2Kernel(
     dst[size_t(row) * width2 + col] = make_float2(v.x * s, v.y * s);
 }
 
-struct SharedDequantFp16Key {
-    const fastllm::Data *owner;
-    int device;
-    const void *src;
-    int ggmlType;
-    int rows;
-    int cols;
-    bool operator==(const SharedDequantFp16Key &o) const {
-        return owner == o.owner && device == o.device && src == o.src && ggmlType == o.ggmlType &&
-               rows == o.rows && cols == o.cols;
-    }
-};
-struct SharedDequantFp16Hash {
-    size_t operator()(const SharedDequantFp16Key &k) const {
-        size_t h = std::hash<const void *>{}(k.src);
-        h ^= size_t(k.device) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-        h ^= size_t(k.ggmlType) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-        h ^= (size_t(k.rows) << 16) ^ size_t(k.cols);
-        return h;
-    }
-};
-
-std::mutex gSharedDequantFp16Mu;
-std::unordered_map<SharedDequantFp16Key, half *, SharedDequantFp16Hash> gSharedDequantFp16Cache;
-
-
 static uint64_t SharedCublasMaxRows() {
     constexpr uint64_t maxRows = 256;
     return maxRows;
 }
 
-static bool GetOrDequantSharedWeightFp16(int device, const fastllm::Data &w, const half *&out) {
-    if (w.dataType == fastllm::DataType::FLOAT16) {
-        out = static_cast<const half *>(w.cudaData);
-        return out != nullptr;
-    }
-    if (!w.isModelWeight || w.isFake || w.cudaDataBorrowed ||
-        w.dataType != fastllm::DataType::DATA_GGUF_FORMAT || w.forceGGUFFp32Dequant ||
-        w.dims.size() != 2 || w.dims[0] <= 0 || w.dims[1] <= 0) {
-        return false;
-    }
-    const ggml_type gtype = static_cast<ggml_type>(w.ggmlType);
-    auto toFp16 = ggml_get_to_fp16_cuda(gtype);
-    if (!toFp16) return false;
-
-    const SharedDequantFp16Key key{&w, device, w.cudaData, w.ggmlType, w.dims[0], w.dims[1]};
-    {
-        std::lock_guard<std::mutex> lock(gSharedDequantFp16Mu);
-        auto it = gSharedDequantFp16Cache.find(key);
-        if (it != gSharedDequantFp16Cache.end()) {
-            out = it->second;
-            return true;
-        }
-    }
-
-    if (FastllmCudaGraphIsCapturingFast()) return false;
-    half *buf = nullptr;
-    const size_t bytes = size_t(w.dims[0]) * size_t(w.dims[1]) * sizeof(half);
-    if (cudaMalloc(&buf, bytes) != cudaSuccess) {
-        cudaGetLastError();
-        return false;
-    }
-    toFp16(w.cudaData, buf, w.dims[0], w.dims[1], cudaStreamPerThread);
-    const bool ok = cudaGetLastError() == cudaSuccess && cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess;
-    if (!ok) cudaFree(buf);
-    if (!ok) return false;
-
-    std::lock_guard<std::mutex> lock(gSharedDequantFp16Mu);
-    auto [it, inserted] = gSharedDequantFp16Cache.emplace(key, buf);
-    if (!inserted) {
-        cudaFree(buf);
-    }
-    out = it->second;
-    return true;
-}
-}
-
-static void ReleaseSharedWeightFp16(const fastllm::Data *weight) {
-    std::lock_guard<std::mutex> lock(gSharedDequantFp16Mu);
-    for (auto it = gSharedDequantFp16Cache.begin(); it != gSharedDequantFp16Cache.end();) {
-        if (it->first.owner == weight) {
-            cudaFree(it->second);
-            it = gSharedDequantFp16Cache.erase(it);
-        } else {
-            ++it;
-        }
-    }
 }
 #endif
 namespace fastllm {
@@ -6530,10 +6418,10 @@ bool LaunchGgufRouterShared(const Data &input, const Data &router, const Data &u
                              const Data &gate, float scale, Data &ids, Data &scores, Data &hidden,
                              Data &gates, const void *&downPtr) {
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
-    const int device = input.dataDeviceIds.front();
-    const half *w13, *w2;
-    if (!GetOrDequantSharedWeightFp16(device, up, w13) ||
-        !GetOrDequantSharedWeightFp16(device, down, w2)) return false;
+    // Quantized shared experts use their native GGUF projection instead.
+    if (up.dataType != FLOAT16 || down.dataType != FLOAT16 || !up.cudaData || !down.cudaData) return false;
+    const half *w13 = static_cast<const half *>(up.cudaData);
+    const half *w2 = static_cast<const half *>(down.cudaData);
     SplitKWorkspace sc;
     if (!sc.PrepareRaw(8 * 256, 1)) return false;
     downPtr = w2;
@@ -6622,14 +6510,7 @@ bool FastllmCudaQwen4SharedExpert(
         }
     }
 #endif
-    const bool isGgufShared = (gateUpWeight.dataType == DataType::DATA_GGUF_FORMAT ||
-                               downWeight.dataType == DataType::DATA_GGUF_FORMAT);
-    // Keep rows<=7 on native GGUF MMVQ (saves bandwidth in small-batch decode);
-    // at rows>=8 use TC (rows=8) or cuBLAS FP16 (rows 9..256) with lossless cached FP16 weights.
     const uint64_t sharedMinRows = 8;
-    if (isGgufShared && rows < sharedMinRows) {
-        return false;
-    }
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
     const int sharedArch = FastllmCudaRuntimeArch();
     const bool sm75Shared = sharedArch == 75 && inputWidth == 2048 && intermediate == 256;
@@ -6653,30 +6534,16 @@ bool FastllmCudaQwen4SharedExpert(
     }
     const int inputDev = input.dataDeviceIds.empty() ? FastllmCudaGetDevice() : input.dataDeviceIds[0];
     for (const Data *weight : {&gateUpWeight, &downWeight}) {
-        const bool okType = (weight->dataType == DataType::FLOAT16) ||
-                            (weight->dataType == DataType::DATA_GGUF_FORMAT && rows >= sharedMinRows);
         const int wDev = weight->dataDeviceIds.empty() ? inputDev : weight->dataDeviceIds[0];
-        if (weight->dataDevice != DataDevice::CUDA || !okType || weight->multiDeviceData ||
+        if (weight->dataDevice != DataDevice::CUDA || weight->dataType != DataType::FLOAT16 || weight->multiDeviceData ||
             weight->cudaData == nullptr || wDev != inputDev ||
-            (weight->dataType == DataType::FLOAT16 &&
-             (reinterpret_cast<uintptr_t>(weight->cudaData) & 7) != 0)) {
+            (reinterpret_cast<uintptr_t>(weight->cudaData) & 7) != 0) {
             return false;
         }
     }
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
-    const half *gateUpFp16 = nullptr;
-    const half *downFp16 = nullptr;
-    if (isGgufShared) {
-        if (FastllmCudaRuntimeArch() < 80) return false;
-        const int dev = input.dataDeviceIds.empty() ? FastllmCudaGetDevice() : input.dataDeviceIds[0];
-        if (!GetOrDequantSharedWeightFp16(dev, gateUpWeight, gateUpFp16) ||
-            !GetOrDequantSharedWeightFp16(dev, downWeight, downFp16)) {
-            return false;
-        }
-    } else {
-        gateUpFp16 = static_cast<const half *>(gateUpWeight.cudaData);
-        downFp16 = static_cast<const half *>(downWeight.cudaData);
-    }
+    const auto *gateUpFp16 = static_cast<const half *>(gateUpWeight.cudaData);
+    const auto *downFp16 = static_cast<const half *>(downWeight.cudaData);
     const bool useSharedTc = rows >= sharedMinRows && rows <= sharedMaxRows && FastllmCudaRuntimeArch() >= 75 &&
         inputWidth >= 1024 && (inputWidth % 128) == 0 && (intermediate % 64) == 0 &&
         ((reinterpret_cast<uintptr_t>(gateUpFp16) |
@@ -6684,7 +6551,6 @@ bool FastllmCudaQwen4SharedExpert(
           reinterpret_cast<uintptr_t>(gateWeight.cudaData)) & 15) == 0;
     const bool fusedSwiGlu = useSharedTc && rows <= 16 && FastllmCudaRuntimeArch() >= 120;
 #else
-    if (isGgufShared) return false;
     constexpr bool fusedSwiGlu = false;
 #endif
     Data *outputs[] = {&gateUp, &hidden, &gate, &output};
@@ -8863,7 +8729,7 @@ bool RunHyperProject(void *opaque,int impl) {
             const int dev = c.input->dataDeviceIds.empty() ? FastllmCudaGetDevice() : c.input->dataDeviceIds[0];
             const Data *weights[] = {c.down, c.inject};
             paddedRows = (down + c.groups + 7) / 8 * 8;
-            packedWeight = GetPackedHalfWeights(dev, inner, paddedRows, weights, 2);
+            packedWeight = FindCoalescedHalfWeights(dev, inner, paddedRows, weights, 2);
         }
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
         const bool packedHalfHc = packedWeight && c.input->dataType == FLOAT16 &&

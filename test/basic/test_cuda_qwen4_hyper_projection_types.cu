@@ -78,9 +78,8 @@ static void HalfHyperMixInput() {
 }
 
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
-static void HyperMixPackFallback() {
-    const int arch = FastllmCudaRuntimeArch();
-    if ((arch != 89 && arch != 120) || !qwen4::DecodeFusion::Current().hasLocalKernels()) return;
+static void HyperMixOriginalWeights() {
+    if (!qwen4::DecodeFusion::Current().hasLocalKernels()) return;
     int sms = 0;
     Cuda(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
     if (sms < 64) return;
@@ -92,17 +91,16 @@ static void HyperMixPackFallback() {
     for (auto *d : {&input, &norm, &prev, &inject, &down, &up, &block, &proj}) Allocate(*d);
     for (auto *d : {&input, &norm, &prev}) Upload(*d, std::vector<float>(d->Count(0), 1.f));
     for (auto *d : {&down, &up}) Cuda(cudaMemset(d->cudaData, 0, d->GetBytes()));
-    // These columns move to another injection group if the packed buffer is read row-major.
+    // A nonzero stripe catches a transposition of stream and injection group.
     std::vector<half> weights(inject.Count(0), __float2half(0.f));
     std::fill_n(weights.begin() + 512, 32, __float2half(1.f / 32));
     Upload(inject, weights);
     Upload(block, std::vector<half>(block.Count(0), __float2half(1.f)));
-    // Keep the output projection eligible for SM89's compact layout.
     weights.assign(proj.Count(0), __float2half(0.f));
     weights[17 * k + 5] = __float2half(.5f);
     Upload(proj, weights);
 
-    // A view has the same values but cannot own a cached down pack.
+    // Both owning matrices and borrowed views must be consumed directly.
     view.FakeFrom(down, 0);
     view.Resize(down.dims);
     for (bool project : {false, true}) {
@@ -115,6 +113,9 @@ static void HyperMixPackFallback() {
         };
         Data refMix, refGate, refResidual, mix, gate, residual;
         run(true, down, refMix, refGate, refResidual);
+        Check(!down.hasSm70PackedWeights && !up.hasSm70PackedWeights &&
+              !inject.hasSm70PackedWeights && !proj.hasSm70PackedWeights,
+              "HC retained a second weight layout");
         run(false, view, mix, gate, residual);
         if (project) Compare(refResidual, residual, 0);
         Compare(refGate, gate, 0);
@@ -122,7 +123,7 @@ static void HyperMixPackFallback() {
     }
 }
 
-static void Sm89DecodeProjections(int rows) {
+static void DecodeProjections(int rows) {
     constexpr int hidden = 2048;
     Data x(FLOAT16, {rows, hidden});
     Allocate(x);
@@ -147,16 +148,21 @@ static void Sm89DecodeProjections(int rows) {
             w[i] = &weights[i];
             out[i] = &outputs[i];
         }
-        Check(FastllmCudaHalfMultiLinear(x, w, out, widths.size()), "SM89 multi projection");
+        if (rows <= 8 || FastllmCudaRuntimeArch() == 120) {
+            Check(qwen4::TryFusedDecodeProjections(x, w, out, widths.size()), "direct multi projection");
+        } else {
+            Check(FastllmCudaHalfMultiLinear(x, w, out, widths.size()), "wide multi projection");
+        }
         Cuda(cudaStreamSynchronize(cudaStreamPerThread));
         for (int i = 0; i < int(widths.size()); ++i) {
+            Check(!weights[i].hasSm70PackedWeights, "projection retained a second weight layout");
             auto matrix = Download(weights[i], weights[i].Count(0));
             auto actual = Download(outputs[i], outputs[i].Count(0));
             for (int r = 0; r < rows; ++r) {
                 const int column = (r * 269 + 37) % hidden;
                 for (int j = 0; j < widths[i]; ++j)
                     Check(__half2float(actual[r * widths[i] + j]) == __half2float(matrix[j * hidden + column]),
-                          "SM89 projection column mismatch");
+                          "projection column mismatch");
             }
         }
     }
@@ -171,10 +177,12 @@ int main() {
         HalfHyperProjectionOutput();
         HalfHyperMixInput();
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
-        HyperMixPackFallback();
-        if (FastllmCudaRuntimeArch() == 89) {
-            Sm89DecodeProjections(8);
-            Sm89DecodeProjections(32);
+        HyperMixOriginalWeights();
+        if (qwen4::DecodeFusion::Current().hasLocalKernels()) {
+            DecodeProjections(3);
+            DecodeProjections(8);
+            if (FastllmCudaRuntimeArch() == 89 || FastllmCudaRuntimeArch() == 120)
+                DecodeProjections(32);
         }
 #endif
         std::puts("Qwen4 HC projection types: PASS");
