@@ -15,6 +15,21 @@ static bool stopped(O event) {
 static O command(O s, const char *action, D fields = D()) {
     return s.attr("_command")(action, **fields);
 }
+
+/**
+ * 检查故障会话的原生进程组是否已完成回收。仅失败状态不足以证明设备资源已经释放。
+ * @param replica 已持有 condition 的本地副本，调用方仍负责核对交接身份和远端读写结束。
+ * @return 已回收时停止该副本准入，允许清理本地记录。其余情况保留原生命令及错误传播。
+ */
+static bool ReapedAfterFailure(O replica) {
+    O session = get(replica, "session");
+    if (str(get(session, "state")) != "failed" ||
+        !truth(py::getattr(session, "process_group_reaped", py::bool_(false))))
+        return false;
+    put(replica, "closed", true);
+    return true;
+}
+
 static double deadline(O s, O value) {
     return value.is_none() ? now() + real(get(get(s, "session"), "timeout")) : real(value);
 }
@@ -358,9 +373,12 @@ void BindNative(Handlers &h) {
         if (saved.is_none())
             return none();
         protocol(equal(saved[py::int_(0)], id), "export release identity mismatch");
-        s.attr("_command")("release", saved[py::int_(1)]);
+        const bool reaped = ReapedAfterFailure(s);
+        if (!reaped)
+            s.attr("_command")("release", saved[py::int_(1)]);
         exports.attr("pop")(get(id, "transfer"));
-        command(s, "usage");
+        if (!reaped)
+            command(s, "usage");
         get(s, "condition").attr("notify_all")();
         return none();
     };
@@ -370,9 +388,12 @@ void BindNative(Handlers &h) {
         Lock lock(get(s, "condition"));
         if (!equal(get(s, "active"), at(a, "identity")))
             return none();
-        command(s, "end");
+        const bool reaped = ReapedAfterFailure(s);
+        if (!reaped)
+            command(s, "end");
         put(s, "active", none());
-        command(s, "usage");
+        if (!reaped)
+            command(s, "usage");
         get(s, "condition").attr("notify_all")();
         return none();
     };
