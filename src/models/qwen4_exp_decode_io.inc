@@ -205,14 +205,14 @@ void Qwen4ExpModel::BatchGraph::CollectCandidates() {
 void Qwen4ExpModel::BatchGraph::SampleCandidates(const std::vector<ForwardState*> &frames) {
     if (candidateInvTemperatures.empty() || candidateInvTemperatures.size() != frames.size()) return;
     const size_t batch = frames.size();
-    bool anyEligible = false;
-    for (size_t b = 0; b < batch; ++b) {
+    auto eligible = [&](size_t b) {
         const auto &f = *frames[b]->work;
-        if (CanUseCandidates(f) && candidateInvTemperatures[b] == 1.f / f.generationConfig.temperature) {
-            anyEligible = true;
-            break;
-        }
-    }
+        const auto &cfg = f.generationConfig;
+        if (cfg.IsSimpleGreedy()) return !f.allVerificationTokens && !cfg.output_logits;
+        return CanUseCandidates(f) && candidateInvTemperatures[b] == 1.f / cfg.temperature;
+    };
+    bool anyEligible = false;
+    for (size_t b = 0; b < batch && !anyEligible; ++b) anyEligible = eligible(b);
     if (!anyEligible) return;
     const size_t totalCands = batch * FastllmCudaLogitsTopKCapacity;
     struct PinnedDecodeTopKHost {
@@ -244,9 +244,13 @@ void Qwen4ExpModel::BatchGraph::SampleCandidates(const std::vector<ForwardState*
     for (size_t b = 0; b < batch; ++b) {
         auto &f = *frames[b]->work;
         const float invTemp = candidateInvTemperatures[b];
-        if (!CanUseCandidates(f) || invTemp != 1.f / f.generationConfig.temperature) continue;
+        if (!eligible(b)) continue;
         const auto *candidates = hostPtr + b * FastllmCudaLogitsTopKCapacity;
-        const int k = f.generationConfig.top_k;
+        // Positive scaling preserves a strict maximum. Leave ties and masked
+        // winners to the ordinary logits path, including its tie-breaking rule.
+        const bool greedy = f.generationConfig.IsSimpleGreedy();
+        if (greedy && !(candidates[0].score > candidates[1].score)) continue;
+        const int k = greedy ? 1 : f.generationConfig.top_k;
         scores.clear();
         scores.reserve(k);
         bool ok = true;
@@ -260,7 +264,8 @@ void Qwen4ExpModel::BatchGraph::SampleCandidates(const std::vector<ForwardState*
             scores.emplace_back(candidate.score, candidate.token);
         }
         if (ok) {
-            f.batchSampledToken = LLMSamplingSortedCandidates(scores, k, f.generationConfig.top_p);
+            f.batchSampledToken = greedy ? candidates[0].token :
+                LLMSamplingSortedCandidates(scores, k, f.generationConfig.top_p);
         }
     }
 }
