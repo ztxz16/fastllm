@@ -1,10 +1,22 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 
 namespace fastllm::qwen4 {
     inline constexpr int QsaScoreTileElements = (48 << 20) / sizeof(float);
+
+    // Sparse attention can stage V at the aligned end of the float arena.
+    // Its page plan grows from the other end and must never overwrite V.
+    inline void *QsaValueTail(void *arena, size_t capacity, size_t bytes) {
+        if (!arena || !bytes || bytes > capacity) return nullptr;
+        return static_cast<uint8_t *>(arena) + ((capacity - bytes) & ~size_t(255));
+    }
+
+    inline bool QsaPlanFits(const void *plan, size_t bytes, const void *value) {
+        return reinterpret_cast<uintptr_t>(value) - reinterpret_cast<uintptr_t>(plan) >= bytes;
+    }
 
     inline int QsaScoreTileRows(int rows, int blocks) {
         int tile = std::min(rows, std::max(1, QsaScoreTileElements / blocks));

@@ -184,6 +184,10 @@ class InklingAutoTest(unittest.TestCase):
         _, large = self.plan("--kvmem", '{"max_tokens":1048576,"resident_tokens":32768,"host_mib":100352}',
                              "--kv_cache_dtype", "fp8_e4m3", "--max_batch", "1", n=1)
         self.assertEqual(large["kvmem_hot_bytes_per_rank"], 592 * 1024**2)
+        args, short = self.plan("--kvmem", "32768", "--max_context_length", "1048576",
+                                "--kv_cache_dtype", "fp8_e4m3", "--max_batch", "1", n=1)
+        self.assertEqual(short["kvmem_host_bytes"], large["kvmem_host_bytes"])
+        self.assertEqual(short["kvmem_hot_bytes_per_rank"], large["kvmem_hot_bytes_per_rank"])
         args, _ = self.plan("--kvmem", '{"resident_tokens":128}', "--max_context_length", "4096")
         self.assertEqual(json.loads(args.kvmem)["max_tokens"], 4096)
         args, _ = self.plan("--kvmem", '{"resident_tokens":128}', "--chunked_prefill_size", "1024")

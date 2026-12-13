@@ -18,7 +18,7 @@
 #include "devices/cuda/fastllm-fp8-small-sm120.h"
 #endif
 #include "devices/cuda/fastllm-fp8-fused.h"
-#include "devices/cuda/qwen4-decode-fusion.h"
+#include "devices/cuda/qwen4-sm70-fusion.h"
 #include "devices/cuda/fastllm-nvfp4-prefill.h"
 #include "devices/cuda/fastllm-cuda-gguf-projections.h"
 #include "../moe/fastllm-moe-gguf-resident.h"
@@ -98,8 +98,18 @@ DecodeFusion DecodeFusion::Current() {
 #ifdef USE_ROCM
     return DecodeFusion(0);
 #else
-    return DecodeFusion(FastllmCudaRuntimeArch());
+    const int arch = FastllmCudaRuntimeArch();
+    return DecodeFusion(arch == 75 && !hasNativeSm75Kernels() ? 0 : arch);
 #endif
+}
+
+bool DecodeFusion::NeedsHalfProjections(const std::vector<int> &devices, DataType format) {
+    if (format != FP8_E4M3 || devices.empty()) return false;
+    for (int device : devices) {
+        CudaDeviceScope guard({device});
+        if (FastllmCudaRuntimeArch() != 70) return false;
+    }
+    return true;
 }
 
 bool DecodeFusion::boundedHead() const {
@@ -135,17 +145,22 @@ void PrepareTpExpert(Data &weight, const std::string &name, const std::vector<in
 }
 
 #ifndef USE_ROCM
-bool CanShardPleProjections(const Data &key, const Data &value, const Data &residual,
-                            int device, int rows, int embedding) {
+PleSharding SelectPleSharding(const Data &key, const Data &value, const Data &residual,
+                               int device, int rows, int embedding) {
     auto matrix = [&](const Data &w, int width) {
         return w.dataDevice == CUDA && w.dataType == FLOAT16 && w.cudaData && !w.multiDeviceData &&
                w.dims.size() == 2 && w.dims[0] == width && w.dims[1] == embedding &&
                w.dataDeviceIds.size() == 1 && w.dataDeviceIds.front() == device &&
                (reinterpret_cast<uintptr_t>(w.cudaData) & 15) == 0;
     };
-    return matrix(key, 8192) && matrix(value, 2048) &&
-           residual.dataDevice == CUDA && residual.dataType == FLOAT32 && residual.cudaData &&
-           residual.dims.size() == 3 && residual.dims[0] == 1 && residual.dims[1] == rows && residual.dims[2] == 8192;
+    if (residual.dataDevice != CUDA || residual.dataType != FLOAT32 || !residual.cudaData ||
+        residual.dims.size() != 3 || residual.dims[0] != 1 || residual.dims[1] != rows ||
+        residual.dims[2] != 8192) return PleSharding::None;
+    if (matrix(key, 8192) && matrix(value, 2048)) {
+        return CanShardSm75HalfPle(key, value, device, rows) ? PleSharding::Direct : PleSharding::Staged;
+    }
+    return embedding == 2048 && CanShardSm75Fp8Ple(key, value, device, rows)
+        ? PleSharding::Direct : PleSharding::None;
 }
 
 bool TryTopExperts(const Data &input, const Data &weight, int top, bool normalize,
@@ -379,6 +394,13 @@ static bool TryMultiLinear(const Data &input, const Data *const *weights,
     const uint64_t inputCount = input.Count(0);
     if (inputCount / columns > INT_MAX) return false;
     const int rows = (int)(inputCount / columns);
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+    if (!isBf16 && count == 4 && rows > 0 && rows <= 8 && weights[0] && weights[0]->dataType == FP8_E4M3) {
+        CudaDeviceScope guard(input.dataDeviceIds);
+        return DecodeFusion::Current().fusedFp8Projections() &&
+               TryFusedDecodeProjections(input, weights, outputs, count);
+    }
+#endif
     if (rows < 1 ||
         inputCount != (uint64_t)rows * columns) {
         return false;
@@ -881,6 +903,15 @@ bool TryProjectGdnFusedConvSeq(Data &input, Data &qkvWeight, Data &zWeight,
     if (convWeight.dataDevice != CUDA || convWeight.dataType != FLOAT32 || !convWeight.cudaData) return false;
     CudaDeviceScope guard(devices);
     const int arch = FastllmCudaRuntimeArch();
+#ifndef USE_ROCM
+    if (allFp16 && arch == 75 && deviceSpec && rows.size() == 1 &&
+        rows[0].startRow == 0 && rows[0].seqLen == 8 && input.dims[1] == 8 && input.dims[2] == 2048) {
+        Data *outputs[4] = {&convolved, &z, &beta, &alpha};
+        return convWeight.Count(0) == uint64_t(qkvWeight.dims[0]) * 4 &&
+            TryFusedDecodeProjections(input, weights, outputs, 4, deviceSpec,
+                                      static_cast<const float *>(convWeight.cudaData), 8);
+    }
+#endif
     if (allFp16 && arch < 120) return false;
     if (allFp8 && arch < 75) return false;
     int endRow = 0;

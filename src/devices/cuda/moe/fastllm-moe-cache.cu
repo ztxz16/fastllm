@@ -39,6 +39,7 @@
 #include "devices/moe_frequency_policy.h"
 #include "devices/cuda/fastllm-cuda-moe-policy.h"
 #include "devices/cuda/fastllm-cuda-moe-prefill.h"
+#include "devices/cuda/qwen4-sm70-fusion.h"
 #include "devices/cuda/cudaworkspace.h"
 #ifdef USE_NUMAS
 #include "devices/numas/numasdevice.h"
@@ -1313,6 +1314,7 @@ void ReleaseDeviceCache(DeviceCache &cache) {
         cudaSetDevice(cache.device);
     }
     if (cache.admissionStream) cudaStreamSynchronize(cache.admissionStream);
+    cache.ordinaryPrefill.reset();
     cache.nativeMailbox.reset();
     cache.hybrid.reset();
     cache.batchHybrid.reset();
@@ -1339,7 +1341,6 @@ void ReleaseDeviceCache(DeviceCache &cache) {
     if (cache.frequencyUploadEnd) cudaEventDestroy(cache.frequencyUploadEnd);
     if (cache.frequencyReadersDone) cudaEventDestroy(cache.frequencyReadersDone);
     cudaFreeHost(cache.frequencyHostChanges);
-    cache.ordinaryPrefill.reset();
     if (cache.admissionStream) cudaStreamDestroy(cache.admissionStream);
     cache = DeviceCache();
 }
@@ -2083,11 +2084,11 @@ __device__ __forceinline__ float ReduceVirtual64(
     return half + __shfl_sync(0xffffffffu, half, 16);
 }
 
-template <typename T, int RowPairsPerBlock, bool Vector2048x512 = false>
+template <typename T, int RowPairsPerBlock, bool Vector2048x512 = false, int RoutesPerToken = 0>
 __global__ void FastllmNVFP4OffloadGateExactWideKernel(
         const T *input, const int32_t *routeSlots,
-        const uint8_t *records, T *output, int topk, int hidden, int inter,
-        int scaleCols, size_t recordStride, size_t scalesOffset) {
+        const uint8_t *records, T *output, int routes, int hidden, int inter,
+        int scaleCols, size_t recordStride, size_t scalesOffset, const uint64_t *slotOffsets = nullptr) {
     if constexpr (Vector2048x512) {
         hidden = 2048;
         inter = 512;
@@ -2102,15 +2103,21 @@ __global__ void FastllmNVFP4OffloadGateExactWideKernel(
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * RowPairsPerBlock + warp;
     const int route = blockIdx.y;
-    if (warp >= RowPairsPerBlock || row >= inter || route >= topk) {
+    if (warp >= RowPairsPerBlock || row >= inter || route >= routes) {
         return;
     }
     const int slot = routeSlots[route];
     if (slot < 0) {
         return;
     }
-    const uint8_t *record = records +
-        static_cast<size_t>(slot) * recordStride;
+    // The scalar launch has one input vector. A dense verifier has one
+    // input per top-k group and may use a cache with nonuniform slot offsets.
+    size_t offset = size_t(slot) * recordStride;
+    if constexpr (RoutesPerToken > 0) {
+        input += size_t(route / RoutesPerToken) * hidden;
+        if (slotOffsets) offset = slotOffsets[slot];
+    }
+    const uint8_t *record = records + offset;
     const float *globalScales = reinterpret_cast<const float *>(
         record + scalesOffset);
     float gateLow = 0.0f, gateHigh = 0.0f;

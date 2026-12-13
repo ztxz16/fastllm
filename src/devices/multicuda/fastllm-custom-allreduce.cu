@@ -4132,6 +4132,18 @@ bool FastllmCudaCustomAllReduce(void *data, void *dest, int count,
     return RunCustomArCandidate(data, dest, count, dataType, deviceId, true);
 }
 
+bool FastllmCudaCustomBroadcastFp32(const void *send, void *recv, int count, int device) {
+    if (FastllmCudaRuntimeArch() != 75) return false;
+    auto &state = GetCustomArState();
+    CustomArCallLease lease;
+    int rank = -1;
+    if (!lease.Acquire(state, size_t(count) * sizeof(float), fastllm::FLOAT32, device, true, rank) ||
+        !state.taggedPeer || !state.taggedPeer->TryBroadcastFp32(send, recv, count, rank)) return false;
+    // Never retry with NCCL once either rank has submitted a tagged collective.
+    if (cudaPeekAtLastError() != cudaSuccess) FastllmCudaSetThreadError();
+    return true;
+}
+
 // The consumer lives on the first device. Peers publish their BF16 inputs
 // and keep them alive through the final barrier without reading other shards.
 bool FastllmCudaCustomReduceOwnerBF16(void *data, int count, int owner, int device) {

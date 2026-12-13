@@ -22,6 +22,47 @@ def _positive_int(value: str) -> int:
         raise argparse.ArgumentTypeError("must be a positive integer")
     return value
 
+def _kvmem_arg(value: str) -> str:
+    try:
+        parsed = json.loads(value)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict):
+        return value
+    if type(parsed) is int and 0 < parsed <= 2147483647:
+        return json.dumps({"resident_tokens": parsed, "host_mib": "auto"})
+    raise argparse.ArgumentTypeError("expected a positive 32-bit resident token count or a JSON object")
+
+def _kvmem_options(args, model):
+    options = json.loads(args.kvmem)
+    if not isinstance(options, dict):
+        raise ValueError("--kvmem must be a positive integer or a JSON object")
+    if args.kv_cache_limit not in ("", "auto"):
+        raise ValueError("Use KVMem resident_tokens instead of --kv_cache_limit")
+    if args.chunked_prefill_size > 0:
+        options.setdefault("prefill_tokens", args.chunked_prefill_size)
+    if (options.get("host_mib") == "auto" and "resident_tokens" in options
+            and "max_tokens" not in options and options.get("enabled", True)):
+        # The configured window is per request. --tokens bounds the shared
+        # pool, so one request can use up to the entire pool, not pool / batch.
+        context = model.get_max_input_len()
+        if args.tokens > 0:
+            context = min(context, args.tokens)
+        options["max_tokens"] = context
+        resident = options["resident_tokens"]
+        if type(resident) is not int or not 0 < resident <= context:
+            raise ValueError("--kvmem resident tokens exceed the available context")
+        if model.get_type() == "qwen4_exp" and resident % 4:
+            raise ValueError("Qwen4 --kvmem resident tokens must be divisible by 4")
+        if model.get_type() in ("qwen3", "qwen3_5"):
+            # Sparse attention needs room for sink, recent, prefill and one
+            # boundary page before reserving any pages for retrieval.
+            page = args.page_size if args.page_size > 0 else 128
+            remaining = (resident - options.get("sink_tokens", 128) - options.get("recent_tokens", 2048)
+                         - options.get("prefill_tokens", 512) - page)
+            options.setdefault("retrieval_tokens", max(0, min(4096, remaining)))
+    return options
+
 def _probability(value: str) -> float:
     try:
         result = float(value)
@@ -1043,8 +1084,8 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
                         help='Naive DSA TP Indexer 存储；layer_shard 将各层权重和 K 缓存轮流放到一张卡，广播 TopK，降低显存占用；context_shard 按上下文分片并合并全局 TopK，支持纯显存 KV 和 KVMem；默认各卡复制')
     parser.add_argument('--kv_cache_dtype', type = str, default = "auto", help = 'KV Cache类型，可使用auto、float16、bfloat16、fp8_e4m3或fp4。Qwen3.5/Qwen4 CUDA、DeepSeek-V4.1 和 Naive CUDA TP/Attention DP 支持 fp4；Naive 仅压缩 DSA KV，SWA/Indexer 保持 FP8。')
     parser.add_argument('--cuda_embedding', action = 'store_true', help = '在cuda上进行embedding')
-    parser.add_argument('--kvmem', type=str, default=None,
-                        help='启用主机 KV 缓存；JSON 参数，如 {"max_tokens":32768,"retrieval_interval":64}。默认关闭（--auto 可按预算启用 Qwen4 精确换页），Qwen3/3.5 单请求稀疏检索；Qwen4/QSA 混合推理精确换页；MiMo/Naive CUDA TP 支持多请求精确 DSA KV 缓存，需先设置 --max_batch')
+    parser.add_argument('--kvmem', type=_kvmem_arg, default=None, metavar='TOKENS|JSON',
+                        help='每个请求每层在显存中保留的热 KV token 上限，如 4096，主存 KV 预算自动计算。也可传 JSON。Qwen4 精确换页，Qwen3/3.5 单请求稀疏检索，MiMo/Naive CUDA TP 需设置 --max_batch')
     parser.add_argument('--kv_cache_limit', type = str, default = "auto",  help = 'kv缓存最大使用量')
     parser.add_argument('--kernel-tune', choices=('off', 'quick', 'cache'), default=None,
                         help='Kernel selection: off, bounded warmup measurement (quick), or cached plans; default depends on the --auto placement, otherwise off')
@@ -1278,7 +1319,10 @@ def make_normal_llm_model(args, startup_progress = None):
                         continue
                     if (it == "FASTLLM_ACTIVATE_NUMA" or it == "FASTLLM_NUMA_THREADS"):
                         os.environ[it] = str(args_config[it])
-                    setattr(args, it, args_config[it])
+                    value = args_config[it]
+                    if it == "kvmem" and value is not None:
+                        value = _kvmem_arg(value if isinstance(value, str) else json.dumps(value))
+                    setattr(args, it, value)
                 args._auto_explicit = sorted(explicit)
 
     if getattr(args, "autotune", False):
@@ -2444,14 +2488,7 @@ def make_normal_llm_model(args, startup_progress = None):
         if (args.chunked_prefill_size > 0):
             model.set_chunked_prefill_size(args.chunked_prefill_size)
         if getattr(args, "kvmem", None) is not None:
-            kvmem_options = json.loads(args.kvmem)
-            if not isinstance(kvmem_options, dict):
-                raise ValueError("--kvmem must be a JSON object")
-            if args.kv_cache_limit not in ("", "auto"):
-                raise ValueError("Use KVMem resident_tokens instead of --kv_cache_limit")
-            if args.chunked_prefill_size > 0:
-                kvmem_options.setdefault("prefill_tokens", args.chunked_prefill_size)
-            model.set_kvmem(**kvmem_options)
+            model.set_kvmem(**_kvmem_options(args, model))
         if prefill_batch_auto and attention_dp > 1:
             # Resolve from the native model after chunk/KVMem configuration and
             # before warmup reserves workspaces and the remaining KV capacity.

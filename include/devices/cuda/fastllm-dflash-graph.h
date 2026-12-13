@@ -25,6 +25,11 @@ bool FastllmCudaDFlashConvAddRmsNorm(const fastllm::Data &source, const fastllm:
                                      const fastllm::Data &normWeight, fastllm::Data &normOut,
                                      int blockSize, int groupSize, float eps);
 
+// Preserve the draft's FP16 matmul boundary even when reading/writing BF16.
+bool FastllmCudaDFlashNvfp4Sm75(const fastllm::Data &input, const fastllm::Data &weight,
+                                fastllm::Data &output, const std::vector<fastllm::Data> *features = nullptr);
+bool FastllmCudaDFlashNvfp4SwigluSm75(const fastllm::Data &input, const fastllm::Data &weight,
+                                      fastllm::Data &output);
 bool FastllmCudaDFlashPackSm70(const fastllm::Data &weight, fastllm::Data &packed);
 bool FastllmCudaDFlashProjectSm70(const fastllm::Data &input, const fastllm::Data &packed,
                                  const fastllm::Data &weight, fastllm::Data &output,
@@ -42,6 +47,7 @@ struct FastllmDFlashKvView {
     int keyStride, valueStride, tokens;
 };
 
+bool FastllmCudaDFlashCanWriteProposalKv(int batch);
 bool FastllmCudaDFlashPrepareQKVFused(
         const fastllm::Data &qkv,
         const fastllm::Data &qNormWeight,

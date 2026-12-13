@@ -1261,6 +1261,28 @@ bool TryFastllmCudaBlockFp8LinearAdd(
         static_cast<__nv_bfloat16 *>(output.cudaData), n, m, k, weight.blockK, isMarlin, true, cudaStreamPerThread);
 }
 
+// Two vocabulary tiles per block amortize the FP32 activation tile loads.
+// Keep the exact four-warp K order, including the FP32 outlier correction.
+static __global__ __launch_bounds__(256) void Sm75FloatVocab(
+        const float *x, const FloatTile *tiles, FloatProjectionWeight w, float *out) {
+    const int group = threadIdx.x / 128, tid = threadIdx.x % 128;
+    const int warp = tid / 32, lane = tid % 32;
+    const int cb = (blockIdx.x * 2 + group) * 16;
+    w.inner = 2048;
+    float sum[4] = {};
+    for (int kb = warp; kb < 16; kb += 4)
+        FloatTileDot<false>(w, x, tiles[kb], 0, cb, kb, 8, sum);
+    __shared__ float4 partial[2][4][32];
+    partial[group][warp][lane] = {sum[0], sum[1], sum[2], sum[3]};
+    __syncthreads();
+    const int r = tid / 16, c = tid % 16;
+    float y = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+        y += reinterpret_cast<const float *>(&partial[group][i][(c & 7) * 4 + r / 2])[(c / 8) * 2 + r % 2];
+    out[r * w.columns + cb + c] = y;
+}
+
 bool TryFastllmCudaBlockFp8FloatLinear(
     const Data &input, Data &weight, const Data &bias, Data &output)
 {
@@ -1317,7 +1339,12 @@ bool TryFastllmCudaBlockFp8FloatLinear(
         auto *tiles = static_cast<FloatTile *>(scratch.ptr);
         const auto *x = static_cast<const float *>(input.cudaData);
         PackFloatInput(x, tiles, n, m, isMarlin);
-        LaunchFloatTileLinear(x, tiles, w, isMarlin, static_cast<float *>(output.cudaData), n, biasPtr);
+        if (n == 8 && m == 2048 && k >= 65536 && k % 32 == 0 && !isMarlin && !biasPtr &&
+            FastllmCudaRuntimeArch() == 75) {
+            Sm75FloatVocab<<<k / 32, 256, 0, cudaStreamPerThread>>>(x, tiles, w, static_cast<float *>(output.cudaData));
+        } else {
+            LaunchFloatTileLinear(x, tiles, w, isMarlin, static_cast<float *>(output.cudaData), n, biasPtr);
+        }
         return cudaGetLastError() == cudaSuccess;
     }
     auto launch = [&](auto rowCount, auto marlinTag) {

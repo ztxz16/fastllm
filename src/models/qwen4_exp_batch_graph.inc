@@ -288,6 +288,7 @@ struct Qwen4ExpModel::BatchGraph {
     int minWarmups = 1;
     uint64_t dpGeneration = 0;
     Qwen4ExpModel *tpModel = nullptr;
+    void *draftReady = nullptr;
     ~BatchGraph() { Reset(); }
     void Reset() {
         if (targetWorkspace && targetWorkspace->pleHistoryOwner == this)
@@ -313,6 +314,11 @@ struct Qwen4ExpModel::BatchGraph {
         inGraphTopKBounded = false;
         inGraphTopKCertK = 0;
         inGraphTopKEventValid = false;
+        if (draftReady) {
+            Qwen4CudaDeviceGuard g({device});
+            FastllmCudaEventDestroy(draftReady);
+            draftReady = nullptr;
+        }
         if (inGraphTopKReadyEvent) {
             Qwen4CudaDeviceGuard g({device});
             FastllmCudaEventDestroy(inGraphTopKReadyEvent);

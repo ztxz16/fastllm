@@ -101,7 +101,7 @@ struct TaggedPeerView {
     }
 };
 
-template <int Ranks, typename T = __nv_bfloat16, bool Multicast = false>
+template <int Ranks, typename T = __nv_bfloat16, bool Multicast = false, bool Broadcast = false>
 __global__ void FastllmCustomTaggedAllReduceKernel(
         const void *input, void *output,
         char *local, uint64_t *epochs,
@@ -119,11 +119,14 @@ __global__ void FastllmCustomTaggedAllReduceKernel(
     const int first = blockIdx.x * blockDim.x + threadIdx.x;
     const int stride = gridDim.x * blockDim.x;
     const int payloadWords = std::is_same_v<T, float> ? count : count / 2;
-    constexpr int sweepWords = std::is_same_v<T, half> ? kVoltaTaggedMaxElements / 2 : kTaggedPeerMaxElements * 3 / 2;
+    constexpr int sweepWords = (Broadcast || std::is_same_v<T, half>) ? kVoltaTaggedMaxElements / 2 : kTaggedPeerMaxElements * 3 / 2;
     const int words = clearUnused ? sweepWords : payloadWords;
     for (int i = first; i < words; i += stride) {
-        uint64_t word = i < payloadWords
-            ? (uint64_t(reinterpret_cast<const uint32_t *>(input)[i]) << 32) | tag : 0;
+        // The receiver also publishes its tag. Both ranks still consume
+        // every publication before reusing a frame, including at epoch wrap.
+        const uint32_t bits = i < payloadWords && (!Broadcast || rank == 0)
+            ? reinterpret_cast<const uint32_t *>(input)[i] : 0;
+        const uint64_t word = i < payloadWords ? (uint64_t(bits) << 32) | tag : 0;
         TaggedPeerStore<Ranks, Multicast>(base + rank * slotBytes + i * 8, word, peers);
     }
     for (int i = first; i < payloadWords; i += stride) {
@@ -138,7 +141,10 @@ __global__ void FastllmCustomTaggedAllReduceKernel(
                 ready = ready && uint32_t(values[peer]) == tag;
             }
         } while (!ready);
-        if constexpr (std::is_same_v<T, float>) {
+        if constexpr (Broadcast) {
+            static_assert(Ranks == 2 && std::is_same_v<T, float>);
+            static_cast<uint32_t *>(output)[i] = uint32_t(values[0] >> 32);
+        } else if constexpr (std::is_same_v<T, float>) {
             float sum = __uint_as_float(uint32_t(values[0] >> 32));
 #pragma unroll
             for (int peer = 1; peer < Ranks; ++peer)
@@ -402,6 +408,19 @@ public:
 
     bool IsVoltaReady() const { return ready && (devices.size() == 2 || devices.size() == 4); }
 
+    bool TryBroadcastFp32(const void *input, void *output, int count, int rank) const {
+        if (!ready || !turingPair) return false;
+        constexpr int capacity = kVoltaTaggedMaxElements / 2;
+        for (int offset = 0; offset < count; offset += capacity) {
+            FastllmCustomTaggedAllReduceKernel<2, float, false, true>
+                <<<kTaggedPeerBlocks, kTaggedPeerThreads, 0, cudaStreamPerThread>>>(
+                    static_cast<const float *>(input) + offset, static_cast<float *>(output) + offset,
+                    peers.data[rank], epochs[rank], std::min(count - offset, capacity),
+                    rank, slotBytes, frameBytes, peers);
+        }
+        return true;
+    }
+
     bool TryLaunchVoltaHalf(const void *input, void *output, int count, int rank) const {
         if (!ready || (devices.size() != 2 && devices.size() != 4) ||
             count < 16384 || count > kVoltaTaggedMaxElements || count % 64) return false;
@@ -435,7 +454,7 @@ public:
     void ReleaseAfterDrain() { Release(false); }
 
 private:
-    bool ready = false, verifySm103 = false;
+    bool ready = false, verifySm103 = false, turingPair = false;
     TaggedPeerPointers peers{};
     std::unique_ptr<TaggedMulticastMemory> multicast;
     std::array<uint64_t *, 8> epochs{};
@@ -456,7 +475,10 @@ private:
                 return false;
             if (volta) {
                 if (major != 7 || cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess ||
-                    minor != 0) return false;
+                    (minor != 0 && !(minor == 5 && requested.size() == 2))) return false;
+                // Both ranks must select the same peer protocol.
+                if (device == requested.front()) turingPair = minor == 5;
+                else if (turingPair != (minor == 5)) return false;
             } else {
                 if (major != 9 && !(major == 10 && enableVerify &&
                     cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess &&
@@ -467,7 +489,7 @@ private:
             // FP32 scatter/reduce/gather has dependencies between CTAs. Keep
             // the bounded grid resident even on devices with reduced SM counts.
             if (cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount,
-                                       device) != cudaSuccess || multiprocessors < kTaggedPeerBlocks)
+                                       device) != cudaSuccess || multiprocessors < (volta && minor == 5 ? 64 : kTaggedPeerBlocks))
                 return false;
             for (int peer : requested) {
                 if (peer == device) continue;

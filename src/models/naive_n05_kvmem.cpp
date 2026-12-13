@@ -41,6 +41,7 @@ void NaiveN05FlashModel::ConfigureKvMem(const KvMemConfig &config) {
     if (tokens < perRequest || tokens < uint64_t(owners) * page || tokens > INT_MAX || bytes > config.hostBytes)
         throw std::invalid_argument("MiMo KVMem token pool must fit one max_tokens request, one page per graph slot, and the host budget");
     kvMemConfig = config;
+    if (config.hostBytes == UINT64_MAX) kvMemConfig.hostBytes = bytes;
     max_positions = std::min(max_positions, config.maxTokens);
     tokensLimit = promptLimit = (int)tokens;
 #endif

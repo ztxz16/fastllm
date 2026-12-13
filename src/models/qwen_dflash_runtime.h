@@ -81,6 +81,8 @@ namespace fastllm {
         void BindTp2DraftHeads(const std::vector<int> &devices, const std::vector<Data*> &lmHeadShards) {
             PrepareDFlashTp2DraftHeads(devices, lmHeadShards);
         }
+        int DraftableAfterCommit(const std::vector<QwenDFlashSession*> &sessions,
+                                 const std::vector<int> &committed) const;
         bool HasTp2DraftHeads() const { return bool(dflashPeerHeadCache); }
         bool UsesTp2PeerDraftHead(const std::vector<const GenerationConfig*> &configs) const {
             if (!HasTp2DraftHeads() || configs.empty()) return false;
@@ -161,6 +163,16 @@ namespace fastllm {
         QwenDFlashRuntime::Session proposal;
         std::vector<Data> features;
     };
+
+    inline int QwenDFlashRuntime::DraftableAfterCommit(const std::vector<QwenDFlashSession*> &sessions,
+                                                        const std::vector<int> &committed) const {
+        int count = 0;
+        for (size_t i = 0; i < sessions.size(); ++i) {
+            const int64_t next = int64_t(sessions[i]->proposal.committedTokens) + committed[i];
+            if (Qwen35DFlashDraftFitsContext(max_positions, dflashCheckpointBlockSize, next)) ++count;
+        }
+        return count;
+    }
 
     inline void QwenDFlashRuntime::SetBatchPendingProposals(DraftBatchAsync &state) const {
 #ifdef USE_CUDA

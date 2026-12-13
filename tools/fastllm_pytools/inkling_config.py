@@ -405,7 +405,7 @@ def resolve(args, query_gpu, hardware=None, ram=None, use_numa=None):
                            + local_layers * min(draft_hot, aligned(draft["sliding_window_size"])))
             hot_kv += batch * draft_slots * draft_pair
             tables += batch * draft_layers * (draft_tokens // page) * 8
-        if host_kv > kvmem.get("host_mib", 8192) * MiB:
+        if kvmem.get("host_mib") != "auto" and host_kv > kvmem.get("host_mib", 8192) * MiB:
             raise ValueError(f"KVMem needs {math.ceil(host_kv / MiB)} MiB of host KV for max_batch={batch}")
         if "prefill_tokens" in kvmem:
             if type(kvmem["prefill_tokens"]) is not int or kvmem["prefill_tokens"] < 1:

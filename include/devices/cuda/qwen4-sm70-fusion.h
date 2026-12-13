@@ -4,6 +4,8 @@
 namespace fastllm::qwen4 {
 
 #if defined(USE_CUDA) && !defined(USE_ROCM)
+bool Sm70StrictReduction();
+
 void ReleaseSm70PackedWeights(Data &owner);
 void RetireSm70ScaleTables(uint8_t **gate, uint8_t **down);
 
@@ -22,6 +24,8 @@ bool TrySm70DFlashPrecomputeAllKv(
     Data &outAllKv,
     bool tp4FcSharded = false);
 
+bool CanShardSm75HalfPle(const Data &key, const Data &value, int deviceId, int rows);
+bool CanShardSm75Fp8Ple(const Data &key, const Data &value, int deviceId, int rows);
 // SM70 TP4 direct NVLink P2P ring-buffer transport for parallel Draft LM Head (2..4 ranks).
 bool FastllmSm70Tp4DraftHeadSend(const void *hiddenData, size_t bytes);
 bool FastllmSm70Tp4DraftHeadRecv(void *packedPeerDst, size_t perPeerBytes);
@@ -51,9 +55,10 @@ bool FastllmSm70Tp4DraftRootWaitSumConvAddRmsNorm(const Data &localPartial, Data
                                                   bool doHeadBroadcast,
                                                   Data *headFp16Out = nullptr);
 
-// Single-kernel SM70 exact FP16 DFlash TopK (replaces Memset + RadixTopK + StableSort + GatherHalfScores).
+// Exact FP16 DFlash TopK. The caller supplies zeroed, stream-local scratch.
 bool TrySm70DFlashTopK1(const void *logitsHalf, int *outIds, float *outScores,
-                        int rows, int channels, int topk, int globalIdOffset, int deviceId);
+                        int rows, int channels, int topk, int globalIdOffset,
+                        void *scratch, size_t scratchBytes);
 
 // Fused SM70 BF16 x (FP16|BF16) -> FP32 (BF16-rounded) small-row Linear for DFlash candidate selector projection.
 bool TrySm70LinearBf16Fp16ToFp32(const Data &input, const Data &weight, Data &output, int deviceId);

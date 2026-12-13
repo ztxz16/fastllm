@@ -63,6 +63,23 @@ struct FastllmMtpProposalView {
     const float *logsumexp;
     const int *tokens;
 };
+
+struct FastllmCudaTopKCandidate;
+struct FastllmMtpVerifyShard {
+    const FastllmCudaTopKCandidate *top;
+    const float *mass;
+    int start;
+};
+
+#ifndef USE_ROCM
+// Keep full softmax mass on each shard for top-p before top-k.
+bool FastllmCudaMtpCanVerifyShards(int count, int rows, int topK, float topP);
+bool FastllmCudaMtpPrepareVerifyShard(FastllmMtpVerifyShard &out, const float *logits, int start,
+    int width, int rows, const FastllmCudaTopKCandidate *top, void *scratch, size_t bytes);
+bool FastllmCudaMtpVerifyShards(const FastllmMtpVerifyShard *shards, int count,
+    FastllmMtpProposalView q, int vocab, int rows, int topK, float topP, int *tokens, int &accepted);
+#endif
+
 struct FastllmMtpDraftOutput {
     float *logits;
     float *logsumexp;
@@ -70,6 +87,25 @@ struct FastllmMtpDraftOutput {
     float *floatToken;
     float *peakProbability = nullptr;
 };
+
+// A contiguous vocabulary slice and optional graph inputs for its next proposal.
+struct FastllmMtpDraftShard {
+    const float *logits;
+    int start;
+    float *token = nullptr;
+    float *position = nullptr;
+    int *length = nullptr;
+};
+
+struct FastllmMtpDraftStep {
+    int position;
+    int length;
+};
+
+// Without a host token the caller orders shard reuse after the sampling stream.
+bool FastllmCudaMtpSampleDraftShards(const FastllmMtpDraftShard *shards, int count, const FastllmMtpDraftOutput &out,
+                                    float temperature, int vocab, int *hostToken,
+                                    const FastllmMtpDraftStep *next = nullptr);
 
 // Proposal logits are cached AFTER temperature, before normalization. All
 // outputs stay on the current CUDA stream; the caller owns their lifetime.

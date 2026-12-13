@@ -77,6 +77,28 @@ bool ComputeNVFP4Batch(const fastllm::Data &input, fastllm::Data &activation,
         int topk, float *partial) {
     if (!SupportsNVFP4WideDecode(layout) || !partial || !view.records ||
             !view.routeSlots || view.routeCount < 1) return false;
+#ifndef USE_ROCM
+    // Reuse the exact vectorized scalar projections for contiguous verifier
+    // routes. Remapped and dynamically compacted plans use the general path.
+    if (input.dataType == fastllm::FLOAT32 && topk == 8 && view.routeCount == 64 &&
+        !view.routeMap && !view.activeRouteCount && layout.hidden == 2048 && layout.inter == 512 &&
+        layout.gateScaleCols == 128 && layout.downScaleCols == 32 &&
+        !((uintptr_t(input.cudaData) | uintptr_t(activation.cudaData)) & 15) &&
+        FastllmCudaRuntimeArch() == 70) {
+        const auto *x = static_cast<const float *>(input.cudaData);
+        auto *gate = static_cast<float *>(activation.cudaData);
+        constexpr int pairs = 4, rows = 16;
+        FastllmNVFP4OffloadGateExactWideKernel<float, pairs, true, 8>
+            <<<dim3(512 / pairs, view.routeCount), pairs * 32, 0, cudaStreamPerThread>>>(
+                x, view.routeSlots, view.records, gate, view.routeCount, 2048, 512,
+                128, layout.recordStride, layout.scalesOffset, view.slotOffsets);
+        FastllmNVFP4DownExpertsKernel<float, rows, true>
+            <<<dim3(2048 / rows, view.routeCount), rows * 16, 0, cudaStreamPerThread>>>(
+                gate, view.routeSlots, view.records, partial, 512, 2048, 32,
+                layout.recordStride, layout.downOffset, layout.scalesOffset, nullptr, view.slotOffsets);
+        return cudaGetLastError() == cudaSuccess;
+    }
+#endif
     switch (input.dataType) {
     case fastllm::FLOAT32:
             if (layout.hidden == 2048 && layout.inter == 512 && layout.gateScaleCols == 128 &&

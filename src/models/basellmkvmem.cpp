@@ -61,6 +61,7 @@ namespace fastllm {
         }
         if (!bytesPerToken) throw std::invalid_argument("KVMem: model has no eligible KV layers");
         kvMemConfig = config;
+        if (config.hostBytes == UINT64_MAX) kvMemConfig.hostBytes = logicalTokens * bytesPerToken;
         maxBatch = 1;
         saveHistoryChat = false;
         tokensLimit = promptLimit = config.maxTokens;

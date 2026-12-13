@@ -755,8 +755,9 @@ namespace fastllm {
         throw std::invalid_argument("KVMem requires a CUDA build");
 #else
         if (GetFastllmEnv().skipWarmup) throw std::invalid_argument("KVMem requires warmup");
-        ValidateKvMemModel(config);
+        const uint64_t hostBytes = CheckKvMemBudget(config);
         kvMemConfig = config;
+        if (config.hostBytes == UINT64_MAX) kvMemConfig.hostBytes = hostBytes;
         maxBatch = std::max(1, maxBatch);
         saveHistoryChat = false;
         tokensLimit = static_cast<int>(KvMemPoolTokens(config));
@@ -765,11 +766,14 @@ namespace fastllm {
     }
 
     void Qwen4ExpModel::ValidateKvMemModel(const KvMemConfig &config) const {
-        if (!config.enabled) return;
+        if (config.enabled) CheckKvMemBudget(config);
+    }
+
+    uint64_t Qwen4ExpModel::CheckKvMemBudget(const KvMemConfig &config) const {
         if (config.maxTokens > max_positions)
             throw std::invalid_argument("KVMem logical context exceeds the model's configured context");
         if (!SupportsKvMem())
-            throw std::invalid_argument("Qwen4 KVMem requires the Hybrid execution path");
+            throw std::invalid_argument("Qwen4 KVMem requires CUDA attention in GPU or Hybrid execution mode");
         if (GetKVCacheInCPU() || deviceMap.empty() || dataType != FLOAT16 ||
             (kvCacheDataType != FLOAT16 && kvCacheDataType != FP8_E4M3 && kvCacheDataType != FP4_E2M1) || (head_dim != 128 && head_dim != 256) ||
             indexerCompressRatio != 4 || indexerBudget <= 0)
@@ -800,9 +804,10 @@ namespace fastllm {
         const auto rowBytes = GetDataBytes(kvCacheDataType, heads, head_dim);
         if (rowBytes > config.hostBytes / 2 / layers / tokens)
             throw std::invalid_argument("Qwen4 KVMem host budget cannot back target and MTP KV");
+        return 2 * layers * tokens * rowBytes;
     }
 
-    void Qwen4ExpModel::PrepareHybridKvMemCache(int layer, const Data &key, int heads, int requestTokens,
+    void Qwen4ExpModel::PrepareQsaKvMemCache(int layer, const Data &key, int heads, int requestTokens,
                                                Data &pastKey, Data &pastValue) {
 #ifdef USE_CUDA
         Qwen4CudaDeviceGuard deviceGuard(key.dataDeviceIds);
@@ -830,7 +835,7 @@ namespace fastllm {
 #endif
     }
 
-    size_t Qwen4ExpModel::RetainHybridKvMemStorage(
+    size_t Qwen4ExpModel::RetainQsaKvMemStorage(
             const std::vector<std::pair<Data, Data>> &cache,
             const std::shared_ptr<KvMemCache> &mtp, ServingCache &reserved) const {
         size_t bytes = 0;
@@ -840,7 +845,7 @@ namespace fastllm {
             auto owner = layer == block_cnt ? mtp : cache[layer].first.kvMemCache;
             if (!owner) continue;
             auto storage = std::dynamic_pointer_cast<Qwen4KvMem>(owner);
-            AssertInFastLLM(storage != nullptr, "Qwen4 Hybrid KV storage type mismatch.");
+            AssertInFastLLM(storage != nullptr, "Qwen4 KV storage type mismatch.");
             bytes += storage->gpuBytes;
             reserved.kvMemStorage.emplace(layer, std::move(owner));
         }
@@ -848,7 +853,7 @@ namespace fastllm {
         return bytes;
     }
 
-    void Qwen4ExpModel::FinishHybridKvMemWarmup() {
+    void Qwen4ExpModel::FinishQsaKvMemWarmup() {
         if (kvMemConfig.enabled) {
             kvMemLocked = true;
             std::printf("[Fastllm] Qwen4 KVMem: logical=%d, resident=%d tokens/layer; exact QSA selection, host backing, CUDA Graph enabled when available.\n",

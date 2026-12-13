@@ -8,6 +8,7 @@
 //
 
 #include "devices/cuda/fastllm-awq-sm70.cuh"
+#include "devices/cuda/qwen4-decode-fusion.h"
 #include "devices/cuda/fastllm-nvfp4-prefill.h"
 #include "fastllm.h"
 #include "utils/utils.h"
@@ -1239,7 +1240,7 @@ bool FastllmCudaPackSm70Nvfp4Expert(fastllm::Data &weight, const std::string &mo
     // The SM120 warp layout is local to a single device. Never share
     // a packed buffer between Volta and Blackwell or infer its layout
     // from the caller's current device after restoring it.
-    bool blackwell = false;
+    int packArch = -1;
     int current = previous;
     for (int device : devices) {
         if (device != current && cudaSetDevice(device) != cudaSuccess) {
@@ -1247,13 +1248,18 @@ bool FastllmCudaPackSm70Nvfp4Expert(fastllm::Data &weight, const std::string &mo
             return false;
         }
         current = device;
-        blackwell = FastllmCudaRuntimeArch() == 120;
-        if (blackwell ? (devices.size() != 1 || !compact) : !awq_sm70::Nvfp4Supported()) {
+        const int arch = FastllmCudaRuntimeArch();
+        if (packArch < 0) packArch = arch;
+        const bool supported = arch == 120 ? devices.size() == 1 && compact :
+            arch == 75 ? devices.size() == 2 && compact && qwen4::DecodeFusion::Current().hasLocalKernels() :
+            awq_sm70::Nvfp4Supported();
+        if (packArch != arch || !supported) {
             cudaSetDevice(previous);
             return false;
         }
     }
     if (current != previous) cudaSetDevice(previous);
+    const bool blackwell = packArch == 120;
     const int N = weight.dims[0], groups = weight.dims[1] / 16;
     const uint8_t *rawScales = compact ? GetNVFP4ScaleData(weight) : nullptr;
     if (compact && (!rawScales || weight.scales.empty())) return false;
@@ -1351,6 +1357,7 @@ bool FastllmCudaPackSm70Nvfp4Expert(fastllm::Data &weight, const std::string &mo
         return true;
     }
 
+    if (packArch == 75) return false;
     const size_t bytes = GetDataBytes(NVFP4_BLOCK_16_S884, N, weight.dims[1]);
     std::unique_ptr<uint8_t[]> packed(new uint8_t[bytes]);
     auto *words = reinterpret_cast<uint32_t *>(packed.get());

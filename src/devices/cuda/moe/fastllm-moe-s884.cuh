@@ -7,6 +7,7 @@
 #endif
 #include "../linear/fastllm-nvfp4-gate-sm70.cuh"
 #include "devices/cuda/qwen4-sm120-mma.cuh"
+#include "devices/cuda/fastllm-cuda-moe-prefill.h"
 
 namespace fastllm {
 namespace {
@@ -261,12 +262,16 @@ __device__ __forceinline__ unsigned DecodePairE4M3Fast(unsigned word, half2 sc14
     return packed;
 }
 
-__device__ __forceinline__ void Decode2E4M3Scale14Moe(
-        uint16_t u01, half2 gPow8, half2 kPow14, half2 &sc0, half2 &sc1) {
+__device__ __forceinline__ half2 DecodeE4M3ScalePair(uint16_t u01, half2 gPow8, half2 kPow14) {
     const uint32_t packed = ((uint32_t(u01) & 0xffu) << 7) | ((uint32_t(u01) & 0xff00u) << 15);
     half2 h;
     memcpy(&h, &packed, 4);
-    h = __hmul2(__hmul2(h, gPow8), kPow14);
+    return __hmul2(__hmul2(h, gPow8), kPow14);
+}
+
+__device__ __forceinline__ void Decode2E4M3Scale14Moe(
+        uint16_t u01, half2 gPow8, half2 kPow14, half2 &sc0, half2 &sc1) {
+    const half2 h = DecodeE4M3ScalePair(u01, gPow8, kPow14);
     sc0 = __low2half2(h);
     sc1 = __high2half2(h);
 }
@@ -384,6 +389,157 @@ void Sm70GateUpSwigluE4M3IndexedKernel(
             gate = (gate / (1.f + __expf(-gate))) * up;
         }
         yRow[blockIdx.x * 32 + c] = __float2half_rn(gate);
+    }
+#endif
+}
+
+// SM75 prefill consumes the same packed experts as the small-row graph.
+// Both GEMMs share a work list. Only the last M tile of each expert needs masking.
+constexpr int kSm75RouteRows = 32;
+
+struct Sm75RouteTile {
+    int start;
+    uint16_t expert, count;
+};
+
+// Scan the 256 expert counts once for both the routing permutation and the
+// two GEMM grids. Unused blocks must be cleared on each replay.
+__global__ void PrefixSm75RouteTiles(int *offsets, Sm75RouteTile *tiles, int capacity) {
+    const int lane = threadIdx.x;
+    int routeBase = 0, tileBase = 0;
+    for (int e = lane; e < 256; e += 32) {
+        const int rows = offsets[e];
+        const int blocks = (rows + kSm75RouteRows - 1) / kSm75RouteRows;
+        int routeEnd = rows, tileEnd = blocks;
+#pragma unroll
+        for (int d = 1; d < 32; d *= 2) {
+            const int prevRows = __shfl_up_sync(0xffffffff, routeEnd, d);
+            const int prevTiles = __shfl_up_sync(0xffffffff, tileEnd, d);
+            if (lane >= d) {
+                routeEnd += prevRows;
+                tileEnd += prevTiles;
+            }
+        }
+        const int first = routeBase + routeEnd - rows;
+        offsets[e] = first;
+        for (int b = 0; b < blocks; ++b) {
+            const int r = b * kSm75RouteRows;
+            tiles[tileBase + tileEnd - blocks + b] =
+                {first + r, uint16_t(e), uint16_t(min(rows - r, kSm75RouteRows))};
+        }
+        routeBase += __shfl_sync(0xffffffff, routeEnd, 31);
+        tileBase += __shfl_sync(0xffffffff, tileEnd, 31);
+    }
+    if (!lane) offsets[256] = routeBase;
+    for (int i = tileBase + lane; i < capacity; i += 32) tiles[i] = {0, 0, 0};
+}
+
+// An S884 lane holds 32 consecutive K values from one output channel.
+// Re-read its four packed words across a quad, pairing them with the same
+// K permutation in A. No global repack or extra weight allocation is needed.
+template<bool Gate>
+__global__ __launch_bounds__(128) void Sm75S884Prefill(
+        const half * __restrict__ input, half * __restrict__ output,
+        uint8_t *const * __restrict__ table,
+        const Sm75RouteTile * __restrict__ tiles, const int * __restrict__ order) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    constexpr int K = Gate ? 2048 : 256, N = Gate ? 512 : 2048;
+    constexpr int width = Gate ? 64 : 128;
+    const Sm75RouteTile tile = tiles[blockIdx.y];
+    if (!tile.count) return;
+    const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+    const uint8_t *base = table[tile.expert];
+    const int col = blockIdx.x * width + warp * (width / 4);
+    const int wc = col + (Gate ? (lane % 16 + (lane / 16) * 256) : lane);
+    const int off = (wc / 32) * K + wc % 32;
+    const auto *w = reinterpret_cast<const uint4 *>(base) + off;
+    const auto *sc = reinterpret_cast<const uint16_t *>(base + N * K / 2) + off;
+    const auto *global = reinterpret_cast<const float *>(base + N * K / 2 + N * (K / 16));
+    const half2 gp = __float2half2_rn(__ldg(global + wc / 32) * 256.f);
+    __shared__ union Storage {
+        struct {
+            uint4 a[2][kSm75RouteRows][4];
+            uint4 b[2][4][32];
+        } load;
+        half out[kSm75RouteRows][width];
+    } sm;
+    const int pos = tile.start + min(tile.count - 1, tid / 4);
+    const int row = Gate ? order[pos] : pos;
+    const auto *src = reinterpret_cast<const uint4 *>(input + size_t(row) * K) + tid % 4;
+    float acc[2][4][4] = {};
+    sm.load.a[0][tid / 4][tid % 4] = __ldg(src);
+    sm.load.b[0][warp][lane] = __ldg(w);
+    uint16_t scales = __ldg(sc);
+#pragma unroll 1
+    for (int p = 0; p < K / 32; ++p) {
+        const int buf = p & 1;
+        const half2 pair = DecodeE4M3ScalePair(scales, gp, __float2half2_rn(16384.f));
+        unsigned bits;
+        memcpy(&bits, &pair, sizeof(bits));
+        uint4 nextA, nextB;
+        if (p + 1 < K / 32) {
+            nextA = __ldg(src + (p + 1) * 4);
+            nextB = __ldg(w + (p + 1) * 32);
+            scales = __ldg(sc + (p + 1) * 32);
+        }
+        __syncthreads();
+        uint4 x[4];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) x[r] = sm.load.a[buf][r * 8 + lane / 4][lane % 4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const unsigned word = reinterpret_cast<unsigned *>(sm.load.b[buf][warp])[j * 32 + lane];
+            const unsigned s = __shfl_sync(0xffffffff, bits, j * 8 + lane / 4);
+            const half2 scale = __half2half2(__ushort_as_half(s >> ((lane & 2) * 8)));
+            const unsigned y[4] = {DecodePairE4M3Fast<0>(word, scale), DecodePairE4M3Fast<1>(word, scale),
+                                   DecodePairE4M3Fast<2>(word, scale), DecodePairE4M3Fast<3>(word, scale)};
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                                 "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                        : "+f"(acc[i][j][0]), "+f"(acc[i][j][1]), "+f"(acc[i][j][2]), "+f"(acc[i][j][3])
+                        : "r"(reinterpret_cast<unsigned *>(&x[2 * i])[k]),
+                          "r"(reinterpret_cast<unsigned *>(&x[2 * i + 1])[k]), "r"(y[k]));
+                }
+            }
+        }
+        if (p + 1 < K / 32) {
+            sm.load.a[1 - buf][tid / 4][tid % 4] = nextA;
+            sm.load.b[1 - buf][warp][lane] = nextB;
+        }
+    }
+    // Preserve the FP16 projection boundaries before SwiGLU and route weighting.
+    __syncthreads();
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int rr = r * 8 + lane / 4;
+#pragma unroll
+        for (int j = 0; j < (Gate ? 2 : 4); ++j) {
+            auto value = [&](int i) {
+                const int f = 2 * (r % 2) + i;
+                const half v = __float2half_rn(acc[r / 2][j][f]);
+                if constexpr (Gate) {
+                    const float x = __half2float(v);
+                    const float up = __half2float(__float2half_rn(acc[r / 2][j + 2][f]));
+                    return __float2half_rn((x / (1.f + __expf(-x))) * up);
+                }
+                return v;
+            };
+            const int c = warp * (width / 4) + j * 8 + 2 * (lane % 4);
+            *reinterpret_cast<half2 *>(&sm.out[rr][c ^ ((rr & 7) * 8)]) = __halves2half2(value(0), value(1));
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < width / 32; ++i) {
+        const int r = tid / (width / 8) + i * (1024 / width);
+        const int c = (tid % (width / 8)) * 8;
+        if (r < tile.count) {
+            auto dst = output + size_t(tile.start + r) * (Gate ? 256 : 2048) + blockIdx.x * width + c;
+            *reinterpret_cast<uint4 *>(dst) = *reinterpret_cast<uint4 *>(&sm.out[r][c ^ ((r & 7) * 8)]);
+        }
     }
 #endif
 }
@@ -576,6 +732,40 @@ bool cuda::nvfp4_tma_moe::TryPackedPrefill(const Data &input, const Data &ids, c
 }
 #endif
 
+// The resident decode layout interleaves four words for each channel and
+// stores two E4M3 scales per 32 K values. TurboMind's Volta GEMM consumes
+// four channel stripes and a [K/16, N] FP16 scale matrix. Reuse one scratch
+// region for both projections, never a second persistent set of experts.
+__global__ void PrepareSm70PrefillExperts(uint8_t *const *src, const int *offsets,
+                                         uint8_t **table, uint8_t *scratch, int k, int n) {
+    const int expert = blockIdx.y;
+    const int elements = k * n;
+    auto *dst = scratch + size_t(expert) * (elements / 2 + elements / 8);
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx == 0) table[expert] = dst;
+    if (idx >= elements / 32 || offsets[expert] == offsets[expert + 1]) return;
+
+    const int col = idx & 31;
+    const int tile = idx / k;
+    const int pair = (idx % k) / 32;
+    const uint8_t *base = src[expert];
+    const uint4 w = __ldg(reinterpret_cast<const uint4 *>(base) + idx);
+    const auto *scales = reinterpret_cast<const uint16_t *>(base + elements / 2);
+    const auto *global = reinterpret_cast<const float *>(base + elements / 2 + elements / 16);
+    const uint16_t scale = __ldg(scales + idx);
+    const float factor = __ldg(global + tile) * 256.f;
+
+    auto *codes = reinterpret_cast<uint32_t *>(dst) + (idx - col) * 4 + col;
+    codes[0] = w.x;
+    codes[32] = w.y;
+    codes[64] = w.z;
+    codes[96] = w.w;
+    auto *out = reinterpret_cast<half *>(dst + elements / 2) + (2 * pair) * n + tile * 32 + col;
+    // Positive finite E4M3 reinterpreted as half has a bias difference of 8.
+    out[0] = __float2half_rn(__half2float(__ushort_as_half((scale & 255) << 7)) * factor);
+    out[n] = __float2half_rn(__half2float(__ushort_as_half((scale >> 8) << 7)) * factor);
+}
+
 static bool TryRunCudaSm70PackedMoe(const Data &input, const Data &indices, const Data &scores, Data &output,
                                      Data &activation, Data &projected, Data &metadata, Data **weights, int count,
                                      DataType outputType, const Data *shared, const Data *sharedGate,
@@ -645,13 +835,22 @@ static bool TryRunCudaSm70PackedMoe(const Data &input, const Data &indices, cons
                 nullptr, nullptr, a, p, inter, hidden, 1, table->downWeights, ids, top);
         }
     } else {
-        // Offsets, both route permutations, and two device pointer descriptors
-        // per expert. The two projections reuse the same descriptor workspace.
+        // Both projections share the descriptor workspace after the offsets
+        // and route permutations.
         const size_t descriptorOffset = (size_t(experts + 1) + 2 * size_t(routes) + 3) / 4 * 4;
         const bool compact = indexedFloatGate && isE4M3 && routes > 256;
         const int maxTiles = compact ? experts + (routes - 1) / 16 : 0;
-        const size_t words = descriptorOffset + (compact ? size_t(maxTiles + 1) :
-            awq_sm70::ResidentNvfp4WorkspaceBytes(experts) / sizeof(int));
+        // One partially filled tile per expert at most. grid.y is limited to 65535.
+        // Below eight routes per expert on average, keep the existing eight-row kernels.
+        const int tileCapacity = experts + (routes - 1) / kSm75RouteRows;
+        const bool sm75Prefill = isE4M3 && indexedGate && experts == 256 && top == 8 && rows >= 256 &&
+            hidden == 2048 && inter == 256 && tileCapacity <= 65535 && FastllmCudaRuntimeArch() == 75 &&
+            qwen4::DecodeFusion::Current().hasLocalKernels();
+        size_t descriptorWords;
+        if (sm75Prefill) descriptorWords = size_t(tileCapacity) * sizeof(Sm75RouteTile) / sizeof(int);
+        else if (compact) descriptorWords = size_t(maxTiles) + 1;
+        else descriptorWords = awq_sm70::ResidentNvfp4WorkspaceBytes(experts) / sizeof(int);
+        const size_t words = descriptorOffset + descriptorWords;
         if (words > INT_MAX) throw std::overflow_error("SM70 NVFP4 route metadata is too large");
         prepare(metadata, INT32, {int(words)});
         auto *offsets = static_cast<int *>(metadata.cudaData);
@@ -674,7 +873,11 @@ static bool TryRunCudaSm70PackedMoe(const Data &input, const Data &indices, cons
             legacy_experts::check(cudaMemsetAsync(offsets, 0, experts * sizeof(int), stream));
             const int blocks = (routes - 1) / 256 + 1;
             legacy_experts::rankRoutes<<<blocks, 256, 0, stream>>>(ids, offsets, positions, experts, routes);
-            legacy_experts::prefixCounts<<<1, 32, 0, stream>>>(offsets, experts);
+            if (sm75Prefill) {
+                PrefixSm75RouteTiles<<<1, 32, 0, stream>>>(offsets, static_cast<Sm75RouteTile *>(descriptors), tileCapacity);
+            } else {
+                legacy_experts::prefixCounts<<<1, 32, 0, stream>>>(offsets, experts);
+            }
             if (indexedGate) {
                 SortRoutesToTokenKernel<<<blocks, 256, 0, stream>>>(ids, offsets, positions, order, top, routes);
             } else {
@@ -695,7 +898,54 @@ static bool TryRunCudaSm70PackedMoe(const Data &input, const Data &indices, cons
             else if (input.dataType == FLOAT32) gather(static_cast<const float *>(input.cudaData));
             else gather(static_cast<const __nv_bfloat16 *>(input.cudaData));
         }
-        if (isE4M3) {
+        // Reuse one optional staging buffer for W13 and W2. Its size does not
+        // depend on the prompt length. A pool miss must not break prefill.
+        void *storage = nullptr;
+        if (isE4M3 && indexedGate && routes >= 4096 && experts == 256 && hidden == 2048 &&
+            (inter == 128 || inter == 256 || inter == 512) && FastllmCudaRuntimeArch() == 70 &&
+            !qwen4::Sm70StrictReduction() && !FastllmCudaGraphIsCapturingFast()) {
+            const size_t bytes = experts * (sizeof(uint8_t *) + GetDataBytes(NVFP4_BLOCK_16_S884, 2 * inter, hidden));
+            if (FastllmCudaTryMalloc(&storage, bytes) == FASTLLM_CUDA_TRY_MALLOC_ERROR)
+                throw std::runtime_error("SM70 NVFP4 prefill workspace allocation failed");
+        }
+        std::unique_ptr<void, decltype(&FastllmCudaFree)> staging(storage, FastllmCudaFree);
+        auto project = [&](bool gate) {
+            const int k = gate ? hidden : inter;
+            const int n = gate ? 2 * inter : hidden;
+            auto *src = gate ? table->gateWeights : table->downWeights;
+            auto *operands = gate ? table->gateOperands : table->downOperands;
+            const auto *x = gate ? gateInput : a;
+            auto *idx = gate ? gateIdxs : nullptr;
+            if (staging) {
+                auto **ptrs = static_cast<uint8_t **>(staging.get());
+                auto *scratch = reinterpret_cast<uint8_t *>(ptrs + experts);
+                PrepareSm70PrefillExperts<<<dim3((k * n / 32 + 255) / 256, experts), 256, 0, stream>>>(
+                    src, offsets, ptrs, scratch, k, n);
+                legacy_experts::check(cudaGetLastError());
+                src = ptrs;
+                operands = nullptr;
+            }
+            return operands
+                ? awq_sm70::GroupedResidentNvfp4Prepared(operands, experts, offsets, routes, k, n, x, p, stream, idx)
+                : awq_sm70::GroupedResidentNvfp4(src, experts, offsets, routes, k, n, x, p, descriptors, stream, idx);
+        };
+        auto tryGrouped = [&]() {
+            if (!project(true)) return false;
+            projected.Resize({routes, 2 * inter});
+            activation.Resize({routes, inter});
+            if (!FastllmCudaSwiglu(projected, activation))
+                throw std::runtime_error("SM70 NVFP4 grouped swiglu failed");
+            return project(false);
+        };
+        const bool grouped = !sm75Prefill && (!isE4M3 || staging) && tryGrouped();
+        if (sm75Prefill) {
+            const auto *tiles = static_cast<const Sm75RouteTile *>(descriptors);
+            Sm75S884Prefill<true><<<dim3(4, tileCapacity), 128, 0, stream>>>(
+                gateInput, a, table->gateWeights, tiles, gateIdxs);
+            Sm75S884Prefill<false><<<dim3(16, tileCapacity), 128, 0, stream>>>(
+                a, p, table->downWeights, tiles, nullptr);
+        } else if (!grouped) {
+            if (!isE4M3) throw std::runtime_error("SM70 NVFP4 grouped projection failed");
             // Compact tiles already encode their row range. Otherwise stripe
             // long lists over CTAs without changing the reduction along K.
             const bool stripe = !compact && FastllmCudaRuntimeArch() == 120;
@@ -718,21 +968,6 @@ static bool TryRunCudaSm70PackedMoe(const Data &input, const Data &indices, cons
             else if (paired) launch(std::integral_constant<int, 16>{}, std::false_type{});
             else launch(std::integral_constant<int, 8>{}, std::false_type{});
             p = downDst;
-        } else {
-            const bool gateOk = table->gateOperands
-                ? awq_sm70::GroupedResidentNvfp4Prepared(table->gateOperands, experts, offsets, routes, hidden, 2 * inter, gateInput, p, stream, gateIdxs)
-                : awq_sm70::GroupedResidentNvfp4(table->gateWeights, experts, offsets, routes, hidden, 2 * inter, gateInput, p, descriptors, stream, gateIdxs);
-            if (!gateOk)
-                throw std::runtime_error("SM70 NVFP4 grouped gate/up projection failed");
-            projected.Resize({routes, 2 * inter});
-            activation.Resize({routes, inter});
-            if (!FastllmCudaSwiglu(projected, activation))
-                throw std::runtime_error("SM70 NVFP4 grouped swiglu failed");
-            const bool downOk = table->downOperands
-                ? awq_sm70::GroupedResidentNvfp4Prepared(table->downOperands, experts, offsets, routes, inter, hidden, a, p, stream)
-                : awq_sm70::GroupedResidentNvfp4(table->downWeights, experts, offsets, routes, inter, hidden, a, p, descriptors, stream);
-            if (!downOk)
-                throw std::runtime_error("SM70 NVFP4 grouped down projection failed");
         }
     }
     if (parallelJoinLayer >= 0) {
@@ -780,6 +1015,97 @@ void RunCudaSm70PackedMoe(const Data &input, const Data &indices, const Data &sc
                                 input.dataType, nullptr, nullptr))
         throw std::runtime_error("SM70 NVFP4 expert table is unavailable");
 }
+}
+
+// Convert the cache's planar records straight to Volta GEMM tiles. The two
+// projections share scratch, and neither representation is retained per layer.
+template<bool Gate>
+static __global__ void PackSm70CacheProjection(const uint8_t *const *records, const int *offsets,
+        uint8_t **packed, uint8_t *storage, int k, int n, size_t downOffset, size_t scalesOffset) {
+    const int expert = blockIdx.z;
+    const size_t elements = size_t(k) * n;
+    uint8_t *dst = storage + expert * (elements / 2 + elements / 8);
+    if (!(blockIdx.x | blockIdx.y | threadIdx.x)) packed[expert] = dst;
+    if (offsets[expert] == offsets[expert + 1]) return;
+    const uint8_t *record = records[expert];
+    const uint8_t *src = record + (Gate ? 0 : downOffset);
+    const int groups = k / 16;
+    const int rowBase = blockIdx.y * 32, groupBase = blockIdx.x * 16;
+    const float global = reinterpret_cast<const float *>(record + scalesOffset)[Gate ? rowBase / (n / 2) : 2];
+    __shared__ uint3 tile[32][17];
+    #pragma unroll
+    for (int i = threadIdx.x; i < 512; i += 256) {
+        const int r = i / 16, g = i % 16;
+        const int idx = (rowBase + r) * groups + groupBase + g;
+        const uint2 bytes = reinterpret_cast<const uint2 *>(src)[idx];
+        __nv_fp8_e4m3 scale;
+        scale.__x = src[elements / 2 + idx];
+        tile[r][g] = make_uint3(bytes.x, bytes.y, __half_as_ushort(__float2half_rn(float(scale) * global)));
+    }
+    __syncthreads();
+    const int row = threadIdx.x % 32;
+    auto reorder = [](uint32_t word) {
+        const uint32_t lo = word & 0x0f0f0f0fu, hi = (word >> 4) & 0x0f0f0f0fu;
+        return __byte_perm(lo | (lo >> 4), hi | (hi >> 4), 0x6420);
+    };
+    #pragma unroll
+    for (int g = threadIdx.x / 32; g < 16; g += 8) {
+        const uint3 b = tile[row][g];
+        auto *codes = reinterpret_cast<uint32_t *>(dst) + rowBase * groups * 2 + (groupBase + g) * 64 + row;
+        codes[0] = reorder(b.x);
+        codes[32] = reorder(b.y);
+        reinterpret_cast<uint16_t *>(dst + elements / 2)[(groupBase + g) * n + rowBase + row] = b.z;
+    }
+}
+
+bool FastllmCudaSm70HybridPrefill(const fastllm::Data &input, const fastllm::Data &index,
+        const fastllm::Data &score, fastllm::Data &output, const uint8_t *const *records,
+        int experts, int inter, size_t downOffset, size_t scalesOffset) {
+    using namespace fastllm;
+    const int rows = input.dims[0], hidden = input.dims[1], top = index.dims[1], routes = rows * top;
+    const auto stream = cudaStreamPerThread;
+    const size_t weightBytes = size_t(experts) * GetDataBytes(NVFP4_BLOCK_16_S884, 2 * inter, hidden);
+    const size_t actSize = std::max(size_t(rows) * hidden, size_t(routes) * inter);
+    const size_t projSize = size_t(routes) * std::max(2 * inter, hidden);
+    const size_t descBytes = awq_sm70::ResidentNvfp4WorkspaceBytes(experts);
+    const size_t bytes = weightBytes + descBytes + experts * sizeof(uint8_t *) +
+        (actSize + projSize) * sizeof(half) + (experts + 1 + 2 * routes) * sizeof(int);
+    void *ptr = nullptr;
+    if (FastllmCudaTryMalloc(&ptr, bytes) == FASTLLM_CUDA_TRY_MALLOC_ERROR)
+        throw std::runtime_error("SM70 hybrid projection workspace failed");
+    std::unique_ptr<void, decltype(&FastllmCudaFree)> scratch(ptr, FastllmCudaFree);
+    if (!ptr) return false;
+    auto *packed = static_cast<uint8_t *>(ptr);
+    auto *desc = packed + weightBytes;
+    auto **table = reinterpret_cast<uint8_t **>(desc + descBytes);
+    auto *a = reinterpret_cast<half *>(table + experts);
+    auto *p = a + actSize;
+    int *offsets = reinterpret_cast<int *>(p + projSize);
+    int *positions = offsets + experts + 1, *order = positions + routes;
+    const auto *ids = static_cast<const int *>(index.cudaData);
+    const int blocks = (routes + 255) / 256;
+    legacy_experts::check(cudaMemsetAsync(offsets, 0, experts * sizeof(int), stream));
+    legacy_experts::rankRoutes<<<blocks, 256, 0, stream>>>(ids, offsets, positions, experts, routes);
+    legacy_experts::prefixCounts<<<1, 32, 0, stream>>>(offsets, experts);
+    SortRoutesToTokenKernel<<<blocks, 256, 0, stream>>>(ids, offsets, positions, order, top, routes);
+    FastllmFloatToHalf(input.cudaData, a, rows * hidden);
+    auto project = [&](auto gate) {
+        constexpr bool first = decltype(gate)::value;
+        const int k = first ? hidden : inter, n = first ? 2 * inter : hidden;
+        PackSm70CacheProjection<first><<<dim3(k / 256, n / 32, experts), 256, 0, stream>>>(
+            records, offsets, table, packed, k, n, downOffset, scalesOffset);
+        legacy_experts::check(cudaGetLastError());
+        return awq_sm70::GroupedResidentNvfp4(table, experts, offsets, routes, k, n,
+                                               a, p, desc, stream, first ? order : nullptr);
+    };
+    if (!project(std::true_type{})) return false;
+    Data gate(FLOAT16, {routes, 2 * inter}, CUDA, p), act(FLOAT16, {routes, inter}, CUDA, a);
+    gate.cudaDataBorrowed = act.cudaDataBorrowed = true;
+    if (!FastllmCudaSwiglu(gate, act) || !project(std::false_type{})) return false;
+    ReduceS884RoutesVec8<float, S884SharedAdd::None><<<dim3(hidden / 512, rows), 64, 0, stream>>>(
+        p, static_cast<const float *>(score.cudaData), positions, static_cast<float *>(output.cudaData), top, hidden);
+    legacy_experts::check(cudaGetLastError());
+    return true;
 }
 
 bool FastllmCudaTrySm70PrefillAddSharedTyped(const fastllm::Data &input, const fastllm::Data &index,

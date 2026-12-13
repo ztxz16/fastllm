@@ -2,11 +2,79 @@
 #include "../../src/models/qwen4_exp_tp.h"
 #include "devices/cuda/fastllm-cuda-mtp.cuh"
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <stdexcept>
 
 namespace fastllm {
+#ifndef USE_ROCM
+// Put four synthetic shards on one GPU to exercise the verifier without
+// requiring a four-way peer topology. The serving test covers peer reads.
+static void CheckShardedVerification() {
+    constexpr int width = 64, vocab = 4 * width, rows = 2;
+    struct Buffers {
+        float logits[4][rows][width], q[vocab], lse;
+        int token;
+        FastllmCudaTopKCandidate top[4][rows][width];
+        float scratch[4][rows * width];
+    } host{};
+    static_assert(width == FastllmCudaLogitsTopKCapacity);
+    // The first two candidates carry 60% and 27%. Top-p=0.68 before
+    // top-k=2 keeps both. Renormalizing the top two first would keep one.
+    const float prob[4] = {0.27f, 0.11f, 0.60f, 0.02f};
+    for (int r = 0; r < 4; ++r) {
+        for (int row = 0; row < rows; ++row) {
+            for (int i = 0; i < width; ++i) {
+                float score = i ? -100.f - i : std::log(row ? (r == 3 ? .997f : .001f) : prob[r]);
+                host.logits[r][row][i] = score;
+                host.top[r][row][i] = {score, i};
+            }
+        }
+    }
+    host.token = width * 2;
+    std::fill_n(host.q, vocab, -1000.f);
+    host.q[host.token] = 0;
+    FastllmCudaSetDevice(0);
+    std::unique_ptr<Buffers, decltype(&FastllmCudaFree)> device(
+        static_cast<Buffers *>(FastllmCudaMalloc(sizeof(host))), FastllmCudaFree);
+    auto *g = device.get();
+    FastllmCudaCopyFromHostToDevice(g, &host, sizeof(host));
+    FastllmMtpVerifyShard shards[4];
+    for (int r = 0; r < 4; ++r)
+        if (!FastllmCudaMtpPrepareVerifyShard(shards[r], g->logits[r][0], r * width, width, rows,
+                g->top[r][0], g->scratch[r], sizeof(g->scratch[r])))
+            throw std::runtime_error("failed to prepare MTP target mass");
+    int ids[rows], accepted;
+    auto verify = [&](float p) {
+        return FastllmCudaMtpVerifyShards(shards, 4, {g->q, &g->lse, &g->token},
+                                          vocab, rows, 2, p, ids, accepted);
+    };
+    if (FastllmCudaMtpCanVerifyShards(2, rows, 20, .95f) ||
+        FastllmCudaMtpCanVerifyShards(4, rows, 32, .95f) ||
+        FastllmCudaMtpCanVerifyShards(4, rows, 20, 0.f) ||
+        !FastllmCudaMtpCanVerifyShards(4, 9, 31, 1.f))
+        throw std::runtime_error("incorrect MTP shard dispatch bounds");
+    const auto last = shards[3];
+    shards[3] = {};
+    if (verify(.5f)) throw std::runtime_error("missing MTP shard did not fall back");
+    shards[3] = last;
+    if (verify(.60f)) throw std::runtime_error("ambiguous top-p boundary did not fall back");
+    if (verify(.997f)) throw std::runtime_error("ambiguous bonus row did not fall back");
+    if (!verify(.5f) || accepted != 1 || ids[0] != host.token || ids[1] != 3 * width)
+        throw std::runtime_error("MTP bonus token mismatch");
+    int hits = 0;
+    for (int i = 0; i < 1024; ++i) {
+        if (!verify(.68f) || (accepted ? ids[0] != host.token || ids[1] != 3 * width : ids[0] != 0))
+            throw std::runtime_error("sharded MTP acceptance or correction mismatch");
+        hits += accepted;
+    }
+    if (std::abs(hits / 1024.f - .60f / .87f) > .11f)
+        throw std::runtime_error("sharded MTP acceptance distribution differs");
+}
+#endif
+
 struct Qwen4MtpSamplingTestAccess {
     static void CheckPendingOutput(Qwen4ExpModel::ThreadTpState &tp, bool ownsRankZero) {
         Data key;
@@ -38,6 +106,32 @@ struct Qwen4MtpSamplingTestAccess {
         }
         tp.ReleaseCache(&key, cache);
         tp.caches.erase(&key);
+    }
+
+    static void CheckDeferredDraft(Qwen4ExpModel::ThreadTpState &tp) {
+        std::vector<int> expected = {0, 3, 17, 1, 42, 99, 6};
+        auto &p = tp.pendingDraft;
+        p.slots.resize(tp.devices.size());
+        FastllmCudaSetDevice(tp.devices.front());
+        const size_t bytes = expected.size() * sizeof(int);
+        p.tokens = static_cast<int *>(FastllmCudaHostMalloc(bytes));
+        std::unique_ptr<void, decltype(&FastllmCudaFree)> src(FastllmCudaMalloc(bytes), FastllmCudaFree);
+        FastllmCudaCopyFromHostToDevice(src.get(), expected.data(), bytes);
+        std::shared_ptr<Qwen4ExpModel::MtpRuntimeState> states[2];
+        tp.RunRanks([&](int rank) {
+            states[rank] = std::make_shared<Qwen4ExpModel::MtpRuntimeState>();
+            states[rank]->proposals.assign(expected.size(), -1);
+            auto &slot = p.slots[rank];
+            slot.owner = states[rank];
+            slot.done = FastllmCudaEventCreate();
+            if (!rank && !FastllmCudaCopyFromDeviceToHostAsyncCurrentThread(p.tokens, src.get(), bytes))
+                throw std::runtime_error("deferred MTP readback failed");
+            FastllmCudaEventRecordCurrentThread(slot.done);
+        }, false);
+        tp.RunRanks([&](int rank) {
+            if (states[rank]->proposals != expected || p.slots[rank].owner)
+                throw std::runtime_error("MTP proposal was not published before the next rank call");
+        });
     }
 
     static void Run() {
@@ -74,6 +168,7 @@ struct Qwen4MtpSamplingTestAccess {
         }
         CheckPendingOutput(tp, false);
         CheckPendingOutput(tp, true);
+        CheckDeferredDraft(tp);
         tp.RunRanks([&](int rank) {
             Qwen4ExpModel::MtpRuntimeState q;
             const auto range = qwen4_tp::VocabRange(vocab, 2, rank);
@@ -96,7 +191,7 @@ struct Qwen4MtpSamplingTestAccess {
             for (int step = 0; step < drafts; ++step) {
                 const std::vector<int> wanted{expected[step], expected[(step + 1) % drafts]};
                 auto logits = shard(wanted);
-                if (tp.ranks[rank]->SampleThreadTpMtpBatch({&left, &right}, logits) != wanted)
+                if (tp.ranks[rank]->SampleThreadTpMtpBatch({&left, &right}, logits, nullptr) != wanted)
                     throw std::runtime_error("batched TP draft IDs diverged");
             }
             if (left.proposalCount != drafts || right.proposalCount != drafts)
@@ -174,6 +269,9 @@ int main() {
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices < 2) return 77;
     try {
         fastllm::Qwen4MtpSamplingTestAccess::Run();
+#ifndef USE_ROCM
+        fastllm::CheckShardedVerification();
+#endif
         std::puts("Qwen4 sampled TP MTP: PASS");
         return 0;
     } catch (const std::exception &e) {

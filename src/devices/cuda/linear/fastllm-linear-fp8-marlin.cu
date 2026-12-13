@@ -8,11 +8,13 @@
  */
 
 #include "fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-fp8-fused.h"
 #include "devices/cuda/fastllm-fp8-auxiliary.h"
 #include "devices/cuda/fastllm-cuda-linear-output.h"
 #include "fastllm-cublas-prefill.cuh"
 #include "devices/cuda/fastllm-cuda-fp8.h"
 #include "fastllm-fp8-marlin-gemv.cuh"
+#include "fastllm-fp8-fused-primitives.cuh"
 #ifdef FASTLLM_ENABLE_MXFP8_LINEAR_SM103
 #include "fastllm-verify-qkv.cuh"
 #endif
@@ -536,6 +538,95 @@ static __global__ void RestoreWideMarlinRows(const half *src, const int *shifts,
     }
 }
 
+// The eight-row draft uses the packed Marlin weights in place. Keep its
+// power-of-two row protection but unpack each BF16 vector just once.
+static __global__ void PackSm75DraftDown(const __nv_bfloat16 *src, half *dst,
+                                        int *shifts, int target, unsigned *arrivals) {
+    const int tid = threadIdx.x, row = blockIdx.x;
+    if (row == 0 && tid < 64) arrivals[tid] = 0;
+    const int off = row * 6144 + tid * 4;
+    float a[3][4], peak = 0.f;
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const uint2 v = __ldg(reinterpret_cast<const uint2 *>(src + off + 2048 * j));
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const unsigned word = t < 2 ? v.x : v.y;
+            a[j][t] = __uint_as_float(t & 1 ? word & 0xffff0000u : word << 16);
+            peak = fmaxf(peak, fabsf(a[j][t]));
+        }
+    }
+    for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, d));
+    __shared__ float maxima[16];
+    if (!(tid & 31)) maxima[tid >> 5] = peak;
+    __syncthreads();
+    peak = maxima[tid & 15];
+    for (int d = 8; d; d >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, d));
+    const int shift = peak > 0 && isfinite(peak) ? target - ilogbf(peak) : 0;
+    if (!tid) shifts[row] = shift;
+    const float scale = __uint_as_float(unsigned(shift + 127) << 23);
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        half h[4];
+#pragma unroll
+        for (int t = 0; t < 4; ++t)
+            h[t] = __float2half_rn(shift >= -126 && shift <= 127 ? a[j][t] * scale : scalbnf(a[j][t], shift));
+        uint2 bits;
+        memcpy(&bits, h, sizeof(bits));
+        *reinterpret_cast<uint2 *>(dst + off + 2048 * j) = bits;
+    }
+}
+
+// The last split restores the row exponent directly into the residual's
+// BF16 input. Using the original FP32 block scale also avoids half overflow.
+static __global__ __launch_bounds__(128) void Sm75DraftDown(
+        const half *x, const uint32_t *w, const float *scales, const int *shifts,
+        float *scratch, unsigned *arrivals, __nv_bfloat16 *out) {
+    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, tile = blockIdx.x;
+    const int split = blockIdx.y, tok[1] = {lane / 4};
+    float sum[2][4] = {};
+    for (int kb = split * 8 + warp; kb < split * 8 + 8; kb += 4) {
+        float acc[2][1][4] = {};
+        fastllm::fp8_fused::DotMarlinBlock128Half<half, 1, 2>(w, 32, tile / 2,
+            (tile % 2) * 2, x, tok, 6144, kb, lane / 4, lane % 4, acc);
+        const float scale = __ldg(scales + tile / 4 * 48 + kb) * 256.f;
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) sum[j][i] = fmaf(acc[j][0][i], scale, sum[j][i]);
+    }
+    __shared__ float4 part[2][4][32];
+    __shared__ int last;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) part[j][warp][lane] = {sum[j][0], sum[j][1], sum[j][2], sum[j][3]};
+    __syncthreads();
+    const int row = tid / 16, col = tid % 16;
+    const int idx = tile * 256 + row * 32 + col;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        float p = 0.f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+            p += reinterpret_cast<const float *>(&part[j][k][(col & 7) * 4 + row / 2])[col / 8 * 2 + row % 2];
+        scratch[split * 16384 + idx + j * 16] = p;
+    }
+    __syncthreads();
+    if (!tid) {
+        __threadfence();
+        last = atomicAdd(arrivals + tile, 1) == 5;
+        __threadfence();
+    }
+    __syncthreads();
+    if (!last) return;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        float f = 0.f;
+#pragma unroll
+        for (int k = 0; k < 6; ++k) f += scratch[k * 16384 + idx + 16 * j];
+        out[row * 2048 + tile * 32 + col + j * 16] = __float2bfloat16_rn(scalbnf(f, -shifts[row]));
+    }
+}
+
 extern "C" bool FastllmCudaMarlinFp8WideLinear(const fastllm::Data &input, fastllm::Data &weight,
                                               fastllm::Data &output) {
     using namespace fastllm;
@@ -574,6 +665,25 @@ extern "C" bool FastllmCudaMarlinFp8WideLinear(const fastllm::Data &input, fastl
     // product, with headroom for Marlin's half-rounded weight scales.
     const float maxScale = *std::max_element(weight.scales.begin(), weight.scales.end());
     const int exponent = std::min(10, 13 - std::ilogb(std::max(1.0f, 448.0f * maxScale * inner)));
+    if (rows == 8 && cols == 2048 && inner == 6144 && input.dataType == BFLOAT16 &&
+        FastllmCudaRuntimeArch() == 75 && fp8_fused::Fp8FusedImageSupports() &&
+        !(uintptr_t(input.cudaData) & 7) && weight.blockM == 128 && weight.blockK == 128) {
+        auto *scales = FastllmCudaBlockFp8Scales(weight);
+        auto *raw = scales ? static_cast<half *>(FastllmCudaMalloc(8 * inner * 2 + 6 * 16384 * 4 + 72 * 4)) : nullptr;
+        if (raw) {
+            auto *scratch = reinterpret_cast<float *>(raw + 8 * inner);
+            auto *shifts = reinterpret_cast<int *>(scratch + 6 * 16384);
+            auto *arrivals = reinterpret_cast<unsigned *>(shifts + 8);
+            PackSm75DraftDown<<<8, 512, 0, cudaStreamPerThread>>>(
+                static_cast<const __nv_bfloat16 *>(input.cudaData), raw, shifts, exponent, arrivals);
+            Sm75DraftDown<<<dim3(64, 6), 128, 0, cudaStreamPerThread>>>(
+                raw, static_cast<const uint32_t *>(weight.cudaData), scales, shifts, scratch, arrivals,
+                static_cast<__nv_bfloat16 *>(output.cudaData));
+            bool ok = cudaPeekAtLastError() == cudaSuccess;
+            FastllmCudaFree(raw);
+            return ok;
+        }
+    }
     size_t inCount = size_t(rows) * inner, outCount = size_t(rows) * cols;
     auto *x = static_cast<half *>(FastllmCudaMalloc((inCount + outCount) * sizeof(half) + rows * sizeof(int)));
     if (!x) return false;
@@ -681,6 +791,13 @@ extern "C" bool FastllmCudaTryMarlinHalfMatMulFloatFP8E4M3(
         if (!EnsureFp8MarlinOnDevice(weight, m, k)) {
             return false;
         }
+    }
+
+    if (arch == 75 && n == 8 && m == 2048 && k == 2048 && bias.dims.empty() &&
+        FastllmCudaGraphIsCapturingFast()) {
+        auto *w = &weight;
+        auto *y = &output;
+        if (fastllm::TryFastllmCudaFp8MultiLinear(input, &w, &y, 1)) return true;
     }
 
     half *cudaInput = (half *)FastllmCudaPrepareInput(input);

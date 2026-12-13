@@ -9,6 +9,7 @@
  */
 
 #include "fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-dflash-graph.h"
 #include "devices/cuda/fastllm-nvfp4-prefill.h"
 #include "devices/cuda/fastllm-cuda-nvfp4-fused.h"
 #include "fastllm-cublas-prefill.cuh"
@@ -475,6 +476,11 @@ extern "C" bool FastllmCudaTryMarlinHalfMatMulFloatNVFP4Block16(
             return false;
         }
     }
+
+    if (n == 8 && m == 2048 && (k == 2048 || k == 2560) && bias.dims.empty() &&
+        input.dataType == fastllm::FLOAT16 && output.dataType == fastllm::FLOAT16 &&
+        weight.name.compare(0, 7, "dflash.") == 0 &&
+        FastllmCudaDFlashNvfp4Sm75(input, weight, output)) return true;
 
     // Initialize the shared 8 MiB cuBLAS workspace during synchronized warmup,
     // before KV memory calibration. Decode avoids the registry entirely.

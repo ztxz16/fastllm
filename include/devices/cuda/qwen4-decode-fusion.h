@@ -9,16 +9,23 @@ namespace fastllm::qwen4 {
 class DecodeFusion {
     int arch;
     explicit DecodeFusion(int arch) : arch(arch) {}
-    bool hasLocalKernels() const { return arch == 70 || arch == 120; }
+    static bool hasNativeSm75Kernels();
 public:
     static DecodeFusion Current();
     // A local HC cohort owns at most two M16 fragments. Grouped down
     // can reuse the routes of up to eight M8 tiles in one launch.
     static constexpr int fp8HcRows = 32;
     static constexpr int fp8SharedRows = 64;
+    bool hasLocalKernels() const { return arch == 70 || arch == 75 || arch == 120; }
 
-    // Only the peer transport needs agreement across ranks before launching.
-    bool peerTransport() const { return arch == 70; }
+    static bool NeedsHalfProjections(const std::vector<int> &devices, DataType format);
+    bool peerDraftHead(int world) const { return arch == 70 && (world == 2 || world == 4); }
+    bool parallelPrefill(int world) const;
+    bool fusedMtp(int world) const;
+    bool peerMtpSampling(int world) const { return arch == 70 && world == 4; }
+    bool fusedFp8Projections() const { return arch == 70; }
+    // All ranks must agree on the transport before launching.
+    bool peerTransport() const { return arch == 70 || arch == 75; }
     bool peerPrepack(int rows, int hidden) const {
         return peerTransport() && rows > 0 && rows <= 8 && hidden == 2048;
     }
@@ -39,6 +46,9 @@ public:
         return peerTransport() && type == FLOAT16 && rows >= 1 && rows <= 8 &&
                groups == 4 && kernel == 4 && ngram == 3 && dim >= 128 && dim <= 4096 && dim % 64 == 0;
     }
+    bool gdnVerifyConvolved(size_t requests, int rows) const {
+        return arch == 75 && requests == 1 && rows == 8;
+    }
     bool gdnVerify(DataType input, DataType activation, bool local, size_t requests,
                    int keys, int values, int keyDim, int valueDim) const {
         return hasLocalKernels() && (requests == 1 || (local && arch == 120)) &&
@@ -51,8 +61,10 @@ public:
     }
     // Both the producer and consumer must agree before skipping o_proj.
     bool deferAttention(DataType weight, int rows, bool local) const {
-        return weight == FLOAT16 ||
-               (local && arch == 120 && weight == FP8_E4M3 && rows > 0 && rows <= fp8HcRows);
+        if (weight == FLOAT16) return true;
+        if (weight != FP8_E4M3) return false;
+        return arch == 75 || fusedFp8Projections() ||
+               (local && arch == 120 && rows > 0 && rows <= fp8HcRows);
     }
     static bool deferredCoreReady(const Data &core) {
         return core.dataType == FLOAT16 && core.dataDevice == CUDA && core.cudaData;
@@ -87,6 +99,11 @@ public:
 // Select the input precision before fusing the preceding HyperMix.
 DataType SelectMoeInput(std::vector<Data *> *localWeights, DataType sharedGateUp, DataType activation, int hidden,
                         int rows, bool verifying, int device);
+
+bool CanSampleMtpShards(const std::vector<int> &devices, int rank);
+bool TryFusedMtpInput(const Data &token, const Data &table, const Data &hidden,
+                      const Data &embedNorm, const Data &hiddenNorm, const Data &embedW,
+                      const Data &hiddenW, float eps, Data &workspace, Data &output);
 
 // Three kernels for Qwen4 decode/verify: router + shared gate/up, grouped
 // expert gate/up + SwiGLU, and expert down + weighted and shared reduction.
@@ -194,8 +211,11 @@ bool TryFusedPleTail(
 
 // Sharded PLE (key_proj + value_proj across ranks + NVLink gather +
 // PleTailFused + direct NVLink P2P residual broadcast).
-bool CanShardPleProjections(const Data &key, const Data &value, const Data &residual,
-                            int device, int rows, int embedding);
+// Direct shards can consume a single request's embedding and leave a
+// complete local residual for the following HyperMix on each rank.
+enum class PleSharding { None, Staged, Direct };
+PleSharding SelectPleSharding(const Data &key, const Data &value, const Data &residual,
+                               int device, int rows, int embedding);
 bool TryShardedPle(
     const Data *pleEmbeddings, // non-null on rank 0 only: [1, rows, 2560] FP32
     const Data &keyProjWeight, // [8192, 2560] FP16 on each rank

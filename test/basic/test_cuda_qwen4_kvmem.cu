@@ -2,6 +2,8 @@
 #include "models/qwen4_kvmem.h"
 #include "models/qwen4_paged_cache.h"
 #include "models/qwen4_exp.h"
+#include "devices/cuda/cudaworkspace.h"
+#include "devices/cuda/qwen4-qsa-workspace.h"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -14,6 +16,67 @@
 using namespace fastllm;
 static void Check(bool ok, const char *message) { if (!ok) throw std::runtime_error(message); }
 static void C(cudaError_t e) { Check(e == cudaSuccess, cudaGetErrorString(e)); }
+static void CheckSparseWorkspace() {
+    alignas(256) uint8_t arena[1024];
+    void *tail = qwen4::QsaValueTail(arena, sizeof(arena), 257);
+    Check(tail == arena + 512 && qwen4::QsaPlanFits(arena, 512, tail) &&
+          !qwen4::QsaPlanFits(arena, 513, tail), "page plan overlaps aligned V tail");
+    Check(qwen4::QsaValueTail(arena, sizeof(arena), 1024) == arena &&
+          !qwen4::QsaPlanFits(arena, 1, arena), "full V tail must disable page plan");
+    Check(!qwen4::QsaValueTail(arena, sizeof(arena), 1025) &&
+          !qwen4::QsaValueTail(nullptr, sizeof(arena), 256), "insufficient V arena");
+}
+namespace fastllm {
+struct Qwen4PrefixCacheTestAccess {
+    static void CheckKvPrefill(Qwen4ExpModel &model) {
+        model.servingCache = std::make_shared<Qwen4ExpModel::ServingCache>();
+        auto &slots = model.servingCache->kvPrefillWorkspaces;
+        model.ReserveKvMemPrefill(0, 4096);
+        Check(slots.empty(), "hot KV allocated staging memory");
+        const int oldPage = GetPageLen();
+        const int arch = FastllmCudaRuntimeArch();
+        const bool borrow = model.kvCacheDataType == FP8_E4M3 && (arch == 70 || arch >= 75);
+        if (borrow) {
+            FastllmCudaSetDevice(0);
+            size_t size = 0;
+            Check(FastllmCudaGetFlashInferFloatWorkspace(&size) && size >= 16384 * 128,
+                  "missing sparse prefill workspace");
+            model.num_key_value_heads = 1;
+            model.head_dim = 128;
+            SetPageLen(1);
+        }
+        model.ReserveKvMemPrefill(0, 8193);
+        SetPageLen(oldPage);
+        if (model.kvCacheDataType == FP4_E2M1) {
+            Check(slots.empty(), "FP4 must keep its native cache addressing");
+            return;
+        }
+        auto &arena = slots.at(0).workspace;
+        const size_t stride = GetDataBytes(model.kvCacheDataType, 1,
+                                            model.num_key_value_heads * model.head_dim);
+        Check(arena && arena->Capacity() >= 8193 * stride, "short KV workspace");
+        const size_t capacity = arena->Capacity();
+        if (borrow) Check(capacity == 8194 * stride, "expected one aligned K plane with borrowed V");
+        auto lease = arena;
+        model.ReserveKvMemPrefill(0, 16384);
+        Check(arena == lease, "replaced an active prefill workspace");
+        lease.reset();
+        model.ReserveKvMemPrefill(0, 16384);
+        Check(arena && arena->Capacity() >= 16384 * stride && arena->Capacity() >= capacity,
+              "KV workspace did not grow");
+        auto *base = arena.get();
+        model.ReserveKvMemPrefill(0, 8192);
+        Check(arena.get() == base, "smaller prompt replaced the workspace");
+        model.ReserveKvMemPrefill(0, Qwen4KvMem::stageTokens);
+        const size_t plane = size_t(Qwen4KvMem::stageTokens) * stride;
+        Check(arena && arena->Capacity() >= plane && arena->Capacity() <= 2 * plane,
+              "unexpected staged KV capacity");
+        base = arena.get();
+        model.ReserveKvMemPrefill(0, 1048576);
+        Check(arena.get() == base && arena->Capacity() <= 2 * plane, "unbounded long KV workspace");
+    }
+};
+}
 static void ModelPolicy(DataType cacheType = FLOAT16) {
     setenv("FASTLLM_EXECUTION_MODE", "auto", 1);
     const auto oldDevices = GetDeviceMap(), oldMoe = GetMoeDeviceMap();
@@ -34,11 +97,11 @@ static void ModelPolicy(DataType cacheType = FLOAT16) {
         bool accepted = false;
         try { base.ConfigureKvMem(cfg); accepted = true; }
         catch (const std::invalid_argument &) {}
-        Check(accepted == (placement == 1), "KVMem must only configure Hybrid Qwen4");
-        Check(model.SupportsKvMem() == (placement == 1), "KVMem capability disagrees with execution mode");
+        Check(accepted == (placement != 2), "KVMem requires CUDA Qwen4 attention");
+        Check(model.SupportsKvMem() == (placement != 2), "KVMem capability disagrees with execution mode");
         if (accepted) {
             Check(model.kvMemConfig.enabled && !model.saveHistoryChat && model.tokensLimit == 16384,
-                  "native QSA configuration did not reach Hybrid adapter");
+                  "native QSA configuration did not reach KVMem adapter");
             const int oldTokens = GetMaxTokens();
             model.maxBatch = 2;
             SetMaxTokens(24576);
@@ -46,6 +109,19 @@ static void ModelPolicy(DataType cacheType = FLOAT16) {
             Check(model.SupportsKvMemBatch() && model.maxBatch == 2 &&
                   model.promptLimit == cfg.maxTokens && model.tokensLimit == 24576,
                   "Qwen4 concurrent KVMem must distinguish per-request and shared limits");
+            KvMemConfig automatic = cfg;
+            automatic.hostBytes = UINT64_MAX;
+            base.ConfigureKvMem(automatic);
+            const uint64_t needed = model.kvMemConfig.hostBytes;
+            Check(needed > 0 && needed < cfg.hostBytes && model.tokensLimit == 24576 &&
+                  model.kvMemConfig.residentTokens == 4096,
+                  "automatic host budget changed the shared or per-request limit");
+            automatic.hostBytes = needed;
+            base.ConfigureKvMem(automatic);
+            automatic.hostBytes--;
+            bool belowBudget = false;
+            try { base.ConfigureKvMem(automatic); } catch (const std::invalid_argument &) { belowBudget = true; }
+            Check(belowBudget, "automatic KVMem budget must match native validation");
             // A smaller provisional configuration must not shrink the model's
             // native context before the caller finishes configuring the pool.
             KvMemConfig shorter = cfg;
@@ -69,20 +145,118 @@ static void ModelPolicy(DataType cacheType = FLOAT16) {
             bool rejected = false;
             try { base.ConfigureKvMem(cfg); } catch (const std::invalid_argument &) { rejected = true; }
             Check(rejected, "KVMem allowed reconfiguration after warmup");
+            if (placement == 0) Qwen4PrefixCacheTestAccess::CheckKvPrefill(model);
         }
     }
     SetDeviceMap(oldDevices); SetMoeDeviceMap(oldMoe);
     unsetenv("FASTLLM_EXECUTION_MODE");
-    puts("PASS Qwen4 Hybrid-only KVMem configuration and lifecycle guard");
+    puts("PASS Qwen4 GPU/Hybrid KVMem configuration and lifecycle guard");
 }
 static void GPU(Data &d, int device) {
     d.dataDevice = CUDA; d.dataDeviceIds = {device}; d.Allocate(false);
 }
 static void Equal(Data &a, Data &b) {
-    std::vector<unsigned char> x(a.Count(0) * 2), y(x.size());
+    Check(a.dataType == b.dataType && a.dims == b.dims, "KVMem reference shape mismatch");
+    std::vector<unsigned char> x(a.GetBytes()), y(x.size());
     C(cudaMemcpy(x.data(), a.cudaData, x.size(), cudaMemcpyDeviceToHost));
     C(cudaMemcpy(y.data(), b.cudaData, y.size(), cudaMemcpyDeviceToHost));
     Check(x == y, "KVMem differs from full GPU reference");
+}
+
+static void CheckMappedIndex() {
+    constexpr int dim = 128, rows = 1025;
+    auto a = Qwen4KvMem::CreateIndex(0, 4 * rows, dim);
+    auto b = Qwen4KvMem::CreateIndex(0, 2 * rows, dim);
+    Data temp(FLOAT32, {rows, dim});
+    GPU(temp, 0);
+    std::mt19937 rng(73);
+    std::uniform_real_distribution<float> random(-1, 1);
+    std::vector<float> expected(rows * dim), actual(expected.size());
+    for (float &v : expected) v = random(rng);
+    C(cudaMemcpy(temp.cudaData, expected.data(), temp.GetBytes(), cudaMemcpyHostToDevice));
+    Qwen4KvMem::StageIndex(temp, a->cudaData);
+    C(cudaMemsetAsync(temp.cudaData, 0, temp.GetBytes(), cudaStreamPerThread));
+    Qwen4KvMem::StageIndex(temp, b->cudaData);
+    for (const auto &index : {b, a}) {
+        index->Resize({rows, dim});
+        Qwen4KvMem::StageIndex(*index, temp.cudaData);
+        C(cudaStreamSynchronize(cudaStreamPerThread));
+        C(cudaMemcpy(actual.data(), temp.cudaData, temp.GetBytes(), cudaMemcpyDeviceToHost));
+        if (index == b) Check(std::all_of(actual.begin(), actual.end(), [](float x) { return x == 0; }),
+                              "QSA zero index was overwritten");
+        else Check(expected == actual, "QSA requests must keep independent mapped indices");
+    }
+
+    // Compare identical prefill arithmetic with and without borrowed scratch.
+    // Include the TP range selector as well as expanded token IDs.
+    constexpr int n = 65, heads = 4, budget = 2048, ratio = 4, length = rows * ratio;
+    size_t capacity = 0;
+    void *arena = FastllmCudaGetFlashInferFloatWorkspace(&capacity);
+    Data staged;
+    staged.FakeFrom(*a, 0);
+    staged.Resize(a->dims);
+    staged.cudaData = qwen4::QsaValueTail(arena, capacity, a->GetBytes());
+    Check(staged.cudaData && qwen4::QsaPlanFits(arena, n * rows * sizeof(float), staged.cudaData),
+          "QSA score and index scratch overlap");
+    Qwen4KvMem::StageIndex(*a, staged.cudaData);
+    std::vector<float> queries(n * heads * dim);
+    for (float &v : queries) v = random(rng);
+    Data query(FLOAT16, {n, 1, heads, dim}, queries);
+    query.ToDevice(CUDA, {0});
+    for (bool range : {false, true}) {
+        auto select = [&](Data &keys, Data &output) {
+            GPU(output, 0);
+            if (range) return FastllmCudaQwen4QSASelectBlocksRange(query, keys, output,
+                length, heads, dim, budget, ratio, length - n, 0, n);
+            return FastllmCudaQwen4QSASelect(query, keys, output, length, heads, dim, budget, ratio, length - n);
+        };
+        Data reference(INT32, {n, range ? budget / ratio : budget + ratio - 1}), result(INT32, reference.dims);
+        Check(select(temp, reference) && select(staged, result), "QSA staged score dispatch");
+        C(cudaStreamSynchronize(cudaStreamPerThread));
+        Equal(reference, result);
+    }
+}
+
+static void PrefillAcrossHotWindow(DataType type) {
+    constexpr int rows = 64, heads = 2, dim = 256;
+    const std::vector<int> shape{heads, rows, dim};
+    Data q(FLOAT16, {1, rows, 4 * dim * 2}), k(FLOAT16, {1, rows, heads * dim}), v(FLOAT16, k.dims);
+    std::mt19937 rng(42);
+    for (auto *input : {&q, &k, &v}) {
+        GPU(*input, 0);
+        std::vector<half> data(input->Count(0));
+        for (auto &x : data) x = __float2half_rn(float(int(rng() % 1001) - 500) / 256);
+        C(cudaMemcpy(input->cudaData, data.data(), data.size() * sizeof(half), cudaMemcpyHostToDevice));
+    }
+    std::vector<float> pos(rows);
+    for (int i = 0; i < rows; ++i) pos[i] = float(i);
+    Data positions(FLOAT32, {1, rows}, pos), norm(FLOAT32, {dim}, std::vector<float>(dim, 1));
+    positions.ToDevice(CUDA, {0}); norm.ToDevice(CUDA, {0});
+    KvMemConfig cfg;
+    cfg.enabled = true; cfg.maxTokens = rows; cfg.residentTokens = rows / 2;
+    auto owner = std::make_shared<Qwen4KvMem>(cfg, type, heads, dim, 0);
+    Data hotK(type), hotV(type), fullK(type, shape), fullV(type, shape);
+    for (auto *cache : {&fullK, &fullV}) { GPU(*cache, 0); cache->expansionDims = shape; }
+    owner->Attach(hotK, hotV, owner);
+    Data query, gate, hotQuery, hotGate;
+    auto prepare = [&](Data &key, Data &value, Data &out, Data &side) {
+        Check(FastllmCudaQwen4AttentionPrepare(q, k, v, norm, norm, positions, out, side,
+              key, value, dim, 64, 0, 0, 1e-6f, 10000, 0, false), "QSA fused KV prefill");
+    };
+    prepare(fullK, fullV, query, gate);
+    prepare(hotK, hotV, hotQuery, hotGate);
+    Equal(query, hotQuery); Equal(gate, hotGate);
+    Qwen4ResizeKVCache(hotK, rows); Qwen4ResizeKVCache(hotV, rows);
+    Data indices(INT32, {1, rows});
+    GPU(indices, 0);
+    std::vector<int> ids(rows);
+    for (int i = 0; i < rows; ++i) ids[i] = i;
+    C(cudaMemcpy(indices.cudaData, ids.data(), rows * sizeof(int), cudaMemcpyHostToDevice));
+    Data a(FLOAT16, shape), b(FLOAT16, shape), c(FLOAT16, shape), d(FLOAT16, shape);
+    for (auto *data : {&a, &b, &c, &d}) GPU(*data, 0);
+    Check(FastllmCudaQwen4GatherKV(fullK, fullV, indices, a, b) &&
+          FastllmCudaQwen4GatherKV(hotK, hotV, indices, c, d), "QSA fused prefill KV gather");
+    Equal(a, c); Equal(b, d);
 }
 static void Run(int device, int heads, int dim, int rows, int resident, int group = 4, int length = 16384,
                 bool causal = false, DataType cacheType = FLOAT16) {
@@ -91,9 +265,10 @@ static void Run(int device, int heads, int dim, int rows, int resident, int grou
            device, heads, dim, rows, length, group);
     constexpr int width = 2051;
     KvMemConfig cfg;
-    cfg.enabled = true; cfg.maxTokens = length; cfg.residentTokens = resident;
+    // A fully resident prompt can still occupy only part of the configured cache.
+    cfg.enabled = true; cfg.maxTokens = std::max(length, 2 * resident); cfg.residentTokens = resident;
     auto owner = std::make_shared<Qwen4KvMem>(cfg, cacheType, heads, dim, device);
-    Check(owner->gpuBytes < size_t(2) * length * heads * dim * 2, "unbounded device KV allocation");
+    Check(owner->gpuBytes < size_t(2) * cfg.maxTokens * heads * dim * 2, "unbounded device KV allocation");
     Data k(FLOAT16, {heads, length, dim}), v(FLOAT16, k.dims),
          hk(cacheType, {heads, 0, dim}), hv(cacheType, hk.dims);
     GPU(k, device); GPU(v, device);
@@ -194,6 +369,41 @@ static void Run(int device, int heads, int dim, int rows, int resident, int grou
         select(length, round + 5);
         run(fullK, fullV, a); run(hk, hv, b); Equal(a, b);
     }
+    // SM80+ can choose a different reduction order for the union kernel.
+    const bool unionShape = FastllmCudaRuntimeArch() >= 80 && dim == 256 && group == 8;
+    if (!causal && rows >= 32 && cacheType != FP4_E2M1 && !unionShape) {
+        // Force several tiles, including a final partial tile, with the
+        // same duplicated and noncontiguous IDs as the full-cache reference.
+        constexpr int tile = 7 * width;
+        Data table(INT32, {length});
+        GPU(table, device);
+        PagedCacheManager pools[2];
+        Data views[2];
+        for (int i = 0; i < 2; ++i) {
+            auto &p = pools[i];
+            p.dataType = cacheType;
+            p.pageLen = 1;
+            p.maxPages = std::max(tile, length);
+            p.Resize({p.maxPages, 1, heads, dim});
+            GPU(p, device);
+            Qwen4AttachPagedCache(p, views[i], table.cudaData);
+            views[i].Resize({heads, length, dim});
+        }
+        // Compare with the same paged attention kernel over an identity
+        // table. Dense attention can use a different reduction order.
+        std::vector<int> identity(length);
+        for (int i = 0; i < length; ++i) identity[i] = i;
+        C(cudaMemcpy(table.cudaData, identity.data(), length * sizeof(int), cudaMemcpyHostToDevice));
+        Check(owner->StagePrefix(pools[0].cudaData, pools[1].cudaData, length), "paged reference copy");
+        run(views[0], views[1], a);
+        for (auto &p : pools) p.maxPages = width - 1;
+        Check(!Qwen4KvMem::SparsePrefill(q, views[0], views[1], ids, b, group, scale, owner.get()),
+              "accepted a tile smaller than one query row");
+        for (auto &p : pools) p.maxPages = tile;
+        Check(Qwen4KvMem::SparsePrefill(q, views[0], views[1], ids, b, group, scale, owner.get()),
+              "tiled KVMem sparse prefill rejected");
+        Equal(a, b);
+    }
     const auto &stats = owner->Stats();
     Check(stats.tokens == length && stats.residentPages == resident / 4, "incorrect cache length stats");
     if (rows == 1) Check(stats.restoredPages > 0 && stats.evictedPages == stats.restoredPages,
@@ -262,18 +472,22 @@ int main(int argc, char **argv) {
             Run(0, 2, 128, 1, 4, 4, 16384, false, FP4_E2M1);
             Run(0, 2, 128, 32, 1024, 4, 8192, false, FP4_E2M1);
             Run(0, 2, 128, 256, 1024, 4, 4225, true, FP4_E2M1);
-            if (arch >= 80) {
+            if (arch == 70 || arch >= 80) {
                 for (auto type : {FP8_E4M3, FP4_E2M1}) {
                     Run(0, 2, 256, 32, 1024, 8, 8192, false, type);
                     Run(0, 2, 256, 32, 2048, 8, 2048, false, type);
                 }
             }
         };
-        if (argc == 2 && std::strcmp(argv[1], "--fp4") == 0) {
+        if ((arch < 75 && argc == 1) || (argc == 2 && std::strcmp(argv[1], "--fp4") == 0)) {
             fp4Tests();
+            if (arch == 70 && argc == 1) {
+                Run(0, 2, 256, 32, 1024, 4, 8192);
+                Run(0, 2, 256, 32, 2048, 4, 2048);
+            }
+            puts("PASS exact QSA host/device storage including FP4 KV");
             return 0;
         }
-        if (arch < 75) { fp4Tests(); return 0; }
         if (argc == 2 && std::strcmp(argv[1], "--pin-recovery") == 0) {
             // Each K/V allocation crosses several bounded registrations.
             // Random sparse selection, eviction, rollback and graph replay
@@ -299,8 +513,12 @@ int main(int argc, char **argv) {
             puts("PASS causal split with host-tiered KV and repeated reset");
             return 0;
         }
+        CheckSparseWorkspace();
+        CheckMappedIndex();
         ModelPolicy();
         ModelPolicy(FP8_E4M3);
+        PrefillAcrossHotWindow(FLOAT16);
+        PrefillAcrossHotWindow(FP8_E4M3);
         fp4Tests();
         Run(0, 2, 256, 1, 4, 4, 16384, false, FP8_E4M3);
         Run(0, 2, 256, 32, 1024, 4, 16384, false, FP8_E4M3);

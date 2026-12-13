@@ -1,3 +1,4 @@
+#include "devices/cuda/fastllm-dflash-graph.h"
 #include "devices/cuda/qwen4-sm120-mma.cuh"
 #include <atomic>
 #include <mutex>
@@ -84,7 +85,7 @@ __device__ __forceinline__ uint4 LoadGlobalCsU4DFlash(const uint4 *p) {
 template <int Warps, int Tile, int RowTiles, typename InT, typename OutT>
 __global__ void Project(const InT * __restrict__ input, const uint8_t * __restrict__ weight,
                         const float * __restrict__ scales, OutT * __restrict__ out, int n, int k, int rows) {
-#if (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 750 || __CUDA_ARCH__ == 1200)
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, tile = blockIdx.x;
     const int owner = (lane & 3) + ((lane & 16) >> 2), groups = k / 16;
     constexpr int teams = 32 / Tile;
@@ -206,7 +207,7 @@ template <int Warps, int Tile>
 __global__ void ProjectSwiglu(const __nv_bfloat16 * __restrict__ input, const uint8_t * __restrict__ weight,
                               const float * __restrict__ scales, __nv_bfloat16 * __restrict__ out,
                               int halfN, int k, int rows) {
-#if (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 750 || __CUDA_ARCH__ == 1200)
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, tile = blockIdx.x;
     const int owner = (lane & 3) + ((lane & 16) >> 2), groups = k / 16;
     constexpr int teams = 32 / Tile;
@@ -519,7 +520,7 @@ void ProjectDenseFp16(const __nv_bfloat16 * __restrict__ X,
                       const half * __restrict__ W,
                       OutT * __restrict__ Y,
                       int M, int K, int N) {
-#if (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 750 || __CUDA_ARCH__ == 1200)
     constexpr int kThreads = MWarps * KWarps * 32;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -625,7 +626,7 @@ void ProjectDenseFp16NT2(const __nv_bfloat16 * __restrict__ X,
                          const half * __restrict__ W,
                          OutT * __restrict__ Y,
                          int M, int K, int N) {
-#if (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 750 || __CUDA_ARCH__ == 1200)
     constexpr int kThreads = KWarps * 32;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -741,7 +742,7 @@ void ProjectSwigluDenseFp16(const __nv_bfloat16 * __restrict__ X,
                             const half * __restrict__ W,
                             __nv_bfloat16 * __restrict__ Y,
                             int M, int K, int halfN) {
-#if (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 750 || __CUDA_ARCH__ == 1200)
     constexpr int kThreads = KWarps * 32;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -866,13 +867,13 @@ inline bool IsSm70DenseFp16Ready(int device) {
     if (device < 0 || device >= kMaxDevs) return false;
     const int8_t v = cached[device].load(std::memory_order_acquire);
     if (v != 0) return v > 0;
-    bool ok = ((FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120));
+    bool ok = ((FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 75 || FastllmCudaRuntimeArch() == 120));
     if (ok) {
         cudaFuncAttributes attr{};
         const auto probe = cudaFuncGetAttributes(&attr, ProjectDenseFp16<1, 4, __nv_bfloat16>);
         if (probe == cudaErrorInvalidDeviceFunction || probe == cudaErrorNoKernelImageForDevice)
             cudaGetLastError();
-        ok = (probe == cudaSuccess && (attr.ptxVersion == 70 || attr.ptxVersion == 120));
+        ok = (probe == cudaSuccess && (attr.ptxVersion == 70 || attr.ptxVersion == 75 || attr.ptxVersion == 120));
     }
     cached[device].store(ok ? int8_t(1) : int8_t(-1), std::memory_order_release);
     return ok;
@@ -884,7 +885,9 @@ bool FastllmCudaDFlashProjectDenseFp16Sm70(const fastllm::Data &x, const fastllm
                                            fastllm::Data &y, bool outputHalf) {
 #ifndef USE_ROCM
     using namespace fastllm;
-    if ((FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 120)) return false;
+    if (w.dataType == NVFP4_BLOCK_16 && (!outputHalf || x.dataType == FLOAT16))
+        return FastllmCudaDFlashNvfp4Sm75(x, w, y);
+    if ((FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 75 && FastllmCudaRuntimeArch() != 120)) return false;
     int device = 0;
     if (cudaGetDevice(&device) != cudaSuccess || !fastllm_dflash_sm70::IsSm70DenseFp16Ready(device))
         return false;
@@ -980,7 +983,8 @@ bool FastllmCudaDFlashProjectSwigluDenseFp16Sm70(const fastllm::Data &x, const f
                                                  fastllm::Data &y) {
 #ifndef USE_ROCM
     using namespace fastllm;
-    if ((FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 120)) return false;
+    if (w.dataType == NVFP4_BLOCK_16) return FastllmCudaDFlashNvfp4SwigluSm75(x, w, y);
+    if ((FastllmCudaRuntimeArch() != 70 && FastllmCudaRuntimeArch() != 75 && FastllmCudaRuntimeArch() != 120)) return false;
     int device = 0;
     if (cudaGetDevice(&device) != cudaSuccess || !fastllm_dflash_sm70::IsSm70DenseFp16Ready(device))
         return false;

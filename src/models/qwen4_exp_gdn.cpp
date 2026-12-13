@@ -740,7 +740,9 @@ namespace fastllm {
             }
             batchedSeqConv = true;
         };
-        if (canBatchSeq && threadTpRank < 0 && !threadTpState &&
+        const bool verifyConvolved = canBatchSeq && useIndirect &&
+            qwen4::DecodeFusion::Current().gdnVerifyConvolved(batch.size(), typed.dims[1]);
+        if (canBatchSeq && ((threadTpRank < 0 && !threadTpState) || verifyConvolved) &&
             qwen4::TryProjectGdnFusedConvSeq(typed, weight[prefix + "in_proj_qkv.weight"],
                 weight[prefix + "in_proj_z.weight"], weight[prefix + "in_proj_b.weight"],
                 weight[prefix + "in_proj_a.weight"], weight[prefix + "conv1d.weight"],
@@ -748,16 +750,18 @@ namespace fastllm {
             useSequenceConvolution();
         }
 #if !defined(USE_ROCM)
-        if (!batchedSeqConv && canBatchSeq && useIndirect &&
+        if (canBatchSeq && useIndirect && (!batchedSeqConv || verifyConvolved) &&
             qwen4::DecodeFusion::Current().gdnVerify(typed.dataType, dataType, threadTpRank < 0, batch.size(),
                 num_k_heads, num_v_heads, head_k_dim, head_v_dim) &&
             std::all_of(batch.begin(), batch.end(), [](const auto &row) { return row.length <= 8; }) &&
             !GdnOutputUsesTiledLayout(weight[prefix + "out_proj.weight"])) {
             auto &outProjWeight = weight[prefix + "out_proj.weight"];
-            ProjectLinearAttention(layer, typed, projections);
+            if (!batchedSeqConv) ProjectLinearAttention(layer, typed, projections);
             const int gdnDev = typed.dataDeviceIds.empty() ? FastllmCudaGetDevice() : typed.dataDeviceIds.front();
+            // On a decline, the normal sequence path reuses the convolved
+            // rows so the history and rollback capture are updated only once.
             if (qwen4::TryFusedGdnVerify(
-                    qkv, z, beta, alpha,
+                    batchedSeqConv ? convolvedRows : qkv, z, beta, alpha,
                     weight[prefix + "conv1d.weight"],
                     weight[prefix + "A_log"],
                     weight[prefix + "dt_bias"],

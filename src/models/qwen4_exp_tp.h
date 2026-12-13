@@ -5,6 +5,7 @@
 #include "utils/persistent_worker_group.h"
 #ifdef USE_CUDA
 #include "fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-cuda-mtp.cuh"
 #include "devices/cuda/fastllm-cuda-sampling.h"
 #endif
 namespace fastllm {
@@ -55,7 +56,30 @@ namespace fastllm {
 #endif
         std::atomic<bool> rankFailed{false};
 #ifdef USE_CUDA
-        void GatherLogits(int rank, const Data &shard, const std::function<void()> &consume = {});
+        // Per-rank graph references are borrowed only for a synchronous draft chain.
+        std::vector<BatchGraph *> draftGraphs;
+        std::vector<FastllmMtpDraftShard> draftShards;
+        std::vector<FastllmMtpVerifyShard> verifyShards;
+        std::function<bool()> PrepareShardVerification(int rank, const ForwardWorkspace &f,
+            BatchGraph *graph, const Data &logits, int rows);
+        // One native chain can span two serialized TP calls. The scheduler
+        // consumes only verified output while its proposal IDs are in flight.
+        struct PendingDraft {
+            struct Slot {
+                void *done = nullptr;
+                std::shared_ptr<MtpRuntimeState> owner;
+            };
+            std::vector<Slot> slots;
+            int *tokens = nullptr;
+            const void *deviceTokens = nullptr;
+            bool Active() const { return !slots.empty() && slots.front().owner; }
+            void Publish(int rank);
+            void Resolve();
+        } pendingDraft;
+        bool TryDraftChain(Qwen4ExpModel &model, const std::vector<BatchedRequest*> &requests,
+                           BatchGraph &first, int count);
+        void GatherLogits(int rank, const Data &shard, const std::function<void()> &consume = {},
+                          const std::function<bool()> &tryConsumeShards = {});
 #endif
         int BroadcastToken(int rank, int token);
         void ShareVerification(int rank, std::vector<int> &tokens, std::vector<unsigned char> &accepted);
@@ -97,7 +121,7 @@ namespace fastllm {
         // Destroy workers before the rank models and synchronization state.
         PersistentWorkerGroup workers;
 
-        void RunRanks(const std::function<void(int)> &run, bool syncStreams = true);
+        void RunRanks(const std::function<void(int)> &run, bool syncStreams = true, bool consumeDraft = false);
         struct MtpOutput {
             int pendingToken = -1;
             bool hasProposals = false;
@@ -114,6 +138,9 @@ namespace fastllm {
         float sharedPleScale = 1.0f;
         uint64_t dpGraphClock = 0, dpGraphIds[2] = {};
         bool dpVerifyWave = false;
+        bool parallelPrefill = false;
+        bool fusedMtp = false;
+        bool peerMtp = false;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         struct VisionRank {
             std::unordered_map<std::string, Data> weights;

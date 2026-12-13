@@ -57,7 +57,7 @@ namespace fastllm {
         ExecutionMode GetExecutionMode() const { return executionMode; }
         void ConfigureKvMem(const KvMemConfig &config) override;
         bool SupportsKvMemBatch() const override { return SupportsKvMem() && maxBatch > 1; }
-        bool SupportsKvMem() const override { return executionMode == ExecutionMode::Hybrid; }
+        bool SupportsKvMem() const override { return executionMode == ExecutionMode::Gpu || executionMode == ExecutionMode::Hybrid; }
         void ValidateKvMemModel(const KvMemConfig &config) const override;
 
         std::map<std::string, std::vector<std::pair<std::string, DataType>>>
@@ -65,6 +65,7 @@ namespace fastllm {
         void OnWeightLoaded(const std::string &weightName,
                             const std::set<std::string> &finishedWeightNames) override;
         void OnModelWeightsLoaded() override;
+        std::function<bool(const std::string &)> GetHalfProjectionFilter(DataType format) const override;
         int GetWeightLoadPriority(const std::string &tensorName,
                 const std::vector<std::pair<std::string, DataType>> &mappedWeights) const override;
         bool ShouldLoadWeightSeriallyBeforeOthers(const std::string &tensorName,
@@ -410,14 +411,20 @@ namespace fastllm {
             // Partial compressed group at a saved prefix. Its lifetime follows
             // the physical K page pinned by that prefix (including fork COW).
             std::vector<std::shared_ptr<Data>> prefixTails;
-            // KVMem admits one request. Retain its pinned backing and bounded
-            // device allocation after warmup; each new request resets the map.
+            // Single-request KVMem can retain the backing store after warmup.
             std::map<int, std::shared_ptr<KvMemCache>> kvMemStorage;
+            // One layer per device. V can reuse the sparse prefill float arena.
+            struct KvPrefillBuffer {
+                size_t requested = 0;
+                bool resizing = false;
+                std::shared_ptr<CudaWorkspace> workspace;
+            };
+            std::map<int, KvPrefillBuffer> kvPrefillWorkspaces;
             // One idle pinned buffer pair per layer, exclusively owned by
             // its next request. The pool never retains logical history.
             std::map<int, std::shared_ptr<QsaHostMirrorTransfer>> qsaHostMirrors;
             std::map<int, std::vector<std::shared_ptr<QsaHostMirrorTransfer>>> qsaHostMirrorExtras;
-            std::mutex qsaHostMirrorMutex;
+            std::mutex qsaMutex;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
             std::shared_ptr<const qwen4::PrefillL2Policy> prefillL2;
 #endif
@@ -435,17 +442,19 @@ namespace fastllm {
         ServingCache *RequestAdmissionCache() const;
         int KvMemLookahead() const;
         int64_t KvMemPoolTokens(const KvMemConfig &config) const;
+        uint64_t CheckKvMemBudget(const KvMemConfig &config) const;
         bool HasServingCapacity(const ServingCache &cache, const ResponseContext *candidate, int horizon) const;
         void CommitServingPages(Qwen4PagedAppendBatch &pages);
         std::shared_ptr<CudaWorkspace> prefillReservation;
         void ClearWarmupCache(std::vector<std::pair<Data, Data>> &cache);
         void ReserveServingCache(std::vector<std::pair<Data, Data>> &warmupCache);
-        void PrepareHybridKvMemCache(int layer, const Data &key, int heads, int requestTokens,
+        void PrepareQsaKvMemCache(int layer, const Data &key, int heads, int requestTokens,
                                     Data &pastKey, Data &pastValue);
-        size_t RetainHybridKvMemStorage(const std::vector<std::pair<Data, Data>> &cache,
+        void ReserveKvMemPrefill(int device, int tokens);
+        size_t RetainQsaKvMemStorage(const std::vector<std::pair<Data, Data>> &cache,
                                       const std::shared_ptr<KvMemCache> &mtp,
                                       ServingCache &reserved) const;
-        void FinishHybridKvMemWarmup();
+        void FinishQsaKvMemWarmup();
         void AcquireServingCache(std::vector<std::pair<Data, Data>> &cache,
                                  RequestState &state, int appendTokens = 1, Qwen4PagedAppendBatch *batch = nullptr);
 #ifdef USE_CUDA

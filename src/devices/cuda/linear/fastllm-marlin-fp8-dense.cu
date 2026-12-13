@@ -8,6 +8,8 @@
 
 #include "fastllm-cuda.cuh"
 #include "sm75-linear.cuh"
+#include "devices/cuda/fastllm-dflash-graph.h"
+#include <cuda_bf16.h>
 #include "../models/qwen4-kernel-image.cuh"
 
 #include <cuda_fp16.h>
@@ -602,8 +604,19 @@ __device__ __forceinline__ half2 Sm75Nvfp4S0E5M3ToHalf2(uint32_t byteVal) {
     return __half2half2(__ushort_as_half((uint16_t)((byteVal & 0xFFu) << 7)));
 }
 
-template <int NT, int K_WARPS, int SPLIT_K>
-__global__ __launch_bounds__(K_WARPS * 32)
+struct DraftFeatures {
+    const half *data[5];
+};
+template<bool Bf16>
+__device__ __forceinline__ uint32_t LoadDraftPair(const half *src) {
+    const uint32_t word = __ldg(reinterpret_cast<const uint32_t *>(src));
+    if constexpr (!Bf16) return word;
+    const half2 pair = __floats2half2_rn(__uint_as_float(word << 16), __uint_as_float(word & 0xffff0000u));
+    return *reinterpret_cast<const uint32_t *>(&pair);
+}
+
+template <int NT, int K_WARPS, int SPLIT_K, bool Finish = false, bool Bf16 = false, bool Gather = false, bool Gate = false>
+__global__ __launch_bounds__(K_WARPS * (Gate ? 64 : 32))
 void Sm75Nvfp4MarlinDirectSw4Kernel(
         const half * __restrict__ X,
         const uint32_t * __restrict__ W,
@@ -611,17 +624,18 @@ void Sm75Nvfp4MarlinDirectSw4Kernel(
         const float * __restrict__ globalScale,
         half * __restrict__ C,
         float * __restrict__ scratch,
-        int M, int N, int K) {
+        int M, int N, int K, unsigned *arrival, DraftFeatures features) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     constexpr int BN = 64;
     constexpr int BM = NT * 8;
     constexpr int THREADS = K_WARPS * 32;
 
-    const int tile64 = blockIdx.x;
+    const int side = Gate ? threadIdx.x / THREADS : 0;
+    const int tile64 = blockIdx.x + side * gridDim.x;
     const int skIdx = (SPLIT_K > 1) ? blockIdx.y : 0;
     const int nBase = tile64 * BN;
 
-    const int tid = threadIdx.x;
+    const int tid = Gate ? threadIdx.x % THREADS : threadIdx.x;
     const int wk = tid >> 5;
     const int lane = tid & 31;
     const int groupID = lane >> 2;
@@ -654,8 +668,8 @@ void Sm75Nvfp4MarlinDirectSw4Kernel(
         int kOff0 = g * 16 + tidInGroup * 2;
 #pragma unroll
         for (int nt = 0; nt < NT; ++nt) {
-            b_k0[nt] = __ldg(reinterpret_cast<const uint32_t *>(xRowPtr[nt] + kOff0));
-            b_k1[nt] = __ldg(reinterpret_cast<const uint32_t *>(xRowPtr[nt] + kOff0 + 8));
+            b_k0[nt] = LoadDraftPair<Bf16>((Gather ? features.data[kOff0 >> 11] + groupID * 2048 + (kOff0 & 2047) : xRowPtr[nt] + kOff0));
+            b_k1[nt] = LoadDraftPair<Bf16>((Gather ? features.data[kOff0 >> 11] + groupID * 2048 + (kOff0 & 2047) : xRowPtr[nt] + kOff0) + 8);
         }
 
         for (;;) {
@@ -669,8 +683,8 @@ void Sm75Nvfp4MarlinDirectSw4Kernel(
                 int kN0 = gNext * 16 + tidInGroup * 2;
 #pragma unroll
                 for (int nt = 0; nt < NT; ++nt) {
-                    bk0Next[nt] = __ldg(reinterpret_cast<const uint32_t *>(xRowPtr[nt] + kN0));
-                    bk1Next[nt] = __ldg(reinterpret_cast<const uint32_t *>(xRowPtr[nt] + kN0 + 8));
+                    bk0Next[nt] = LoadDraftPair<Bf16>((Gather ? features.data[kN0 >> 11] + groupID * 2048 + (kN0 & 2047) : xRowPtr[nt] + kN0));
+                    bk1Next[nt] = LoadDraftPair<Bf16>((Gather ? features.data[kN0 >> 11] + groupID * 2048 + (kN0 & 2047) : xRowPtr[nt] + kN0) + 8);
                 }
             }
 
@@ -728,6 +742,32 @@ void Sm75Nvfp4MarlinDirectSw4Kernel(
                 }
             }
         }
+    } else if constexpr (Gate) {
+        // The two sets of warps read the same input but project the two
+        // halves of the gate/up matrix. Preserve the original BF16 boundary.
+        static_assert(NT == 1 && K_WARPS == 4 && SPLIT_K == 1);
+        __shared__ float4 tmp[2][4][32];
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            tmp[side][wk][lane] = {d0[s][0], d1[s][0], d2[s][0], d3[s][0]};
+            __syncthreads();
+            if (side == 0) {
+                const int row = tid >> 4, col = tid & 15;
+                const int l = (col & 7) * 4 + (row >> 1), v = (col >> 3) * 2 + (row & 1);
+                half h[2];
+#pragma unroll
+                for (int p = 0; p < 2; ++p) {
+                    float sum = 0.f;
+#pragma unroll
+                    for (int w = 0; w < 4; ++w) sum += reinterpret_cast<const float *>(&tmp[p][w][l])[v];
+                    h[p] = __float2half_rz(__bfloat162float(__float2bfloat16_rn(__half2float(__float2half_rn(sum * gs)))));
+                }
+                const half act = __hdiv(h[0], __hadd(__float2half(1.f), hexp(-h[0]))) * h[1];
+                reinterpret_cast<__nv_bfloat16 *>(C)[row * (N / 2) + nBase + 16 * s + col] =
+                    __float2bfloat16_rn(__half2float(act));
+            }
+            if (s != 3) __syncthreads();
+        }
     } else {
         __shared__ float red[K_WARPS][16][BM + 1];
 
@@ -759,6 +799,28 @@ void Sm75Nvfp4MarlinDirectSw4Kernel(
             }
             if (s + 1 < 4) __syncthreads();
         }
+        if constexpr (Finish) {
+            static_assert(NT == 1 && SPLIT_K > 1);
+            // One counter per 64 columns in the zeroed Marlin lock array.
+            // The last block sums FP32 planes in the original split order.
+            __shared__ int last;
+            __syncthreads();
+            if (tid == 0) {
+                __threadfence();
+                last = atomicInc(arrival + tile64, SPLIT_K - 1) == SPLIT_K - 1;
+                __threadfence();
+            }
+            __syncthreads();
+            if (!last) return;
+#pragma unroll
+            for (int pos = tid; pos < 8 * 64; pos += THREADS) {
+                const int idx = (pos >> 6) * N + nBase + (pos & 63);
+                const float val = fastllm_sm75::SumSplits<SPLIT_K>(scratch, 8 * N, idx);
+                const half h = __float2half_rn(val * gs);
+                if constexpr (Bf16 || Gather) reinterpret_cast<__nv_bfloat16 *>(C)[idx] = __float2bfloat16_rn(__half2float(h));
+                else C[idx] = h;
+            }
+        }
 
     }
 #endif
@@ -783,7 +845,7 @@ static bool LaunchSm75Nvfp4(const half *input, const uint32_t *weight,
         if (!workspace.Allocate((size_t)Splits * count)) return false;
     }
     Sm75Nvfp4MarlinDirectSw4Kernel<Tiles, Warps, Splits><<<dim3(columns / 64, Splits), Warps * 32, 0, cudaStreamPerThread>>>(
-        input, weight, scales, globalScale, output, workspace.Get(), rows, columns, inner);
+        input, weight, scales, globalScale, output, workspace.Get(), rows, columns, inner, nullptr, {});
     if constexpr (Splits > 1) {
         if (cudaGetLastError() != cudaSuccess) return false;
         Sm75Nvfp4Finish<Splits><<<(count + 255) / 256, 256, 0, cudaStreamPerThread>>>(
@@ -1228,6 +1290,100 @@ extern "C" bool FastllmCudaMarlinBFloat16MXFP8GemmToFloat(
         const void *a, const uint32_t *weight, const uint8_t *scales,
         float *c, int rows, int columns, int inner, int *workspace) {
     return BFloat16MXFP8Gemm(a, weight, scales, c, rows, columns, inner, workspace, true);
+}
+
+static bool LaunchDraftNvfp4Sm75(const fastllm::Data &input, const fastllm::Data &weight,
+                                fastllm::Data &output, const std::vector<fastllm::Data> *features, bool swiglu) {
+    using namespace fastllm;
+    if (FastllmCudaRuntimeArch() != 75 || weight.dataType != NVFP4_BLOCK_16 ||
+        input.dims.empty() || weight.dims.size() != 2 || input.dims.back() != 2048 ||
+        input.dataDevice != CUDA || weight.dataDevice != CUDA || !input.cudaData || !weight.cudaData ||
+        input.dataDeviceIds != weight.dataDeviceIds || input.dataDeviceIds.size() != 1 ||
+        input.dataDeviceIds[0] != FastllmCudaGetDevice() || !FastllmCudaHasNVFP4MarlinLayout(weight) ||
+        (uintptr_t(input.cudaData) & 3) || (uintptr_t(weight.cudaData) & 15)) return false;
+    const int n = weight.dims[0], k = weight.dims[1];
+    const bool bf = input.dataType == BFLOAT16;
+    DraftFeatures sources{};
+    if (swiglu) {
+        if (input.dataType != FLOAT16 || n != 12288 || k != 2048 || input.Count(0) != 8 * k ||
+            output.cudaData || output.cpuData) return false;
+    } else if (features) {
+        // The verification graph captures five contiguous FP16 taps. Read
+        // them directly in K order and keep the exact split-K summation.
+        if (features->size() != 5 || n != 2048 || k != 10240 || input.dims != std::vector<int>({1, 8, 2048})) return false;
+        for (int i = 0; i < 5; ++i) {
+            const auto &f = (*features)[i];
+            if (f.dataType != FLOAT16 || f.dataDevice != CUDA || f.dataDeviceIds != input.dataDeviceIds ||
+                !f.cudaData || (uintptr_t(f.cudaData) & 3) || f.dims != input.dims || f.strides != input.strides) return false;
+            sources.data[i] = static_cast<const half *>(f.cudaData);
+        }
+    } else if ((!bf && input.dataType != FLOAT16) || k != 2048 || input.Count(0) != 8 * k ||
+               (bf ? (n != 512 && n != 2560) : (n != 2048 && n != 2560))) return false;
+    int sms = 0;
+    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, input.dataDeviceIds[0]) != cudaSuccess ||
+        sms != 68 || input.strides.size() != input.dims.size()) return false;
+    int stride = 1;
+    for (int i = int(input.dims.size()) - 1; i >= 0; --i) {
+        if (input.strides[i] != stride) return false;
+        stride *= input.dims[i];
+    }
+    // Marlin stores its synchronization words and global scale after the packed scales.
+    const auto *sc = static_cast<const uint8_t *>(weight.cudaData) + size_t(n) * k / 2;
+    auto *locks = reinterpret_cast<unsigned *>(const_cast<uint8_t *>(sc + size_t(n) * k / 16));
+    const auto *gs = reinterpret_cast<const float *>(locks + sms * 4);
+    if (swiglu) {
+        if (!Qwen4HasKernelImage<Sm75Nvfp4MarlinDirectSw4Kernel<1, 4, 1, false, false, false, true>, 75>()) return false;
+        auto dims = input.dims;
+        dims.back() = n / 2;
+        output.dataType = BFLOAT16;
+        output.UpdateUnitSize();
+        output.Resize(dims);
+        output.ToDevice(CUDA, input.dataDeviceIds, false);
+        output.Allocate(false);
+        Sm75Nvfp4MarlinDirectSw4Kernel<1, 4, 1, false, false, false, true><<<96, 256, 0, cudaStreamPerThread>>>(
+            static_cast<const half *>(input.cudaData), static_cast<const uint32_t *>(weight.cudaData), sc, gs,
+            static_cast<half *>(output.cudaData), nullptr, 8, n, k, nullptr, {});
+        return cudaGetLastError() == cudaSuccess;
+    }
+    auto launch = [&](auto bfTag, auto skTag, auto gatherTag) {
+        constexpr bool Gather = decltype(gatherTag)::value;
+        constexpr bool Bf = decltype(bfTag)::value;
+        constexpr int Sk = decltype(skTag)::value;
+        if (!Qwen4HasKernelImage<Sm75Nvfp4MarlinDirectSw4Kernel<1, 4, Sk, true, Bf, Gather>, 75>()) return false;
+        fastllm_sm75::SplitPartials work;
+        if (!work.Allocate(size_t(Sk) * 8 * n)) return false;
+        auto dims = input.dims;
+        dims.back() = n;
+        const auto outType = Gather ? BFLOAT16 : input.dataType;
+        if (output.cudaData && (output.dataType != outType || output.dataDeviceIds != input.dataDeviceIds ||
+            output.dataDevice != CUDA || output.expansionBytes < size_t(8) * n * 2)) return false;
+        output.dataType = outType;
+        output.UpdateUnitSize();
+        output.Resize(dims);
+        output.ToDevice(CUDA, input.dataDeviceIds, false);
+        output.Allocate(false);
+        FastllmCudaGraphRecordSharedResource(locks);
+        Sm75Nvfp4MarlinDirectSw4Kernel<1, 4, Sk, true, Bf, Gather><<<dim3(n / 64, Sk), 128, 0, cudaStreamPerThread>>>(
+            static_cast<const half *>(input.cudaData), static_cast<const uint32_t *>(weight.cudaData), sc, gs,
+            static_cast<half *>(output.cudaData), work.Get(), 8, n, k, locks, sources);
+        return cudaGetLastError() == cudaSuccess;
+    };
+    using K8 = std::integral_constant<int, 8>;
+    using K4 = std::integral_constant<int, 4>;
+    if (features) return launch(std::false_type{}, K8{}, std::true_type{});
+    if (!bf) return launch(std::false_type{}, K4{}, std::false_type{});
+    if (n == 512) return launch(std::true_type{}, K8{}, std::false_type{});
+    return launch(std::true_type{}, K4{}, std::false_type{});
+}
+
+bool FastllmCudaDFlashNvfp4Sm75(const fastllm::Data &input, const fastllm::Data &weight,
+                                fastllm::Data &output, const std::vector<fastllm::Data> *features) {
+    return LaunchDraftNvfp4Sm75(input, weight, output, features, false);
+}
+
+bool FastllmCudaDFlashNvfp4SwigluSm75(const fastllm::Data &input, const fastllm::Data &weight,
+                                      fastllm::Data &output) {
+    return LaunchDraftNvfp4Sm75(input, weight, output, nullptr, true);
 }
 
 extern "C" bool FastllmCudaMarlinHalfNVFP4Gemm(

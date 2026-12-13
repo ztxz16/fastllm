@@ -4457,6 +4457,11 @@ void FastllmNcclBroadcastFrom(void* send, void* recv, int count, int dataType, i
         return;
     }
 #ifndef USE_ROCM
+    if (g_ncclWorldSize == 2 && rootRank == 0 && dataType == fastllm::FLOAT32 &&
+        count <= 65536 && count % 8192 == 0 && FastllmCudaGraphIsCapturingFast() &&
+        FastllmCudaCustomBroadcastFp32(send, recv, count, deviceId)) {
+        return;
+    }
     if (FastllmTryTP2HostBroadcast(send, recv, count, dataType, rootRank, deviceId)) {
         return;
     }
@@ -4573,7 +4578,8 @@ __global__ void FastllmTp2DmaAddKernel(T * dst,
     }
 }
 
-struct FastllmTp2SpinBarrier {
+template<int Ranks>
+struct TpSpinBarrier {
     std::atomic<uint64_t> epoch{0};
     std::atomic<int> arrived{0};
 
@@ -4584,7 +4590,7 @@ struct FastllmTp2SpinBarrier {
 
     void Wait() {
         const uint64_t e = epoch.load(std::memory_order_relaxed);
-        if (arrived.fetch_add(1, std::memory_order_acq_rel) == 1) {
+        if (arrived.fetch_add(1, std::memory_order_acq_rel) == Ranks - 1) {
             arrived.store(0, std::memory_order_relaxed);
             epoch.store(e + 1, std::memory_order_release);
         } else {
@@ -4615,7 +4621,7 @@ struct FastllmTp2DmaArState {
     cudaEvent_t evAdd[2][kSlots] = {};
     cudaEvent_t evDone[2][kSlots] = {};
 
-    FastllmTp2SpinBarrier barrier;
+    TpSpinBarrier<2> barrier;
     void *reqData[2] = {nullptr, nullptr};
     void *reqDest[2] = {nullptr, nullptr};
     int reqCount[2] = {0, 0};
@@ -4882,33 +4888,38 @@ bool fastllm::qwen4::TryLargePeerReduction(void *data, void *dest, int count,
 }
 
 namespace {
-struct FastllmTp2DirectP2PState {
+template<int Ranks>
+struct DirectP2PState {
     static constexpr int kSlots = 16;
+    int Slot(int rank) const { return int(seq[rank] % kSlots); }
     std::mutex initMutex;
     std::atomic<uint64_t> generation{UINT64_MAX};
     bool ready = false;
-    int devices[2] = {-1, -1};
-    cudaEvent_t evReady[2][kSlots] = {};
-    cudaEvent_t evMid[2][kSlots] = {};
-    cudaEvent_t evDone[2][kSlots] = {};
-    FastllmTp2SpinBarrier barrier;
-    const void *reqSrc[2] = {};
-    void *reqDst[2] = {};
-    size_t reqOff[2] = {};
-    size_t reqBytes[2] = {};
-    int reqCount[2] = {};
-    int reqType[2] = {};
-    bool reqOk[2] = {};
-    uint32_t seq[2] = {0, 0};
+    int devices[Ranks];
+    cudaEvent_t evReady[Ranks][kSlots] = {};
+    cudaEvent_t evMid[Ranks][kSlots] = {};
+    cudaEvent_t evDone[Ranks][kSlots] = {};
+    TpSpinBarrier<Ranks> barrier;
+    DirectP2PState() { std::fill_n(devices, Ranks, -1); }
+    const void *reqSrc[Ranks] = {};
+    void *reqDst[Ranks] = {};
+    size_t reqOff[Ranks] = {};
+    size_t reqBytes[Ranks] = {};
+    int reqCount[Ranks] = {};
+    int reqType[Ranks] = {};
+    bool reqOk[Ranks] = {};
+    uint32_t seq[Ranks] = {};
 };
 
-FastllmTp2DirectP2PState &GetTp2DirectP2PState() {
-    static FastllmTp2DirectP2PState st;
+template<int Ranks>
+DirectP2PState<Ranks> &GetDirectP2PState() {
+    static DirectP2PState<Ranks> st;
     return st;
 }
 
-void ClearDirectEvents(FastllmTp2DirectP2PState &st) {
-    for (int r = 0; r < 2; ++r) {
+template<int Ranks>
+void ClearDirectEvents(DirectP2PState<Ranks> &st) {
+    for (int r = 0; r < Ranks; ++r) {
         if (st.devices[r] < 0) continue;
         cudaSetDevice(st.devices[r]);
         for (auto *events : {st.evReady[r], st.evMid[r], st.evDone[r]}) {
@@ -4920,8 +4931,9 @@ void ClearDirectEvents(FastllmTp2DirectP2PState &st) {
     }
 }
 
-bool EnsureTp2DirectP2P(FastllmTp2DirectP2PState &st, int deviceId, int &rankOut) {
-    if (g_ncclWorldSize != 2 || g_ncclRanks.size() != 2 ||
+template<int Ranks>
+bool EnsureDirectP2P(DirectP2PState<Ranks> &st, int deviceId, int &rankOut) {
+    if (g_ncclWorldSize != Ranks || g_ncclRanks.size() != Ranks ||
         FastllmCudaGetNcclForceSync() || FastllmCudaGraphIsCapturingFast()) {
         return false;
     }
@@ -4933,12 +4945,12 @@ bool EnsureTp2DirectP2P(FastllmTp2DirectP2PState &st, int deviceId, int &rankOut
     if (st.generation.load(std::memory_order_acquire) != gen) {
         std::lock_guard<std::mutex> lock(st.initMutex);
         if (st.generation.load(std::memory_order_relaxed) != gen) {
-            int devs[2] = {-1, -1};
+            int devs[Ranks];
+            std::fill_n(devs, Ranks, -1);
             for (const auto &kv : g_ncclRanks) {
-                if (kv.second == 0) devs[0] = kv.first;
-                else if (kv.second == 1) devs[1] = kv.first;
+                if (kv.second >= 0 && kv.second < Ranks) devs[kv.second] = kv.first;
             }
-            if (devs[0] < 0 || devs[1] < 0 || devs[0] == devs[1]) {
+            if (std::find(devs, devs + Ranks, -1) != devs + Ranks) {
                 st.ready = false;
                 st.generation.store(gen, std::memory_order_release);
                 return false;
@@ -4946,33 +4958,37 @@ bool EnsureTp2DirectP2P(FastllmTp2DirectP2PState &st, int deviceId, int &rankOut
             int origDev = 0;
             if (cudaGetDevice(&origDev) != cudaSuccess) return false;
             ClearDirectEvents(st);
-            int can01 = 0, can10 = 0;
-            bool ok = cudaDeviceCanAccessPeer(&can01, devs[0], devs[1]) == cudaSuccess &&
-                      cudaDeviceCanAccessPeer(&can10, devs[1], devs[0]) == cudaSuccess &&
-                      can01 && can10;
+            bool ok = true;
+            for (int r = 0; r < Ranks && ok; ++r) {
+                for (int p = 0; p < Ranks && ok; ++p) {
+                    if (r == p) continue;
+                    int can = 0;
+                    ok = cudaDeviceCanAccessPeer(&can, devs[r], devs[p]) == cudaSuccess && can;
+                }
+            }
             if (ok) {
-                for (int r = 0; r < 2 && ok; ++r) {
+                for (int r = 0; r < Ranks && ok; ++r) {
                     if (cudaSetDevice(devs[r]) != cudaSuccess) { ok = false; break; }
-                    cudaError_t pe = cudaDeviceEnablePeerAccess(devs[1 - r], 0);
-                    if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) {
-                        cudaGetLastError();
-                        ok = false;
-                        break;
+                    for (int p = 0; p < Ranks && ok; ++p) {
+                        if (r == p) continue;
+                        const cudaError_t pe = cudaDeviceEnablePeerAccess(devs[p], 0);
+                        if (pe != cudaSuccess) cudaGetLastError();
+                        ok = pe == cudaSuccess || pe == cudaErrorPeerAccessAlreadyEnabled;
                     }
-                    cudaGetLastError();
-                    for (int s = 0; s < FastllmTp2DirectP2PState::kSlots && ok; ++s) {
+                    for (int s = 0; s < DirectP2PState<Ranks>::kSlots && ok; ++s) {
                         if (!st.evReady[r][s] &&
                             cudaEventCreateWithFlags(&st.evReady[r][s], cudaEventDisableTiming) != cudaSuccess) ok = false;
-                        if (!st.evMid[r][s] &&
-                            cudaEventCreateWithFlags(&st.evMid[r][s], cudaEventDisableTiming) != cudaSuccess) ok = false;
+                        // Only the two-rank in-place all-reduce needs a middle barrier.
+                        if constexpr (Ranks == 2) {
+                            if (cudaEventCreateWithFlags(&st.evMid[r][s], cudaEventDisableTiming) != cudaSuccess) ok = false;
+                        }
                         if (!st.evDone[r][s] &&
                             cudaEventCreateWithFlags(&st.evDone[r][s], cudaEventDisableTiming) != cudaSuccess) ok = false;
                     }
                     st.seq[r] = 0;
                 }
             }
-            st.devices[0] = devs[0];
-            st.devices[1] = devs[1];
+            std::copy_n(devs, Ranks, st.devices);
             if (!ok) {
                 ClearDirectEvents(st);
                 cudaGetLastError();
@@ -4984,33 +5000,43 @@ bool EnsureTp2DirectP2P(FastllmTp2DirectP2PState &st, int deviceId, int &rankOut
         }
     }
     if (!st.ready) return false;
-    rankOut = deviceId == st.devices[0] ? 0 : deviceId == st.devices[1] ? 1 : -1;
-    return rankOut >= 0;
+    rankOut = int(std::find(st.devices, st.devices + Ranks, deviceId) - st.devices);
+    return rankOut < Ranks;
 }
 
 void CheckDirectSubmission(cudaError_t result) {
     if (result != cudaSuccess) FastllmCudaSetThreadError();
 }
 
-bool BeginDirectTransfer(FastllmTp2DirectP2PState &st, int rank, int slot, bool ready,
+template<int Ranks>
+bool BeginDirectTransfer(DirectP2PState<Ranks> &st, int rank, int slot, bool ready,
                          int count = 0, int type = -1) {
     st.reqCount[rank] = count;
     st.reqType[rank] = type;
     st.reqOk[rank] = ready && cudaEventRecord(st.evReady[rank][slot], cudaStreamPerThread) == cudaSuccess;
     st.barrier.Wait();
-    if (!st.reqOk[0] || !st.reqOk[1] || st.reqCount[0] != st.reqCount[1] || st.reqType[0] != st.reqType[1]) {
+    bool readyAll = true;
+    for (int p = 0; p < Ranks; ++p) {
+        readyAll &= st.reqOk[p] && st.reqCount[p] == count && st.reqType[p] == type;
+    }
+    if (!readyAll) {
         st.barrier.Wait();
         return false;
     }
-    CheckDirectSubmission(cudaStreamWaitEvent(cudaStreamPerThread, st.evReady[1 - rank][slot], 0));
+    for (int p = 0; p < Ranks; ++p) {
+        if (p != rank) CheckDirectSubmission(cudaStreamWaitEvent(cudaStreamPerThread, st.evReady[p][slot], 0));
+    }
     return true;
 }
 
-void FinishDirectStage(FastllmTp2DirectP2PState &st, int rank, int slot,
-                       cudaEvent_t (&events)[2][FastllmTp2DirectP2PState::kSlots]) {
+template<int Ranks>
+void FinishDirectStage(DirectP2PState<Ranks> &st, int rank, int slot,
+                       cudaEvent_t (&events)[Ranks][DirectP2PState<Ranks>::kSlots]) {
     CheckDirectSubmission(cudaEventRecord(events[rank][slot], cudaStreamPerThread));
     st.barrier.Wait();
-    CheckDirectSubmission(cudaStreamWaitEvent(cudaStreamPerThread, events[1 - rank][slot], 0));
+    for (int p = 0; p < Ranks; ++p) {
+        if (p != rank) CheckDirectSubmission(cudaStreamWaitEvent(cudaStreamPerThread, events[p][slot], 0));
+    }
 }
 
 void LaunchTp2DirectAdd(void *dst, const void *a, const void *b, size_t elems, int dataType, cudaStream_t stream) {
@@ -5027,15 +5053,139 @@ void LaunchTp2DirectAdd(void *dst, const void *a, const void *b, size_t elems, i
     else launch(static_cast<float *>(dst));
     CheckDirectSubmission(cudaGetLastError());
 }
+
+// Each thread transfers one aligned vector per rank. Sum in float, then
+// round once so a four-rank reduction has a fixed, balanced addition order.
+template<typename T>
+struct alignas(16) Tp4Vector {
+    T values[16 / sizeof(T)];
+};
+
+template<typename T>
+__global__ void FastllmTp4DirectReduceSumKernel(
+        Tp4Vector<T> *__restrict__ dst, const Tp4Vector<T> *__restrict__ src0,
+        const Tp4Vector<T> *__restrict__ src1, const Tp4Vector<T> *__restrict__ src2,
+        const Tp4Vector<T> *__restrict__ src3, size_t count) {
+    const size_t stride = size_t(gridDim.x) * blockDim.x;
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += stride) {
+        const auto a = src0[i], b = src1[i], c = src2[i], d = src3[i];
+        Tp4Vector<T> out;
+        #pragma unroll
+        for (int j = 0; j < 16 / sizeof(T); ++j) {
+            const float ab = float(a.values[j]) + float(b.values[j]);
+            const float cd = float(c.values[j]) + float(d.values[j]);
+            out.values[j] = T(ab + cd);
+        }
+        dst[i] = out;
+    }
+}
+
+__global__ void FastllmTp4DirectPush4Kernel(
+        uint4 * __restrict__ d0, uint4 * __restrict__ d1,
+        uint4 * __restrict__ d2, uint4 * __restrict__ d3,
+        const uint4 * __restrict__ src, size_t vecCount) {
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < vecCount; i += stride) {
+        const uint4 v = src[i];
+        d0[i] = v;
+        d1[i] = v;
+        d2[i] = v;
+        d3[i] = v;
+    }
+}
+
+template<int Ranks, typename Src>
+bool TryDirectReduceScatter(Src *src, void *dst, int totalCount, int dataType, int deviceId,
+                            const fastllm::TpPrefillCombine &combine) {
+    if (dataType != fastllm::FLOAT16 && dataType != fastllm::BFLOAT16 && dataType != fastllm::FLOAT32)
+        return false;
+    if (totalCount <= 0 || totalCount % (8 * Ranks) != 0) return false;
+    auto &st = GetDirectP2PState<Ranks>();
+    int rank = -1;
+    if (!EnsureDirectP2P(st, deviceId, rank)) return false;
+    const cudaStream_t stream = cudaStreamPerThread;
+    const size_t sliceCount = size_t(totalCount) / Ranks;
+    const size_t sliceBytes = sliceCount * (dataType == fastllm::FLOAT32 ? 4 : 2);
+    const bool aligned = src && dst && ((uintptr_t(src) | uintptr_t(dst)) & 15u) == 0;
+    const int slot = st.Slot(rank);
+    st.reqSrc[rank] = src;
+    if constexpr (Ranks == 2) {
+        if (combine && aligned) combine(1 - rank, nullptr, static_cast<char *>(src) + (1 - rank) * sliceBytes);
+    }
+    if (!BeginDirectTransfer(st, rank, slot, aligned, totalCount, dataType)) return false;
+    auto slice = [&](int r) { return static_cast<const char *>(st.reqSrc[r]) + rank * sliceBytes; };
+    if constexpr (Ranks == 2) {
+        if (combine) combine(rank, slice(1 - rank), dst);
+        else LaunchTp2DirectAdd(dst, slice(rank), slice(1 - rank), sliceCount, dataType, stream);
+    } else {
+        const size_t vectors = sliceBytes / 16;
+        const int blocks = int(std::min<size_t>(80, (vectors + 255) / 256));
+        auto launch = [&](auto *out) {
+            using V = Tp4Vector<std::remove_pointer_t<decltype(out)>>;
+            auto input = [&](int r) { return reinterpret_cast<const V *>(slice(r)); };
+            FastllmTp4DirectReduceSumKernel<<<blocks, 256, 0, stream>>>(
+                reinterpret_cast<V *>(out), input(0), input(1), input(2), input(3), vectors);
+        };
+        if (dataType == fastllm::FLOAT16) launch(static_cast<half *>(dst));
+        else if (dataType == fastllm::BFLOAT16) launch(static_cast<__nv_bfloat16 *>(dst));
+        else launch(static_cast<float *>(dst));
+        CheckDirectSubmission(cudaGetLastError());
+    }
+    FinishDirectStage(st, rank, slot, st.evDone);
+    ++st.seq[rank];
+    return true;
+}
+
+template<int Ranks>
+bool TryDirectAllGather(const void *localSrc, void *fullDst, int localCount, int dataType, int deviceId) {
+    if (localCount <= 0) return false;
+    const size_t elemBytes = (dataType == fastllm::DataType::FLOAT32 || dataType == fastllm::DataType::INT32) ? 4u
+                           : (dataType == fastllm::DataType::FLOAT16 || dataType == fastllm::DataType::BFLOAT16) ? 2u : 0u;
+    if (elemBytes == 0) return false;
+    auto &st = GetDirectP2PState<Ranks>();
+    int rank = -1;
+    if (!EnsureDirectP2P(st, deviceId, rank)) return false;
+    const cudaStream_t stream = cudaStreamPerThread;
+    const size_t localBytes = (size_t)localCount * elemBytes;
+    const int slot = st.Slot(rank);
+    st.reqSrc[rank] = localSrc;
+    st.reqDst[rank] = fullDst;
+    bool ready = localSrc && fullDst;
+    if constexpr (Ranks == 4) {
+        ready &= ((uintptr_t(localSrc) | uintptr_t(fullDst) | localBytes) & 15u) == 0;
+    }
+    if (!BeginDirectTransfer(st, rank, slot, ready, localCount, dataType)) return false;
+    if constexpr (Ranks == 2) {
+        const int peer = 1 - rank;
+        char *local = static_cast<char *>(fullDst) + rank * localBytes;
+        char *remote = static_cast<char *>(fullDst) + peer * localBytes;
+        if (local != localSrc) {
+            CheckDirectSubmission(cudaMemcpyAsync(local, localSrc, localBytes, cudaMemcpyDeviceToDevice, stream));
+        }
+        CheckDirectSubmission(cudaMemcpyPeerAsync(remote, deviceId, st.reqSrc[peer], st.devices[peer], localBytes, stream));
+    } else {
+        auto output = [&](int r) {
+            return reinterpret_cast<uint4 *>(static_cast<char *>(st.reqDst[r]) + rank * localBytes);
+        };
+        const size_t vectors = localBytes / 16;
+        const int blocks = int(std::min<size_t>(80, (vectors + 255) / 256));
+        FastllmTp4DirectPush4Kernel<<<blocks, 256, 0, stream>>>(
+            output(0), output(1), output(2), output(3), static_cast<const uint4 *>(localSrc), vectors);
+        CheckDirectSubmission(cudaGetLastError());
+    }
+    FinishDirectStage(st, rank, slot, st.evDone);
+    ++st.seq[rank];
+    return true;
+}
 } // namespace
 
 bool FastllmTryTP2DirectP2PExchangeSlices(void *fullBuf, size_t rank0OffsetBytes, size_t rank0Bytes,
                                           size_t rank1OffsetBytes, size_t rank1Bytes, int deviceId) {
-    auto &st = GetTp2DirectP2PState();
+    auto &st = GetDirectP2PState<2>();
     int rank = -1;
-    if (!EnsureTp2DirectP2P(st, deviceId, rank)) return false;
+    if (!EnsureDirectP2P(st, deviceId, rank)) return false;
     const cudaStream_t stream = cudaStreamPerThread;
-    const int slot = (int)(st.seq[rank] & (FastllmTp2DirectP2PState::kSlots - 1));
+    const int slot = st.Slot(rank);
     st.reqDst[rank] = fullBuf;
     st.reqOff[rank] = (rank == 0) ? rank0OffsetBytes : rank1OffsetBytes;
     st.reqBytes[rank] = (rank == 0) ? rank0Bytes : rank1Bytes;
@@ -5059,66 +5209,12 @@ bool FastllmTryTP2DirectP2PReduceScatter(const void *src, void *dst, int totalCo
 
 bool FastllmTryTP2DirectP2PCombineReduceScatter(void *src, void *dst, int totalCount,
                                          int dataType, int deviceId, const fastllm::TpPrefillCombine &combine) {
-    if (dataType != fastllm::DataType::FLOAT16 &&
-        dataType != fastllm::DataType::BFLOAT16 &&
-        dataType != fastllm::DataType::FLOAT32) return false;
-    if (totalCount <= 0 || (totalCount & 15) != 0) return false;
-    auto &st = GetTp2DirectP2PState();
-    int rank = -1;
-    if (!EnsureTp2DirectP2P(st, deviceId, rank)) return false;
-    const cudaStream_t stream = cudaStreamPerThread;
-    const size_t elemBytes = (dataType == fastllm::DataType::FLOAT32) ? 4u : 2u;
-    const size_t halfCount = (size_t)totalCount / 2;
-    const size_t halfBytes = halfCount * elemBytes;
-    const bool aligned = ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) &&
-                         ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u) &&
-                         ((halfBytes & 15u) == 0u);
-    const int slot = (int)(st.seq[rank] & (FastllmTp2DirectP2PState::kSlots - 1));
-    st.reqSrc[rank] = src;
-    const int peer = 1 - rank;
-    if (combine && aligned && src && dst) {
-        combine(peer, nullptr, static_cast<char *>(src) + peer * halfBytes);
-    }
-    if (!BeginDirectTransfer(st, rank, slot, aligned && src != nullptr && dst != nullptr, totalCount, dataType)) return false;
-    const size_t offBytes = rank * halfBytes;
-    const char *peerHalf = static_cast<const char *>(st.reqSrc[peer]) + offBytes;
-    if (combine) {
-        combine(rank, peerHalf, dst);
-    } else {
-        LaunchTp2DirectAdd(dst, static_cast<const char *>(st.reqSrc[rank]) + offBytes,
-                           peerHalf, halfCount, dataType, stream);
-    }
-    FinishDirectStage(st, rank, slot, st.evDone);
-    st.seq[rank]++;
-    return true;
+    return TryDirectReduceScatter<2>(src, dst, totalCount, dataType, deviceId, combine);
 }
 
 bool FastllmTryTP2DirectP2PAllGather(const void *localSrc, void *fullDst, int localCount,
                                      int dataType, int deviceId) {
-    if (localCount <= 0) return false;
-    const size_t elemBytes = (dataType == fastllm::DataType::FLOAT32 || dataType == fastllm::DataType::INT32) ? 4u
-                           : (dataType == fastllm::DataType::FLOAT16 || dataType == fastllm::DataType::BFLOAT16) ? 2u : 0u;
-    if (elemBytes == 0) return false;
-    auto &st = GetTp2DirectP2PState();
-    int rank = -1;
-    if (!EnsureTp2DirectP2P(st, deviceId, rank)) return false;
-    const cudaStream_t stream = cudaStreamPerThread;
-    const size_t localBytes = (size_t)localCount * elemBytes;
-    const int slot = (int)(st.seq[rank] & (FastllmTp2DirectP2PState::kSlots - 1));
-    st.reqSrc[rank] = localSrc;
-    st.reqDst[rank] = fullDst;
-    if (!BeginDirectTransfer(st, rank, slot, (localSrc != nullptr && fullDst != nullptr), localCount, dataType)) return false;
-    const int peer = 1 - rank;
-    const int myDev = st.devices[rank], peerDev = st.devices[peer];
-    char *myHalfDst = static_cast<char *>(fullDst) + (rank == 0 ? 0u : localBytes);
-    char *peerHalfDst = static_cast<char *>(fullDst) + (rank == 0 ? localBytes : 0u);
-    if (myHalfDst != localSrc) {
-        CheckDirectSubmission(cudaMemcpyAsync(myHalfDst, localSrc, localBytes, cudaMemcpyDeviceToDevice, stream));
-    }
-    CheckDirectSubmission(cudaMemcpyPeerAsync(peerHalfDst, myDev, st.reqSrc[peer], peerDev, localBytes, stream));
-    FinishDirectStage(st, rank, slot, st.evDone);
-    st.seq[rank]++;
-    return true;
+    return TryDirectAllGather<2>(localSrc, fullDst, localCount, dataType, deviceId);
 }
 
 bool FastllmTryTP2DirectP2PAllReduce(void *data, int count, int dataType, int deviceId) {
@@ -5128,14 +5224,14 @@ bool FastllmTryTP2DirectP2PAllReduce(void *data, int count, int dataType, int de
     const size_t elemBytes = (dataType == fastllm::DataType::FLOAT32) ? 4u : 2u;
     const size_t totalBytes = (size_t)count * elemBytes;
     if (count <= 0 || totalBytes < (1ULL << 20) || (count & 15) != 0) return false;
-    auto &st = GetTp2DirectP2PState();
+    auto &st = GetDirectP2PState<2>();
     int rank = -1;
-    if (!EnsureTp2DirectP2P(st, deviceId, rank)) return false;
+    if (!EnsureDirectP2P(st, deviceId, rank)) return false;
     const cudaStream_t stream = cudaStreamPerThread;
     const size_t halfCount = (size_t)count / 2;
     const size_t halfBytes = halfCount * elemBytes;
     const bool aligned = ((reinterpret_cast<uintptr_t>(data) & 15u) == 0u) && ((halfBytes & 15u) == 0u);
-    const int slot = (int)(st.seq[rank] & (FastllmTp2DirectP2PState::kSlots - 1));
+    const int slot = st.Slot(rank);
     st.reqDst[rank] = data;
     if (!BeginDirectTransfer(st, rank, slot, aligned && data != nullptr, count, dataType)) return false;
     const int peer = 1 - rank;
@@ -5155,6 +5251,16 @@ bool FastllmTryTP2DirectP2PAllReduce(void *data, int count, int dataType, int de
     FinishDirectStage(st, rank, slot, st.evDone);
     st.seq[rank]++;
     return true;
+}
+
+bool FastllmTryTP4DirectP2PReduceScatter(const void *src, void *dst, int totalCount,
+                                         int dataType, int deviceId) {
+    return TryDirectReduceScatter<4>(src, dst, totalCount, dataType, deviceId, {});
+}
+
+bool FastllmTryTP4DirectP2PAllGather(const void *localSrc, void *fullDst, int localCount,
+                                     int dataType, int deviceId) {
+    return TryDirectAllGather<4>(localSrc, fullDst, localCount, dataType, deviceId);
 }
 #endif
 
