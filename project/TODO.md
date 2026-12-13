@@ -375,6 +375,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [LOAD-34](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#paged-host-replace) | 磁盘分页双未命中时按 LRU 复用 CPU 满槽 | 已接入按需补读及 CPU LRU | [第四轮](#load-v100-paging)先选 C、D 再选 E。E 读入 C 原槽后上传，保留 D，再选 E 无补读或 H2D | 验收成功 | CPU 和 GPU 各两槽，逐步对照地址与完整内容 |
 | [LOAD-35](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#batch-weight-reuse) | 普通 copy 与分组预取在同一批内共用稠密层 GPU 权重副本 | 单卡稠密 Qwen3 批量 Eager 已接入 | [用户回传](#load-v100-batch-retry) Qwen3-0.6B，生成与搬运复测 12/12，目标权重 12 MiB | 验收成功 | 限 V100 功能计划的批内复用，清单中 1 GiB 权重规模见 LOAD-35A |
 | [LOAD-35A](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#batch-weight-reuse) | 批内复用清单中的 1 GiB 单张量规模 | 沿用单卡线程 Eager | [第八轮](#load-v100-pd-capacity)用户回传复测 12/12，54 条生成 exact | 验收成功 | copy 与预取各自实测 Decode 1/8 GiB、Prefill 1/4 GiB |
+| [LOAD-36](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#weight-transfer-speed) | 加速 CPU 权重读取与 GPU 权重卸载 | 待讨论 | 未验证 | 未验收 | 明确哪些 GPU 副本可直接释放、哪些权重需回传，讨论如何减少传输量和计算等待，按 Prefill、Decode 比较收益 |
 | [LOAD-V01](#load-v100-first) | V100 初始化检查器与进程 worker 构建 | C++ / CUDA，CUDA 12.6、SM70 | 用户回传构建成功，worker 加载 CUDA 12 版 NCCL | 验收成功 | 推理阶段构建见 LOAD-V04 |
 | [LOAD-V02](#load-v100-first) | CPU 卸载命令行配置校验 | Python 正式解析器 | 用户回传首轮总退出码 0，按串行命令确认 23 项通过 | 验收成功 | 仅涵盖参数解析及拒绝逻辑 |
 | [LOAD-V03](#load-v100-first) | V100 单卡稠密 Qwen3 初始化放置回归 | 进程后端，FP16 双分片小模型 | 用户回传 GPU 0 汇总 PASS，9/9，总退出码 0 | 验收成功 | 四卡放置见 LOAD-06 |
