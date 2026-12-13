@@ -41,7 +41,7 @@ class GenerationObserverError(RuntimeError):
 
 
 class Qwen3ProcessSession:
-    """同步会话；线程调用串行化，超时或协议错误后整组回收，不自动重试请求。"""
+    """/** 同步会话独占原生进程组和套接字。串行发单，异常时回收整组，不自动重试。 */"""
 
     def __init__(self, binary, worker, model, devices, output, *, timeout=1800, trace=False, cuda_graph=False, custom_allreduce=False, prefix_cache=False, environment=None, request_log=True, page_size=-1, cache_tokens=-1):
         if not math.isfinite(timeout) or timeout <= 0:
@@ -72,6 +72,8 @@ class Qwen3ProcessSession:
         self._graph_state = None
         self.timeout, self.trace = timeout, trace
         self.state = "new"
+        # 只有隔离进程组退出且回收成功后才置位。会话不能重启，P/D 可据此清理失效的本地记录。
+        self.process_group_reaped = False
         self.ready = self.shutdown = None
         self._stack = None
         self._lock = threading.Lock()
@@ -178,6 +180,8 @@ class Qwen3ProcessSession:
             if self._stack is not None:
                 stack, self._stack = self._stack, None
                 stack.close()
+                process = getattr(self, "_process", None)
+                self.process_group_reaped = process is not None and process.returncode is not None
         except BaseException:
             self.state = "failed"
             raise

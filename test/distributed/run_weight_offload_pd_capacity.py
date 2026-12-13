@@ -23,10 +23,12 @@ from generation_alignment import compare_generation_top5
 from run_process_tp import ROOT, capture, save_report
 from run_weight_offload_capacity import (
     MIB, SEED, TARGET, cuda_call, flags_for, model_config, pressure, rank_sizes, require, save_tokenizer, write_model)
-from run_weight_offload_multi import CASES, TARGET_FREE, verify_oom, verify_rank
+from run_weight_offload_multi import CASES, verify_oom, verify_rank
 from run_weight_offload_pd import service
 
 REQUEST = dict(pd.GENERATION, token_ids=[2, 3, 4, 5])
+# D 端交接后还要建立 Decode 工作区。同步扩大单槽与预算，仍使双槽超过可用显存。
+TARGET_FREE = {'module': 576 * MIB, 'pool': 2112 * MIB}
 
 
 def matrix(directions, families, roles):
@@ -44,9 +46,8 @@ def matrix(directions, families, roles):
 
 
 def fixture_config(family):
-    """/** 单 KV 头由 P 转交 D，门控权重及预取池沿用第六轮单卡容量边界。 */"""
-    return dict(model_config(1, family), num_key_value_heads=1,
-                intermediate_size=49152 if family == 'module' else 24576)
+    """/** 单 KV 头由 P 转交 D，普通组一层，预取组两层，每层 Gate/Up 占 768 MiB。 */"""
+    return dict(model_config(1, family), num_key_value_heads=1, intermediate_size=49152)
 
 
 def execute(stack, folder, build, devices, model, cfg, sizes, row, reference):
@@ -88,6 +89,14 @@ def execute(stack, folder, build, devices, model, cfg, sizes, row, reference):
     except urllib.error.HTTPError as exc:
         raw = exc.read()
         (folder / 'error.txt').write_bytes(raw)
+        row['http_status'] = exc.code
+        if row['expect_oom'] and row['mode'] == 'copy':
+            try:
+                rpc(endpoints[row['role']], '/health', token=token, timeout=5)
+            except urllib.error.HTTPError as unavailable:
+                if unavailable.code == 503:
+                    row['failed_health'] = json.loads(unavailable.read())
+                    pd.save(folder / 'failed_health.json', row['failed_health'])
         raise RuntimeError(f'HTTP {exc.code} {raw.decode(errors="replace")[:400]}') from exc
 
     row['stage'] = 'response'
@@ -143,7 +152,11 @@ def inspect_case(folder, row, sizes, reference, error):
                 require(code == 1, f'unexpected startup exit {code}')
                 workers.append(row['fault_pid'])
             else:
-                require(code in (0, 1, 143), f'abnormal target exit {code}')
+                health = row.get('failed_health', {})
+                require(row.get('http_status') == 503 and health.get('healthy') is False
+                        and health.get('role') == role and health.get('load') == 0,
+                        f'failed service still active or missing HTTP evidence {health}')
+                require(code in (0, 143), f'abnormal target exit {code}')
         else:
             require(code in (0, 143) and json.loads((native.parent / 'shutdown.json').read_text())['shutdown_complete'],
                     f'{role} failed to shut down, exit={code}')
