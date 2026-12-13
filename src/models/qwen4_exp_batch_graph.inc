@@ -3,6 +3,22 @@
 // The stage cache retains bounded shape/slot combinations across Forward calls.
 // Slot release invalidates compositions before captured storage is destroyed.
 struct Qwen4ExpModel::BatchGraph {
+    // TP with a shared host table has a collective expert dispatcher, not
+    // an independent native expert graph per rank. Keep that boundary eager.
+    static bool HostTpVerify(const Qwen4ExpModel &m, int rows = 1) {
+#if defined(USE_NUMAS) && !defined(USE_ROCM)
+        const auto *tp = m.threadTpOwner ? m.threadTpOwner : m.threadTpState.get();
+        return rows > 0 && rows <= FASTLLM_CUDA_MOE_FP8_EP_MAX_ROWS && tp && tp->hasDFlash &&
+            tp->hybrid.expertParallel && !tp->hybrid.hybridEp &&
+            !m.kvMemConfig.enabled && m.dataType == FLOAT16 && HybridGraphEnabled() &&
+            int(m.weights.size()) >= m.block_cnt &&
+            std::all_of(tp->hybrid.hostMoeLayers.begin(), tp->hybrid.hostMoeLayers.end(), [](bool v) { return v; }) &&
+            std::all_of(m.weights.begin(), m.weights.begin() + m.block_cnt, FastllmCudaMoePackedFp8Candidate);
+#else
+        return false;
+#endif
+    }
+    bool hostTpVerify = false;
     static bool HybridGraphEnabled() {
         const char *value = std::getenv("FASTLLM_QWEN38_HYBRID_GRAPH");
         return !value || std::strcmp(value, "1") == 0;
@@ -366,8 +382,27 @@ struct Qwen4ExpModel::BatchGraph {
         ready &= segment.captured;
         if (segment.captured) children.push_back(segment.graph);
     }
+    static void SharedExpert(Qwen4ExpModel &m, const MoEExecutionPlan &plan, Layer &layer) {
+        Data x, gate, mid, scale, projected;
+        x.FakeFrom(layer.input, 0); x.Resize({layer.input.dims[1], m.embed_dim});
+        m.RunSharedExpert(plan.mlpPrefix, x, gate, mid, scale, projected);
+        ToDataType(projected, layer.moe.result.sharedOutput, FLOAT32);
+    }
     void Experts(Qwen4ExpModel &m, int key, const MoEExecutionPlan &plan, Layer &layer,
                  HybridMoeBatch &eager) {
+        if (hostTpVerify) {
+            Data result;
+            // The activation scratch can be shared by every layer, but the
+            // readback was captured (or declined) independently per segment.
+            layer.moe.readbackPrepared = layers[plan.deviceLayer].moe.readbackPrepared;
+            const auto previous = layer.output.cudaData;
+            layer.moe.outputTarget = &layer.output;
+            m.RunMoE(plan, layer.input, result, false, nullptr, &layer.moe, [] {});
+            AssertInFastLLM(Qwen4PrepareDecodeGraphTensor(layer.output, result, device) &&
+                (!previous || previous == layer.output.cudaData), "Qwen TP expert graph boundary changed storage.");
+            ready = false;
+            return;
+        }
         const auto runWholeExpert = [&] {
             Data output;
             m.RunMoE(plan, layer.input, output);
@@ -397,12 +432,7 @@ struct Qwen4ExpModel::BatchGraph {
             return;
         }
         auto &shared = recorder.segments[key];
-        auto sharedBody = [&] {
-            Data x, gate, mid, scale, projected;
-            x.FakeFrom(layer.input, 0); x.Resize({layer.input.dims[1], m.embed_dim});
-            m.RunSharedExpert(plan.mlpPrefix, x, gate, mid, scale, projected);
-            ToDataType(projected, layer.moe.result.sharedOutput, FLOAT32);
-        };
+        auto sharedBody = [&] { SharedExpert(m, plan, layer); };
         recorder.RunPrefix(shared, sharedBody, true, tpModel, minWarmups);
 #ifndef USE_ROCM
         if (staged) {
@@ -431,6 +461,16 @@ struct Qwen4ExpModel::BatchGraph {
     }
     void Route(Qwen4ExpModel &m, const MoEExecutionPlan &plan, Layer &layer) {
 #ifndef USE_ROCM
+        if (hostTpVerify) {
+            m.PrepareMoERouting(plan.deviceLayer, layer.input, layer.moe);
+            // Put routing, its mapped readback and the local shared expert
+            // into the same dense graph. EP still fences the producer before
+            // inspecting the routes and owns all host-side cache decisions.
+            layers[plan.deviceLayer].moe.readbackPrepared =
+                m.TryPipelineMoeReadback(layer.input, layer.moe.index, layer.moe.score);
+            SharedExpert(m, plan, layer);
+            return;
+        }
         if (!staged && !FastllmCudaCanRunMoeHybrid(plan.weights->data(), plan.weights->size())) return;
         Data x, logits;
         x.FakeFrom(layer.input, 0); x.Resize({layer.input.dims[1], m.embed_dim});
@@ -439,7 +479,7 @@ struct Qwen4ExpModel::BatchGraph {
 #endif
     }
     void Join(Layer &layer) {
-        if (!layer.moe.result.sharedOutput.dims.empty()) {
+        if ((!hostTpVerify || layer.moe.result.sharedDeferred) && !layer.moe.result.sharedOutput.dims.empty()) {
             layer.moe.result.sharedOutput.Reshape(layer.output.dims);
             AddTo(layer.output, layer.moe.result.sharedOutput);
         }

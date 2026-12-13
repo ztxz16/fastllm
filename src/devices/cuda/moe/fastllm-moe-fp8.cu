@@ -6005,6 +6005,66 @@ bool FastllmCudaMoeFP8CacheComputeStaged(const fastllm::Data &input, fastllm::Da
     return FastllmCudaMoeFP8CacheComputeLimited(input, gateOutput, output, view, slots, scores, topk,
                                                 perExpert, events, 0.f);
 }
+// One warp produces one output channel. Keep two independent accumulators
+// for the two halves of the old 64-thread reduction, including its FP32 order.
+// Interleave adjacent sorted routes to reuse the same expert's cache lines.
+template <bool Gate>
+static __global__ void Fp8CacheRouteGEMV(const float *input, float *output,
+        uint8_t **weights, float **scales, const int32_t *slots, const int32_t *routes,
+        int count, const int32_t *active, int topk, int width, int channels) {
+    const int route = blockIdx.y * 4 + (blockIdx.x & 3);
+    if (route >= count || (active && route >= *active)) return;
+    const int row = (blockIdx.x >> 2) * 8 + (threadIdx.x >> 5);
+    const int slot = slots[route], dst = routes[route];
+    const float *x = input + size_t(Gate ? dst / topk : route) * width;
+    const uint8_t *w = weights[slot] + size_t(row) * width;
+    const float *s = scales[slot] + (row / 128) * (width / 128);
+    const int lane = threadIdx.x & 31;
+    float a[2] = {}, b[2] = {};
+    for (int base = 0; base < width; base += 256) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int col = base + j * 128 + lane * 4;
+            FastllmMoeFp8Accumulate4(x, col, *reinterpret_cast<const uint32_t *>(w + col),
+                                     s[col / 128], a[j]);
+            if constexpr (Gate) {
+                FastllmMoeFp8Accumulate4(x, col, *reinterpret_cast<const uint32_t *>(w + size_t(channels) * width + col),
+                                         s[(channels / 128) * (width / 128) + col / 128], b[j]);
+            }
+        }
+    }
+    float v = a[0] + a[1], up = b[0] + b[1];
+#pragma unroll
+    for (int delta = 16; delta; delta >>= 1) {
+        v += __shfl_down_sync(0xffffffffu, v, delta);
+        if constexpr (Gate) up += __shfl_down_sync(0xffffffffu, up, delta);
+    }
+    if (lane == 0) {
+        v *= FastllmMoeFp8Traits<float>::magicScale();
+        if constexpr (Gate) {
+            up *= FastllmMoeFp8Traits<float>::magicScale();
+            output[size_t(route) * channels + row] = (v / (1.f + expf(-v))) * up;
+        } else {
+            output[size_t(dst) * channels + row] = v;
+        }
+    }
+}
+
+bool FastllmCudaMoeFP8CacheRoutes(
+        const fastllm::Data &input, fastllm::Data &gate, const FastllmCudaMoeFP8CacheView &view,
+        const int32_t *slots, const int32_t *routes, int count, const int32_t *active,
+        int topk, float *perExpert) {
+    const int hidden = input.dims[1], inter = gate.dims[1];
+    const int groups = (count + 3) / 4;
+    auto *mid = static_cast<float *>(gate.cudaData);
+    Fp8CacheRouteGEMV<true><<<dim3(inter / 8 * 4, groups), 256, 0, cudaStreamPerThread>>>(
+        static_cast<const float *>(input.cudaData), mid, view.gateWeights, view.gateScales,
+        slots, routes, count, active, topk, hidden, inter);
+    Fp8CacheRouteGEMV<false><<<dim3(hidden / 8 * 4, groups), 256, 0, cudaStreamPerThread>>>(
+        mid, perExpert, view.downWeights, view.downScales, slots, routes, count, active, topk, inter, hidden);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 bool FastllmCudaMoeFP8CacheCompute(
         const fastllm::Data &input, fastllm::Data &gateOutput,
         fastllm::Data &output, const FastllmCudaMoeFP8CacheView &view,

@@ -465,10 +465,17 @@ static void CheckExpertParallel(std::vector<fastllm::Data *> &reference,
             std::vector<float> one(routes, 0);
             for (int row = 0; row < rows; ++row) one[row * topk + r] = 1;
             Check(cudaMemcpy(refScores.cudaData, one.data(), routes * sizeof(float), cudaMemcpyHostToDevice));
-            Require(FastllmCudaMergeMOECache(refInput, refGate, refOutput,
-                reference.data(), reference.size(), static_cast<int32_t *>(refIds.cudaData),
-                static_cast<float *>(refScores.cudaData), topk), "EP GPU reference rejected");
-            Check(cudaMemcpy(gpu.data(), refOutput.cudaData, rows * hidden * sizeof(float), cudaMemcpyDeviceToHost));
+            // The independent single-device reference still uses its native row limit.
+            for (int start = 0; start < rows; start += FASTLLM_CUDA_MOE_CACHE_MAX_BATCH) {
+                const int count = std::min(rows - start, FASTLLM_CUDA_MOE_CACHE_MAX_BATCH);
+                Data part(FLOAT32, {count, hidden}, DataDevice::CUDA,
+                          static_cast<uint8_t *>(refInput.cudaData) + start * hidden * sizeof(float));
+                Require(FastllmCudaMergeMOECache(part, refGate, refOutput,
+                    reference.data(), reference.size(), static_cast<int32_t *>(refIds.cudaData) + start * topk,
+                    static_cast<float *>(refScores.cudaData) + start * topk, topk), "EP GPU reference rejected");
+                Check(cudaMemcpy(gpu.data() + start * hidden, refOutput.cudaData,
+                                 count * hidden * sizeof(float), cudaMemcpyDeviceToHost));
+            }
             for (int c = 0; c < rows * hidden; ++c) {
                 const int route = (c / hidden) * topk + r;
                 const float a = cpu[route * hidden + c % hidden] * routeScores[route], b = gpu[c] * routeScores[route];
@@ -893,6 +900,8 @@ static void CompareNumaCache(fastllm::DataType dtype, int nodes, int batch,
         CheckExpertParallel(weights[0][0], weights[1][0], planar);
         CheckExpertParallel(weights[0][0], weights[1][0], planar, false, 4);
         CheckExpertParallel(weights[0][0], weights[1][0], planar, false, FASTLLM_CUDA_MOE_CACHE_MAX_BATCH);
+        if (weightType == fastllm::FP8_E4M3 && hidden % 256 == 0 && inter % 256 == 0)
+            CheckExpertParallel(weights[0][0], weights[1][0], false, false, FASTLLM_CUDA_MOE_FP8_EP_MAX_ROWS);
         if (planar) CheckExpertParallel(weights[0][0], weights[1][0], true, true);
         if (planar) CheckExpertParallel(weights[0][0], weights[1][0], true, true, 4);
     }
@@ -1281,6 +1290,10 @@ int main(int argc, char **argv) {
         for (auto type : {fastllm::DataType::FP8_E4M3, fastllm::DataType::FP8_E4M3_BLOCK_128})
             CompareNumaCache<float>(fastllm::DataType::FLOAT32,
                 fastllm::GetNumaConfig()->numaCnt, 1, 2560, 640, false, true, type);
+        // Both widths are divisible by 256. Exercise packed FP8 routes,
+        // including transitions between single-row and verifier graphs.
+        CompareNumaCache<float>(fastllm::FLOAT32, fastllm::GetNumaConfig()->numaCnt,
+            1, 512, 256, false, true, fastllm::FP8_E4M3);
         fastllm::ClearNumasMoeRuntimeCache();
 #endif
         std::puts("ALL_PASS"); return 0;

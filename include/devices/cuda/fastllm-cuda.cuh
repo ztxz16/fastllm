@@ -2375,6 +2375,21 @@ struct FastllmCudaMoeCacheLayer {
 // One anchor plus up to eight speculative tokens. Larger prefill batches
 // keep using the configured MoE backend.
 constexpr int FASTLLM_CUDA_MOE_CACHE_MAX_BATCH = 9;
+// Packed FP8 expert parallelism has independent metadata and scratch.
+// Do not enlarge the fixed-size native decode graphs for other formats.
+constexpr int FASTLLM_CUDA_MOE_FP8_EP_MAX_ROWS = 32;
+
+// A registered NUMA table may expose packed rows instead of its original
+// block scales. The EP backend checks the registered layout before launch.
+inline bool FastllmCudaMoePackedFp8Candidate(const std::vector<fastllm::Data *> &weights) {
+    if (weights.size() < 4 || !weights[2] || !weights[3]) return false;
+    const auto &gate = *weights[2], &down = *weights[3];
+    const auto type = gate.dataType;
+    return type == down.dataType && (type == fastllm::FP8_E4M3_BLOCK_128 || type == fastllm::FP8_E4M3) &&
+        gate.dims.size() == 2 && down.dims.size() == 2 &&
+        gate.dims[1] > 0 && down.dims[1] > 0 && gate.dims[1] % 256 == 0 && down.dims[1] % 256 == 0;
+}
+
 bool FastllmCudaMoeCacheRequested();
 // With a registration callback, retain only original metadata and borrow the
 // registered pinned NUMA weights through byte-layout views. No duplicate
@@ -2579,7 +2594,8 @@ bool FastllmCudaMergeMOEHybrid(const fastllm::Data &input,
         fastllm::Data &output, fastllm::Data **weights, int weightsBatch, int layer,
         const std::function<void()> &launchParallel = {});
 // Cooperative eager decode/verify: every TP rank calls once with the same
-// context and row count (up to FASTLLM_CUDA_MOE_CACHE_MAX_BATCH).
+// context and row count (up to FASTLLM_CUDA_MOE_CACHE_MAX_BATCH, or
+// FASTLLM_CUDA_MOE_FP8_EP_MAX_ROWS for packed FP8).
 // routingRank supplies routes and executes the single NUMA subset (default 0).
 // Each GPU computes its resident experts (expert ID modulo rank count); the
 // caller sums the returned rank-local contributions. Physical expert ownership
@@ -2626,6 +2642,12 @@ struct FastllmCudaMoeFP8CacheView {
     float **downScales;
     int gateBlockM, gateBlockK, downBlockM, downBlockK;
 };
+// Packed EP routes refer to the original token/Top-K positions, including
+// repeated experts. The optional device count bounds padded graph launches.
+bool FastllmCudaMoeFP8CacheRoutes(
+        const fastllm::Data &input, fastllm::Data &gate, const FastllmCudaMoeFP8CacheView &view,
+        const int32_t *slots, const int32_t *routes, int count, const int32_t *active,
+        int topk, float *perExpert);
 bool FastllmCudaMoeFP8CacheCompute(
         const fastllm::Data &input, fastllm::Data &gateOutput,
         fastllm::Data &output, const FastllmCudaMoeFP8CacheView &view,

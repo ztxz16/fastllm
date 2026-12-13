@@ -132,9 +132,9 @@ bool PackedCacheRows(const fastllm::Data &data) {
            (data.dims[0] == 1 || data.strides[0] == data.dims[1]);
 }
 
-bool SupportedCacheInput(const fastllm::Data &input) {
+bool SupportedCacheInput(const fastllm::Data &input, int maxRows = FASTLLM_CUDA_MOE_CACHE_MAX_BATCH) {
     return PackedCacheRows(input) && input.dims[0] > 0 &&
-           input.dims[0] <= FASTLLM_CUDA_MOE_CACHE_MAX_BATCH &&
+           input.dims[0] <= maxRows &&
            input.dataDevice == fastllm::DataDevice::CUDA &&
            input.cudaData != nullptr &&
            (input.dataType == fastllm::DataType::FLOAT32 ||
@@ -1374,6 +1374,14 @@ void PrintDeviceCacheStats(const DeviceCache &cache, const OffloadLayout &layout
         "[Fastllm] %s GPU expert cache stats cuda:%d: "
         "%llu hits, %llu misses, %.3f%% hit rate, %d slots.\n",
         FormatName(layout), cache.device, hits, misses, hitRate, cache.slots);
+    // The device counters above exclude experts dispatched to the host.
+    static constexpr const char *names[] = {"decode", "verify", "draft", "small prefill"};
+    for (size_t i = 0; i < cache.phaseStats.size(); ++i) {
+        const auto &s = cache.phaseStats[i];
+        if (!s[1]) continue;
+        std::fprintf(stderr, "[Fastllm] MoE %s cuda:%d: %llu routes, %.2f%% resident, %.2f%% CPU.\n",
+                     names[i], cache.device, (unsigned long long)s[1], 100.0*s[2]/s[1], 100.0*s[5]/s[1]);
+    }
     if (cache.decode) {
         const auto &policy = cache.decode->policy;
         std::fprintf(stderr, "[Fastllm] MoE decode policy: %llu hybrid steps, %llu GPU steps.\n",
@@ -3571,8 +3579,7 @@ bool EnsureCachedExperts(OffloadGroup *group, DeviceCache *cache, int tableId,
 __global__ void LookupHybridRoutes(const int32_t *indices, const int32_t *keys,
         const int32_t *slotKeys, int32_t *result, int base, int experts, int topk,
         int resultStride = kMaxTopK) {
-    const int r = threadIdx.x;
-    if (r < topk) {
+    for (int r = threadIdx.x; r < topk; r += blockDim.x) {
         const int expert = indices[r];
         const int key = base + expert;
         const int slot = expert >= 0 && expert < experts ? keys[key] : -1;
@@ -3638,14 +3645,15 @@ __global__ void UploadExpertParallelRoutes(const int32_t *host, int stride,
         float *scores, int32_t *owners, int32_t *slots, int32_t *routes,
         unsigned long long *lastUsed, unsigned long long *step,
         unsigned long long *hitCount, int rows, int topk, int gpuCount, int hits,
-        int32_t *activeRoutes) {
+        int32_t *activeRoutes, unsigned long long *missCount) {
     __shared__ unsigned long long base;
     __shared__ int gpuRoutes, residentRoutes;
     if (threadIdx.x == 0) {
         gpuRoutes = activeRoutes ? host[8 * stride] : gpuCount;
         residentRoutes = activeRoutes ? host[8 * stride + 1] : hits;
         if (activeRoutes) *activeRoutes = residentRoutes;
-        if (residentRoutes) {
+        if (missCount) *missCount += host[8 * stride + 2];
+        if (residentRoutes || missCount) {
             base = *step;
             *step = base + rows;
             *hitCount += residentRoutes;
@@ -4256,7 +4264,7 @@ __global__ void MoeReadbackKernel(const void *input, int inputType, const int32_
 }
 
 struct FastllmCudaMoeExpertParallel {
-    static constexpr int maxRows = FASTLLM_CUDA_MOE_CACHE_MAX_BATCH;
+    static constexpr int maxRows = FASTLLM_CUDA_MOE_FP8_EP_MAX_ROWS;
     static constexpr int maxRoutes = maxRows * kMaxTopK;
     struct Rank {
         struct ResidentGraph {
@@ -4269,7 +4277,7 @@ struct FastllmCudaMoeExpertParallel {
         };
         // Mapped route counts are graph inputs, so changing cache hits does
         // not consume another entry. Layouts and captured pointers stay keyed.
-        using ResidentGraphKey = std::array<uint64_t, 24>;
+        using ResidentGraphKey = std::array<uint64_t, 26>;
         std::map<ResidentGraphKey, std::unique_ptr<ResidentGraph>> residentGraphs;
 
         template <class Compute>
@@ -4316,7 +4324,7 @@ struct FastllmCudaMoeExpertParallel {
         float *host = nullptr, *device = nullptr;
         int32_t *routes = nullptr, *mappedRoutes = nullptr;
         float *mappedHost = nullptr;
-        cudaEvent_t done = nullptr, copyStart = nullptr, copyEnd = nullptr;
+        cudaEvent_t done = nullptr, copyStart = nullptr, copyEnd = nullptr, routesReady = nullptr;
         cudaStream_t cpuOutputStream = nullptr;
         cudaEvent_t cpuOutputReady = nullptr;
         int cudaDevice = -1, hidden = 0, rows = 0, topk = 0, table = -1, frequencyTable = -1;
@@ -4357,6 +4365,7 @@ struct FastllmCudaMoeExpertParallel {
             batchSlots.FreeSpace(); batchRoutes.FreeSpace(); batchWorkspace.FreeSpace();
             cudaFreeHost(host); cudaFreeHost(routes); cudaFree(device);
             if (done) cudaEventDestroy(done);
+            if (routesReady) cudaEventDestroy(routesReady);
             if (copyStart) cudaEventDestroy(copyStart);
             if (copyEnd) cudaEventDestroy(copyEnd);
             if (cpuOutputReady) cudaEventDestroy(cpuOutputReady);
@@ -4379,12 +4388,16 @@ struct FastllmCudaMoeExpertParallel {
             // Peers read Selected() until the next routing rendezvous. Keep
             // routing storage stable when activation workspaces change size.
             if (!routes) {
-                if (cudaMallocHost(&routes, (8 * maxRoutes + 2) * sizeof(int32_t)) != cudaSuccess) return false;
+                if (cudaMallocHost(&routes, (8 * maxRoutes + 3) * sizeof(int32_t)) != cudaSuccess) return false;
                 if (cudaHostGetDevicePointer(&mappedRoutes, routes, 0) != cudaSuccess) {
                     mappedRoutes = nullptr;
                     (void)cudaGetLastError();
                 }
             }
+#if !defined(USE_ROCM) && CUDART_VERSION >= 11010
+            if (group->layout.weightType == fastllm::FP8_E4M3 && !routesReady)
+                checkCudaErrors("EP routing event", cudaEventCreateWithFlags(&routesReady, cudaEventDisableTiming));
+#endif
             if (hidden == width && host && device && done && copyStart && copyEnd) return true;
             cudaFreeHost(host); host = mappedHost = nullptr;
             cudaFree(device); device = nullptr;
@@ -4491,7 +4504,9 @@ bool FastllmCudaMoeExpertParallelReadback(FastllmCudaMoeExpertParallel &state, i
         work.mappedHost, work.mappedRoutes, reinterpret_cast<float *>(work.mappedRoutes + 2 * maxRoutes),
         width, routes);
     checkCudaErrors("EP graph readback", cudaGetLastError());
-    return true;
+    // A graph may continue with the shared expert after publishing the
+    // mapped rows. Signal the host at that boundary, including on replay.
+    return !work.routesReady || FastllmCudaEventRecordExternalCurrentThread(work.routesReady);
 }
 
 static bool Mxfp4BatchMmaSupported() {
@@ -4755,7 +4770,7 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
     cudaStreamCaptureStatus capture;
     int device = -1;
     cudaGetDevice(&device);
-    work.ready = SupportedCacheInput(input) &&
+    work.ready = SupportedCacheInput(input, FastllmCudaMoeExpertParallel::maxRows) &&
         cudaStreamIsCapturing(cudaStreamPerThread, &capture) == cudaSuccess &&
         capture == cudaStreamCaptureStatusNone;
     work.group = work.ready ? FindHybridGroup(weights, weightsBatch, &work.table) : nullptr;
@@ -4766,6 +4781,14 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
             (v41Batch ? work.group->cpuDecodeReady : NativeSharedRecords(*work.group)))) &&
         input.dims[1] == work.group->LayerLayout(work.table).hidden &&
         (work.cudaDevice < 0 || work.cudaDevice == device);
+    const bool batchFp8 = work.ready && !scoredBatch && input.dims[0] > 1 && [&] {
+        const auto &l = work.group->LayerLayout(work.table);
+        return l.weightType == FP8_E4M3 && !(l.standardFp8Graph && l.swigluLimit > 0) &&
+               l.gateBlockM == 128 && l.gateBlockK == 128 && l.downBlockM == 128 && l.downBlockK == 128 &&
+               l.hidden % 256 == 0 && l.inter % 256 == 0;
+    }();
+    if (work.ready && !batchFp8 && input.dims[0] > FASTLLM_CUDA_MOE_CACHE_MAX_BATCH)
+        work.ready = false;
     if (work.ready) {
         work.cudaDevice = device;
         work.rows = input.dims[0];
@@ -4777,8 +4800,8 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
     const Data *expertInput = &input;
     const bool mappedReadback = work.ready && rank == routingRank && !scoredBatch &&
         work.mappedHost && work.mappedRoutes;
-    const bool stableGraphInput = work.ready && GetFastllmEnv().cudaGraph &&
-        work.group->layout.weightType == DATA_GGUF_FORMAT;
+    const bool packedRoutes = work.ready && (work.group->layout.weightType == DATA_GGUF_FORMAT || batchFp8);
+    const bool stableGraphInput = packedRoutes && GetFastllmEnv().cudaGraph;
     // PP may borrow the other device's activation when peer access is enabled.
     // Stage it directly into the local expert buffer, including the eager path.
     const bool remoteInput = input.dataDeviceIds.size() == 1 && input.dataDeviceIds[0] != device;
@@ -4800,8 +4823,7 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
                 : FastllmBF16ToFloat(input.cudaData, work.inputFloat.cudaData, input.Count(0));
         expertInput = &work.inputFloat;
     }
-    const bool overlapAdmissions = work.ready && !scoredBatch &&
-        work.group->layout.weightType == DATA_GGUF_FORMAT;
+    const bool overlapAdmissions = packedRoutes && !scoredBatch;
     work.cache = work.ready ? GetDeviceCache(*work.group, !overlapAdmissions) : nullptr;
     if (work.cache && overlapAdmissions && (!work.cache->hostKeyToSlot ||
             work.cache->frequencyResidencyDirty || work.cache->epKeySlots.empty()))
@@ -4842,7 +4864,8 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
                 checkCudaErrors("EP input", cudaMemcpyAsync(work.host, expertInput->cudaData,
                     work.rows * work.hidden * (scoredBatch ? sizeof(uint16_t) : sizeof(float)), cudaMemcpyDeviceToHost, cudaStreamPerThread));
             }
-            checkCudaErrors("EP routing", cudaStreamSynchronize(cudaStreamPerThread));
+            checkCudaErrors("EP routing", mappedReadback && preparedReadback && work.routesReady
+                ? cudaEventSynchronize(work.routesReady) : cudaStreamSynchronize(cudaStreamPerThread));
             for (int r = 0; r < routes; ++r)
                 work.ready &= work.Indices()[r] >= -1 && work.Indices()[r] < work.group->layout.experts;
         }
@@ -4886,7 +4909,7 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
     const bool mappedCpuOutput = rank == routingRank && !scoredBatch && work.mappedHost;
     const auto &layout = root.group->LayerLayout(root.table);
     const bool batchGGUF = layout.weightType == DATA_GGUF_FORMAT;
-    const bool batchExperts = batchGGUF || scoredBatch;
+    const bool batchExperts = batchGGUF || scoredBatch || batchFp8;
     auto *frequency = scoredBatch && work.cache->frequencyActive ? work.cache->frequency.get() : nullptr;
     if (!scoredBatch && work.cache && work.cache->slots < int(work.group->totalRecords)) {
         // A repeated/earlier table also closes a partial forward (for example,
@@ -4930,7 +4953,7 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
         // a stable staging copy now that planning no longer waits for it.
         std::copy_n(work.Selected(), routes, work.PrefetchIds());
         if (frequency) frequency->Observe(work.table * layout.experts, work.PrefetchIds(), routes);
-        if (scoredBatch || !batchGGUF || !frequency || !work.cache->hostKeyToSlot)
+        if (scoredBatch || !batchExperts || !frequency || !work.cache->hostKeyToSlot)
             checkCudaErrors("EP route upload", cudaMemcpyAsync(work.ids.cudaData, work.PrefetchIds(),
                 routes * sizeof(int32_t), cudaMemcpyHostToDevice, cudaStreamPerThread));
         if (work.cache->hostKeyToSlot) {
@@ -5125,11 +5148,12 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
         checkCudaErrors("EP admission stream", cudaStreamCreateWithFlags(
             &work.cache->admissionStream, cudaStreamNonBlocking));
     }
-    const bool mappedUpload = batchGGUF && !scoredBatch &&
+    const bool mappedUpload = batchExperts && !scoredBatch &&
         work.cache && work.mappedRoutes;
     const bool dynamicResident = GetFastllmEnv().cudaGraph && mappedUpload && hits;
     work.routes[8 * maxRoutes] = gpuCount;
     work.routes[8 * maxRoutes + 1] = hits;
+    if (batchFp8) work.routes[8 * maxRoutes + 2] = std::accumulate(reuse.begin(), reuse.end(), 0);
     auto submitGpu = [&] {
         const double dispatchStart = HybridNowUs();
         allocate(output, scoredBatch ? BFLOAT16 : FLOAT32, {rows, hidden});
@@ -5172,7 +5196,8 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
                     static_cast<int32_t *>(work.batchRoutes.cudaData),
                     work.cache->lastUsed, work.cache->step, work.cache->hitCount,
                     rows, topk, gpuCount, hits,
-                    dynamicResident ? static_cast<int32_t *>(work.batchSlots.cudaData) + maxRoutes : nullptr);
+                    dynamicResident ? static_cast<int32_t *>(work.batchSlots.cudaData) + maxRoutes : nullptr,
+                    batchFp8 ? work.cache->totalMissCount : nullptr);
                 checkCudaErrors("EP mapped route upload", cudaGetLastError());
                 return;
             }
@@ -5193,14 +5218,24 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
             TouchResidentRoutes<<<1, 256, 0, cudaStreamPerThread>>>(
                 batchView.routeSlots, batchView.routeMap, work.cache->lastUsed, work.cache->step,
                 work.cache->hitCount, hits, rows, topk, work.cache->totalMissCount, routes - hits);
-        } else if (!batchGGUF && work.cache)
+        } else if (batchFp8 && !mappedUpload && work.cache) {
+            upload();
+            TouchResidentRoutes<<<1, 256, 0, cudaStreamPerThread>>>(
+                batchView.routeSlots, batchView.routeMap, work.cache->lastUsed, work.cache->step,
+                work.cache->hitCount, hits, rows, topk, work.cache->totalMissCount, work.routes[8 * maxRoutes + 2]);
+        } else if (!batchExperts && work.cache)
             TouchSparseResidentRoutes<<<1, 256, 0, cudaStreamPerThread>>>(
                 static_cast<int32_t *>(work.ids.cudaData), static_cast<int32_t *>(work.selected.cudaData),
                 work.cache->lastUsed, work.cache->step, work.cache->hitCount, work.cache->totalMissCount, rows, topk);
         if (hits) {
             if (overlap) checkCudaErrors("Verify resident start", cudaEventRecord(overlap->residentStart, cudaStreamPerThread));
             auto computeResident = [&]() {
-                if (!scoredBatch) upload();
+                if (!scoredBatch && (!batchFp8 || mappedUpload)) upload();
+                if (batchFp8)
+                    return FastllmCudaMoeFP8CacheRoutes(*gpuInput, work.gate,
+                        FP8CacheView(layout, work.cache->fp8Pointers, work.cache->PointerStride()),
+                        batchView.routeSlots, batchView.routeMap, batchView.routeCount,
+                        batchView.activeRouteCount, topk, work.GpuOutput());
                 if (batchExperts) {
                     if (!scoredBatch && !mappedUpload) TouchResidentRoutes<<<1, 256, 0, cudaStreamPerThread>>>(
                         batchView.routeSlots, batchView.routeMap, work.cache->lastUsed,
@@ -5247,7 +5282,8 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
                 return true;
             };
             bool computed;
-            if (GetFastllmEnv().cudaGraph && batchGGUF && !scoredBatch && (!staged || dynamicResident)) {
+            if (GetFastllmEnv().cudaGraph && (batchGGUF || (batchFp8 && mappedUpload)) &&
+                !scoredBatch && (!staged || dynamicResident)) {
                 auto ptr = [](const void *p) { return uint64_t(reinterpret_cast<uintptr_t>(p)); };
                 const FastllmCudaMoeExpertParallel::Rank::ResidentGraphKey key{
                     uint64_t(rows), uint64_t(hidden), uint64_t(layout.inter), uint64_t(topk),
@@ -5260,11 +5296,12 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
                     ptr(work.batchWorkspace.cudaData), uint64_t(work.batchWorkspace.GetBytes()),
                     ptr(work.cache->records), ptr(work.cache->slotOffsets),
                     ptr(work.cache->lastUsed), ptr(work.cache->step), ptr(work.cache->hitCount),
-                    ptr(work.GpuOutput()), ptr(work.routes)};
+                    ptr(work.GpuOutput()), ptr(work.routes),
+                    ptr(work.cache->fp8Pointers), ptr(work.cache->totalMissCount)};
                 computed = work.RunResidentGraph(key, computeResident);
             } else computed = computeResident();
             AssertInFastLLM(computed, "Verify resident batch failed.\n");
-        } else if (!scoredBatch) upload();
+        } else if (!scoredBatch && (!batchFp8 || mappedUpload || !work.cache)) upload();
         if (hits && overlap)
             checkCudaErrors("Verify resident done", cudaEventRecord(overlap->residentDone, cudaStreamPerThread));
         if (staged && batchExperts) {
@@ -5283,7 +5320,10 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
                 temporary.routeSlots = batchView.routeSlots + stagedOffsets[i];
                 temporary.routeMap = batchView.routeMap + stagedOffsets[i];
                 temporary.routeCount = stagedOffsets[i + 1] - stagedOffsets[i];
-                const bool computed = ComputeBatchExperts(*gpuInput, work.gate, output,
+                const bool computed = batchFp8 ? FastllmCudaMoeFP8CacheRoutes(*gpuInput, work.gate,
+                    FP8CacheView(layout, overlap->fp8Pointers, overlap->expertReady.size()),
+                    temporary.routeSlots, temporary.routeMap, temporary.routeCount, nullptr, topk, work.GpuOutput())
+                    : ComputeBatchExperts(*gpuInput, work.gate, output,
                     layout, temporary, static_cast<float *>(work.scores.cudaData), topk, work.GpuOutput(),
                     groupedEnabled && temporary.routeCount >= 4);
                 AssertInFastLLM(computed, "Verify staged expert batch failed.\n");

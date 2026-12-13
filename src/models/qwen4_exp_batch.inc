@@ -450,7 +450,8 @@ bool Qwen4ExpModel::TryForwardDecodeBatch(const Data &inputIds, const Data &atte
         cache.empty() || cache.front().first.dims.empty()) return false;
     const bool mtp = !state.mtpDisabled && MtpSupportsGenerationConfig(config);
     if (executionMode == ExecutionMode::Hybrid) {
-        const bool tpGraph = threadTpState && threadTpState->hybrid.hybridEp;
+        const bool tpGraph = threadTpState && (threadTpState->hybrid.hybridEp ||
+            (mtp && BatchGraph::HostTpVerify(*this)));
         const bool singleVerify = mtp && dflash && attentionDpRank < 0 && deviceMap.size() == 1;
         const bool exchangeGraph = !threadTpState && (hybridOwnedPp || singleVerify) && Qwen4HasExchangeExperts(weights);
         const bool singleDecode = !mtp && BatchGraph::StagedDecode(*this);
@@ -756,7 +757,8 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     // Exchange also supports formats that cannot use the fused local MoE tail.
     const bool hybridVerify = localHybridVerify || (verifyShape && executionMode == ExecutionMode::Hybrid && dflash &&
         threadTpRank < 0 && attentionDpRank < 0 && deviceMap.size() == 1 && Qwen4HasExchangeExperts(weights));
-    const bool tpHybridRankGraph = executionMode == ExecutionMode::Hybrid && threadTpRank >= 0 && hybridEpWorld > 1;
+    const bool tpHybridRankGraph = executionMode == ExecutionMode::Hybrid && threadTpRank >= 0 &&
+        (hybridEpWorld > 1 || (verifyShape && BatchGraph::HostTpVerify(*this, rows)));
     bool useIndirectVerifyGraph = (independentDecode ||
         (verifyShape && (decodeEmbedding.weight || dpVerify || stagedTpVerify || hybridVerify))) &&
         (executionMode == ExecutionMode::Gpu || tpHybridRankGraph || hybridVerify || stagedDecode) &&
@@ -1305,6 +1307,55 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         pleGatherRegion = FastllmCudaGraphBeginIndependentRegion();
     }
 #endif
+#ifdef USE_CUDA
+    // With host-routed TP there is one real host boundary per layer. Capture
+    // everything after it up to the next route publication in one segment.
+    const bool joinSegments = graph && graph->hostTpVerify && !flatWholeGraph && attentionDpRank < 0;
+    auto nextMixPrefix = [&](int layer) {
+        return layer + 1 == block_cnt
+            ? languagePrefix + "hyper_connection_mixer."
+            : languagePrefix + "layers." + std::to_string(layer + 1) + ".attn_hyper_connection.";
+    };
+    auto graphTail = [&](int layer, bool deferMoeReduce, bool fuseLocalMoeTailHyperMix) {
+        auto *scratch = &graph->LayerScratch(layer);
+        auto &next = scratch->afterAttention;
+        auto &mlpOutput = scratch->output;
+        auto &mlpInjection = scratch->injection;
+        const bool joinInMixer = fuseLocalMoeTailHyperMix && !scratch->moe.result.sharedOutput.dims.empty();
+        if (attentionDpRank < 0 && !joinInMixer) graph->Join(*scratch);
+        if (threadTpRank >= 0 && attentionDpRank < 0 && !flatWholeGraph) ThreadTpAllReduce(mlpOutput);
+        if (layer + 1 == pleLayer || (layer + 1 == endLayer && endLayer < block_cnt)) {
+            HyperCombine(next, mlpOutput, mlpInjection, scratch->residual);
+            return;
+        }
+        const bool isFinal = layer + 1 == block_cnt;
+        const std::string prefix = nextMixPrefix(layer);
+#if !defined(USE_ROCM)
+        const int hyperMixDev = graph->device;
+        const bool w2Prepushed = qwen4::ConsumeExpertDownPush();
+        if (deferMoeReduce || fuseLocalMoeTailHyperMix) {
+            if (qwen4::TryFusedDecodeHyperMix(
+                    next, &mlpOutput, nullptr, &mlpInjection,
+                    weight[prefix + "hc_norm.weight"],
+                    weight[prefix + "input_mix_weight_down.weight"],
+                    weight[prefix + "input_mix_weight_up.weight"],
+                    isFinal ? nullptr : &weight[prefix + "block_inject_weight.weight"],
+                    &scratch->residual, graph->layers[layer].readInput,
+                    isFinal ? nullptr : &graph->layers[layer].readInjection,
+                    isFinal ? FLOAT32 : dataType, hcCount, rms_norm_eps, hyperMixDev,
+                    deferMoeReduce, deferMoeReduce && w2Prepushed,
+                    joinInMixer ? &scratch->moe.result.sharedOutput : nullptr)) {
+                return;
+            }
+            if (joinInMixer) graph->Join(*scratch);
+            if (deferMoeReduce) ThreadTpAllReduce(mlpOutput);
+        }
+#endif
+        HyperRead(next, prefix, graph->layers[layer].readInput,
+                  isFinal ? nullptr : &graph->layers[layer].readInjection,
+                  &mlpOutput, &mlpInjection, &scratch->residual, isFinal ? FLOAT32 : dataType);
+    };
+#endif
     for (int layer = rangeBegin; layer < rangeEnd; ++layer) {
         ApplyDeviceMap(deviceMap, layer + 1, block_cnt);
         Data localInput, localInjection, localOutput, fusedMlpInput;
@@ -1338,6 +1389,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
 #endif
         auto dense = [&] {
 #ifdef USE_CUDA
+        if (joinSegments && layer > rangeBegin) graphTail(layer - 1, false, false);
         if (layer == firstLayer && graph && !flatWholeGraph && decodeEmbedding.weight)
             AssertInFastLLM(qwen4::RepeatDecodeEmbedding(graph->tokenUpload.storage,
                 *decodeEmbedding.weight, graph->hidden, hcCount), "Qwen graph embedding failed");
@@ -1784,40 +1836,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         auto tail = [&] {
 #ifdef USE_CUDA
         if (graph) {
-            const bool joinInMixer = fuseLocalMoeTailHyperMix && !scratch->moe.result.sharedOutput.dims.empty();
-            if (attentionDpRank < 0 && !joinInMixer) graph->Join(*scratch);
-            if (threadTpRank >= 0 && attentionDpRank < 0 && !flatWholeGraph) ThreadTpAllReduce(mlpOutput);
-            if (layer + 1 == pleLayer || (layer + 1 == endLayer && endLayer < block_cnt)) {
-                HyperCombine(next, mlpOutput, mlpInjection, scratch->residual);
-                return;
-            }
-            const std::string prefix = layer + 1 == block_cnt
-                ? languagePrefix + "hyper_connection_mixer."
-                : languagePrefix + "layers." + std::to_string(layer + 1) + ".attn_hyper_connection.";
-#if !defined(USE_ROCM)
-            const bool w2Prepushed = qwen4::ConsumeExpertDownPush();
-            if (deferMoeReduce || fuseLocalMoeTailHyperMix) {
-                const bool isFinal = (layer + 1 == block_cnt);
-                if (qwen4::TryFusedDecodeHyperMix(
-                        next, &mlpOutput, nullptr, &mlpInjection,
-                        weight[prefix + "hc_norm.weight"],
-                        weight[prefix + "input_mix_weight_down.weight"],
-                        weight[prefix + "input_mix_weight_up.weight"],
-                        isFinal ? nullptr : &weight[prefix + "block_inject_weight.weight"],
-                        &scratch->residual, graph->layers[layer].readInput,
-                        isFinal ? nullptr : &graph->layers[layer].readInjection,
-                        isFinal ? FLOAT32 : dataType, hcCount, rms_norm_eps, hyperMixDev,
-                        deferMoeReduce, deferMoeReduce && w2Prepushed,
-                        joinInMixer ? &scratch->moe.result.sharedOutput : nullptr)) {
-                    return;
-                }
-                if (joinInMixer) graph->Join(*scratch);
-                if (deferMoeReduce) ThreadTpAllReduce(mlpOutput);
-            }
-#endif
-            HyperRead(next,prefix,graph->layers[layer].readInput,
-                layer+1==block_cnt?nullptr:&graph->layers[layer].readInjection,
-                &mlpOutput,&mlpInjection,&scratch->residual,layer+1==block_cnt?FLOAT32:dataType);
+            graphTail(layer, deferMoeReduce, fuseLocalMoeTailHyperMix);
             return;
         }
 #endif
@@ -1835,7 +1854,9 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         }
         };
 #ifdef USE_CUDA
-        if (graph && !flatWholeGraph) graph->Dense(layer*3+2, tail); else
+        if (graph && !flatWholeGraph) {
+            if (!joinSegments || layer + 1 == rangeEnd) graph->Dense(layer*3+2, tail);
+        } else
 #endif
         tail();
         current = 1 - current;

@@ -5,8 +5,10 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
         bool embedTokens, bool indirectVerify) {
     const bool dpVerify = attentionDpRank >= 0 && dflash && drafts.empty() && !frames.empty() &&
         std::all_of(frames.begin(), frames.end(), [](auto *frame) { return frame->work->verificationCapture != nullptr; });
+    const bool hostTpVerify = indirectVerify && drafts.empty() && threadTpRank >= 0 &&
+        executionMode == ExecutionMode::Hybrid && BatchGraph::HostTpVerify(*this);
     if (!GetFastllmEnv().cudaGraph || GetKVCacheInCPU() || threadTpState || (attentionDpRank >= 0 && !dpVerify) ||
-        (threadTpRank >= 0 && executionMode != ExecutionMode::Gpu && !(executionMode == ExecutionMode::Hybrid && hybridEpWorld > 1)) ||
+        (threadTpRank >= 0 && executionMode != ExecutionMode::Gpu && !hostTpVerify && !(executionMode == ExecutionMode::Hybrid && hybridEpWorld > 1)) ||
         (kvMemConfig.enabled && executionMode != ExecutionMode::Gpu) || !Qwen4CudaOnlyDeviceMap(deviceMap) || hidden.empty()) return false;
     const bool localHybridVerify = indirectVerify && drafts.empty() && BatchGraph::LocalHybridTarget(*this);
     const bool fullHybridGraph = executionMode == ExecutionMode::Hybrid &&
@@ -64,7 +66,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
         // Batched QSA emits all causally visible positions while they fit in the
         // index budget, including each row of a speculative verifier.
         if (previous < indexerBudget) {
-            if ((executionMode != ExecutionMode::Gpu && !fullHybridGraph) ||
+            if ((executionMode != ExecutionMode::Gpu && !fullHybridGraph && !hostTpVerify) ||
                 !qwen4::CanBatchQsa(part, dataType, indexerKvHeads, head_dim)) return false;
             if (!indirectVerify && (draft ||
                 (frames[i]->work->verificationCapture ? !hasDFlash : part.dims[1] != 1))) return false;
@@ -96,6 +98,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
     if (owned && usesPackedUpload != (owned->decodeUpload.device >= 0)) owned.reset();
     if (!owned) owned = std::make_shared<BatchGraph>();
     auto &g = *owned;
+    g.hostTpVerify = hostTpVerify;
     using TargetWorkspace = BatchGraph::TargetWorkspace;
     const bool countChanged = g.requests.size() != count;
     if (countChanged || g.indirectVerify != indirectVerify) {

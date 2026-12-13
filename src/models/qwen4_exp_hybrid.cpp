@@ -196,6 +196,10 @@ namespace fastllm {
             RunSharedExpert(mlp, flattened, sharedGateUp, sharedHidden, sharedGate, sharedResult);
         };
 #if defined(USE_CUDA) && !defined(USE_ROCM)
+        // A verifier can pack several independent requests into one routing
+        // batch. Keep ordinary prompt chunks on the prefill path.
+        const bool packedFp8 = (prepared || batchWorkspace) && FastllmCudaMoePackedFp8Candidate(moeWeights);
+        const int epRows = packedFp8 ? FASTLLM_CUDA_MOE_FP8_EP_MAX_ROWS : FASTLLM_CUDA_MOE_CACHE_MAX_BATCH;
         // Hybrid experts produce FP32 for every verifier row. Borrow the
         // stable graph boundary for small batches as well as single decode;
         // unsupported backends retain the owning-result/copy fallback.
@@ -203,7 +207,7 @@ namespace fastllm {
             Data borrowed;
             Data *target = &output;
             if (prepared && prepared->outputTarget &&
-                batch * sequence <= FASTLLM_CUDA_MOE_CACHE_MAX_BATCH &&
+                batch * sequence <= epRows &&
                 (prepared->outputTarget->cudaData == nullptr ||
                  prepared->outputTarget->dataType == DataType::FLOAT32) &&
                 qwen4::PrepareOutput(*prepared->outputTarget, DataType::FLOAT32,
@@ -261,7 +265,7 @@ namespace fastllm {
         }
 #endif
         if (hostMoe && !ep2Hybrid && threadTpOwner->hybrid.expertParallel &&
-            batch * sequence <= FASTLLM_CUDA_MOE_CACHE_MAX_BATCH && MoeCudaCacheRequested()) {
+            batch * sequence <= epRows && MoeCudaCacheRequested()) {
             selectExperts();
             if (runExpertParallel([&](Data &target) {
                     return FastllmCudaMergeMOEExpertParallel(
