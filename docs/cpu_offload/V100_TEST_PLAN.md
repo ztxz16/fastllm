@@ -9,7 +9,7 @@
 | 模型 | 获取方式 | 对应测试及选择理由 |
 | --- | --- | --- |
 | 小型稠密 Qwen3，8 层，权重内容可区分 | 脚本生成。放置和主推理用例使用带索引的 safetensors 分片 | 检查并发读分片、预算和名称筛选、TP 分片内容及 DP 副本归属。按 4 层一组选最后 1 层时，实际选中 3、7 层，可跨前向核对预取槽地址。[run_weight_offload_placement.py:43](../../test/distributed/run_weight_offload_placement.py#L43) · [run_weight_offload.py:181](../../test/distributed/run_weight_offload.py#L181) |
-| 小型 Qwen2 MoE，2 层，每层 6 个路由专家，top-k=1，另有共享专家 | 脚本生成，首层可用固定 token ID 触发指定专家。PD 脚本扩展到 6 层 | 可在一张卡上先取得相同模型的全显存基线，再用两个 GPU 槽测命中、换入、分轮和磁盘补读。EP4 检查各 rank 的专家归属；PD 可区分第 0 层专家和第 3 层 Attention。[qwen_moe_reference.py:13](../../test/distributed/qwen_moe_reference.py#L13) · [run_weight_offload.py:29](../../test/distributed/run_weight_offload.py#L29) · [run_weight_offload_pd.py:135](../../test/distributed/run_weight_offload_pd.py#L135) |
+| 小型 Qwen2 MoE，2 层，每层 6 个路由专家，top-k=1，另有共享专家 | 脚本生成，首层可用固定 token ID 触发指定专家。PD 脚本扩展到 6 层 | 可在一张卡上先取得相同模型的全显存基线，再用两个 GPU 槽测命中、换入、分轮和磁盘补读。EP4 检查各 rank 的专家归属；PD 可区分第 0 层专家和第 3 层 Attention。[qwen_moe_reference.py:13](../../test/distributed/qwen_moe_reference.py#L13) · [run_weight_offload.py:29](../../test/distributed/run_weight_offload.py#L29) · [run_weight_offload_pd.py:148](../../test/distributed/run_weight_offload_pd.py#L148) |
 | 真实稠密 Qwen3-0.6B，28 层 | 固定 [模型版本 c1899de](https://huggingface.co/Qwen/Qwen3-0.6B/tree/c1899de289a04d12100db370d81485cdf75e47ca)。权重文件约 1.50 GB，含配置和 tokenizer 共需下载约 1.52 GB。aria2c 下载时逐项指定 `out=` 保留原始文件名，按该版本校验权重和 tokenizer 的 SHA-256 以及其余文件的 Git blob ID。显存另留 KV、工作区及加载余量 | 用于 LOAD-35。脚本要求至少 8 层、词表至少 17 项，使用单卡线程后端和 FP16，跟踪第 3 层融合 Gate/Up 权重。按该模型配置估算，此张量为 12 MiB，验收以 trace 的实际字节数为准。[run_weight_offload_batch.py:20](../../test/distributed/run_weight_offload_batch.py#L20) · [Qwen 官方配置](https://huggingface.co/Qwen/Qwen3-0.6B/raw/c1899de289a04d12100db370d81485cdf75e47ca/config.json) · [模型文件](https://huggingface.co/Qwen/Qwen3-0.6B/blob/c1899de289a04d12100db370d81485cdf75e47ca/model.safetensors) |
 | 可选真实 MoE，Qwen/Qwen1.5-MoE-A2.7B-Chat，`model_type=qwen2_moe` | 首轮之后，若要验证真实专家规模，再准备原版 safetensors | 适合四卡 Attention DP4/EP4，先测该拓扑的全显存基线。14.3B 总参数、每 token 激活 2.7B，完整 FP16 权重估算约 28.6 GB，单张 16 GB V100 装不下该基线。单卡分页验收保留小 MoE。[Qwen 官方模型卡](https://huggingface.co/Qwen/Qwen1.5-MoE-A2.7B-Chat) · [官方配置](https://huggingface.co/Qwen/Qwen1.5-MoE-A2.7B-Chat/blob/main/config.json) |
 
@@ -30,7 +30,7 @@
 | 3. 单卡、TP 和 EP 推理 | [run_weight_offload.py:187](../../test/distributed/run_weight_offload.py#L187)，`--build "$BUILD" --devices 0,1,2,3` | 单卡 + 四卡 / 25 | 一次覆盖单卡及 TP4 稠密基线、copy、UVA、分组步长 1/2；EP4 核对复制权重、本地专家和其余 rank 零匹配。单卡 MoE 另比 GPU 命中零搬运、CPU 命中零补读、双未命中、LRU、超过槽数分轮、重启复用及更换源权重后失效。 |
 | 4. DP 推理 | [run_weight_offload_dp.py:38](../../test/distributed/run_weight_offload_dp.py#L38)，四卡可见，`--build "$BUILD"` | DP4、DP2×TP2 / 8 | 两种拓扑各自建立全显存基线，再测 copy、UVA、预取。每副本至少实际服务一个请求；混合拓扑收齐两组各两个 TP rank 的证据。 |
 | 5. 单卡批内复用 | [run_weight_offload_batch.py:121](../../test/distributed/run_weight_offload_batch.py#L121)，仅 GPU0 可见，`--model "$MODEL"` | 线程 Eager / 12 | baseline、copy、分组各测 4 种输入。对同一权重 W，8 个 Decode 请求合批与逐个执行应搬 1W / 8W；1024-token Prefill 整块与四个 256-token 块应搬 1W / 4W。按消费 W 的实际前向归账。[搬运计数 run_weight_offload_batch.py:111](../../test/distributed/run_weight_offload_batch.py#L111) |
-| 6. PD 启动隔离 | [run_weight_offload_pd.py:146](../../test/distributed/run_weight_offload_pd.py#L146)，`--build "$BUILD" --devices 0,1,2` | P=0，D=1 或 1/2 / 5 | P 单卡分页、D TP2 默认；仅 D 分组；P/D 不同模式；D 缺总开关；D 在 TP2 开分页。核对两端就绪/拒绝、目标 rank 的权重和内容摘要。现有脚本检查两处代表权重；完整 P→D 请求另行取证。[run_weight_offload_pd.py:35](../../test/distributed/run_weight_offload_pd.py#L35) · [run_weight_offload_pd.py:166](../../test/distributed/run_weight_offload_pd.py#L166) |
+| 6. PD 启动隔离 | [run_weight_offload_pd.py:159](../../test/distributed/run_weight_offload_pd.py#L159)，`--build "$BUILD" --devices 0,1,2` | P=0，D=1 或 1/2 / 5 | P 单卡分页、D TP2 默认；仅 D 分组；P/D 不同模式；D 缺总开关；D 在 TP2 开分页。核对两端就绪/拒绝、目标 rank 的权重和内容摘要。现有脚本检查两处代表权重；完整 P→D 请求另行取证。[run_weight_offload_pd.py:35](../../test/distributed/run_weight_offload_pd.py#L35) · [run_weight_offload_pd.py:179](../../test/distributed/run_weight_offload_pd.py#L179) |
 
 每次用 `nohup` 或独立 tmux 会话运行，保存顶层 PID、完整命令、stdout、stderr、退出码及子报告。以下是第 1 项的服务器示例，在仓库根目录执行。后续各项可替换阶段名与 `cmd` 参数数组，等上一次结束后再启动。
 
@@ -163,6 +163,36 @@ echo "$!" > "$run_dir/pid"
 对大模型检查全部张量与同副本同分片的全显存摘要。Python 通过 CUDA Runtime 占用并释放显存，
 正式 C++ 进程和 CUDA C++ 前向保持原有加载、调度、通信与同步。负例要求原生故障行、正确阶段、
 无生成结果、已知 worker 退出和显存回收。单纯断连、超时或缺少记录均失败。原始大尺寸与 P/D 另验。
+
+## 第七轮 P/D 分离推理
+
+[Python 入口 run_weight_offload_pd_forward.py:492](../../test/distributed/run_weight_offload_pd_forward.py#L492)
+使用前 3 张卡的物理 UUID。P 用首卡，D 用第二卡或第二、三卡，各进程保留全部三卡可见。
+沿用首轮六层 Qwen2 MoE 小模型，随机参数固定，使用独立的本地词表。无需下载。
+按 `--direction pull|push`、`--d-tp 1|2` 或 `--variant` 过滤时保留同组基线。
+
+| 每种交接方向 | 配置 | 项数 |
+| --- | --- | ---: |
+| P TP1 → D TP1 | 全显存、仅 D 分组、P 筛选专家与 D 分组、仅 P 或仅 D 启用显式 copy、UVA、分组或分页（仅 D 分组计一次） | 10 |
+| P TP1 → D TP2 | 全显存、仅 P 专家分页 | 2 |
+
+Pull、Push 共 24 项，每项串行提交两个固定提示，各生成 4 个 Token。保留同方向、同拓扑的全显存基线。
+使用进程 Eager、贪心、无 EOS 截断、无前缀缓存、无 KV 回传。仅验功能，不测性能或显存压力。
+
+- [Python 分片参考 run_weight_offload_pd_forward.py:80](../../test/distributed/run_weight_offload_pd_forward.py#L80)
+  独立合并 FP16 QKV、Gate/Up，切分所有专家、共享专家和词表，核对每个 rank 的 135 个本地张量。
+  [C++ 读回 qwen3_device_weights.cpp:207](../../src/distributed/qwen3_device_weights.cpp#L207)
+  从 GPU、CPU 或分页存储逐字节比对。就绪后按请求切分原生日志，核对复制与读取、UVA 映射、预取顺序及分页专家计算前摘要。
+- [Python 服务编排 run_weight_offload_pd_forward.py:392](../../test/distributed/run_weight_offload_pd_forward.py#L392)
+  启动正式 P、D 与 Router，经认证的 HTTP 接口发单。
+  [C++ 配对 pd_pairing.cpp:43](../../src/distributed/pd_pairing.cpp#L43) 记录物理 GPU 和 KV 头范围，
+  [CUDA IPC 搬运 pd_cuda.cpp:203](../../src/distributed/pd_cuda.cpp#L203) 由原生程序提交。
+  [Python 交接核对 run_weight_offload_pd_forward.py:336](../../test/distributed/run_weight_offload_pd_forward.py#L336)
+  检查请求与交接 ID、两端完成和释放、实际搬运增量。该模型仅有一个 KV 头，D 双 rank 时每个 rank 各接收一份。
+- [Python 候选采集 run_weight_offload_pd_forward.py:56](../../test/distributed/run_weight_offload_pd_forward.py#L56)
+  仅为 D 端本次正式解码附加诊断标记，[C++ 生成 tp_generate.cpp:401](../../tools/src/tp_generate.cpp#L401)
+  从同一步实际 logits 导出 Top5。将交接 ID 和前序输入与 HTTP 输出逐步关联后执行三级比较。
+  服务异常、未回收、候选或传输证据缺失均失败。
 
 ## 判定与报告
 
