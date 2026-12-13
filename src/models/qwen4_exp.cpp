@@ -12995,7 +12995,8 @@ namespace fastllm {
     void Qwen4ExpModel::PreCaptureServingGraphs() {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         if (threadTpRank >= 0) return;
-        if (executionMode != ExecutionMode::Gpu || !GetFastllmEnv().cudaGraph ||
+        const bool stagedDecode = BatchGraph::StagedDecode(*this);
+        if ((executionMode != ExecutionMode::Gpu && !stagedDecode) || !GetFastllmEnv().cudaGraph ||
             GetKVCacheInCPU() || kvMemConfig.enabled || (dataType != DataType::FLOAT16 && dataType != DataType::BFLOAT16) ||
             !Qwen4CudaOnlyDeviceMap(deviceMap)) return;
 
@@ -13012,9 +13013,11 @@ namespace fastllm {
         if (nativeDrafts && !nativeOwner->UsesNativeMtpServingGraphs()) return;
 
         constexpr int maxPrecap = 16;
-        constexpr size_t minFreeBytes = 4ULL << 30;
+        // Single-row Exchange already owns its expert slots. Leave headroom
+        // for runtime scratch without applying the large GPU batch threshold.
+        const size_t minFreeBytes = (stagedDecode ? 1ULL : 4ULL) << 30;
         const int limit = std::min(std::max(1, maxBatch), qwen4::BatchQsaPackCapacity());
-        int maxBs = std::min(limit, maxPrecap);
+        int maxBs = stagedDecode ? 1 : std::min(limit, maxPrecap);
         const int drafts = hasDraft ? (isTp ? threadTpState->dflashLookahead : dflash->Lookahead()) : nativeDrafts;
         const int verifyRows = drafts + 1;
         if (maxBs < 1 || verifyRows > (nativeDrafts ? 9 : 8)) return;
@@ -13950,7 +13953,9 @@ namespace fastllm {
         ClearWarmupCache(cache);
         PreCaptureServingGraphs();
 #ifdef USE_CUDA
-        if (executionMode == ExecutionMode::Gpu && !GetKVCacheInCPU()) {
+        // Exchange routes vary between chunks. Reuse unpinned warmup storage
+        // for the resulting expert shapes once decode graphs own their buffers.
+        if ((executionMode == ExecutionMode::Gpu || BatchGraph::StagedDecode(*this)) && !GetKVCacheInCPU()) {
             Qwen4CudaDeviceGuard guard;
             auto retain = [](Qwen4ExpModel &rank) {
                 if (!rank.servingCache || rank.servingCache->layers.empty()) return;

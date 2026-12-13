@@ -28,6 +28,13 @@ public:
     // common successor (the existing ordered add) waits for both branches.
     // Returns null when the caller should keep its serial composition.
     void *ParallelChild(int layer, void *independent);
+    void AppendChildren(std::vector<const void *> &children, int layer, void *shared) {
+        if (auto *fork = ParallelChild(layer, shared)) children.push_back(fork);
+        else {
+            children.push_back(shared);
+            children.push_back(Child(layer));
+        }
+    }
     // Wake parked host weight producers before a composed graph is submitted.
     void WakeForReplay();
     bool Launch(int layer);

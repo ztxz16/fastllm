@@ -450,12 +450,12 @@ bool Qwen4ExpModel::TryForwardDecodeBatch(const Data &inputIds, const Data &atte
         cache.empty() || cache.front().first.dims.empty()) return false;
     const bool mtp = !state.mtpDisabled && MtpSupportsGenerationConfig(config);
     if (executionMode == ExecutionMode::Hybrid) {
-        // Even one DFlash request verifies multiple rows. Keep ordinary
-        // single-device decode on its dedicated one-token expert graph.
         const bool tpGraph = threadTpState && threadTpState->hybrid.hybridEp;
         const bool singleVerify = mtp && dflash && attentionDpRank < 0 && deviceMap.size() == 1;
         const bool exchangeGraph = !threadTpState && (hybridOwnedPp || singleVerify) && Qwen4HasExchangeExperts(weights);
-        if (!tpGraph && !exchangeGraph && !(singleVerify && BatchGraph::LocalHybridTarget(*this))) return false;
+        const bool singleDecode = !mtp && BatchGraph::StagedDecode(*this);
+        if (!tpGraph && !exchangeGraph && !singleDecode &&
+            !(singleVerify && BatchGraph::LocalHybridTarget(*this))) return false;
     }
     if (mtp) {
         const bool hasProposals = threadTpState ? threadTpState->ReadMtpOutput(&cache.front().first, false).hasProposals
@@ -752,13 +752,14 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     const bool stagedTpVerify = verifyShape && threadTpRank >= 0 && attentionDpRank < 0 &&
         threadTpOwner && threadTpOwner->hasDFlash && !decodeEmbedding.weight;
     const bool localHybridVerify = verifyShape && BatchGraph::LocalHybridTarget(*this);
+    const bool stagedDecode = independentDecode && rows == 1 && BatchGraph::StagedDecode(*this);
     // Exchange also supports formats that cannot use the fused local MoE tail.
     const bool hybridVerify = localHybridVerify || (verifyShape && executionMode == ExecutionMode::Hybrid && dflash &&
         threadTpRank < 0 && attentionDpRank < 0 && deviceMap.size() == 1 && Qwen4HasExchangeExperts(weights));
     const bool tpHybridRankGraph = executionMode == ExecutionMode::Hybrid && threadTpRank >= 0 && hybridEpWorld > 1;
     bool useIndirectVerifyGraph = (independentDecode ||
         (verifyShape && (decodeEmbedding.weight || dpVerify || stagedTpVerify || hybridVerify))) &&
-        (executionMode == ExecutionMode::Gpu || tpHybridRankGraph || hybridVerify) &&
+        (executionMode == ExecutionMode::Gpu || tpHybridRankGraph || hybridVerify || stagedDecode) &&
         !GetKVCacheInCPU() &&
         (dataType == FLOAT16 || (executionMode == ExecutionMode::Gpu && dataType == BFLOAT16)) &&
         linearConvKernel == 4 && head_k_dim == 128 && head_v_dim == 128 &&
@@ -1175,9 +1176,11 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         Qwen4WaitDeferredAsyncProposalEvent();
     }
     if (graph && graph->CanReplay()) {
-        for (int layer = firstLayer; layer < endLayer; ++layer) {
-            auto &table = weights[layer];
-            if (expertSteps.Begin(graph->device, table.data(), table.size(), num_experts_per_tok)) break;
+        if (!stagedDecode) {
+            for (int layer = firstLayer; layer < endLayer; ++layer) {
+                auto &table = weights[layer];
+                if (expertSteps.Begin(graph->device, table.data(), table.size(), num_experts_per_tok)) break;
+            }
         }
         if (graph->HasSplitPleGraph() && hasPendingDiskPle) {
             AssertInFastLLM(FastllmCudaGraphLaunch(graph->residentExec),
@@ -1241,6 +1244,9 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
             if (frames.size() < peak) graphMinWarmups = 12;
         }
         graph->Begin(graphMinWarmups);
+#ifndef USE_ROCM
+        if (stagedDecode && !graph->staged) graph->staged = std::make_unique<HostNVFP4Graph>();
+#endif
     }
 #endif
     int current = 0;
@@ -1734,7 +1740,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         dense();
         current = 1 - current;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-        if (executionMode == ExecutionMode::Hybrid && mlpInput.dataDevice == CUDA)
+        if (executionMode == ExecutionMode::Hybrid && !(graph && graph->staged) && mlpInput.dataDevice == CUDA)
             expertSteps.Begin(FastllmCudaGetDevice(), weights[layer].data(),
                 weights[layer].size(), num_experts_per_tok);
 #endif
@@ -1745,7 +1751,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
             !(layer + 1 == endLayer && endLayer < block_cnt);
         const bool deferMoeReduce = carryMix && flatWholeGraph && canPeerMix();
         const bool fuseLocalMoeTailHyperMix = carryMix && threadTpRank < 0 &&
-            (flatWholeGraph || (localHybridVerify && graph->indirectVerify)) && canLocalMix();
+            (flatWholeGraph || stagedDecode || (localHybridVerify && graph->indirectVerify)) && canLocalMix();
 #else
         constexpr bool deferMoeReduce = false;
         constexpr bool fuseLocalMoeTailHyperMix = false;
@@ -1977,7 +1983,12 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     };
 #ifdef USE_CUDA
     if (graph && !flatWholeGraph) {
-        if (runHead && endLayer == block_cnt) graph->Dense(block_cnt*3, head);
+        if (runHead && endLayer == block_cnt) graph->Dense(block_cnt*3, [&] {
+#ifndef USE_ROCM
+            if (graph->staged) return graph->staged->OverlapCacheUpdate(head);
+#endif
+            head();
+        });
     } else
 #endif
     if (runHead && endLayer == block_cnt) head();
@@ -2153,6 +2164,9 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     }
 #ifdef USE_CUDA
     if (graph) {
+#ifndef USE_ROCM
+        if (graph->staged) graph->staged->Finish();
+#endif
         // Retire the expert mailbox before sampling, as the single-request
         // graph does. Admissions retain their reader/event dependencies and
         // may overlap host sampling and preparation of the next request batch.

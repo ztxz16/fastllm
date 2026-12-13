@@ -7,17 +7,32 @@ struct Qwen4ExpModel::BatchGraph {
         const char *value = std::getenv("FASTLLM_QWEN38_HYBRID_GRAPH");
         return !value || std::strcmp(value, "1") == 0;
     }
+    static bool LocalHybridGraphEnabled(const Qwen4ExpModel &m) {
+        return m.executionMode == ExecutionMode::Hybrid && !m.threadTpState && m.threadTpRank < 0 &&
+            !m.hybridOwnedPp && m.dataType == FLOAT16 && !m.kvMemConfig.enabled &&
+            GetFastllmEnv().cudaGraph && !GetKVCacheInCPU() && m.deviceMap.size() == 1 &&
+            Qwen4CudaOnlyDeviceMap(m.deviceMap) && HybridGraphEnabled();
+    }
+    // Single-row Exchange keeps its adaptive CPU/GPU split. Only the dense
+    // graph and request descriptors are shared with device-only decoding.
+    static bool StagedDecode(const Qwen4ExpModel &m) {
+#ifndef USE_ROCM
+        return LocalHybridGraphEnabled(m) && !m.dflash && m.attentionDpRank < 0 &&
+            m.linearConvKernel == 4 && m.head_k_dim == 128 && m.head_v_dim == 128 &&
+            GetCudaEmbedding() && !GetLowMemMode() &&
+            m.stagedNVFP4Layers.size() == size_t(m.block_cnt) && Qwen4HasExchangeExperts(m.weights) &&
+            std::all_of(m.stagedNVFP4Layers.begin(), m.stagedNVFP4Layers.end(), [](bool v) { return v; });
+#else
+        return false;
+#endif
+    }
     // Only the dense backbone is resident. Keep the native expert graphs
     // between dense segments so the host dispatcher still owns each route.
     static bool LocalHybridTarget(const Qwen4ExpModel &m) {
 #if defined(USE_NUMAS) && !defined(USE_ROCM)
-        if (m.executionMode != ExecutionMode::Hybrid || m.threadTpState || m.threadTpRank >= 0 ||
-            m.hybridOwnedPp || m.autoWarmupRunning.load() || !m.dflash || !m.MoeCudaCacheRequested() ||
-            m.dataType != FLOAT16 || m.kvMemConfig.enabled ||
-            !GetFastllmEnv().cudaGraph || GetKVCacheInCPU() || m.deviceMap.size() != 1 ||
-            !Qwen4CudaOnlyDeviceMap(m.deviceMap) || m.targetMoePlans.size() != size_t(m.block_cnt))
+        if (!LocalHybridGraphEnabled(m) || m.autoWarmupRunning.load() || !m.dflash ||
+            !m.MoeCudaCacheRequested() || m.targetMoePlans.size() != size_t(m.block_cnt))
             return false;
-        if (!HybridGraphEnabled()) return false;
         return std::all_of(m.targetMoePlans.begin(), m.targetMoePlans.end(), [](const auto &p) {
             return p.backend == ExecutionMode::Hybrid && p.weights && p.weights->size() > 2 &&
                 (*p.weights)[2] && ((*p.weights)[2]->dataType == NVFP4_BLOCK_16_E4M3 ||
@@ -107,6 +122,7 @@ struct Qwen4ExpModel::BatchGraph {
         // layer keeps lane addresses stable without separate allocations per lane.
         Records records;
         MoEPrepared moe;
+        bool stagingUnavailable = false;
     };
     int device = -1, firstLayer = 0, endLayer = 0;
     std::vector<uint64_t> signature;
@@ -271,12 +287,20 @@ struct Qwen4ExpModel::BatchGraph {
     void SampleCandidates(const std::vector<ForwardState*> &frames);
     bool reuseLayerScratch = false;
     MtpDraftCudaGraphState recorder;
+#ifndef USE_ROCM
+    std::unique_ptr<HostNVFP4Graph> staged;
+#endif
     HybridMoeGraph complete;
     void *residentExec = nullptr; // Borrowed from recorder until Reset().
     void *residentExecPart1 = nullptr; // Optional post-PLE segment for overlapped disk PLE.
     bool CanReplay() const { return residentExec || complete; }
     bool HasSplitPleGraph() const { return residentExec != nullptr && residentExecPart1 != nullptr; }
-    bool Replay() { return residentExec ? FastllmCudaGraphLaunch(residentExec) : complete.Launch(); }
+    bool Replay() {
+#ifndef USE_ROCM
+        if (staged) staged->WakeForReplay();
+#endif
+        return residentExec ? FastllmCudaGraphLaunch(residentExec) : complete.Launch();
+    }
     // Candidate scores are optional. Incompatible requests sample the full
     // logits without changing captured addresses or the graph signature.
     std::vector<float> candidateInvTemperatures;
@@ -301,6 +325,9 @@ struct Qwen4ExpModel::BatchGraph {
         residentExec = nullptr;
         residentExecPart1 = nullptr;
         complete.Reset();
+#ifndef USE_ROCM
+        staged.reset();
+#endif
         candidateInvTemperatures.clear();
         stagedNextInputs.clear(); nextPleKeys.clear();
         indirectSpecValid = false;
@@ -341,14 +368,32 @@ struct Qwen4ExpModel::BatchGraph {
     }
     void Experts(Qwen4ExpModel &m, int key, const MoEExecutionPlan &plan, Layer &layer,
                  HybridMoeBatch &eager) {
-        const bool hybrid = FastllmCudaNativeMoeGraphOwner(plan.weights->data(), plan.weights->size(), layer.input.dims[1]);
-        if (!hybrid) {
-            Dense(key, [&] {
-                Data output;
-                m.RunMoE(plan, layer.input, output);
-                AssertInFastLLM(Qwen4PrepareDecodeGraphTensor(layer.output, output, device),
-                    "Qwen batch resident expert staging failed");
-            });
+        const auto runWholeExpert = [&] {
+            Data output;
+            m.RunMoE(plan, layer.input, output);
+            AssertInFastLLM(Qwen4PrepareDecodeGraphTensor(layer.output, output, device),
+                "Qwen batch expert staging failed");
+        };
+#ifndef USE_ROCM
+        if (staged) {
+            // Prepare may decline a layout or a device allocation. Decide once,
+            // before capturing the shared branch or exposing its result to HC.
+            if (layer.stagingUnavailable ||
+                !staged->Prepare(plan.deviceLayer, *plan.weights, layer.input,
+                                 layer.moe.index, layer.moe.score, layer.output)) {
+                if (!layer.stagingUnavailable) {
+                    FastllmCudaClearLastError();
+                    layer.moe.result.sharedOutput.Resize({});
+                }
+                layer.stagingUnavailable = true;
+                ready = false;
+                runWholeExpert();
+                return;
+            }
+        } else
+#endif
+        if (!FastllmCudaNativeMoeGraphOwner(plan.weights->data(), plan.weights->size(), layer.input.dims[1])) {
+            Dense(key, runWholeExpert);
             return;
         }
         auto &shared = recorder.segments[key];
@@ -359,6 +404,15 @@ struct Qwen4ExpModel::BatchGraph {
             ToDataType(projected, layer.moe.result.sharedOutput, FLOAT32);
         };
         recorder.RunPrefix(shared, sharedBody, true, tpModel, minWarmups);
+#ifndef USE_ROCM
+        if (staged) {
+            const int id = plan.deviceLayer;
+            AssertInFastLLM(staged->Launch(id), "Qwen staged expert launch failed");
+            ready &= shared.captured;
+            if (shared.captured) staged->AppendChildren(children, id, shared.graph);
+            return;
+        }
+#endif
         Data x; x.FakeFrom(layer.input, 0); x.Resize({layer.input.dims[1], m.embed_dim});
         AssertInFastLLM(eager.Run(x, layer.moe.index, layer.moe.score, layer.output,
             plan.weights->data(), plan.weights->size(), plan.deviceLayer), "Qwen batch graph expert warmup failed");
@@ -377,7 +431,7 @@ struct Qwen4ExpModel::BatchGraph {
     }
     void Route(Qwen4ExpModel &m, const MoEExecutionPlan &plan, Layer &layer) {
 #ifndef USE_ROCM
-        if (!FastllmCudaCanRunMoeHybrid(plan.weights->data(), plan.weights->size())) return;
+        if (!staged && !FastllmCudaCanRunMoeHybrid(plan.weights->data(), plan.weights->size())) return;
         Data x, logits;
         x.FakeFrom(layer.input, 0); x.Resize({layer.input.dims[1], m.embed_dim});
         Linear(x, m.weight[plan.mlpPrefix + "gate.weight"], Data(), logits);

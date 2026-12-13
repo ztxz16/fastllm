@@ -22,8 +22,10 @@ struct Qwen4ExpModel::BatchGraph::DecodeEmbedding {
     std::vector<DeviceProposalRow> deviceProposalRows;
 
     bool Prepare(Qwen4ExpModel &model, const std::vector<ForwardState*> &frames) {
-        const bool localHybrid = BatchGraph::LocalHybridTarget(model) &&
-            std::all_of(frames.begin(), frames.end(), [](auto *frame) { return frame->work->verificationCapture != nullptr; });
+        const bool staged = frames.size() == 1 && !frames.front()->work->verificationCapture &&
+            BatchGraph::StagedDecode(model);
+        const bool localHybrid = staged || (BatchGraph::LocalHybridTarget(model) &&
+            std::all_of(frames.begin(), frames.end(), [](auto *frame) { return frame->work->verificationCapture != nullptr; }));
         if (frames.empty() || (!localHybrid && model.executionMode != ExecutionMode::Gpu) ||
             model.threadTpState || model.kvMemConfig.enabled || GetKVCacheInCPU() ||
             !GetFastllmEnv().cudaGraph || !GetCudaEmbedding() || GetLowMemMode() ||

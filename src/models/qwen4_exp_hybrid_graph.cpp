@@ -271,14 +271,9 @@ namespace fastllm {
                 const int index = layer - graphStartLayer;
                 auto &boundary = graphState->hybridBoundaries[layer];
                 children.push_back(graphState->segments[denseKeys[index]].graph);
-                if (void *staged = graphState->hostExperts ? graphState->hostExperts->Child(layer) : nullptr) {
+                if (graphState->hostExperts && graphState->hostExperts->Child(layer)) {
                     auto shared = graphState->segments[sharedKeys[index]].graph;
-                    if (auto *fork = graphState->hostExperts->ParallelChild(layer, shared)) {
-                        children.push_back(fork);
-                    } else {
-                        children.push_back(shared);
-                        children.push_back(staged);
-                    }
+                    graphState->hostExperts->AppendChildren(children, layer, shared);
                     ++stagedLayers;
                     continue;
                 }
