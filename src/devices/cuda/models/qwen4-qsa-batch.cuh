@@ -3295,9 +3295,12 @@ static void PrepareQsaRequestsTyped(const std::vector<Batch> &batches,
         }
         return;
     }
-    // Direct verification graphs can outlive the short-context window.
-    // Merge only the independent prep tiles; keep score selection dynamic.
-    const bool joint = std::is_same_v<Batch, Requests> && !projectIndex && !projectQkv &&
+    // With all projections ready, the SM89 indirect graph can use the same
+    // per-request Q/K/V tiles as the direct path. Load row bounds from the
+    // live descriptors on replay and keep score selection dynamic.
+    const bool jointLayout = std::is_same_v<Batch, Requests> ||
+        (std::is_same_v<Batch, IndirectRequests> && FastllmCudaRuntimeArch() == 89);
+    const bool joint = jointLayout && !projectIndex && !projectQkv &&
         maxRequestRows > 1 && maxRequestRows <= 16 && g.dim == 256 && g.indexDim == 128 && g.ratio == 4 &&
         g.rotary <= 128 && !(g.rotary & 1) &&
         Qwen4HasKernelImage<CompressAndIndexQuery128<Batch, T, true>, 70>() &&

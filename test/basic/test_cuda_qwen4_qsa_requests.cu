@@ -455,6 +455,7 @@ int main(int argc,char**argv){try{
         // Capture the indexed variant on short KV, then replay across the
         // budget with the same graph. Compare both outputs and cache writes.
         Case(1,8,8,1,256,4,128,4,128,true,112,false,type,0,GraphMode::Indexed);
+        Case(1,8,16,2,256,4,128,4,128,true,112,false,type,0,GraphMode::Indexed);
         Case(1,8,8,1,256,4,128,4,128,true,49,false,type,0,GraphMode::Indirect);
         Case(1,8,16,2,256,4,128,4,128,true,49,false,type,0,GraphMode::Indirect);
         Case(2,3,8,1,256,4,128,4,128,true,51,false,type,0,GraphMode::Indirect);
