@@ -73,7 +73,7 @@ __global__ void PlanNVFP4Split(NVFP4SplitBox *box, NVFP4SplitStep *step,
         int32_t *missExperts, int32_t *missSlots, int32_t *missCount) {
     static_assert(kMaxTopK <= 32, "routing mask fits in one warp");
     __shared__ int count, needLRU, routes[kMaxTopK], hostSlots[kMaxTopK];
-    __shared__ uint32_t recent[kMaxTopK];
+    __shared__ NVFP4Reuse::Mask recent[kMaxTopK];
     __shared__ unsigned cpuMask;
     const int r = threadIdx.x, base = table * experts;
     int e = -1, slot = -1;
@@ -293,8 +293,8 @@ __global__ void PlanNVFP4Promotions(int *candidates, int layers, int topk, const
             for (int r = threadIdx.x; r < routes; r += blockDim.x) {
                 const int key = candidates[r];
                 if (key < 0 || cache.keyToSlot[key] >= 0 || view.homes[key] < 0) continue;
-                const unsigned recent = history[key].Recent(epoch);
-                if (recent & ~1u)
+                const auto recent = history[key].Recent(epoch);
+                if (recent > 1)
                     in = Earlier(in, Candidate{ULLONG_MAX - NVFP4Reuse::Score(recent), r});
             }
         }
@@ -398,9 +398,12 @@ struct NVFP4Split {
         int desired = 8;
         if (g.exchange && g.layout.weightType != fastllm::NVFP4_BLOCK_16_E4M3) {
             const auto bytes = g.layout.gateBytes + g.layout.downBytes;
-            // K-quants also unpack per-subblock integer scales and minima.
-            const size_t bytesPerWorker = g.layout.weightType == fastllm::DATA_GGUF_FORMAT ? 128u<<10 : 256u<<10;
-            desired = int(std::clamp<size_t>((bytes + bytesPerWorker-1) / bytesPerWorker, 8, 32));
+            // FP8 expands and scales every K block on the host. Size the
+            // team for short decode jobs, bounded by the caller's CPU budget.
+            const bool fp8 = g.layout.weightType == fastllm::FP8_E4M3;
+            const size_t bytesPerWorker = fp8 ? 64u<<10 :
+                g.layout.weightType == fastllm::DATA_GGUF_FORMAT ? 128u<<10 : 256u<<10;
+            desired = int(std::clamp<size_t>((bytes + bytesPerWorker-1) / bytesPerWorker, 8, fp8 ? 48 : 32));
         }
         return std::max(1, std::min(desired, fastllm::GetThreads()));
     }

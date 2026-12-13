@@ -1733,7 +1733,7 @@ __global__ void FastllmGemvTypedFP8E4M3TopKDownReduceIndexedKernel(T *A, const i
 // performs the old stride-32 merge before the warp shuffle reduction. This
 // keeps the floating-point reduction tree intact while removing block-wide
 // barriers and cutting the number of launched CTAs.
-template <typename T, int INTER = 256, bool Batched = false>
+template <typename T, int INTER = 256, bool Batched = false, bool Split = false>
 __global__ __launch_bounds__(256) void FastllmGemvTypedFP8E4M3TopKSwigluIndexedWarpKernel(
         const T *A, const int32_t *indices, uint8_t **weights, float **scalesPtrs,
         T *C) {
@@ -1753,6 +1753,10 @@ __global__ __launch_bounds__(256) void FastllmGemvTypedFP8E4M3TopKSwigluIndexedW
 
     if constexpr (Batched) A += size_t(route / TOPK) * HIDDEN;
     int expertIdx = indices[route];
+    // CPU routes have no device slot. All lanes in a warp own the same route.
+    if constexpr (Split) {
+        if (expertIdx < 0) return;
+    }
     const uint8_t *weight = weights[expertIdx];
     const float *scales = scalesPtrs[expertIdx];
     const uint8_t *baseGate = weight + (size_t)p * HIDDEN;
@@ -1795,7 +1799,7 @@ __global__ __launch_bounds__(256) void FastllmGemvTypedFP8E4M3TopKSwigluIndexedW
     }
 }
 
-template <typename T, int INTER = 256, bool Batched = false>
+template <typename T, int INTER = 256, bool Batched = false, bool Split = false>
 __global__ __launch_bounds__(256) void FastllmGemvTypedFP8E4M3TopKDownReduceIndexedWarpKernel(
         const T *A, const int32_t *indices, uint8_t **weights, float **scalesPtrs,
         T *C, const float *scores) {
@@ -1814,11 +1818,14 @@ __global__ __launch_bounds__(256) void FastllmGemvTypedFP8E4M3TopKDownReduceInde
     float out = 0.0f;
     constexpr unsigned int FULL_WARP_MASK = 0xffffffffu;
     const size_t token = Batched ? blockIdx.y : 0;
-    const size_t firstRoute = token * TOPK;
+    const size_t firstRoute = Split ? blockIdx.y : token * TOPK;
 #pragma unroll
-    for (int topkSlot = 0; topkSlot < TOPK; topkSlot++) {
+    for (int topkSlot = 0; topkSlot < (Split ? 1 : TOPK); topkSlot++) {
         size_t route = firstRoute + topkSlot;
         int expertIdx = indices[route];
+        if constexpr (Split) {
+            if (expertIdx < 0) return;
+        }
         const uint8_t *weight = weights[expertIdx];
         const float *scales = scalesPtrs[expertIdx];
         const uint8_t *baseWeight = weight + (size_t)st * INTER;
@@ -1841,11 +1848,13 @@ __global__ __launch_bounds__(256) void FastllmGemvTypedFP8E4M3TopKDownReduceInde
             sum += __shfl_down_sync(FULL_WARP_MASK, sum, offset);
         }
         if (lane == 0) {
-            out += FastllmMoeFp8Round<T>(sum * FastllmMoeFp8Traits<T>::magicScale()) *
-                   scores[route];
+            const float value = FastllmMoeFp8Round<T>(sum * FastllmMoeFp8Traits<T>::magicScale());
+            // The hybrid join applies routing scores in the original order.
+            if constexpr (Split) C[route * HIDDEN + st] = value;
+            else out += value * scores[route];
         }
     }
-    if (lane == 0) {
+    if (!Split && lane == 0) {
         C[token * HIDDEN + st] = FastllmMoeFp8Traits<T>::fromFloat(out);
     }
 }
@@ -5888,6 +5897,29 @@ static bool LaunchMoeFP8Cache(const fastllm::Data &inputData, fastllm::Data &gat
     T *gate = static_cast<T *>(gateData.cudaData);
     T *output = static_cast<T *>(outputData.cudaData);
     const int hidden = inputData.dims[1], inter = gateData.dims[1];
+    // Reuse the resident FP8 warp reduction for a split batch. The route
+    // dimension is independent of top-k, including an all-CPU layer.
+#ifndef USE_ROCM
+    if constexpr (SeparateExperts && !Clip && std::is_same_v<T, float>) {
+        if (view.weightType == fastllm::FP8_E4M3 && hidden == 2048 && (inter == 256 || inter == 512) &&
+            view.gateBlockM == 128 && view.gateBlockK == 128 &&
+            view.downBlockM == 128 && view.downBlockK == 128) {
+            auto launch = [&](auto width) {
+                constexpr int N = decltype(width)::value;
+                FastllmGemvTypedFP8E4M3TopKSwigluIndexedWarpKernel<float, N, false, true>
+                    <<<dim3(N / 8, topk), 256, 0, cudaStreamPerThread>>>(
+                        input, slots, view.gateWeights, view.gateScales, gate);
+                if (!FastllmMoeWaitDown(events)) return false;
+                FastllmGemvTypedFP8E4M3TopKDownReduceIndexedWarpKernel<float, N, false, true>
+                    <<<dim3(hidden / 8, topk), 256, 0, cudaStreamPerThread>>>(
+                        gate, slots, view.downWeights, view.downScales, perExpert, scores);
+                return cudaGetLastError() == cudaSuccess;
+            };
+            return inter == 256 ? launch(std::integral_constant<int, 256>{}) :
+                                  launch(std::integral_constant<int, 512>{});
+        }
+    }
+#endif
     const dim3 grid(inter, topk);
     const dim3 downGrid(hidden, SeparateExperts ? topk : 1);
     if (view.weightType == fastllm::DataType::FP8_E4M3_BLOCK_128) {

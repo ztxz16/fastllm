@@ -132,8 +132,12 @@ public:
         constexpr int maxParts = int(pending - 1) / MaxExperts;
         const int parts = workers == 1 ? 1 : std::min(maxParts, 4 * workers);
         gateChunk = chunk(gateRows, parts);
-        downChunk = chunk(downRows, parts);
         gateParts = 1 + (gateRows - 1) / gateChunk;
+        // Down reads one matrix, versus two for Gate/Up. Avoid turning
+        // the shorter dot products into more queue traffic. Keep enough
+        // work for the whole team even when there is just one expert.
+        const int downBudget = std::max(gateParts, 1 + (workers - 1) / std::max(1, n));
+        downChunk = chunk(downRows, std::min(parts, downBudget));
         downParts = 1 + (downRows - 1) / downChunk;
         generation += pending + 1;
         for (int i = 0; i < n; ++i) {
@@ -159,15 +163,17 @@ public:
         }
         for (unsigned spins = 0;; ++spins) {
             bool waiting = false;
+            int completed = 0;
             for (int e = 0; e < batch.count; ++e) {
                 int ticket;
                 while ((ticket = Claim(experts[e].down, batch.tag)) > 0) {
                     const int first = (downParts - ticket) * downChunk;
                     project(e, false, first, std::min(first + downChunk, downRows));
-                    unfinished.fetch_sub(1, std::memory_order_release);
+                    ++completed;
                 }
                 waiting |= ticket < 0;
             }
+            if (completed) unfinished.fetch_sub(completed, std::memory_order_release);
             if (!waiting) return;
             Relax(spins);
         }

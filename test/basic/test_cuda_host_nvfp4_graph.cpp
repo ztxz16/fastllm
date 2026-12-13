@@ -292,7 +292,10 @@ static void TestNVFP4SplitPolicy() {
     Check(NVFP4Reuse::Sweep(1, 40) == 0 && NVFP4Reuse::Sweep(40, 40) == 0 &&
           NVFP4Reuse::Sweep(41, 40) == 1 && NVFP4Reuse::Sweep(80, 40) == 1,
           "last layer aged before the end of its sweep");
-    Check(history.Recent(8) == 0x16 && history.Recent(23) == 0 &&
+    Check(history.Recent(8) == 0x16 && history.Recent(23) == (0xBull << 16) &&
+          history.Recent(70) == (1ull << 63) && history.Recent(71) == 0 &&
+          NVFP4Reuse::Score(history.Recent(7)) == 12 &&
+          NVFP4Reuse::Admit(1ull << 48, 0) && !NVFP4Reuse::Admit(1ull << 48, 1) &&
           !NVFP4Reuse::Admit(1, 0) && !NVFP4Reuse::Admit(3, 15) &&
           NVFP4Reuse::Admit(3, 0) && NVFP4Reuse::Admit(7, 0x7000),
           "NVFP4 frequency protection or aging failed");

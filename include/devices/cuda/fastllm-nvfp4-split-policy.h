@@ -9,7 +9,9 @@ namespace fastllm {
 // One bit per token, including prompt routes and routes that ran on the CPU.
 // Aging is lazy so unused experts never require a table-wide update.
 struct NVFP4Reuse {
-    uint32_t epoch, mask;
+    using Mask = uint64_t;
+    uint32_t epoch;
+    Mask mask;
 #ifdef __CUDACC__
     __host__ __device__
 #endif
@@ -21,28 +23,28 @@ struct NVFP4Reuse {
 #ifdef __CUDACC__
     __host__ __device__
 #endif
-    uint32_t Recent(uint32_t now) const {
+    Mask Recent(uint32_t now) const {
         const uint32_t delta = now - epoch;
-        return delta >= 16 ? 0 : (mask << delta) & 0xffffu;
+        return delta >= 64 ? 0 : mask << delta;
     }
 #ifdef __CUDACC__
     __host__ __device__
 #endif
-    static unsigned Score(uint32_t bits) {
-        // A touch in the last four sweeps carries double weight.
+    static unsigned Score(Mask bits) {
+        // Retain recurring experts across short gaps, but favor the latest four sweeps.
 #ifdef __CUDA_ARCH__
-        return __popc(bits) + __popc(bits & 15u);
+        return __popcll(bits) + 3 * __popc(unsigned(bits) & 15u);
 #else
         unsigned score = 0;
-        for (unsigned i = 0; i < 16; ++i) if (bits & (1u << i)) score += i < 4 ? 2 : 1;
+        for (unsigned i = 0; bits; ++i, bits >>= 1) if (bits & 1) score += i < 4 ? 4 : 1;
         return score;
 #endif
     }
 #ifdef __CUDACC__
     __host__ __device__
 #endif
-    static bool Admit(uint32_t incoming, uint32_t victim) {
-        return (incoming & ~1u) && Score(incoming) >= Score(victim);
+    static bool Admit(Mask incoming, Mask victim) {
+        return incoming > 1 && Score(incoming) >= Score(victim);
     }
 };
 

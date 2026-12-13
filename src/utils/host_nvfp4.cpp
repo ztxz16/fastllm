@@ -315,7 +315,15 @@ static void CanonicalRowDots(const float *weight, const float *input, int cols, 
 #if defined(__AVX512F__) && defined(FASTLLM_HOST_NVFP4_AVX2)
 // E4M3's seven magnitude bits occupy consecutive FP16 exponent/mantissa
 // positions. The exponent bias difference is exactly eight, including subnormals.
-template<int N>
+static inline __m512 ExpandFp8Block(const uint8_t *weight) {
+    const auto q = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i *>(weight)));
+    // Sign extension copies the sign to bit 8. Shift it to bit 15,
+    // then clear the original sign in bit 14.
+    const auto h = _mm256_andnot_si256(_mm256_set1_epi16(0x4000), _mm256_slli_epi16(q, 7));
+    return _mm512_mul_ps(_mm512_cvtph_ps(h), _mm512_set1_ps(256.f));
+}
+
+template<int N, bool FullBlocks = false>
 static void CanonicalFp8Dots(const uint8_t *weight, const float *scales, int block, const float *input,
                              int cols, float *out, int stride) {
     __m512 sum[N];
@@ -323,12 +331,9 @@ static void CanonicalFp8Dots(const uint8_t *weight, const float *scales, int blo
     for (int first = 0; first < cols; first += block) {
         __m512 part[N];
         for (auto &v : part) v = _mm512_setzero_ps();
-        const int end = std::min(first+block, cols);
+        const int end = FullBlocks ? first + block : std::min(first+block, cols);
         for (int c = first; c < end; c += 16) {
-            auto q = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i *>(weight+c)));
-            auto h = _mm256_or_si256(_mm256_and_si256(q, _mm256_set1_epi16(short(0x8000))),
-                                     _mm256_and_si256(_mm256_slli_epi16(q, 7), _mm256_set1_epi16(0x3f80)));
-            auto w = _mm512_mul_ps(_mm512_cvtph_ps(h), _mm512_set1_ps(256.f));
+            const auto w = ExpandFp8Block(weight + c);
             for (int i = 0; i < N; ++i)
                 part[i] = _mm512_fmadd_ps(w, _mm512_loadu_ps(input + size_t(i)*cols+c), part[i]);
         }
@@ -441,6 +446,24 @@ static void CanonicalProjection(const Data &w, const uint8_t *payload, const flo
         return;
     }
 #if defined(__AVX512F__) && defined(FASTLLM_HOST_NVFP4_AVX2)
+    if (w.dataType == FP8_E4M3 && cols % 16 == 0 && w.blockM > 0 && w.blockM % 16 == 0) {
+        const int blocks = (cols + w.blockM - 1) / w.blockM;
+        const bool full = count == 1 && w.blockM == 128 && cols % 128 == 0;
+        for (int row = first; row < last; ++row) {
+            const auto *q = payload + size_t(row) * cols;
+            const auto *scales = w.scales.data() + size_t(row / w.blockK) * blocks;
+            if (full) {
+                // Fixed-length K loop for decode, with the same per-block FP32 reduction.
+                CanonicalFp8Dots<1, true>(q, scales, 128, input, cols, out + (row - first), stride);
+            } else {
+                ForProjectionRows(count, [&](int i, auto n) {
+                    CanonicalFp8Dots<decltype(n)::value>(q, scales, w.blockM, input + size_t(i)*cols, cols,
+                                                         out + size_t(i)*stride + (row - first), stride);
+                });
+            }
+        }
+        return;
+    }
     if (w.dataType == DATA_GGUF_FORMAT && cols % QK_K == 0) {
         auto project = [&](const auto *weights) {
             ForProjectionRows(count, [&](int i, auto n) {
@@ -462,17 +485,6 @@ static void CanonicalProjection(const Data &w, const uint8_t *payload, const flo
     decoded.resize(cols);
     for (int row = first; row < last; ++row) {
         if (w.dataType == FP8_E4M3) {
-#if defined(__AVX512F__) && defined(FASTLLM_HOST_NVFP4_AVX2)
-            if (cols % 16 == 0 && w.blockM % 16 == 0) {
-                const auto *q = payload + size_t(row)*cols;
-                const auto *scales = w.scales.data() + size_t(row / w.blockK) * ((cols+w.blockM-1)/w.blockM);
-                ForProjectionRows(count, [&](int i, auto n) {
-                    CanonicalFp8Dots<decltype(n)::value>(q, scales, w.blockM, input + size_t(i)*cols, cols,
-                                                         out + size_t(i)*stride + row-first, stride);
-                });
-                continue;
-            }
-#endif
             static constexpr FP8E4M3ToFP32Manager lut;
             const int blocks = (cols + w.blockM - 1) / w.blockM;
             const uint8_t *q = payload + size_t(row)*cols;
