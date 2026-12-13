@@ -64,18 +64,21 @@ void GateW4A16(const WeightsView &w, const void *input, bool floatInput, bool di
 void DownW4A16(const WeightsView &w, const void *input, const int *ids, const float *scores, int routes,
                float *output, bool direct, const int *plan, void *stream);
 
-Nvfp4PrefillMode GetW4A4Mode();
-void SetW4A4Mode(Nvfp4PrefillMode mode);
-inline bool IsOptInW4A4Active() { return GetW4A4Mode() != Nvfp4PrefillMode::Disabled; }
+Nvfp4PrefillMode GetPrefillMode();
+void SetPrefillMode(Nvfp4PrefillMode mode);
+inline bool IsOptInW4A4Active() {
+    const auto mode = GetPrefillMode();
+    return mode == Nvfp4PrefillMode::Ordered || mode == Nvfp4PrefillMode::Fast;
+}
 
-struct OptInW4A4Scope {
+struct PrefillModeScope {
     Nvfp4PrefillMode previous;
-    explicit OptInW4A4Scope(Nvfp4PrefillMode mode) : previous(GetW4A4Mode()) {
-        SetW4A4Mode(mode);
+    explicit PrefillModeScope(Nvfp4PrefillMode mode) : previous(GetPrefillMode()) {
+        SetPrefillMode(mode);
     }
-    ~OptInW4A4Scope() { SetW4A4Mode(previous); }
-    OptInW4A4Scope(const OptInW4A4Scope &) = delete;
-    OptInW4A4Scope &operator=(const OptInW4A4Scope &) = delete;
+    ~PrefillModeScope() { SetPrefillMode(previous); }
+    PrefillModeScope(const PrefillModeScope &) = delete;
+    PrefillModeScope &operator=(const PrefillModeScope &) = delete;
 };
 
 } // namespace fastllm::cuda::nvfp4_tma_moe

@@ -26,9 +26,9 @@
 #include "devices/cuda/fastllm-nvfp4-tma-moe-sm120.h"
 
 namespace fastllm::cuda::nvfp4_tma_moe {
-static thread_local Nvfp4PrefillMode w4a4Mode = Nvfp4PrefillMode::Disabled;
-Nvfp4PrefillMode GetW4A4Mode() { return w4a4Mode; }
-void SetW4A4Mode(Nvfp4PrefillMode mode) { w4a4Mode = mode; }
+static thread_local Nvfp4PrefillMode prefillMode = Nvfp4PrefillMode::Disabled;
+Nvfp4PrefillMode GetPrefillMode() { return prefillMode; }
+void SetPrefillMode(Nvfp4PrefillMode mode) { prefillMode = mode; }
 } // namespace fastllm::cuda::nvfp4_tma_moe
 
 #include "devices/cuda/low_latency/router.cuh"

@@ -1106,9 +1106,11 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     parser.add_argument('--projection_type', choices=('fp8', 'fp8_e4m3', 'fp4'),
                         help='载入 Qwen4 safetensors 时量化浮点稠密投影。FP8 为 E4M3，FP4 模式的小投影仍用 FP8。')
     moe_precision = parser.add_mutually_exclusive_group()
-    moe_precision.add_argument('--moe_atype', default="", help='MoE 激活类型：auto、float32、float16、bfloat16；ERNIE SM120 TP4 支持 mxfp8；Qwen4 SM120 支持 nvfp4（固定顺序归约）和 nvfp4-fast（允许原子归约）')
+    moe_precision.add_argument('--moe_atype', default="", help='MoE 激活类型：auto、float32、float16、bfloat16；ERNIE SM120 TP4 支持 mxfp8；Qwen4 SM120 支持 nvfp4（固定顺序归约）和 nvfp4-fast（允许原子归约），SM89 支持 w4a8')
     moe_precision.add_argument('--w4a4', dest='moe_atype', action='store_const', const='nvfp4-fast',
                                help='等同 --moe_atype nvfp4-fast，允许 Qwen4 NVFP4 路由专家使用 FP4 激活和 FP32 原子归约')
+    moe_precision.add_argument('--w4a8', dest='moe_atype', action='store_const', const='w4a8',
+                               help='等同 --moe_atype w4a8，在 SM89 上为 Qwen4 NVFP4 路由专家的大批量预填充启用 FP8 激活')
     parser.add_argument('--atype', type = str, default = "auto", help = '推理类型，可使用float32或float16')
     parser.add_argument('--indexer_dtype', choices=['auto', 'fp8', 'fp8_e4m3'], default='auto',
                         help='Naive DSA Indexer 类型；fp8 独立量化 Indexer Q/K 并压缩 K 缓存，auto 保持模型默认路径')

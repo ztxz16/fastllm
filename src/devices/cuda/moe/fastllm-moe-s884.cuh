@@ -8,6 +8,7 @@
 #include "../linear/fastllm-nvfp4-gate-s884.cuh"
 #include "devices/cuda/fastllm-mma16816.cuh"
 #include "devices/cuda/fastllm-cuda-moe-prefill.h"
+#include "devices/cuda/fastllm-nvfp4-tma-moe-sm120.h"
 
 namespace fastllm {
 namespace {
@@ -222,6 +223,139 @@ void ReduceS884RoutesVec8(const half * __restrict__ products, const float * __re
     }
 }
 
+__device__ __forceinline__ uint4 S884LdCsU4(const uint4 *src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(src));
+    return v;
+#else
+    return __ldg(src);
+#endif
+}
+
+__device__ __forceinline__ float4 S884LdCsF4(const float4 *src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    float4 v;
+    asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(src));
+    return v;
+#else
+    return __ldg(src);
+#endif
+}
+
+__device__ __forceinline__ void S884StCsU4(uint4 *dst, uint4 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                 :: "l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+#else
+    *dst = v;
+#endif
+}
+
+__device__ __forceinline__ void S884StCsF4(float4 *dst, float4 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};"
+                 :: "l"(dst), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
+#else
+    *dst = v;
+#endif
+}
+
+// Consumes one N-sliced L2-resident W2 output [routes, SliceCols] in exact
+// fixed top-k order (100% bitwise identical to ReduceS884RoutesVec8).
+template<typename T, S884SharedAdd SharedMode, int SliceCols = 256, int RowsPerCta = 2>
+__global__ __launch_bounds__(RowsPerCta * (SliceCols / 8))
+void ReduceS884SliceVec8(const half * __restrict__ pSlice, const float * __restrict__ scores,
+                         const int * __restrict__ positions, T * __restrict__ output,
+                         int rows, int top, int hidden, int colStart,
+                         const half * __restrict__ sharedDown = nullptr,
+                         const half * __restrict__ sharedGate = nullptr,
+                         const float * __restrict__ sharedFloat = nullptr) {
+    constexpr int ThrPerRow = SliceCols / 8;
+    const int localRow = threadIdx.x / ThrPerRow;
+    const int laneC = threadIdx.x % ThrPerRow;
+    const int row = blockIdx.x * RowsPerCta + localRow;
+    __shared__ int sPos[RowsPerCta][8];
+    __shared__ float sScore[RowsPerCta][8];
+    __shared__ float sSharedProb[RowsPerCta];
+    if (row < rows) {
+        if (laneC < top) {
+            const int route = row * top + laneC;
+            sPos[localRow][laneC] = positions[route];
+            sScore[localRow][laneC] = scores[route];
+        }
+        if constexpr (SharedMode == S884SharedAdd::GatedHalf) {
+            if (laneC == 0) {
+                sSharedProb[localRow] = float(1.0 / (1.0 + double(expf(-__half2float(sharedGate[row])))));
+            }
+        }
+    }
+    if constexpr (ThrPerRow == 32) {
+        __syncwarp();
+    } else {
+        __syncthreads();
+    }
+    if (row >= rows) return;
+    const uint4 *prod8 = reinterpret_cast<const uint4 *>(pSlice) + laneC;
+    float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+    float s4 = 0.f, s5 = 0.f, s6 = 0.f, s7 = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        if (j >= top) break;
+        const float w = sScore[localRow][j];
+        const uint4 raw = __ldg(prod8 + size_t(sPos[localRow][j]) * ThrPerRow);
+        const half2 *h2 = reinterpret_cast<const half2 *>(&raw);
+        const float2 f0 = __half22float2(h2[0]);
+        const float2 f1 = __half22float2(h2[1]);
+        const float2 f2 = __half22float2(h2[2]);
+        const float2 f3 = __half22float2(h2[3]);
+        s0 = fmaf(w, f0.x, s0); s1 = fmaf(w, f0.y, s1);
+        s2 = fmaf(w, f1.x, s2); s3 = fmaf(w, f1.y, s3);
+        s4 = fmaf(w, f2.x, s4); s5 = fmaf(w, f2.y, s5);
+        s6 = fmaf(w, f3.x, s6); s7 = fmaf(w, f3.y, s7);
+    }
+    const size_t outOff = size_t(row) * hidden + size_t(colStart) + size_t(laneC) * 8;
+    if constexpr (SharedMode == S884SharedAdd::GatedHalf) {
+        const float prob = sSharedProb[localRow];
+        const uint4 sraw = S884LdCsU4(reinterpret_cast<const uint4 *>(sharedDown + outOff));
+        const half2 *sh2 = reinterpret_cast<const half2 *>(&sraw);
+        const float2 sf0 = __half22float2(sh2[0]);
+        const float2 sf1 = __half22float2(sh2[1]);
+        const float2 sf2 = __half22float2(sh2[2]);
+        const float2 sf3 = __half22float2(sh2[3]);
+        s0 = AddS884HalfBranches(s0, __fmul_rn(prob, sf0.x)); s1 = AddS884HalfBranches(s1, __fmul_rn(prob, sf0.y));
+        s2 = AddS884HalfBranches(s2, __fmul_rn(prob, sf1.x)); s3 = AddS884HalfBranches(s3, __fmul_rn(prob, sf1.y));
+        s4 = AddS884HalfBranches(s4, __fmul_rn(prob, sf2.x)); s5 = AddS884HalfBranches(s5, __fmul_rn(prob, sf2.y));
+        s6 = AddS884HalfBranches(s6, __fmul_rn(prob, sf3.x)); s7 = AddS884HalfBranches(s7, __fmul_rn(prob, sf3.y));
+    } else if constexpr (SharedMode == S884SharedAdd::Half) {
+        const float4 *sf4 = reinterpret_cast<const float4 *>(sharedFloat + outOff);
+        const float4 a = S884LdCsF4(sf4 + 0);
+        const float4 b = S884LdCsF4(sf4 + 1);
+        s0 = AddS884HalfBranches(s0, a.x); s1 = AddS884HalfBranches(s1, a.y); s2 = AddS884HalfBranches(s2, a.z); s3 = AddS884HalfBranches(s3, a.w);
+        s4 = AddS884HalfBranches(s4, b.x); s5 = AddS884HalfBranches(s5, b.y); s6 = AddS884HalfBranches(s6, b.z); s7 = AddS884HalfBranches(s7, b.w);
+    } else if constexpr (SharedMode == S884SharedAdd::Float) {
+        const float4 *sf4 = reinterpret_cast<const float4 *>(sharedFloat + outOff);
+        const float4 a = S884LdCsF4(sf4 + 0);
+        const float4 b = S884LdCsF4(sf4 + 1);
+        s0 += a.x; s1 += a.y; s2 += a.z; s3 += a.w;
+        s4 += b.x; s5 += b.y; s6 += b.z; s7 += b.w;
+    }
+    if constexpr (std::is_same_v<T, half>) {
+        union { half2 h2[4]; uint4 u4; } pack;
+        pack.h2[0] = __float22half2_rn(make_float2(s0, s1));
+        pack.h2[1] = __float22half2_rn(make_float2(s2, s3));
+        pack.h2[2] = __float22half2_rn(make_float2(s4, s5));
+        pack.h2[3] = __float22half2_rn(make_float2(s6, s7));
+        S884StCsU4(reinterpret_cast<uint4 *>(output + outOff), pack.u4);
+    } else if constexpr (std::is_same_v<T, float>) {
+        float4 *dst4 = reinterpret_cast<float4 *>(output + outOff);
+        S884StCsF4(dst4 + 0, make_float4(s0, s1, s2, s3));
+        S884StCsF4(dst4 + 1, make_float4(s4, s5, s6, s7));
+    }
+}
+
 template<typename T>
 __global__ void ReduceS884Routes(const half * __restrict__ products, const float * __restrict__ scores,
                                  const int * __restrict__ positions, T * __restrict__ output, int top, int hidden) {
@@ -393,23 +527,25 @@ void Sm70GateUpSwigluE4M3IndexedKernel(
 #endif
 }
 
-// SM75 prefill consumes the same packed experts as the small-row graph.
+// Tiled prefill consumes the same packed experts as the small-row graph.
 // Both GEMMs share a work list. Only the last M tile of each expert needs masking.
-constexpr int kSm75RouteRows = 32;
+constexpr int kS884RouteRows = 32;
 
-struct Sm75RouteTile {
+struct S884RouteTile {
     int start;
     uint16_t expert, count;
 };
 
+#include "fastllm-moe-s884-w4a8.cuh"
+
 // Scan the 256 expert counts once for both the routing permutation and the
 // two GEMM grids. Unused blocks must be cleared on each replay.
-__global__ void PrefixSm75RouteTiles(int *offsets, Sm75RouteTile *tiles, int capacity) {
+__global__ void PrefixS884RouteTiles(int *offsets, S884RouteTile *tiles, int capacity, int tileRows) {
     const int lane = threadIdx.x;
     int routeBase = 0, tileBase = 0;
     for (int e = lane; e < 256; e += 32) {
         const int rows = offsets[e];
-        const int blocks = (rows + kSm75RouteRows - 1) / kSm75RouteRows;
+        const int blocks = (rows + tileRows - 1) / tileRows;
         int routeEnd = rows, tileEnd = blocks;
 #pragma unroll
         for (int d = 1; d < 32; d *= 2) {
@@ -423,15 +559,86 @@ __global__ void PrefixSm75RouteTiles(int *offsets, Sm75RouteTile *tiles, int cap
         const int first = routeBase + routeEnd - rows;
         offsets[e] = first;
         for (int b = 0; b < blocks; ++b) {
-            const int r = b * kSm75RouteRows;
+            const int r = b * tileRows;
             tiles[tileBase + tileEnd - blocks + b] =
-                {first + r, uint16_t(e), uint16_t(min(rows - r, kSm75RouteRows))};
+                {first + r, uint16_t(e), uint16_t(min(rows - r, tileRows))};
         }
         routeBase += __shfl_sync(0xffffffff, routeEnd, 31);
         tileBase += __shfl_sync(0xffffffff, tileEnd, 31);
     }
     if (!lane) offsets[256] = routeBase;
     for (int i = tileBase + lane; i < capacity; i += 32) tiles[i] = {0, 0, 0};
+}
+
+// Reuse a decoded K32 weight fragment across several M8 tiles. Keep the
+// four interleaved K sums and the half roundings of Sm70GroupedE4M3Kernel.
+template<bool Gate>
+__global__ __launch_bounds__(Gate ? 256 : 128)
+void Sm89S884Prefill(const half *__restrict__ input, half *__restrict__ output,
+        uint8_t *const *__restrict__ table, const S884RouteTile *__restrict__ tiles,
+        const int *__restrict__ order) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+    constexpr int K = Gate ? 2048 : 512;
+    constexpr int N = Gate ? 1024 : 2048;
+    constexpr int Out = Gate ? N / 2 : N;
+    constexpr int Fragments = kS884RouteRows / 8;
+    const S884RouteTile job = tiles[blockIdx.y];
+    if (job.count == 0) return;
+    const int lane = threadIdx.x & 31, split = (threadIdx.x >> 5) & 3;
+    const int side = threadIdx.x >> 7, tile = blockIdx.x + side * (Out / 32);
+    const uint8_t *base = table[job.expert];
+    const auto *w = reinterpret_cast<const uint4 *>(base) + tile * K + lane;
+    const auto *s = reinterpret_cast<const unsigned *>(base + K * N / 2) + tile * (K / 2) + (lane >> 1);
+    const auto *g = reinterpret_cast<const float *>(base + K * N / 2 + K * N / 16);
+    const half2 scale = __float2half2_rn(__ldg(g + tile) * 256.f);
+    int src[Fragments];
+#pragma unroll
+    for (int f = 0; f < Fragments; ++f) {
+        const int row = f * 8 + (lane >> 2);
+        // Duplicate a valid input on partial tiles. Only valid rows are stored.
+        const int pos = job.start + min(row, int(job.count) - 1);
+        src[f] = (Gate ? order[pos] : pos) * (K / 8) + (lane & 3);
+    }
+    float acc[Fragments][8] = {};
+#pragma unroll 2
+    for (int pg = split; pg < K / 32; pg += 4) {
+        const uint4 v = __ldg(w + 32 * pg);
+        const unsigned sf = __ldg(s + 16 * pg);
+#pragma unroll
+        for (int f = 0; f < Fragments; ++f) {
+            const uint4 x = __ldg(reinterpret_cast<const uint4 *>(input) + src[f] + 4 * pg);
+            mma16816::block(acc[f], v, sf, scale, x);
+        }
+    }
+    // Stage half the tile at a time to keep two gate CTAs resident per SM.
+    constexpr int Chunk = 16;
+    __shared__ float tmp[Gate ? 2 : 1][4][Chunk][36];
+#pragma unroll
+    for (int start = 0; start < kS884RouteRows; start += Chunk) {
+        if (start) __syncthreads();
+#pragma unroll
+        for (int r = 0; r < Chunk / 8; ++r) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                tmp[side][split][8 * r + (lane & 3) * 2 + (j & 1)][(lane >> 2) + 8 * (j >> 1)] = acc[start / 8 + r][j];
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int idx = threadIdx.x; idx < Chunk * 32; idx += (Gate ? 256 : 128)) {
+            const int r = idx >> 5, c = idx & 31;
+            float gate = (tmp[0][0][r][c] + tmp[0][1][r][c]) + (tmp[0][2][r][c] + tmp[0][3][r][c]);
+            if constexpr (Gate) {
+                float up = (tmp[1][0][r][c] + tmp[1][1][r][c]) + (tmp[1][2][r][c] + tmp[1][3][r][c]);
+                gate = float(__float2half_rn(gate));
+                up = float(__float2half_rn(up));
+                gate = (gate / (1.f + __expf(-gate))) * up;
+            }
+            if (start + r < job.count)
+                output[size_t(job.start + start + r) * Out + blockIdx.x * 32 + c] = __float2half_rn(gate);
+        }
+    }
+#endif
 }
 
 // An S884 lane holds 32 consecutive K values from one output channel.
@@ -441,11 +648,11 @@ template<bool Gate>
 __global__ __launch_bounds__(128) void Sm75S884Prefill(
         const half * __restrict__ input, half * __restrict__ output,
         uint8_t *const * __restrict__ table,
-        const Sm75RouteTile * __restrict__ tiles, const int * __restrict__ order) {
+        const S884RouteTile * __restrict__ tiles, const int * __restrict__ order) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
     constexpr int K = Gate ? 2048 : 256, N = Gate ? 512 : 2048;
     constexpr int width = Gate ? 64 : 128;
-    const Sm75RouteTile tile = tiles[blockIdx.y];
+    const S884RouteTile tile = tiles[blockIdx.y];
     if (!tile.count) return;
     const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
     const uint8_t *base = table[tile.expert];
@@ -458,10 +665,10 @@ __global__ __launch_bounds__(128) void Sm75S884Prefill(
     const half2 gp = __float2half2_rn(__ldg(global + wc / 32) * 256.f);
     __shared__ union Storage {
         struct {
-            uint4 a[2][kSm75RouteRows][4];
+            uint4 a[2][kS884RouteRows][4];
             uint4 b[2][4][32];
         } load;
-        half out[kSm75RouteRows][width];
+        half out[kS884RouteRows][width];
     } sm;
     const int pos = tile.start + min(tile.count - 1, tid / 4);
     const int row = Gate ? order[pos] : pos;
@@ -844,13 +1051,21 @@ static bool TryRunCudaSm70PackedMoe(const Data &input, const Data &indices, cons
         const bool compact = indexedFloatGate && isE4M3 && routes > 256;
         const int maxTiles = compact ? experts + (routes - 1) / 16 : 0;
         // One partially filled tile per expert at most. grid.y is limited to 65535.
-        // Below eight routes per expert on average, keep the existing eight-row kernels.
-        const int tileCapacity = experts + (routes - 1) / kSm75RouteRows;
-        const bool sm75Prefill = isE4M3 && indexedGate && experts == 256 && top == 8 && rows >= 256 &&
-            hidden == 2048 && inter == 256 && tileCapacity <= 65535 && arch == 75 &&
+#if CUDART_VERSION >= 12000 && !defined(CUDA_NO_TENSOR_CORE)
+        const bool w4a8 = arch == 89 && rows >= 2048 &&
+            cuda::nvfp4_tma_moe::GetPrefillMode() == Nvfp4PrefillMode::W4A8;
+#else
+        constexpr bool w4a8 = false;
+#endif
+        const int tileRows = w4a8 ? sm89_w4a8::Rows : kS884RouteRows;
+        const int tileCapacity = experts + (routes - 1) / tileRows;
+        const bool tiledPrefill = isE4M3 && indexedGate && experts == 256 && top == 8 &&
+            hidden == 2048 && tileCapacity <= 65535 &&
+            ((arch == 75 && inter == 256 && rows >= 256) ||
+             (arch == 89 && inter == 512 && rows >= 1024)) &&
             qwen4::DecodeFusion::Current().hasLocalKernels();
         size_t descriptorWords;
-        if (sm75Prefill) descriptorWords = size_t(tileCapacity) * sizeof(Sm75RouteTile) / sizeof(int);
+        if (tiledPrefill) descriptorWords = size_t(tileCapacity) * sizeof(S884RouteTile) / sizeof(int);
         else if (compact) descriptorWords = size_t(maxTiles) + 1;
         else descriptorWords = awq_sm70::ResidentNvfp4WorkspaceBytes(experts) / sizeof(int);
         const size_t words = descriptorOffset + descriptorWords;
@@ -876,13 +1091,15 @@ static bool TryRunCudaSm70PackedMoe(const Data &input, const Data &indices, cons
             legacy_experts::check(cudaMemsetAsync(offsets, 0, experts * sizeof(int), stream));
             const int blocks = (routes - 1) / 256 + 1;
             legacy_experts::rankRoutes<<<blocks, 256, 0, stream>>>(ids, offsets, positions, experts, routes);
-            if (sm75Prefill) {
-                PrefixSm75RouteTiles<<<1, 32, 0, stream>>>(offsets, static_cast<Sm75RouteTile *>(descriptors), tileCapacity);
+            if (tiledPrefill) {
+                PrefixS884RouteTiles<<<1, 32, 0, stream>>>(offsets, static_cast<S884RouteTile *>(descriptors), tileCapacity, tileRows);
             } else {
                 legacy_experts::prefixCounts<<<1, 32, 0, stream>>>(offsets, experts);
             }
             if (indexedGate) {
-                SortRoutesToTokenKernel<<<blocks, 256, 0, stream>>>(ids, offsets, positions, order, top, routes);
+                // The W4A8 input quantizer also writes the route permutation.
+                if (!(tiledPrefill && w4a8))
+                    SortRoutesToTokenKernel<<<blocks, 256, 0, stream>>>(ids, offsets, positions, order, top, routes);
             } else {
                 legacy_experts::sortRoutes<<<blocks, 256, 0, stream>>>(ids, offsets, positions, order, routes,
                                                                        nullptr, nullptr, positions);
@@ -940,13 +1157,73 @@ static bool TryRunCudaSm70PackedMoe(const Data &input, const Data &indices, cons
                 throw std::runtime_error("SM70 NVFP4 grouped swiglu failed");
             return project(false);
         };
-        const bool grouped = !sm75Prefill && (!isE4M3 || staging) && tryGrouped();
-        if (sm75Prefill) {
-            const auto *tiles = static_cast<const Sm75RouteTile *>(descriptors);
-            Sm75S884Prefill<true><<<dim3(4, tileCapacity), 128, 0, stream>>>(
-                gateInput, a, table->gateWeights, tiles, gateIdxs);
-            Sm75S884Prefill<false><<<dim3(16, tileCapacity), 128, 0, stream>>>(
-                a, p, table->downWeights, tiles, nullptr);
+        const bool grouped = !tiledPrefill && (!isE4M3 || staging) && tryGrouped();
+        if (tiledPrefill) {
+            const auto *tiles = static_cast<const S884RouteTile *>(descriptors);
+#if CUDART_VERSION >= 12000 && !defined(CUDA_NO_TENSOR_CORE)
+            if (w4a8) {
+                // Reuse down's output for the packed input until gate/up
+                // finishes. Its scale is stored in the same scratch row.
+                auto *x = reinterpret_cast<uint2 *>(p);
+                sm89_w4a8::Quantize<2048><<<rows, 256, 0, stream>>>(
+                    gateInput, x, ids, offsets, positions, order);
+                sm89_w4a8::ProjectGate2Pair<<<dim3(inter / 64, tileCapacity), 128, 0, stream>>>(
+                    x, a, table->gateWeights, tiles, gateIdxs);
+                if (parallelJoinLayer < 0 && (output.dataType == FLOAT16 || output.dataType == FLOAT32)) {
+                    // Compact out-of-place mid (544 B/row) + N-sliced W2 (256 cols = 512 B/row)
+                    // both reside in L2 inside the existing projected buffer p (4096 B/row).
+                    constexpr int kSliceCols = 256;
+                    auto *mid = reinterpret_cast<uint2 *>(p);
+                    const size_t midBytes = (size_t(routes) * sm89_w4a8::PackedStride<512, true> * sizeof(uint2) + 255u) & ~size_t(255u);
+                    half *pSlice = reinterpret_cast<half *>(reinterpret_cast<uint8_t *>(p) + midBytes);
+                    sm89_w4a8::Quantize<512, true><<<routes, 64, 0, stream>>>(a, mid);
+                    auto runSliceReduce = [&](auto *dst, int colStart) {
+                        using OutT = std::remove_pointer_t<decltype(dst)>;
+                        const int blocks = (rows + 1) / 2;
+                        if (shared && sharedGate) {
+                            ReduceS884SliceVec8<OutT, S884SharedAdd::GatedHalf, kSliceCols, 2><<<blocks, 64, 0, stream>>>(
+                                pSlice, mix, positions, dst, rows, top, hidden, colStart,
+                                static_cast<const half *>(shared->cudaData),
+                                static_cast<const half *>(sharedGate->cudaData), nullptr);
+                        } else if (shared && sharedFloatAdd) {
+                            ReduceS884SliceVec8<OutT, S884SharedAdd::Float, kSliceCols, 2><<<blocks, 64, 0, stream>>>(
+                                pSlice, mix, positions, dst, rows, top, hidden, colStart,
+                                nullptr, nullptr, static_cast<const float *>(shared->cudaData));
+                        } else if (shared) {
+                            ReduceS884SliceVec8<OutT, S884SharedAdd::Half, kSliceCols, 2><<<blocks, 64, 0, stream>>>(
+                                pSlice, mix, positions, dst, rows, top, hidden, colStart,
+                                nullptr, nullptr, static_cast<const float *>(shared->cudaData));
+                        } else {
+                            ReduceS884SliceVec8<OutT, S884SharedAdd::None, kSliceCols, 2><<<blocks, 64, 0, stream>>>(
+                                pSlice, mix, positions, dst, rows, top, hidden, colStart);
+                        }
+                    };
+                    for (int colStart = 0; colStart < hidden; colStart += kSliceCols) {
+                        sm89_w4a8::ProjectDownSlice<kSliceCols><<<dim3(kSliceCols / 128, tileCapacity), 128, 0, stream>>>(
+                            mid, pSlice, table->downWeights, tiles, colStart / 32);
+                        if (output.dataType == FLOAT16) runSliceReduce(static_cast<half *>(output.cudaData), colStart);
+                        else runSliceReduce(static_cast<float *>(output.cudaData), colStart);
+                    }
+                    legacy_experts::check(cudaGetLastError());
+                    return true;
+                }
+                auto *mid = reinterpret_cast<uint2 *>(a);
+                sm89_w4a8::Quantize<512, false><<<routes, 64, 0, stream>>>(a, mid);
+                sm89_w4a8::Project<false><<<dim3(hidden / 32, tileCapacity), 32, 0, stream>>>(
+                    mid, p, table->downWeights, tiles, nullptr);
+            } else
+#endif
+            if (arch == 89) {
+                Sm89S884Prefill<true><<<dim3(inter / 32, tileCapacity), 256, 0, stream>>>(
+                    gateInput, a, table->gateWeights, tiles, gateIdxs);
+                Sm89S884Prefill<false><<<dim3(hidden / 32, tileCapacity), 128, 0, stream>>>(
+                    a, p, table->downWeights, tiles, nullptr);
+            } else {
+                Sm75S884Prefill<true><<<dim3(4, tileCapacity), 128, 0, stream>>>(
+                    gateInput, a, table->gateWeights, tiles, gateIdxs);
+                Sm75S884Prefill<false><<<dim3(16, tileCapacity), 128, 0, stream>>>(
+                    a, p, table->downWeights, tiles, nullptr);
+            }
         } else if (!grouped) {
             if (!isE4M3) throw std::runtime_error("SM70 NVFP4 grouped projection failed");
             // Compact tiles already encode their row range. Otherwise stripe

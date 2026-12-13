@@ -6,6 +6,7 @@
 #ifndef USE_ROCM
 #include "devices/cuda/fastllm-awq-sm70.cuh"
 #include "devices/cuda/qwen4-decode-fusion.h"
+#include "devices/cuda/fastllm-nvfp4-tma-moe-sm120.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "devices/multicuda/fastllm-multicuda.cuh"
 #endif
@@ -416,7 +417,7 @@ static void CheckSm70Fp16PrefillThenDecode() {
 template<typename T>
 static void CheckS884ResidentShape(fastllm::DataType type, int rows, std::mt19937 &rng,
                                    std::vector<fastllm::Data *> &weights,
-                                   const std::vector<OracleWeight> &original, int top = 3) {
+                                   const std::vector<OracleWeight> &original, int top = 3, bool fp8 = false) {
     using namespace fastllm;
     const int hidden = weights[2]->dims[1], inter = weights[3]->dims[1], experts = weights.size() / 2 - 1;
     Data x(type, {rows, hidden}), ids(INT32, {rows, top}), scores(FLOAT32, {rows, top});
@@ -499,7 +500,8 @@ static void CheckS884ResidentShape(fastllm::DataType type, int rows, std::mt1993
         const double relative = std::sqrt(squared / std::max(norm, 1.e-20));
         printf("SM%d resident dtype=%d rows=%d pass=%d relative_l2=%.6g\n",
                FastllmCudaRuntimeArch(), int(type), rows, pass, relative);
-        Require(relative < (type == BFLOAT16 ? .01 : .004), "S884 MoE differs from original FP4 weights");
+        const double limit = fp8 ? .09 : (type == BFLOAT16 ? .01 : .004);
+        Require(relative < limit, "S884 MoE differs from original FP4 weights");
         if (!pass && rows <= 8) {
             Check(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
             merge();
@@ -512,9 +514,9 @@ static void CheckS884ResidentShape(fastllm::DataType type, int rows, std::mt1993
 }
 
 #ifndef USE_ROCM
-static void CheckSm75ResidentPrefill() {
+static void CheckTiledResidentPrefill(const std::vector<int> &devices, int inter, int threshold) {
     using namespace fastllm;
-    constexpr int hidden = 2048, inter = 256, experts = 256;
+    constexpr int hidden = 2048, experts = 256;
     std::mt19937 rng(751);
     std::vector<Data *> weights(2 + 2 * experts);
     std::vector<std::unique_ptr<Data>> storage;
@@ -530,8 +532,8 @@ static void CheckSm75ResidentPrefill() {
         auto data = std::make_unique<Data>(NVFP4_BLOCK_16_E4M3);
         InitNvfp4Checkpoint(*data, w);
         const char *name = down ? "layers.0.mlp.experts.0.down_proj.weight" : "layers.0.mlp.experts.0.gateup_proj.weight";
-        Require(FastllmCudaPackSm70Nvfp4Expert(*data, "qwen4_exp", name, std::vector<int>{0, 1}) &&
-                data->dataType == NVFP4_BLOCK_16_S884_E4M3, "SM75 TP2 expert packing failed");
+        Require(FastllmCudaPackSm70Nvfp4Expert(*data, "qwen4_exp", name, devices) &&
+                data->dataType == NVFP4_BLOCK_16_S884_E4M3, "Tiled prefill expert packing failed");
         data->ToDevice(CUDA, std::vector<int>{0});
         weights[2 + i] = data.get();
         storage.push_back(std::move(data));
@@ -539,8 +541,16 @@ static void CheckSm75ResidentPrefill() {
     }
     // Exercise the dispatch boundary and partial tiles. The second pass routes
     // every token to the same eight experts and leaves all others empty.
-    for (int rows : {255, 256, 289})
+    for (int rows : {threshold - 1, threshold, threshold + 33})
         CheckS884ResidentShape<half>(FLOAT16, rows, rng, weights, original, 8);
+#if CUDART_VERSION >= 12000 && !defined(CUDA_NO_TENSOR_CORE)
+    if (inter == 512) {
+        cuda::nvfp4_tma_moe::PrefillModeScope precision(Nvfp4PrefillMode::W4A8);
+        Require(!cuda::nvfp4_tma_moe::IsOptInW4A4Active(), "W4A8 also enabled W4A4");
+        CheckS884ResidentShape<half>(FLOAT16, 2047, rng, weights, original, 8);
+        CheckS884ResidentShape<half>(FLOAT16, 2081, rng, weights, original, 8, true);
+    }
+#endif
     ReleaseCudaIndexedMoeWeights(weights.data());
 }
 #endif
@@ -898,8 +908,13 @@ int main(int argc,char**argv) {
                 if (FastllmCudaRuntimeArch() != 75 || !fastllm::qwen4::DecodeFusion::Current().hasLocalKernels()) return 77;
             }
             FastllmCudaSetDevice(0);
-            CheckSm75ResidentPrefill();
+            CheckTiledResidentPrefill({0, 1}, 256, 256);
             return 0;
+        }
+        if (properties.major == 8 && properties.minor == 9 && argc == 1) {
+            FastllmCudaSetDevice(0);
+            if (fastllm::qwen4::DecodeFusion::Current().hasLocalKernels())
+                CheckTiledResidentPrefill({0}, 512, 1024);
         }
 #endif
         if(properties.major<8)return 77; // BF16 support is required.

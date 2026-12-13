@@ -1339,7 +1339,7 @@ static bool EnqueuePrefill(const PrefillParams &p, WorkspaceView &ws,
         };
         bool ok;
         if (cols == 128) {
-            const bool atomic = GetW4A4Mode() == Nvfp4PrefillMode::Fast && AtomicDownSupported<Packed>(p.device);
+            const bool atomic = GetPrefillMode() == Nvfp4PrefillMode::Fast && AtomicDownSupported<Packed>(p.device);
             ok = launch(LaunchTmaStage<GateC128, Packed>,
                         atomic ? LaunchTmaStage<DownAtomic, Packed> : LaunchTmaStage<DownC128, Packed>);
         } else if (cols == 64) {

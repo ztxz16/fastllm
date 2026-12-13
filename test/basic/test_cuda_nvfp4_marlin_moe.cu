@@ -734,7 +734,7 @@ static void CheckDecodeInputConversion(Fixture &f) {
 
 static void CheckW4A4GraphReplay(Fixture &f, int rows) {
     constexpr int topk = 8;
-    cuda::nvfp4_tma_moe::OptInW4A4Scope ordered(Nvfp4PrefillMode::Ordered);
+    cuda::nvfp4_tma_moe::PrefillModeScope ordered(Nvfp4PrefillMode::Ordered);
     Data x(FLOAT32, {rows, f.hidden}), ids(INT32, {rows, topk}), scores(FLOAT32, {rows, topk});
     for (auto *d : {&x, &ids, &scores}) d->Allocate(false);
     auto *indices = reinterpret_cast<int *>(ids.cpuData);
@@ -756,7 +756,7 @@ static void CheckW4A4GraphReplay(Fixture &f, int rows) {
         Cuda(cudaMemcpy(values.data(), out.cudaData, out.GetBytes(), cudaMemcpyDeviceToHost));
     };
     {
-        cuda::nvfp4_tma_moe::OptInW4A4Scope w4a16(Nvfp4PrefillMode::Disabled);
+        cuda::nvfp4_tma_moe::PrefillModeScope w4a16(Nvfp4PrefillMode::Disabled);
         run();
         readOutput(reference);
     }
@@ -806,7 +806,7 @@ static void CheckSingleExpertLayout() {
         Cuda(cudaDeviceSynchronize());
         size_t before, after, total;
         Cuda(cudaMemGetInfo(&before, &total));
-        cuda::nvfp4_tma_moe::OptInW4A4Scope precision(mode);
+        cuda::nvfp4_tma_moe::PrefillModeScope precision(mode);
         Check(FastllmCudaPrepareNVFP4E4M3Moe(f.weights.data(), f.weights.size()), "expert pack failed");
         Cuda(cudaDeviceSynchronize());
         Cuda(cudaMemGetInfo(&after, &total));
