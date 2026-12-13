@@ -317,7 +317,7 @@ void Sm70GateUpSwigluE4M3IndexedKernel(
     const int side = Gate ? (warp >> 2) : 0;
     const int split = warp & 3;
     const int tile = blockIdx.x + side * (outCols / 32);
-#if __CUDA_ARCH__ == 1200
+#if (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200)
     float acc[8]={};
     const int seg=lane&3;
     const half2 g=__float2half2_rn(__ldg(globalPerTile+tile)*256.0f);
@@ -553,7 +553,7 @@ void Sm70GroupedE4M3Kernel(
 #if __CUDA_ARCH__ >= 700
     constexpr int kSplitWarps = 4;
     // A non-native device image always implements one eight-row tile.
-    constexpr int RowsPerBlock = __CUDA_ARCH__ == 1200 ? MaxRows : 8;
+    constexpr int RowsPerBlock = (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200) ? MaxRows : 8;
     int expert, start, end;
     if constexpr (Compact) {
         if (blockIdx.z >= offsets[0]) return;
@@ -582,7 +582,7 @@ void Sm70GroupedE4M3Kernel(
     const int split = warp & 3;
     const int tile = blockIdx.x + side * (outCols / 32);
     const half2 gPow8 = __float2half2_rn(__ldg(globalPerTile + tile) * 256.0f);
-#if __CUDA_ARCH__ == 1200
+#if (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200)
     // Quad lanes write pairs of rows. Four floats of padding shift each
     // pair by eight banks so that a warp fills all 32 banks in one pass.
     __shared__ float partial[Gate ? 2 : 1][kSplitWarps][RowsPerBlock][36];
@@ -599,7 +599,7 @@ void Sm70GroupedE4M3Kernel(
 
     for (int base = start; base < end; base += gridDim.y * RowsPerBlock) {
         const int cnt = min(end - base, RowsPerBlock);
-#if __CUDA_ARCH__ == 1200
+#if (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200)
         const int token = lane >> 2;
         const half *x = token < cnt ? input + size_t(inputIdxs ? inputIdxs[base + token] : base + token) * k : nullptr;
         float acc[8] = {};
@@ -797,12 +797,15 @@ static bool TryRunCudaSm70PackedMoe(const Data &input, const Data &indices, cons
         data.Allocate(false);
     };
     prepare(output, outputType, input.dims);
-    const bool indexed = (rows <= 4 || (rows <= 8 && (FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120) && top == 8)) && routes <= 65535;
+    const int arch = FastllmCudaRuntimeArch();
+    const bool mma16816 = arch == 89 || arch == 120;
+    const bool indexed = routes <= 65535 &&
+        (rows <= 4 || (rows <= 8 && (arch == 70 || mma16816) && top == 8));
     const bool indexedGate = !indexed && input.dataType == FLOAT16 &&
         (routes > 256 || (experts == 256 && top == 8 && rows >= 8 && hidden == 2048 && inter == 128));
     const bool indexedFloatGate = !indexed && input.dataType == FLOAT32 && experts == 256 &&
         (routes <= 256 || (routes <= kS884MaxCompactRoutes && table->weightType == NVFP4_BLOCK_16_S884_E4M3 &&
-                           FastllmCudaRuntimeArch() == 120)) &&
+                           mma16816)) &&
         rows <= INT_MAX / (hidden >> 2) &&
         (reinterpret_cast<uintptr_t>(input.cudaData) & 15) == 0;
     prepare(activation, FLOAT16, {routes, (indexed || indexedGate) ? inter : std::max(hidden, inter)});
@@ -844,7 +847,7 @@ static bool TryRunCudaSm70PackedMoe(const Data &input, const Data &indices, cons
         // Below eight routes per expert on average, keep the existing eight-row kernels.
         const int tileCapacity = experts + (routes - 1) / kSm75RouteRows;
         const bool sm75Prefill = isE4M3 && indexedGate && experts == 256 && top == 8 && rows >= 256 &&
-            hidden == 2048 && inter == 256 && tileCapacity <= 65535 && FastllmCudaRuntimeArch() == 75 &&
+            hidden == 2048 && inter == 256 && tileCapacity <= 65535 && arch == 75 &&
             qwen4::DecodeFusion::Current().hasLocalKernels();
         size_t descriptorWords;
         if (sm75Prefill) descriptorWords = size_t(tileCapacity) * sizeof(Sm75RouteTile) / sizeof(int);
@@ -902,7 +905,7 @@ static bool TryRunCudaSm70PackedMoe(const Data &input, const Data &indices, cons
         // depend on the prompt length. A pool miss must not break prefill.
         void *storage = nullptr;
         if (isE4M3 && indexedGate && routes >= 4096 && experts == 256 && hidden == 2048 &&
-            (inter == 128 || inter == 256 || inter == 512) && FastllmCudaRuntimeArch() == 70 &&
+            (inter == 128 || inter == 256 || inter == 512) && arch == 70 &&
             !qwen4::Sm70StrictReduction() && !FastllmCudaGraphIsCapturingFast()) {
             const size_t bytes = experts * (sizeof(uint8_t *) + GetDataBytes(NVFP4_BLOCK_16_S884, 2 * inter, hidden));
             if (FastllmCudaTryMalloc(&storage, bytes) == FASTLLM_CUDA_TRY_MALLOC_ERROR)
@@ -948,7 +951,7 @@ static bool TryRunCudaSm70PackedMoe(const Data &input, const Data &indices, cons
             if (!isE4M3) throw std::runtime_error("SM70 NVFP4 grouped projection failed");
             // Compact tiles already encode their row range. Otherwise stripe
             // long lists over CTAs without changing the reduction along K.
-            const bool stripe = !compact && FastllmCudaRuntimeArch() == 120;
+            const bool stripe = !compact && mma16816;
             const bool paired = stripe && routes > 256;
             const int groups = stripe ? std::min(8, 1 + (rows - 1) / (paired ? 128 : 64)) : 1;
             const int tiles = compact ? maxTiles : experts;

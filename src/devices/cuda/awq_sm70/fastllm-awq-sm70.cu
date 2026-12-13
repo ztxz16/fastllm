@@ -1237,8 +1237,8 @@ bool FastllmCudaPackSm70Nvfp4Expert(fastllm::Data &weight, const std::string &mo
           (StringEndWith(name, ".gateup_proj.weight") && weight.dims[0] % 64 == 0))) return false;
     int previous = -1;
     if (devices.empty() || cudaGetDevice(&previous) != cudaSuccess) return false;
-    // The SM120 warp layout is local to a single device. Never share
-    // a packed buffer between Volta and Blackwell or infer its layout
+    // The SM89/SM120 warp layout is local to a single device. Never share
+    // a packed buffer between Volta and Ada/Blackwell or infer its layout
     // from the caller's current device after restoring it.
     int packArch = -1;
     int current = previous;
@@ -1251,6 +1251,7 @@ bool FastllmCudaPackSm70Nvfp4Expert(fastllm::Data &weight, const std::string &mo
         const int arch = FastllmCudaRuntimeArch();
         if (packArch < 0) packArch = arch;
         const bool supported = arch == 120 ? devices.size() == 1 && compact :
+            arch == 89 ? devices.size() == 1 && compact && qwen4::DecodeFusion::Current().hasLocalKernels() :
             arch == 75 ? devices.size() == 2 && compact && qwen4::DecodeFusion::Current().hasLocalKernels() :
             awq_sm70::Nvfp4Supported();
         if (packArch != arch || !supported) {
@@ -1259,7 +1260,7 @@ bool FastllmCudaPackSm70Nvfp4Expert(fastllm::Data &weight, const std::string &mo
         }
     }
     if (current != previous) cudaSetDevice(previous);
-    const bool blackwell = packArch == 120;
+    const bool mma16816 = packArch == 89 || packArch == 120;
     const int N = weight.dims[0], groups = weight.dims[1] / 16;
     const uint8_t *rawScales = compact ? GetNVFP4ScaleData(weight) : nullptr;
     if (compact && (!rawScales || weight.scales.empty())) return false;
@@ -1293,7 +1294,7 @@ bool FastllmCudaPackSm70Nvfp4Expert(fastllm::Data &weight, const std::string &mo
             }
         }
     }
-    if (blackwell && !canPackE4M3) return false;
+    if (mma16816 && !canPackE4M3) return false;
     if (canPackE4M3) {
         const int tiles = N / 32;
         const int pairGroups = groups / 2;
@@ -1330,7 +1331,7 @@ bool FastllmCudaPackSm70Nvfp4Expert(fastllm::Data &weight, const std::string &mo
                     encodeBlock(weight.cpuData + (size_t(n) * groups + g0) * 8, lo0, hi0);
                     encodeBlock(weight.cpuData + (size_t(n) * groups + g1) * 8, lo1, hi1);
                     const size_t idx = (size_t(t) * pairGroups + pg) * 32 + c;
-                    if (blackwell) {
+                    if (mma16816) {
                         const size_t group = idx - c;
                         const int row = c & 7, sub = c >> 3;
                         auto *d = reinterpret_cast<uint32_t *>(words128 + group + row * 4) + sub;

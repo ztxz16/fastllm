@@ -5,8 +5,6 @@ struct FastllmCudaQwen4QSARequest;
 
 namespace fastllm::qwen4 {
 bool RepeatDecodeEmbedding(const Data &ids, const Data &table, Data &hidden, int groups);
-// Packed FP8 rows of width 2048 followed by a token-to-row index array.
-bool DecodeCompactPle(const uint8_t *input, float *output, int count, int offset, const float *lookup);
 bool TryPlePrefillGateNorm(const Data &key, const Data &query, const Data &value,
     Data &normWeight, Data &gated, Data &normalized, int groups, float eps);
 bool TryFusedPlePrefillInplace(

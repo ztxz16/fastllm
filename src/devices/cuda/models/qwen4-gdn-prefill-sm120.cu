@@ -14,7 +14,6 @@
 #include <type_traits>
 #include <cmath>
 #include <cstdlib>
-#include <cstring>
 #include <string>
 
 namespace fastllm {
@@ -728,7 +727,7 @@ __global__ void SaveConvHistory(const T *qkv, float *history, int tokens) {
 bool Dense(const Data &tensor, DataType type, const std::vector<int> &devices, size_t count);
 
 template <typename T, int HK_T, int HV_T>
-bool RunSm120GdnPromptTyped(const Data &qkv, const Data &conv, Data &history, const Data &decay,
+bool RunResidentGdnPromptTyped(const Data &qkv, const Data &conv, Data &history, const Data &decay,
                             const Data &beta, const Data &z, const Data &norm, Data &state,
                             Data &output, int tokens, float eps, bool tiledOutput) {
     constexpr int kChannels = conv_channels_kh<HK_T, HV_T>();
@@ -836,37 +835,31 @@ bool Dense(const Data &tensor, DataType type, const std::vector<int> &devices, s
     return stride == count;
 }
 
-bool ResidentGdnEnabledForArch(int arch) {
-#ifdef FASTLLM_ENABLE_QWEN4_GDN_SM89
-    if (arch == 89) {
-        const char *env = std::getenv("FASTLLM_QWEN4_SM89_GDN_PREFILL");
-        if (env != nullptr && std::strcmp(env, "0") == 0) return false;
-        return true;
-    }
-#endif
-#ifdef FASTLLM_ENABLE_QWEN4_GDN_SM120
-    if (arch == 120) return true;
-#endif
-    return false;
-}
-
 bool ResidentGdnKernelAvailable(int deviceId, int arch) {
     if (deviceId < 0 || deviceId >= 64) return false;
+    switch (arch) {
+#ifdef FASTLLM_ENABLE_QWEN4_GDN_SM89
+        case 89: break;
+#endif
+#ifdef FASTLLM_ENABLE_QWEN4_GDN_SM120
+        case 120: break;
+#endif
+        default: return false;
+    }
     static std::atomic<int> availability[64]{};
     const int cached = availability[deviceId].load(std::memory_order_acquire);
     if (cached != 0) return cached > 0;
     cudaFuncAttributes attr{};
-    const int minVersion = (arch >= 120) ? 120 : 89;
     const bool ok =
         cudaFuncGetAttributes(&attr, gdn_chunk_kernel<half, valueHeads, 32>) == cudaSuccess &&
-        attr.binaryVersion >= minVersion;
+        attr.binaryVersion == arch && attr.ptxVersion == arch;
     if (!ok) cudaGetLastError();
     availability[deviceId].store(ok ? 1 : -1, std::memory_order_release);
     return ok;
 }
 }  // namespace
 
-bool CanUseSm120GdnPrompt(const Data &qkv, int keyHeads, int vHeads,
+bool CanUseResidentGdnPrompt(const Data &qkv, int keyHeads, int vHeads,
                           int keyDim, int valueDim, int tokens) {
     const bool typeOk = (qkv.dataType == FLOAT16 || qkv.dataType == BFLOAT16);
     const bool headsOk = (keyHeads == 16 && vHeads == 32) || (keyHeads == 8 && vHeads == 16);
@@ -876,11 +869,10 @@ bool CanUseSm120GdnPrompt(const Data &qkv, int keyHeads, int vHeads,
     CudaDeviceScope device(qkv.dataDeviceIds);
     const int arch = FastllmCudaRuntimeArch();
     return !FastllmCudaGraphIsCapturingFast() &&
-           ResidentGdnEnabledForArch(arch) &&
            ResidentGdnKernelAvailable(qkv.dataDeviceIds.front(), arch);
 }
 
-bool TrySm120GdnPrompt(const Data &qkv, const Data &conv, Data &history, const Data &decay,
+bool TryResidentGdnPrompt(const Data &qkv, const Data &conv, Data &history, const Data &decay,
                        const Data &beta, const Data &z, const Data &norm, Data &state,
                        Data &output, int tokens, float eps, bool tiledOutput,
                        Data *fusedOutProjWeight, Data *fusedOutProjOut, bool *fusedOutProjDone) {
@@ -890,7 +882,6 @@ bool TrySm120GdnPrompt(const Data &qkv, const Data &conv, Data &history, const D
     CudaDeviceScope device(devices);
     const int arch = FastllmCudaRuntimeArch();
     if (FastllmCudaGraphIsCapturingFast() ||
-        !ResidentGdnEnabledForArch(arch) ||
         !ResidentGdnKernelAvailable(devices.front(), arch)) return false;
     const int vHeads = beta.dims.empty() ? 0 : beta.dims.back();
     const int qkvDim = qkv.dims.empty() ? 0 : qkv.dims.back();
@@ -898,17 +889,17 @@ bool TrySm120GdnPrompt(const Data &qkv, const Data &conv, Data &history, const D
         ? (qkvDim - vHeads * S) / (2 * S) : 0;
     if (qkv.dataType == BFLOAT16) {
         if (kHeads == 8 && vHeads == 16) {
-            return RunSm120GdnPromptTyped<__nv_bfloat16, 8, 16>(
+            return RunResidentGdnPromptTyped<__nv_bfloat16, 8, 16>(
                 qkv, conv, history, decay, beta, z, norm, state, output, tokens, eps, tiledOutput);
         }
         if (kHeads == 16 && vHeads == 32) {
-            return RunSm120GdnPromptTyped<__nv_bfloat16, 16, 32>(
+            return RunResidentGdnPromptTyped<__nv_bfloat16, 16, 32>(
                 qkv, conv, history, decay, beta, z, norm, state, output, tokens, eps, tiledOutput);
         }
         return false;
     }
     if (qkv.dataType == FLOAT16 && kHeads == 8 && vHeads == 16) {
-        return RunSm120GdnPromptTyped<half, 8, 16>(
+        return RunResidentGdnPromptTyped<half, 8, 16>(
             qkv, conv, history, decay, beta, z, norm, state, output, tokens, eps, tiledOutput);
     }
     const size_t rows = tokens;
@@ -920,7 +911,9 @@ bool TrySm120GdnPrompt(const Data &qkv, const Data &conv, Data &history, const D
         (!empty && (history.dims != std::vector<int>{1, channels, 4} || !Dense(history, FLOAT32, devices, channels * 4)))) return false;
 
     static std::atomic<int> deviceSms[64]{};
-    static std::atomic<bool> configured[64]{};
+    // Cache the optional deep pipeline separately from the ordinary kernels.
+    enum { Unconfigured, Standard, Overlap };
+    static std::atomic<int> configured[64]{};
     const int id = devices.front();
     if (id < 0 || id >= 64) return false;
     int sms = deviceSms[id].load(std::memory_order_acquire);
@@ -929,7 +922,8 @@ bool TrySm120GdnPrompt(const Data &qkv, const Data &conv, Data &history, const D
         deviceSms[id].store(sms, std::memory_order_release);
     }
     const int mode = (sms >= 96 && sms < 128) ? 48 : (sms >= 128 ? 32 : 64);
-    if (!configured[id].load(std::memory_order_acquire)) {
+    int config = configured[id].load(std::memory_order_acquire);
+    if (config == Unconfigured) {
         bool ok =
             cudaFuncSetAttribute(gdn_chunk_kernel<half, valueHeads, 32>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  int(sizeof(ChunkShared<half, 32>))) == cudaSuccess &&
@@ -937,17 +931,20 @@ bool TrySm120GdnPrompt(const Data &qkv, const Data &conv, Data &history, const D
                                  int(sizeof(ChunkShared<half, 64>))) == cudaSuccess &&
             cudaFuncSetAttribute(gdn_chunk_kernel_3way<half, valueHeads>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  int(sizeof(ChunkShared<half, 48>))) == cudaSuccess;
-        if (sms >= 160 &&
-            cudaFuncSetAttribute(gdn_chunk_kernel<half, valueHeads, 32, 8>,
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 int(sizeof(ChunkShared<half, 32, 8>))) != cudaSuccess) {
-            cudaGetLastError();
-        }
         if (!ok) {
             cudaGetLastError();
             return false;
         }
-        configured[id].store(true, std::memory_order_release);
+        config = Standard;
+        if (sms >= 160) {
+            if (cudaFuncSetAttribute(gdn_chunk_kernel<half, valueHeads, 32, 8>,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     int(sizeof(ChunkShared<half, 32, 8>))) == cudaSuccess)
+                config = Overlap;
+            else
+                cudaGetLastError();
+        }
+        configured[id].store(config, std::memory_order_release);
     }
     if (empty) {
         history.dataType = FLOAT32; history.UpdateUnitSize(); history.Resize({1, channels, 4});
@@ -987,7 +984,7 @@ bool TrySm120GdnPrompt(const Data &qkv, const Data &conv, Data &history, const D
     // leaving 42 idle SMs. Segmenting long prefills (tokens >= 4096) with double-buffered L2-resident
     // scratch overlaps gdn_prepare(s+1) and NormalizeAndGateQuantFp8(s) on the idle SMs behind gdn_chunk(s)
     // with 100% bit-identical state and output semantics.
-    const bool useOverlappedSeg = (mode == 32 && sms >= 160 && fuseOutProj && tokens >= 4096);
+    const bool useOverlappedSeg = (config == Overlap && fuseOutProj && tokens >= 4096);
     if (useOverlappedSeg) {
         struct OverlapCtx {
             std::atomic<bool> ready{false};

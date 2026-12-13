@@ -6363,9 +6363,19 @@ bool FastllmCudaBFloat16MatMulNVFP4Block16(const fastllm::Data &input, fastllm::
     const bool compactScales = weight.dataType == fastllm::DataType::NVFP4_BLOCK_16_E4M3_PACKED;
     const size_t packedBytesPerRow = fastllm::GetDataBytes(weight.dataType, 1, m);
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+    // Single-window draft down projection on Ada. Reuse the BF16 tensor
+    // core path with FP32 block scales and no intermediate FP16 narrowing.
+    auto tryDraftDown = [&]() {
+        if (n != 8 || m != 6144 || k != 2048 || FastllmCudaRuntimeArch() != 89 ||
+            (reinterpret_cast<uintptr_t>(cudaInput) & 3) || (reinterpret_cast<uintptr_t>(weight.cudaData) & 3))
+            return false;
+        const fastllm::Data *w = &weight;
+        void *y = cudaOutput;
+        return FastllmCudaNVFP4SiblingProjections(cudaInput, true, n, m, &w, &y, 1);
+    };
     if (!cudaBiasData && weight.dataType == fastllm::NVFP4_BLOCK_16 && !weight.IsRepacked &&
         weight.blockK == 1 && weight.blockM == 16 &&
-        (nvfp4_wide_sm75::TryProject(cudaInput, weight.cudaData, cudaOutput, n, m, k) ||
+        (tryDraftDown() || nvfp4_wide_sm75::TryProject(cudaInput, weight.cudaData, cudaOutput, n, m, k) ||
          nvfp4_wide_sm120::TryProject(cudaInput, weight.cudaData, cudaOutput, n, m, k))) {
         FastllmCudaFinishInput(input, cudaInput);
         FastllmCudaFinishOutput(output, cudaOutput);

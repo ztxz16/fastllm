@@ -464,6 +464,7 @@ int main(int argc, char **argv) {
         if (arch == 89 && (argc == 1 || std::string(argv[1]) == "--sm89")) {
             // Partial last query group and alternating union / repeated-index fallback.
             Sparse(33, 2, 8, 256, 129, 511, 2, false, true);
+            Sparse(8192, 2, 8, 256, 129, 8192, 1, false, true);
             if (argc > 1) return 0;
         }
         if (argc > 1 && std::string(argv[1]) == "--causal-only") {

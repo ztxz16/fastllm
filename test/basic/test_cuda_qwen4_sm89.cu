@@ -1,12 +1,9 @@
-// SM89 compact PLE, HC prefill up-projection tiling, and HC decode combine-RMSNorm
-// byte-for-byte verification.
+// Check tiled HC prefill and fused combine-RMSNorm against their reference paths.
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "fastllm-cuda.cuh"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -20,41 +17,7 @@ static void Check(bool ok, const char *message) {
 static void Cuda(cudaError_t status) {
     Check(status == cudaSuccess, cudaGetErrorString(status));
 }
-static void SetEnvVar(const char *name, const char *value) {
-#ifdef _WIN32
-    Check(_putenv_s(name, value ? value : "") == 0, name);
-#else
-    if (value) Check(setenv(name, value, 1) == 0, name);
-    else Check(unsetenv(name) == 0, name);
-#endif
-}
-
-static void CompactPle() {
-    constexpr int width = 2048, unique = 13, count = 8192, offset = unique * width;
-    Bytes packed(offset + count * sizeof(int));
-    float table[256];
-    for (int i = 0; i < 256; ++i) table[i] = (i - 128) * .125f;
-    for (int i = 0; i < offset; ++i) packed[i] = (i * 37 + i / width * 11) & 255;
-    std::vector<int> index(count);
-    for (int i = 0; i < count; ++i) index[i] = (i * 7 + 3) % unique;
-    std::memcpy(packed.data() + offset, index.data(), count * sizeof(int));
-    uint8_t *raw = nullptr;
-    float *decoded = nullptr;
-    std::vector<float> host(count * width);
-    Cuda(cudaMalloc(&raw, packed.size()));
-    Cuda(cudaMalloc(&decoded, host.size() * sizeof(float)));
-    Cuda(cudaMemcpy(raw, packed.data(), packed.size(), cudaMemcpyHostToDevice));
-    Check(qwen4::DecodeCompactPle(raw, decoded, count, offset, table), "compact PLE launch");
-    Cuda(cudaStreamSynchronize(cudaStreamPerThread));
-    Cuda(cudaMemcpy(host.data(), decoded, host.size() * sizeof(float), cudaMemcpyDeviceToHost));
-    Cuda(cudaFree(decoded));
-    Cuda(cudaFree(raw));
-    for (int i = 0; i < count; ++i)
-        for (int j = 0; j < width; ++j)
-            Check(host[i * width + j] == table[packed[index[i] * width + j]], "compact PLE row mismatch");
-}
-
-static void Init(Data &d, int seed = 0) {
+static void Init(Data &d, int seed = 0, bool exactProducts = false) {
     d.ToDevice(CUDA, {0}, false);
     d.Allocate(false);
     if (!seed) return;
@@ -67,7 +30,13 @@ static void Init(Data &d, int seed = 0) {
     } else {
         Check(d.dataType == FLOAT16, "unexpected dtype");
         std::vector<half> values(d.Count(0));
-        for (auto &v : values) v = __float2half(dist(rng));
+        if (exactProducts) {
+            std::uniform_int_distribution<int> sign(-1, 1);
+            for (size_t i = 0; i < values.size(); ++i)
+                values[i] = __float2half(i % 4 == 0 ? sign(rng) * .25f : 0.f);
+        } else {
+            for (auto &v : values) v = __float2half(dist(rng));
+        }
         Cuda(cudaMemcpy(d.cudaData, values.data(), d.GetBytes(), cudaMemcpyHostToDevice));
     }
 }
@@ -84,24 +53,36 @@ static void HyperPrefillTiles() {
     Data scales(FLOAT32, {rows, groups}), weight(FLOAT32, {width});
     Data down(FLOAT16, {rank, width}), up(FLOAT16, {width, rank}), inject(FLOAT16, {groups, width});
     int seed = 1;
-    for (auto *d : {&residual, &projection, &scales, &weight, &down, &up, &inject}) Init(*d, seed++);
+    // Changing M can change the down GEMM's split-K reduction. Bound it to
+    // 2048 products of 0 or +/-1/16 so even a half partial sum is exact.
+    // This isolates the up projection and mix, both with dense random inputs.
+    for (auto *d : {&residual, &scales, &weight, &up}) Init(*d, seed++);
+    for (auto *d : {&projection, &down, &inject}) Init(*d, seed++, true);
     down.isModelWeight = up.isModelWeight = inject.isModelWeight = true;
     for (DataType type : {FLOAT16, FLOAT32}) {
-        Bytes ref;
-        for (const char *tile : {"2048", "1024", "512"}) {
-            SetEnvVar("FASTLLM_QWEN4_HC_UP_TILE_ROWS", tile);
-            Data mixed, injection;
-            Check(qwen4::TryFactoredHyperMix(residual, projection, scales, weight, down, inject, up,
-                                             groups, mixed, injection, type), "factored HC projections");
+        auto run = [&](int first, int count, Bytes &outputs, Bytes &gates) {
+            Data part, projected, scale, mixed, injection;
+            auto view = [&](Data &dst, Data &src, int cols) {
+                dst.FakeFrom(src, size_t(first) * cols * src.unitSize);
+                dst.Resize({1, count, cols});
+            };
+            view(part, residual, width);
+            view(projected, projection, width);
+            scale.FakeFrom(scales, size_t(first) * groups * scales.unitSize);
+            scale.Resize({count, groups});
+            Check(qwen4::TryFactoredHyperMix(part, projected, scale, weight, down, inject, up,
+                                              groups, mixed, injection, type), "factored HC projections");
             Cuda(cudaStreamSynchronize(cudaStreamPerThread));
-            Bytes result;
-            Append(result, mixed);
-            Append(result, injection);
-            if (ref.empty()) ref.swap(result);
-            else Check(ref == result, "HC tile changed output or injection");
-        }
+            Append(outputs, mixed);
+            Append(gates, injection);
+        };
+        Bytes expected, expectedGate, actual, actualGate;
+        run(0, rows / 2, expected, expectedGate);
+        run(rows / 2, rows / 2, expected, expectedGate);
+        run(0, rows, actual, actualGate);
+        Check(actualGate == expectedGate, "HC injection mismatch");
+        Check(actual == expected, "tiled HC output mismatch");
     }
-    SetEnvVar("FASTLLM_QWEN4_HC_UP_TILE_ROWS", nullptr);
 }
 
 static void CombineRMSNormUnrollExact() {
@@ -140,10 +121,9 @@ int main() {
         if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
         FastllmCudaSetDevice(0);
         if (FastllmCudaRuntimeArch() != 89) return 77;
-        CompactPle();
         HyperPrefillTiles();
         CombineRMSNormUnrollExact();
-        puts("PASS SM89 compact PLE and HC outputs match byte for byte");
+        puts("PASS SM89 HC outputs match byte for byte");
         return 0;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "FAIL %s\n", e.what());

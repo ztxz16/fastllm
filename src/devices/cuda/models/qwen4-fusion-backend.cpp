@@ -73,7 +73,7 @@ bool TryPackedHyperPrefill(const Data &input, const Data &block, const Data &pre
 bool CanFuseGdnPrefill(const Data &qkv, DataType activation, GdnHeads heads, int sequence) {
 #if defined(FASTLLM_ENABLE_QWEN4_GDN_SM120) || defined(FASTLLM_ENABLE_QWEN4_GDN_SM89)
     return (activation == FLOAT16 || activation == BFLOAT16) &&
-           CanUseSm120GdnPrompt(qkv, heads.keys, heads.values, heads.keyDim, heads.valueDim, sequence);
+           CanUseResidentGdnPrompt(qkv, heads.keys, heads.values, heads.keyDim, heads.valueDim, sequence);
 #else
     return false;
 #endif
@@ -86,7 +86,7 @@ bool TryFusedGdnPrefill(const Data &qkv, const Data &conv, Data &history, const 
     projectionDone = false;
 #if defined(FASTLLM_ENABLE_QWEN4_GDN_SM120) || defined(FASTLLM_ENABLE_QWEN4_GDN_SM89)
     const bool fuse = projection && projection->dataType == FP8_E4M3;
-    return TrySm120GdnPrompt(qkv, conv, history, decay, beta, z, norm, state, output,
+    return TryResidentGdnPrompt(qkv, conv, history, decay, beta, z, norm, state, output,
                              sequence, eps, tiled, fuse ? projection : nullptr,
                              fuse ? &projected : nullptr, fuse ? &projectionDone : nullptr);
 #else
@@ -99,7 +99,7 @@ DecodeFusion DecodeFusion::Current() {
     return DecodeFusion(0);
 #else
     const int arch = FastllmCudaRuntimeArch();
-    return DecodeFusion(arch == 75 && !hasNativeSm75Kernels() ? 0 : arch);
+    return DecodeFusion((arch == 75 || arch == 89) && !hasNativeFusionKernels(arch) ? 0 : arch);
 #endif
 }
 
@@ -904,7 +904,7 @@ bool TryProjectGdnFusedConvSeq(Data &input, Data &qkvWeight, Data &zWeight,
     CudaDeviceScope guard(devices);
     const int arch = FastllmCudaRuntimeArch();
 #ifndef USE_ROCM
-    if (allFp16 && arch == 75 && deviceSpec && rows.size() == 1 &&
+    if (allFp16 && (arch == 75 || arch == 89) && deviceSpec && rows.size() == 1 &&
         rows[0].startRow == 0 && rows[0].seqLen == 8 && input.dims[1] == 8 && input.dims[2] == 2048) {
         Data *outputs[4] = {&convolved, &z, &beta, &alpha};
         return convWeight.Count(0) == uint64_t(qkvWeight.dims[0]) * 4 &&

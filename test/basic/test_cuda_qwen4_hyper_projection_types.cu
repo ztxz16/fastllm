@@ -1,5 +1,5 @@
 #include "cuda_gguf_data_test.cuh"
-#include <cstdlib>
+#include "devices/cuda/qwen4-decode-fusion.h"
 #include <random>
 
 static void Fill(Data &data, int seed, float scale = 1.f) {
@@ -78,30 +78,47 @@ static void HalfHyperMixInput() {
 }
 
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
-static void SetProjectionEnv(const char *flag, int enabled) {
-#ifdef _WIN32
-    Check(_putenv_s(flag, enabled < 0 ? "" : (enabled ? "1" : "0")) == 0, "setting projection switch");
-#else
-    if (enabled < 0) Check(unsetenv(flag) == 0, "clearing projection switch");
-    else Check(setenv(flag, enabled ? "1" : "0", 1) == 0, "setting projection switch");
-#endif
-}
+static void HyperMixPackFallback() {
+    const int arch = FastllmCudaRuntimeArch();
+    if ((arch != 89 && arch != 120) || !qwen4::DecodeFusion::Current().hasLocalKernels()) return;
+    int sms = 0;
+    Cuda(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
+    if (sms < 64) return;
 
-template<class Run>
-static void CheckExactSwitch(const char *flag, Run run, Data **outputs, int count) {
-    std::vector<std::vector<unsigned char>> expected(count);
-    for (int enabled : {0, 1, -1}) {
-        SetProjectionEnv(flag, enabled);
-        for (int i = 0; i < count; ++i)
-            Cuda(cudaMemset(outputs[i]->cudaData, enabled ? 0xff : 0, outputs[i]->GetBytes()));
-        Check(run(), flag);
-        Cuda(cudaDeviceSynchronize());
-        for (int i = 0; i < count; ++i) {
-            std::vector<unsigned char> bytes(outputs[i]->GetBytes());
-            Cuda(cudaMemcpy(bytes.data(), outputs[i]->cudaData, bytes.size(), cudaMemcpyDeviceToHost));
-            if (!enabled) expected[i] = bytes;
-            else Check(expected[i] == bytes, flag);
-        }
+    constexpr int rows = 8, groups = 4, width = 8192, k = 4096;
+    Data input(FLOAT32, {1, rows, width}), norm(FLOAT32, {width}), inject(FLOAT16, {groups, width});
+    Data down(FLOAT16, {256, width}), up(FLOAT16, {width, 256}), view;
+    Data block(FLOAT16, {1, rows, k}), proj(FLOAT16, {2048, k}), prev(FLOAT32, {1, rows, groups});
+    for (auto *d : {&input, &norm, &prev, &inject, &down, &up, &block, &proj}) Allocate(*d);
+    for (auto *d : {&input, &norm, &prev}) Upload(*d, std::vector<float>(d->Count(0), 1.f));
+    for (auto *d : {&down, &up}) Cuda(cudaMemset(d->cudaData, 0, d->GetBytes()));
+    // These columns move to another injection group if the packed buffer is read row-major.
+    std::vector<half> weights(inject.Count(0), __float2half(0.f));
+    std::fill_n(weights.begin() + 512, 32, __float2half(1.f / 32));
+    Upload(inject, weights);
+    Upload(block, std::vector<half>(block.Count(0), __float2half(1.f)));
+    // Keep the output projection eligible for SM89's compact layout.
+    weights.assign(proj.Count(0), __float2half(0.f));
+    weights[17 * k + 5] = __float2half(.5f);
+    Upload(proj, weights);
+
+    // A view has the same values but cannot own a cached down pack.
+    view.FakeFrom(down, 0);
+    view.Resize(down.dims);
+    for (bool project : {false, true}) {
+        auto run = [&](bool direct, Data &w, Data &mixed, Data &gate, Data &residual) {
+            qwen4::DirectVerifyWeights policy(direct);
+            Check(qwen4::TryFusedDecodeHyperMix(input, project ? &block : nullptr, project ? &proj : nullptr,
+                    project ? &prev : nullptr, norm, w, up, &inject, project ? &residual : nullptr,
+                    mixed, &gate, FLOAT16, groups, 1.e-6f, 0), "HC weight fallback launch");
+            Cuda(cudaStreamSynchronize(cudaStreamPerThread));
+        };
+        Data refMix, refGate, refResidual, mix, gate, residual;
+        run(true, down, refMix, refGate, refResidual);
+        run(false, view, mix, gate, residual);
+        if (project) Compare(refResidual, residual, 0);
+        Compare(refGate, gate, 0);
+        Compare(refMix, mix, 0);
     }
 }
 
@@ -109,7 +126,12 @@ static void Sm89DecodeProjections(int rows) {
     constexpr int hidden = 2048;
     Data x(FLOAT16, {rows, hidden});
     Allocate(x);
-    Fill(x, 37);
+    // A different unit vector per row selects one exact column of each
+    // projection. Check every output, including the narrow split boundaries.
+    std::vector<half> basis(rows * hidden, __float2half(0.f));
+    for (int r = 0; r < rows; ++r)
+        basis[r * hidden + (r * 269 + 37) % hidden] = __float2half(1.f);
+    Upload(x, basis);
     for (const auto &widths : {std::vector<int>{8192, 4096, 32, 32}, std::vector<int>{8192, 512, 512}}) {
         Data weights[4], outputs[4];
         const Data *w[4];
@@ -125,8 +147,18 @@ static void Sm89DecodeProjections(int rows) {
             w[i] = &weights[i];
             out[i] = &outputs[i];
         }
-        CheckExactSwitch(rows == 8 ? "FASTLLM_CUDA_SM89_MULTI_WARP" : "FASTLLM_CUDA_SM89_MULTI_SPLIT",
-            [&] { return FastllmCudaHalfMultiLinear(x, w, out, widths.size()); }, out, widths.size());
+        Check(FastllmCudaHalfMultiLinear(x, w, out, widths.size()), "SM89 multi projection");
+        Cuda(cudaStreamSynchronize(cudaStreamPerThread));
+        for (int i = 0; i < int(widths.size()); ++i) {
+            auto matrix = Download(weights[i], weights[i].Count(0));
+            auto actual = Download(outputs[i], outputs[i].Count(0));
+            for (int r = 0; r < rows; ++r) {
+                const int column = (r * 269 + 37) % hidden;
+                for (int j = 0; j < widths[i]; ++j)
+                    Check(__half2float(actual[r * widths[i] + j]) == __half2float(matrix[j * hidden + column]),
+                          "SM89 projection column mismatch");
+            }
+        }
     }
 }
 #endif
@@ -139,6 +171,7 @@ int main() {
         HalfHyperProjectionOutput();
         HalfHyperMixInput();
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+        HyperMixPackFallback();
         if (FastllmCudaRuntimeArch() == 89) {
             Sm89DecodeProjections(8);
             Sm89DecodeProjections(32);

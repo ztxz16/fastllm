@@ -20,31 +20,6 @@ void Require(bool ok, const char *message) {
     if (!ok) throw std::runtime_error(message);
 }
 
-void SetEnvVar(const char *name, const char *value) {
-#ifdef _WIN32
-    Require(_putenv_s(name, value ? value : "") == 0, "failed to set env var");
-#else
-    if (value != nullptr) Require(setenv(name, value, 1) == 0, "failed to set env var");
-    else Require(unsetenv(name) == 0, "failed to unset env var");
-#endif
-}
-
-struct EnvGuard {
-    std::string name;
-    bool hadValue = false;
-    std::string oldValue;
-    explicit EnvGuard(const char *envName) : name(envName) {
-        if (const char *cur = std::getenv(envName)) {
-            hadValue = true;
-            oldValue = cur;
-        }
-    }
-    ~EnvGuard() {
-        if (hadValue) SetEnvVar(name.c_str(), oldValue.c_str());
-        else SetEnvVar(name.c_str(), nullptr);
-    }
-};
-
 uint16_t FloatToBf16(float x) {
     uint32_t bits = 0;
     std::memcpy(&bits, &x, sizeof(bits));
@@ -398,9 +373,6 @@ int main() {
 #ifdef FASTLLM_ENABLE_QWEN4_GDN_SM120
         if (arch == 120) expectEnabled = true;
 #endif
-        EnvGuard envGuard("FASTLLM_QWEN4_SM89_GDN_PREFILL");
-        SetEnvVar("FASTLLM_QWEN4_SM89_GDN_PREFILL", nullptr);
-
         if (!expectEnabled) {
             Require(!qwen4::CanFuseGdnPrefill(probeQkv, FLOAT16, qwen4Heads, 64),
                     "resident GDN must stay disabled on unsupported or uncompiled arch");
@@ -414,31 +386,8 @@ int main() {
         Require(!qwen4::CanFuseGdnPrefill(probeQkv, FLOAT16, {16, 32, 64, 128}, 64),
                 "non-128 headDim must be rejected");
 
-        // SM89 runtime opt-out switch check.
-        if (arch == 89) {
-            Require(qwen4::CanFuseGdnPrefill(probeQkv, FLOAT16, qwen4Heads, 64),
-                    "SM89 resident GDN should be enabled by default");
-            SetEnvVar("FASTLLM_QWEN4_SM89_GDN_PREFILL", "0");
-            Require(!qwen4::CanFuseGdnPrefill(probeQkv, FLOAT16, qwen4Heads, 64),
-                    "FASTLLM_QWEN4_SM89_GDN_PREFILL=0 must disable resident GDN");
-            Data emptyHist, out, proj;
-            bool projDone = false;
-            auto dummyConv = UploadTensor(FLOAT32, {(2 * 16 + 32) * 128, 4},
-                                          std::vector<float>((2 * 16 + 32) * 128 * 4, 0.0f));
-            auto dummyGate = UploadTensor(FLOAT16, {1, 64, 32}, std::vector<float>(64 * 32, 0.0f));
-            auto dummyZ = UploadTensor(FLOAT16, {1, 64, 32 * 128}, std::vector<float>(64 * 32 * 128, 0.0f));
-            auto dummyNorm = UploadTensor(FLOAT32, {128}, std::vector<float>(128, 1.0f));
-            auto dummyState = UploadTensor(FLOAT32, {1, 32, 128, 128}, std::vector<float>(32 * 128 * 128, 0.0f));
-            Require(!qwen4::TryFusedGdnPrefill(probeQkv, dummyConv, emptyHist, dummyGate, dummyGate,
-                                               dummyZ, dummyNorm, dummyState, out, 64, 1e-6f, false,
-                                               nullptr, proj, projDone),
-                    "TryFusedGdnPrefill must return false when SM89 switch is 0");
-            SetEnvVar("FASTLLM_QWEN4_SM89_GDN_PREFILL", "1");
-            Require(qwen4::CanFuseGdnPrefill(probeQkv, FLOAT16, qwen4Heads, 64),
-                    "FASTLLM_QWEN4_SM89_GDN_PREFILL=1 must re-enable resident GDN");
-            SetEnvVar("FASTLLM_QWEN4_SM89_GDN_PREFILL", nullptr);
-            std::puts("PASS SM89 opt-out switch");
-        }
+        Require(qwen4::CanFuseGdnPrefill(probeQkv, FLOAT16, qwen4Heads, 64),
+                "resident GDN rejected the minimum supported sequence length");
 
         // 1. Qwen4-35B-A3B FP16 (16/32 heads): aligned initial + non-aligned tiled continuation.
         RunAccuracyAndContinuationCase(FLOAT16, FLOAT16, 16, 32, 64, 83, false, true,

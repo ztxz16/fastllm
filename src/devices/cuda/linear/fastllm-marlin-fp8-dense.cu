@@ -472,52 +472,40 @@ template<int Stages> static KernelFn Sm89Nvfp4SplitKernel(bool small) {
 #endif
 }
 
-// DFlash verification on the 128-SM Ada device. Mode 1 reserves
-// only the shared storage in Marlin's layout. Modes 2..4 also try the
-// half-width tile with the indicated number of cp.async pipeline stages.
+// Halve N and double the grid only for stripes that never cross a column
+// boundary. This preserves the FP32 split-K reduction and scratch size.
 static void TuneSm89Nvfp4Launch(int rows, int n, int k, int threadN, int threadK,
                                 KernelFn &kernel, int &threads, int &blocks, int &shared) {
     if (blocks != 128 || (rows != 7 && rows != 8 && rows != 28 && rows != 32)) return;
-    const char *mode = std::getenv("FASTLLM_CUDA_NVFP4_SM89_DENSE");
     const bool small = rows <= 8;
-    if (!mode) {
-        // At M=7/8 the extra CTAs regress the longest K projection.
-        if (!((n == 512 && k == 2048) ||
-              (n == 2048 && (k == 2048 || k == 6144 || (!small && k == 10240))))) return;
-        mode = "3";
-    }
-    if (*mode < '1' || *mode > '4' || mode[1]) return;
     if (threadN != (small ? 128 : 256) || threadK != (small ? 128 : 64)) return;
-    if (k <= 0 || n <= 0 || k % threadK != 0 || n % threadN != 0) return;
-
-    // Doubling both the number of output tiles and the grid leaves the
-    // K partitions unchanged only if no stripe crosses a column boundary.
-    // Within each CTA, halving threads with N preserves the warp K reduction.
+    // Extra CTAs regress the longest K projection for a single request.
+    if (!((n == 512 && k == 2048) ||
+          (n == 2048 && (k == 2048 || k == 6144 || (!small && k == 10240))))) return;
     const int kt = k / threadK, nt = n / threadN;
-    const int iters = (1LL * kt * nt + blocks - 1) / blocks;
-    const bool split = *mode >= '2' && nt <= blocks && kt % iters == 0;
-    const int stages = split ? *mode - '0' : 4;
-    const int tileN = split ? threadN / 2 : threadN;
+    const int iters = (kt * nt + blocks - 1) / blocks;
+    if (nt > blocks || kt % iters != 0) return;
+
+    constexpr int stages = 3;
+    const int tileN = threadN / 2;
     const int b = stages * tileN * threadK / 2;
     const int red = (2 * (tileN / 16) + 1) * 16 * (small ? 1 : 2) * 16;
     const int bRedBias = std::max(std::max(b, red), std::min(b, red) + tileN * 2);
     const int scales = stages * (threadK / 16) * tileN;
     const int bytes = bRedBias + scales + stages * (small ? 8 : 32) * threadK * 2;
     if (bytes > shared) return;
-    if (split) {
-        KernelFn candidate = stages == 2 ? Sm89Nvfp4SplitKernel<2>(small) :
-                             stages == 3 ? Sm89Nvfp4SplitKernel<3>(small) :
-                                           Sm89Nvfp4SplitKernel<4>(small);
-        if (!candidate) return;
-        cudaFuncAttributes attr{};
-        if (cudaFuncGetAttributes(&attr, candidate) != cudaSuccess || attr.binaryVersion < 80) {
-            cudaGetLastError();
-            return;
-        }
-        kernel = candidate;
-        threads = 128;
-        blocks *= 2;
+
+    KernelFn candidate = Sm89Nvfp4SplitKernel<stages>(small);
+    if (!candidate) return;
+    cudaFuncAttributes attr{};
+    if (cudaFuncGetAttributes(&attr, candidate) != cudaSuccess) {
+        cudaGetLastError();
+        return;
     }
+    if (attr.binaryVersion < 80 || attr.ptxVersion < 80) return;
+    kernel = candidate;
+    threads = 128;
+    blocks *= 2;
     shared = bytes;
 }
 
@@ -1357,7 +1345,8 @@ extern "C" bool FastllmCudaMarlinBFloat16MXFP8GemmToFloat(
 static bool LaunchDraftNvfp4Sm75(const fastllm::Data &input, const fastllm::Data &weight,
                                 fastllm::Data &output, const std::vector<fastllm::Data> *features, bool swiglu) {
     using namespace fastllm;
-    if (FastllmCudaRuntimeArch() != 75 || weight.dataType != NVFP4_BLOCK_16 ||
+    const int arch = FastllmCudaRuntimeArch();
+    if ((arch != 75 && arch != 89) || weight.dataType != NVFP4_BLOCK_16 ||
         input.dims.empty() || weight.dims.size() != 2 || input.dims.back() != 2048 ||
         input.dataDevice != CUDA || weight.dataDevice != CUDA || !input.cudaData || !weight.cudaData ||
         input.dataDeviceIds != weight.dataDeviceIds || input.dataDeviceIds.size() != 1 ||
@@ -1365,10 +1354,14 @@ static bool LaunchDraftNvfp4Sm75(const fastllm::Data &input, const fastllm::Data
         (uintptr_t(input.cudaData) & 3) || (uintptr_t(weight.cudaData) & 15)) return false;
     const int n = weight.dims[0], k = weight.dims[1];
     const bool bf = input.dataType == BFLOAT16;
+    // Only replace the launches which can absorb a gather, conversion or SwiGLU.
+    if (arch == 89 && !bf && !features && !swiglu) return false;
     DraftFeatures sources{};
     if (swiglu) {
         if (input.dataType != FLOAT16 || n != 12288 || k != 2048 || input.Count(0) != 8 * k ||
-            output.cudaData || output.cpuData) return false;
+            output.cpuData || (output.cudaData && (arch != 89 || output.dataType != BFLOAT16 ||
+            output.dataDevice != CUDA || output.dataDeviceIds != input.dataDeviceIds ||
+            output.expansionBytes < size_t(8) * (n / 2) * 2))) return false;
     } else if (features) {
         // The verification graph captures five contiguous FP16 taps. Read
         // them directly in K order and keep the exact split-K summation.
@@ -1383,7 +1376,7 @@ static bool LaunchDraftNvfp4Sm75(const fastllm::Data &input, const fastllm::Data
                (bf ? (n != 512 && n != 2560) : (n != 2048 && n != 2560))) return false;
     int sms = 0;
     if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, input.dataDeviceIds[0]) != cudaSuccess ||
-        sms != 68 || input.strides.size() != input.dims.size()) return false;
+        (arch == 75 ? sms != 68 : sms < 64) || input.strides.size() != input.dims.size()) return false;
     int stride = 1;
     for (int i = int(input.dims.size()) - 1; i >= 0; --i) {
         if (input.strides[i] != stride) return false;

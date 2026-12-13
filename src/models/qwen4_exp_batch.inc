@@ -1398,6 +1398,14 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
             }
 #endif
 #if defined(USE_CUDA) && !defined(USE_ROCM)
+            auto projectPle = [&](const std::string &prefix, Data &embedding, Data &key, Data &value) {
+                Data *weights[] = {&weight[prefix + "key_proj.weight"], &weight[prefix + "value_proj.weight"]};
+                Data *outputs[] = {&key, &value};
+                if (!qwen4::TryFusedDecodeProjections(embedding, weights, outputs, 2)) {
+                    Linear(embedding, *weights[0], Data(), key);
+                    Linear(embedding, *weights[1], Data(), value);
+                }
+            };
             if (!grouped && graph && !independentDecode && graph->indirectVerify &&
                 frames.size() == 1 && threadTpRank >= 0 && threadTpOwner && !threadTpOwner->hybrid.hostMoe &&
                 fusion.shardedPle(dataType, rows, hcCount, pleConvKernel, ngramSize, pleEmbedDim)) {
@@ -1501,8 +1509,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                     nkW.ToDevice(CUDA, residual.dataDeviceIds);
                     nqW.ToDevice(CUDA, residual.dataDeviceIds);
                     ncW.ToDevice(CUDA, residual.dataDeviceIds);
-                    Linear(graph->pleEmbeddings, weight[plePrefix + "key_proj.weight"], Data(), preKey);
-                    Linear(graph->pleEmbeddings, weight[plePrefix + "value_proj.weight"], Data(), preVal);
+                    projectPle(plePrefix, graph->pleEmbeddings, preKey, preVal);
                     hasPreProj = true;
                     if (qwen4::TryFusedPleTail(
                             preKey, residual, preVal,
@@ -1588,8 +1595,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                         }
                         convW.ToDevice(CUDA, part.dataDeviceIds);
                         Data pleKey, pleVal;
-                        Linear(graph->requests[i]->ple, weight[plePrefix + "key_proj.weight"], Data(), pleKey);
-                        Linear(graph->requests[i]->ple, weight[plePrefix + "value_proj.weight"], Data(), pleVal);
+                        projectPle(plePrefix, graph->requests[i]->ple, pleKey, pleVal);
                         if (qwen4::TryFusedPleTail(
                                 pleKey, part, pleVal,
                                 weight[plePrefix + "norm_key.weight"],

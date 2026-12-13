@@ -19937,8 +19937,8 @@ bool FastllmCudaDFlashConvAddRmsNorm(const fastllm::Data &source, const fastllm:
                                      const fastllm::Data &normWeight, fastllm::Data &normOut,
                                      int blockSize, int groupSize, float eps) {
     const int arch = FastllmCudaRuntimeArch();
-    if (arch != 70 && arch != 75) return false;
-    const bool halfSource = arch == 75 && source.dataType == fastllm::FLOAT16;
+    if (arch != 70 && arch != 75 && arch != 89) return false;
+    const bool halfSource = (arch == 75 || arch == 89) && source.dataType == fastllm::FLOAT16;
     if ((!halfSource && source.dataType != fastllm::BFLOAT16) || dynamicProjection.dataType != fastllm::BFLOAT16 ||
         baseKernel.dataType != fastllm::BFLOAT16 || residualInOut.dataType != fastllm::BFLOAT16 ||
         normWeight.dataType != fastllm::FLOAT32) {
@@ -20350,7 +20350,7 @@ __global__ void FastllmDFlashPrepareQkvBf16Kernel(
 
 bool FastllmCudaDFlashCanWriteProposalKv(int batch) {
     const int arch = FastllmCudaRuntimeArch();
-    return arch == 120 || (batch == 1 && (arch == 70 || arch == 75));
+    return arch == 120 || (batch == 1 && (arch == 70 || arch == 75 || arch == 89));
 }
 
 bool FastllmCudaDFlashPrepareQKVFused(

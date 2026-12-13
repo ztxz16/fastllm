@@ -4954,7 +4954,6 @@ if (UNIT_TEST)
             endforeach()
             add_test(NAME cuda_qwen4_sm89_moe COMMAND cuda_nvfp4_marlin_moe_test --sm89-qwen4)
             add_test(NAME cuda_qwen4_sm89_sparse COMMAND cuda_qwen4_sparse_prefill_test --sm89)
-            set_tests_properties(cuda_qwen4_sm89_sparse PROPERTIES ENVIRONMENT "FASTLLM_QWEN4_SM89_QSA_PREFILL=1")
             set_tests_properties(cuda_qwen4_sm89 cuda_marlin_sm89_dense cuda_qwen4_sm89_moe
                 cuda_qwen4_sm89_sparse PROPERTIES LABELS cuda
                 RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 180)

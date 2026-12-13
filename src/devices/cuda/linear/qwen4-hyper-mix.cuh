@@ -82,25 +82,21 @@ static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data
     // Preserve the down projection's split-K reduction. Tile only the up
     // projection and consume each FP16 tile while it is resident in L2.
     if (arch == 89 && scales && rows == 2048 && width == 8192 && rank == 256) {
-        const char *mode = std::getenv("FASTLLM_QWEN4_HC_UP_TILE_ROWS");
-        const int tile = !mode || !std::strcmp(mode, "512") ? 512 :
-                         !std::strcmp(mode, "1024") ? 1024 : rows;
-        if (tile < rows) {
-            for (int first = rows - tile; first >= 0; first -= tile) {
-                auto view = [&](Data &dst, const Data &src, int cols) {
-                    dst.FakeFrom(src, size_t(first) * cols * src.unitSize);
-                    dst.Resize({tile, cols});
-                };
-                Data residualTile, scaleTile, lowTile, outTile;
-                view(residualTile, normalized, width);
-                view(scaleTile, *scales, groups);
-                view(lowTile, lowRank, rank);
-                view(outTile, mixed, width / groups);
-                AssertInFastLLM(Qwen4RunProjectedMix(&scaleTile, affine, residualTile, lowTile, up, outTile, groups),
-                                "Qwen HC tiled up projection or grouped residual mix failed.");
-            }
-            return true;
+        constexpr int tile = 512;
+        for (int first = rows - tile; first >= 0; first -= tile) {
+            auto view = [&](Data &dst, const Data &src, int cols) {
+                dst.FakeFrom(src, size_t(first) * cols * src.unitSize);
+                dst.Resize({tile, cols});
+            };
+            Data residualTile, scaleTile, lowTile, outTile;
+            view(residualTile, normalized, width);
+            view(scaleTile, *scales, groups);
+            view(lowTile, lowRank, rank);
+            view(outTile, mixed, width / groups);
+            AssertInFastLLM(Qwen4RunProjectedMix(&scaleTile, affine, residualTile, lowTile, up, outTile, groups),
+                            "Qwen HC tiled up projection or grouped residual mix failed.");
         }
+        return true;
     }
     AssertInFastLLM(Qwen4RunProjectedMix(scales, affine, normalized, lowRank, up, mixed, groups),
                     "Qwen HC up projection or grouped residual mix failed.");

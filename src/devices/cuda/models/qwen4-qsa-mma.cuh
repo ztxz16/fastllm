@@ -22,8 +22,8 @@ __device__ __forceinline__ void QsaCpAsync16(void *smemPtr, const void *gmemPtr,
 __device__ __forceinline__ int QsaSwizzle8(int r, int col8) { return col8 ^ (r & 7); }
 
 template<int D, int H, int Chunk, class Batch = Requests, int Packed = 0, typename T = half>
-__global__ __launch_bounds__(128)
-void AttentionTC(Batch batch, Geometry g, const T * __restrict__ query,
+__device__ __forceinline__
+void AttentionPartialsTC(Batch batch, Geometry g, const T * __restrict__ query,
         const int32_t * __restrict__ indices, float * __restrict__ partialO,
         float2 * __restrict__ partialML, int firstRow) {
     using E = QsaElem<T>;
@@ -102,9 +102,12 @@ void AttentionTC(Batch batch, Geometry g, const T * __restrict__ query,
     }
 
     __shared__ __align__(16) uint4 sKV[2][16][D / 8];
-    __shared__ float sRed[WARPS][16][H + 1];
-    __shared__ float sScores[H][Chunk + 1];
-    __shared__ T     sProb[H][Chunk + 8];
+    // Skew the reduction and probability rows on Ada only. Keep the
+    // original shared-memory footprint on other architectures.
+    constexpr int pad = __CUDA_ARCH__ == 890 ? 1 : 0;
+    __shared__ float sRed[WARPS][16][H + pad];
+    __shared__ float sScores[H][Chunk + pad];
+    __shared__ T     sProb[H][Chunk + 8 * pad];
 
     auto loadTile = [&](const Row *ptrs, int tBase, int buf) {
         constexpr int TOTAL_VECS = 16 * (D / 8);
@@ -262,7 +265,7 @@ void AttentionTC(Batch batch, Geometry g, const T * __restrict__ query,
     }
 
     __syncthreads();
-    constexpr int OUT_STRIDE = (H * (D + 4) * sizeof(float) <= sizeof(sKV)) ? (D + 4) : D;
+    constexpr int OUT_STRIDE = pad && H * (D + 4) * sizeof(float) <= sizeof(sKV) ? D + 4 : D;
     float (*sOut)[OUT_STRIDE] = reinterpret_cast<float (*)[OUT_STRIDE]>(&sKV[0][0][0]);
 #pragma unroll
     for (int mt = 0; mt < M_TILES; ++mt) {
@@ -287,6 +290,84 @@ void AttentionTC(Batch batch, Geometry g, const T * __restrict__ query,
         const int gh = kvh * groups + firstHead + h;
         float *dst = partialO + ((uint64_t(row) * g.heads + gh) * splits + chunk) * D;
         reinterpret_cast<float4*>(dst)[d4] = reinterpret_cast<const float4*>(&sOut[h][0])[d4];
+    }
+#endif
+}
+
+template<int D, int H, int Chunk, class Batch = Requests, int Packed = 0, typename T = half>
+__global__ __launch_bounds__(128)
+void AttentionTC(Batch batch, Geometry g, const T * __restrict__ query,
+        const int32_t * __restrict__ indices, float * __restrict__ partialO,
+        float2 * __restrict__ partialML, int firstRow) {
+    AttentionPartialsTC<D, H, Chunk, Batch, Packed, T>(batch, g, query, indices, partialO, partialML, firstRow);
+}
+
+// One head group per grid slice. The final split folds the same four
+// accumulators as MergeGateVec4Kernel. Empty chunks participate in arrival.
+template<class Batch, int FixedSplits = 0>
+__global__ __launch_bounds__(128)
+void AttentionMergeGate8(Batch batch, Geometry g, const half *query, const int32_t *indices,
+        float *partialO, float2 *partialML, int firstRow, const half *gate, half *output, int *arrivals) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+    AttentionPartialsTC<256, 8, 128, Batch, 0, half>(batch, g, query, indices, partialO, partialML, firstRow);
+    __syncthreads();
+    __shared__ int last;
+    const int splits = FixedSplits ? FixedSplits : int(gridDim.x);
+    const int tid = threadIdx.x, lane = tid & 31;
+    if (!tid) {
+        const int index = blockIdx.y * gridDim.z + blockIdx.z;
+        unsigned ticket;
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                     : "=r"(ticket) : "l"(arrivals + index) : "memory");
+        last = ticket + 1 == splits;
+        if (last) atomicExch(arrivals + index, 0);
+    }
+    __syncthreads();
+    if (!last) return;
+    const int row = firstRow + blockIdx.y;
+#pragma unroll 1
+    for (int h = tid >> 5; h < 8; h += 4) {
+        const int head = blockIdx.z * 8 + h;
+        const uint64_t slot = uint64_t(row) * g.heads + head;
+        const float2 ml = lane < splits ? partialML[slot * splits + lane] : make_float2(-FLT_MAX, 0.f);
+        const float mx = Max(ml.x);
+        const float weight = ml.x > -FLT_MAX * 0.5f ? __expf(ml.x - mx) : 0.f;
+        const float den = Sum(ml.y * weight);
+        const float inv = den > 0.f ? 1.f / den : 0.f;
+        const auto *values = reinterpret_cast<const float4 *>(partialO + slot * splits * 256);
+#pragma unroll
+        for (int d4 = lane; d4 < 64; d4 += 32) {
+            // Interleave the four independent sums. Issue the loads together
+            // instead of waiting for each split before reading the next one.
+            float4 acc[4] = {};
+#pragma unroll
+            for (int base = 0; base < splits; base += 4) {
+#pragma unroll
+                for (int group = 0; group < 4; ++group) {
+                    const int c = base + group;
+                    if (c >= splits) continue;
+                    const float w = __shfl_sync(0xffffffff, weight, c);
+                    if (w == 0.f) continue; // empty chunks do not write partialO
+                    const float4 v = values[c * 64 + d4];
+                    acc[group].x = fmaf(v.x, w, acc[group].x);
+                    acc[group].y = fmaf(v.y, w, acc[group].y);
+                    acc[group].z = fmaf(v.z, w, acc[group].z);
+                    acc[group].w = fmaf(v.w, w, acc[group].w);
+                }
+            }
+            float4 total = {};
+#pragma unroll
+            for (int group = 0; group < 4; ++group) {
+                total.x += acc[group].x; total.y += acc[group].y;
+                total.z += acc[group].z; total.w += acc[group].w;
+            }
+            const half *src = gate + slot * 512 + 256 + d4 * 4;
+            half *dst = output + slot * 256 + d4 * 4;
+            dst[0] = Qwen4AttentionGate(QsaElem<half>::FromFloat(total.x * inv), src[0]);
+            dst[1] = Qwen4AttentionGate(QsaElem<half>::FromFloat(total.y * inv), src[1]);
+            dst[2] = Qwen4AttentionGate(QsaElem<half>::FromFloat(total.z * inv), src[2]);
+            dst[3] = Qwen4AttentionGate(QsaElem<half>::FromFloat(total.w * inv), src[3]);
+        }
     }
 #endif
 }

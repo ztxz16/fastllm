@@ -273,8 +273,7 @@ template <const fastllm_marlin_moe_types::ScalarTypeId a_type_id,  // A ScalarTy
                                    // with a separate quantization scale
           const bool is_zp_float,  // is zero point of float16 type?
           const bool nvfp4_gate_up = false,  // independent gate/up global scales
-          const bool full_k = false, const bool fold_mxfp4_bias = false, const bool indexed_weights = false, int verify_n = 0, bool fused = false, bool paired_prefix = false, bool split_k_tail_only = false, bool paired_swiglu = false, bool packed_block_fp8 = false, bool stream_expert_weights = false,
-          bool xor_output = false
+          const bool full_k = false, const bool fold_mxfp4_bias = false, const bool indexed_weights = false, int verify_n = 0, bool fused = false, bool paired_prefix = false, bool split_k_tail_only = false, bool paired_swiglu = false, bool packed_block_fp8 = false, bool stream_expert_weights = false
           >
 __device__ __forceinline__ void MarlinBody(
     const int4* __restrict__ A,  // fp16 input matrix of shape mxk
@@ -1927,8 +1926,7 @@ __device__ __forceinline__ void MarlinBody(
   // in fragment layout.
   auto write_result = [&](bool last) {
     int c_gl_stride = prob_n / 8;
-    static_assert(!xor_output || (!m_block_size_8 && thread_n_blocks == 8 && threads == 128));
-    constexpr int c_sh_stride = 2 * thread_n_blocks + (xor_output ? 0 : 1);
+    constexpr int c_sh_stride = 2 * thread_n_blocks + 1;
     int c_gl_wr_delta = c_gl_stride * (threads / (2 * thread_n_blocks));
     constexpr int c_sh_rd_delta =
         c_sh_stride * (threads / (2 * thread_n_blocks));
@@ -1949,9 +1947,6 @@ __device__ __forceinline__ void MarlinBody(
 
     int c_sh_rd = c_sh_stride * (threadIdx.x / (2 * thread_n_blocks)) +
                   (threadIdx.x % (2 * thread_n_blocks));
-    // N128 has 16 int4s per row. XOR the low three row bits into
-    // the vector column. Each read iteration advances by eight rows.
-    if constexpr (xor_output) c_sh_rd ^= (c_sh_rd / c_sh_stride) & 7;
 
     // Each output tile stays within one gate/up half (both are N-tile aligned).
     // Apply the checkpoint global before the first BF16 rounding, rather than
@@ -2001,7 +1996,6 @@ __device__ __forceinline__ void MarlinBody(
         ((c_scalar_t*)sh_red)[idx] = res.x;
         ((c_scalar_t*)sh_red)[idx + 8 * c_sh_stride] = res.y;
       } else {
-        if constexpr (xor_output) idx ^= ((idx / (4 * c_sh_stride)) & 7) * 4;
         ((c_scalar_t2*)sh_red)[idx] = res;
       }
     };
@@ -2060,8 +2054,8 @@ __device__ __forceinline__ void MarlinBody(
             for (int j = 0; j < 8; ++j) {
               float g = __half2float(reinterpret_cast<const half *>(&gate_frag[i])[j]);
               float u = __half2float(reinterpret_cast<const half *>(&up)[j]);
-              // The M8 decode path replaces SwigluRowsHalfVec8Kernel.
-              const float exponent = block_fp8 || m_block_size_8 ? __expf(-g) : expf(-g);
+              // Match SwigluRowsHalfVec8Kernel for paired M8 decode.
+              const float exponent = (block_fp8 || m_block_size_8) ? __expf(-g) : expf(-g);
               reinterpret_cast<half *>(&result)[j] = __float2half_rn((g / (1.f + exponent)) * u);
             }
             const int stride = c_gl_stride / 2;

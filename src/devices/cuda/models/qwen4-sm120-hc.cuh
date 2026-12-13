@@ -1,5 +1,5 @@
 #pragma once
-// SM120: 64 resident blocks own 32 hidden columns each. All row fragments
+// SM89 and SM120: 64 resident blocks own 32 hidden columns each. All row fragments
 // in a cohort share one fetch of the projection and hyper-connection weights.
 struct alignas(128) HcBatch {
     unsigned admission;
@@ -33,7 +33,16 @@ struct HcVerifyScales {
     float down[128], up[128], inject[64], outProj[512];
 };
 
-#if __CUDA_ARCH__ == 1200
+#if QWEN4_VERIFY_MMA
+__device__ __forceinline__ void HcAtomicAddPair(float *dst, float x, float y) {
+#if __CUDA_ARCH__ >= 900
+    atomicAdd(reinterpret_cast<float2 *>(dst), make_float2(x, y));
+#else
+    atomicAdd(dst, x);
+    atomicAdd(dst + 1, y);
+#endif
+}
+
 __device__ __forceinline__ uint4 LoadFp8Fragment(const void *base, int offset) {
     using fp8_fused::DecodeE4m3LowPairU32;
     using fp8_fused::DecodeE4m3HighPairU32;
@@ -51,7 +60,7 @@ void Qwen4Sm120HyperMix(const float *__restrict__ hyper, const half *__restrict_
         float *__restrict__ residual, void *__restrict__ out, float *__restrict__ gates,
         HcBatch *pool, int count, int k, float eps, bool fp16, bool floatBlock, const float *__restrict__ sharedBlock,
         const Q4_GRID_CONSTANT Scales scales) {
-#if __CUDA_ARCH__ == 1200
+#if QWEN4_VERIFY_MMA
     constexpr bool Fp8 = std::is_same_v<Scales, HcVerifyScales>;
     if constexpr (Fp8) {
         // GDN or the expert down projection may still be writing block.
@@ -59,7 +68,9 @@ void Qwen4Sm120HyperMix(const float *__restrict__ hyper, const half *__restrict_
         const auto *base = op ? op + blockIdx.x*8192 : wd + blockIdx.x*2;
         const auto *ptr = op ? base + threadIdx.x*8 : base + (threadIdx.x%256)*512 + (threadIdx.x/256)*128;
         asm volatile("prefetch.global.L2 [%0];" :: "l"(ptr));
+#if __CUDA_ARCH__ >= 900
         cudaGridDependencySynchronize();
+#endif
     }
     const unsigned ticket = VerifyCohort(&pool->admission);
     const int bid = ticket & 63, group = ticket >> 6;
@@ -274,9 +285,9 @@ void Qwen4Sm120HyperMix(const float *__restrict__ hyper, const half *__restrict_
             }
             if (j < 2) {
                 if (m < rows)
-                    atomicAdd(reinterpret_cast<float2 *>(&ws.injection[cur][m][j * 2]), make_float2(dots[0], dots[1]));
+                    HcAtomicAddPair(&ws.injection[cur][m][j * 2], dots[0], dots[1]);
                 if (m + 8 < rows)
-                    atomicAdd(reinterpret_cast<float2 *>(&ws.injection[cur][m + 8][j * 2]), make_float2(dots[2], dots[3]));
+                    HcAtomicAddPair(&ws.injection[cur][m + 8][j * 2], dots[2], dots[3]);
             }
         }
     }
@@ -307,8 +318,7 @@ void Qwen4Sm120HyperMix(const float *__restrict__ hyper, const half *__restrict_
 #pragma unroll
             for(int t=0;t<4;t+=2) {
                 const int row=16*a+r+(t/2)*8, col=warp*16+h*8+j*2;
-                if (row<rows) atomicAdd(reinterpret_cast<float2 *>(&ws.down[cur][row][col]),
-                                        make_float2(sum[h][t],sum[h][t+1]));
+                if (row < rows) HcAtomicAddPair(&ws.down[cur][row][col], sum[h][t], sum[h][t + 1]);
             }
         }
     }
@@ -358,9 +368,11 @@ void Qwen4Sm120HyperMix(const float *__restrict__ hyper, const half *__restrict_
     auto *low = reinterpret_cast<uint4 *>(part);
     if constexpr (Fp8) {
         HcAwait(&ws.downReady[cur],64);
+#if __CUDA_ARCH__ >= 900
         // The next projection can prefetch weights while each CTA builds
         // its own activation tile, avoiding another grid-wide rendezvous.
         cudaTriggerProgrammaticLaunchCompletion();
+#endif
         if (wi && bid<rows && tid<4) {
             const float v=LoadGlobalCgF32Early(&ws.injection[cur][bid][tid]);
             gates[(first+bid)*4+tid]=2.f/(1.f+__expf(-0.25f*__half2float(__float2half_rn(v))));

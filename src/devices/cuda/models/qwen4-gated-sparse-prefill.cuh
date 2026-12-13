@@ -1288,10 +1288,9 @@ static void LaunchUnionPrefill(const T *query, const void *key, const void *valu
                     rows, heads, keyLength, maxPlanPages, keyStride, valueStride, scale, address, gateHeadStride, gateHeadOffset);
         };
         if constexpr (!FP8 && FusedGate && std::is_same_v<T, half>) {
-            const char *mode = std::getenv("FASTLLM_QWEN4_SM89_QSA_PREFILL");
-            const bool usePipeline = mode ? std::strcmp(mode, "1") == 0 :
-                rows == 8192 && heads == 16 && kvHeads == 2;
-            if (usePipeline && FastllmCudaRuntimeArch() == 89) launch(std::true_type{});
+            const bool pipeline = rows == 8192 && heads == 16 && kvHeads == 2 &&
+                                  FastllmCudaRuntimeArch() == 89;
+            if (pipeline) launch(std::true_type{});
             else launch(std::false_type{});
         } else launch(std::false_type{});
     } else {

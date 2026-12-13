@@ -1,3 +1,4 @@
+#include "../models/qwen4-kernel-image.cuh"
 #include "devices/cuda/qwen4-sm120-mma.cuh"
 #include <math_constants.h>
 
@@ -34,7 +35,7 @@ __device__ __forceinline__ uint16_t DFlashFloatToBf16BitsRne(float f) {
 
 __device__ __forceinline__ void DFlashMma884(
         float acc[8], uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200)
     asm volatile(
         "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
         "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};"
@@ -56,7 +57,7 @@ void Sm70DFlashMmaAttn128(
         int * __restrict__ counters,
         __nv_bfloat16 * __restrict__ out,
         int heads, int kvHeads, int rows, int active, int window, float scale, bool asHalf) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200)
     auto encode = [=](float x) {
         const half y = __float2half_rn(x);
         return asHalf ? __half_as_ushort(y) : DFlashFloatToBf16BitsRne(__half2float(y));
@@ -65,7 +66,7 @@ void Sm70DFlashMmaAttn128(
     const int head = blockIdx.x;
     const int split = blockIdx.y;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-#if __CUDA_ARCH__ == 1200
+#if __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200
     const int qp = lane & 3;
     const int rLane = lane >> 2;
 #else
@@ -139,7 +140,7 @@ void Sm70DFlashMmaAttn128(
             const uint4 v3 = okV ? __ldg(reinterpret_cast<const uint4 *>(vSrc + 24)) : make_uint4(0,0,0,0);
 
             float sAcc[8] = {};
-#if __CUDA_ARCH__ == 1200
+#if __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200
             fastllm::q4sm120::mma(sAcc,k0.x,0,k0.y,0,q0.x,q0.y);
             fastllm::q4sm120::mma(sAcc,k0.z,0,k0.w,0,q0.z,q0.w);
             fastllm::q4sm120::mma(sAcc,k1.x,0,k1.y,0,q1.x,q1.y);
@@ -160,7 +161,7 @@ void Sm70DFlashMmaAttn128(
             *reinterpret_cast<uint4 *>(&sm.loop.sV[warp][vTok][vSeg + 16]) = v2;
             *reinterpret_cast<uint4 *>(&sm.loop.sV[warp][vTok][vSeg + 24]) = v3;
 
-#if __CUDA_ARCH__ == 1200
+#if __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200
             sm.loop.sScore[warp][2*qp][rLane] = sAcc[0] * scaleLog2;
             sm.loop.sScore[warp][2*qp+1][rLane] = sAcc[1] * scaleLog2;
 #else
@@ -209,7 +210,7 @@ void Sm70DFlashMmaAttn128(
             }
             __syncwarp();
 
-#if __CUDA_ARCH__ == 1200
+#if __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200
             const unsigned prob = *reinterpret_cast<const unsigned *>(&sm.loop.sP[warp][rLane][2*qp]);
 #pragma unroll
             for (int nt=0; nt<8; ++nt) {
@@ -260,7 +261,7 @@ void Sm70DFlashMmaAttn128(
         for (int nt = 0; nt < 4; ++nt) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-#if __CUDA_ARCH__ == 1200
+#if __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200
                 const int rr = qp*2 + (i&1);
                 const int cc = nt*32 + (i>>1)*8 + rLane;
 #else
@@ -589,6 +590,10 @@ __global__ void MergeDraftRows(const half *partials, const float *lse, OutT *out
     rounded.store(out + (row * heads + head) * 128 + offset);
 }
 #endif
+static bool UseAdaAttention(int heads, int kvHeads, int rows) {
+    return heads == 16 && kvHeads == 2 && rows == 8 && FastllmCudaRuntimeArch() == 89 &&
+           Qwen4HasKernelImage<Sm70DFlashMmaAttn128<8, 5>, 89>();
+}
 } // namespace fastllm_dflash_attention
 
 bool FastllmCudaDFlashGraphAttentionSupported(int heads, int kvHeads, int rows, int window) {
@@ -596,7 +601,8 @@ bool FastllmCudaDFlashGraphAttentionSupported(int heads, int kvHeads, int rows, 
         kvHeads <= 0 || kvHeads > 65535 || heads <= 0 || heads > INT_MAX / 128 ||
         heads % kvHeads != 0 || window < rows || window > INT_MAX - rows)
         return false;
-    if ((FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120)) return true;
+    if (FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120 ||
+        fastllm_dflash_attention::UseAdaAttention(heads, kvHeads, rows)) return true;
 #ifdef FASTLLM_ENABLE_FLASHINFER
     return heads / kvHeads <= 64 / rows && int64_t(rows) * heads *
                fastllm_dflash_attention::SplitCount(window - 1 + rows) * 260 <= INT_MAX &&
@@ -620,7 +626,8 @@ void FastllmCudaDFlashGraphAttention(const fastllm::Data &q, const fastllm::Data
         WriteProposalKv<<<dim3((rows * kvHeads * 16 + 127) / 128, batch), 128, 0, cudaStreamPerThread>>>(
             static_cast<const uint4 *>(k.cudaData), static_cast<const uint4 *>(v.cudaData), cache, rows, kvHeads);
     }
-    if ((FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120)) {
+    if (FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120 ||
+        (batch == 1 && UseAdaAttention(heads, kvHeads, rows))) {
         const int gqa = heads / kvHeads;
         if ((batch == 1 || FastllmCudaRuntimeArch() == 120) && heads == 16 &&
             kvHeads >= 1 && (heads % kvHeads == 0) && rows >= 1 && rows <= 8) {

@@ -33109,6 +33109,8 @@ namespace fastllm {
             dflashHeadDim == 128 && FastllmCudaDFlashGraphAttentionSupported(
                 dflashHeads, dflashKvHeads, blockSize, dflashSlidingWindow);
         const bool greedy = generationConfig.IsSimpleGreedy();
+        const bool fusedSingle = wantFullGraph && qwen4::DecodeFusion::Current().fusedDraftGraph(
+            blockSize, dflashHeads, dflashKvHeads, dflashConvKernelSize);
         const bool wantSelectedGraph = wantFullGraph && !GetLowMemMode() &&
             (voltaDenseHead || (allowDeviceProposal && !greedy));
         const bool useComputeWorkspace = useCudaEmbedding &&
@@ -33160,7 +33162,8 @@ namespace fastllm {
                         const bool bf16Controller = w.dataType == DataType::BFLOAT16 &&
                             Qwen35DFlashControllerProjection(suffix) && FastllmCudaRuntimeArch() == 120;
                         const bool voltaFp16 = wantFullGraph && voltaDenseHead && w.dataType == DataType::FLOAT16;
-                        const bool bf16Down = Qwen35DFlashBf16Down(w) && FastllmCudaRuntimeArch() == 120;
+                        const bool bf16Down = Qwen35DFlashBf16Down(w) &&
+                            (fusedSingle || FastllmCudaRuntimeArch() == 120);
                         if (w.multiDeviceData || w.dataDevice != DataDevice::CUDA || !w.cudaData ||
                             w.dataDeviceIds != std::vector<int>{device} ||
                             (!voltaFp16 && !bf16Controller && !bf16Down && (w.dataType != DataType::NVFP4_BLOCK_16 ||
@@ -33187,6 +33190,12 @@ namespace fastllm {
         }
 
         const bool full = compute && wantFullGraph;
+        const bool fuseDraft = full && fusedSingle;
+        auto projectController = [&](Data &input, Data &w, Data &out, Data *scratch) {
+            if (fuseDraft && w.dataType == NVFP4_BLOCK_16 &&
+                FastllmCudaDFlashProjectDenseFp16Sm70(input, w, out)) return;
+            RunDFlashLinear(input, w, *GetEmptyData(), out, scratch);
+        };
         std::vector<float> tokenValues(blockSize,
                                        (float)dflashMaskTokenId);
         tokenValues[0] = (float)anchorToken;
@@ -33352,9 +33361,15 @@ namespace fastllm {
         Data &candidateTopK = full ? compute->candidates : eagerCandidates;
         Data &selectorHidden = full ? compute->selector : eagerSelector;
         auto runDraft = [&]() {
+            bool haveNorm = false;
             if (useCudaEmbedding) {
                 if (!full) inputIds.ToDevice(DataDevice::CUDA, {device}, true);
-                Embedding(inputIds, *draftEmbedWeight, embeddingOutput);
+#if !defined(USE_ROCM)
+                haveNorm = fuseDraft && qwen4::FastllmSm70DraftEmbedRmsNormBf16(
+                    inputIds, *draftEmbedWeight, weight["dflash.layers.0.input_layernorm.weight"],
+                    dflashRmsNormEps, hiddenStates, compute->layers[0].normalized);
+#endif
+                if (!haveNorm) Embedding(inputIds, *draftEmbedWeight, embeddingOutput);
             } else {
                 // Keep the host table in the target path's established type.
                 // Alternating the full 248k x hidden table between FP16 and BF16
@@ -33379,7 +33394,7 @@ namespace fastllm {
             if (compute) {
                 // BF16 embedding weights can produce FP32 output. Keep that
                 // allocation separate from the fixed-width BF16 graph input.
-                ToDataType(embeddingOutput, hiddenStates, DataType::BFLOAT16);
+                if (!haveNorm) ToDataType(embeddingOutput, hiddenStates, DataType::BFLOAT16);
             } else if (hiddenStates.dataType != DataType::BFLOAT16) {
                 ToDataType(hiddenStates, DataType::BFLOAT16);
             }
@@ -33427,16 +33442,16 @@ namespace fastllm {
                 Data &normalized = buffers.normalized, &attentionDynamic = buffers.attentionDynamic;
                 Data &attentionInput = buffers.attentionInput;
                 Data &query = buffers.query, &key = buffers.key, &value = buffers.value, &mergedQkv = buffers.mergedQkv;
+                bool wroteKv = false;
                 auto runPrefix = [&]() {
                     // Serving reuses its outer graph. A BLAS plan miss on another worker
                     // must not start nested candidate timing captures.
                     GraphCaptureScope capturePolicy(!generationConfig.causalServingCache);
-                    RMSNorm(hiddenStates, weight[prefix + "input_layernorm.weight"],
-                            dflashRmsNormEps, normalized);
-                    RunDFlashLinear(normalized,
-                           weight[prefix +
-                                  "attention_conv.kernel_projection.weight"],
-                           *GetEmptyData(), attentionDynamic, compute ? &buffers.halfAttentionDynamic : nullptr);
+                    if (!haveNorm) {
+                        RMSNorm(hiddenStates, weight[prefix + "input_layernorm.weight"], dflashRmsNormEps, normalized);
+                    }
+                    projectController(normalized, weight[prefix + "attention_conv.kernel_projection.weight"],
+                                      attentionDynamic, compute ? &buffers.halfAttentionDynamic : nullptr);
                     bool fusedQkvPrepared = false;
                     auto mergedQkvIt = weight.weight.find(
                         prefix + "self_attn.mergeqkv.weight");
@@ -33463,13 +33478,16 @@ namespace fastllm {
                                 {item.second, blockSize, dflashHeadDim});
                             item.first->Allocate(false);
                         }
-                        fusedQkvPrepared = FastllmCudaDFlashPrepareQKV(
+                        const auto *view = fuseDraft && FastllmCudaDFlashCanWriteProposalKv(1)
+                            ? static_cast<const FastllmDFlashKvView *>(compute->kvViews.cudaData) + layerIndex : nullptr;
+                        fusedQkvPrepared = FastllmCudaDFlashPrepareQKVFused(
                             mergedQkv,
                             weight[prefix + "self_attn.q_norm.weight"],
                             weight[prefix + "self_attn.k_norm.weight"],
                             positions, dflashRopeInvFreq,
                             query, key, value, blockSize, dflashHeads,
-                            dflashKvHeads, dflashHeadDim, dflashRmsNormEps);
+                            dflashKvHeads, dflashHeadDim, dflashRmsNormEps, view, blockSize);
+                        wroteKv = view && fusedQkvPrepared;
                         if (!fusedQkvPrepared) {
                             computeCompatible = false;
                             for (Data *output : {&query, &key, &value}) {
@@ -33544,7 +33562,7 @@ namespace fastllm {
                     FastllmCudaDFlashGraphAttention(query, key, value,
                         static_cast<const FastllmDFlashKvView *>(compute->kvViews.cudaData) + layerIndex,
                         compute->attentionScratch, buffers.tailInput, runtimeBlockSize, dflashSlidingWindow,
-                        1.0f / std::sqrt((float)dflashHeadDim));
+                        1.0f / std::sqrt((float)dflashHeadDim), 1, wroteKv);
                     tailInput = &buffers.tailInput;
                 } else {
                     Data &keyCache = context.draftKeyValues[layerIndex].first;
@@ -33623,15 +33641,15 @@ namespace fastllm {
                     RunDFlashLinear(*tailInput,
                            weight[prefix + "self_attn.o_proj.weight"],
                            *GetEmptyData(), attentionOutput, compute ? &buffers.halfOutput : nullptr);
-                    dynamicConvolve(attentionOutput, attentionDynamic,
-                        weight[prefix + "attention_conv.base_kernel"], 1, buffers.convolvedAttention, &hiddenStates);
-
-                    RMSNorm(hiddenStates,
-                            weight[prefix + "post_attention_layernorm.weight"],
-                            dflashRmsNormEps, normalized);
-                    RunDFlashLinear(normalized,
-                           weight[prefix + "mlp_conv.kernel_projection.weight"],
-                           *GetEmptyData(), mlpDynamic, compute ? &buffers.halfMlpDynamic : nullptr);
+                    auto &postNorm = weight[prefix + "post_attention_layernorm.weight"];
+                    auto &base = weight[prefix + "attention_conv.base_kernel"];
+                    if (!fuseDraft || !FastllmCudaDFlashConvAddRmsNorm(attentionOutput, attentionDynamic, base,
+                            hiddenStates, postNorm, normalized, blockSize, dflashConvGroupSize, dflashRmsNormEps)) {
+                        dynamicConvolve(attentionOutput, attentionDynamic, base, 1, buffers.convolvedAttention, &hiddenStates);
+                        RMSNorm(hiddenStates, postNorm, dflashRmsNormEps, normalized);
+                    }
+                    projectController(normalized, weight[prefix + "mlp_conv.kernel_projection.weight"],
+                                      mlpDynamic, compute ? &buffers.halfMlpDynamic : nullptr);
                     auto gateupCheckIt = weight.weight.find(prefix + "mlp.gateup_proj.weight");
                     const bool canFp16Mlp = (devices.size() <= 1) && gateupCheckIt != weight.weight.end() &&
                         isNvfp4Draft(gateupCheckIt->second);
@@ -33655,7 +33673,11 @@ namespace fastllm {
                     if (!pairedTpMlp) {
                         Data &gate = buffers.gate, &up = buffers.up, &gateup = buffers.gateup;
                         bool fusedGateupPrepared = false;
-                        if (gateupIt != weight.weight.end()) {
+                        if (fuseDraft && gateupIt != weight.weight.end() && downIt != weight.weight.end() &&
+                            Qwen35DFlashBf16Down(downIt->second) && gateupIt->second.dataType == NVFP4_BLOCK_16 &&
+                            FastllmCudaDFlashProjectSwigluDenseFp16Sm70(mlpInput, gateupIt->second, gate)) {
+                            fusedGateupPrepared = true;
+                        } else if (gateupIt != weight.weight.end()) {
                             if (compute)
                                 RunDFlashLinear(mlpInput, gateupIt->second, *GetEmptyData(), gateup,
                                                 &buffers.halfGateup);
@@ -33705,8 +33727,19 @@ namespace fastllm {
                 };
                 auto runMlpTail = [&]() {
                     GraphCaptureScope capturePolicy(!generationConfig.causalServingCache);
-                    dynamicConvolve(mlpOutput, mlpDynamic,
-                        weight[prefix + "mlp_conv.base_kernel"], 1, buffers.convolvedMlp, &hiddenStates);
+                    auto &base = weight[prefix + "mlp_conv.base_kernel"];
+                    haveNorm = false;
+                    if (fuseDraft) {
+                        const int next = layerIndex + 1;
+                        Data &nextWeight = next == dflashLayers ? weight["dflash.norm.weight"]
+                            : weight["dflash.layers." + std::to_string(next) + ".input_layernorm.weight"];
+                        Data &out = next == dflashLayers ? buffers.normalized : compute->layers[next].normalized;
+                        haveNorm = FastllmCudaDFlashConvAddRmsNorm(mlpOutput, mlpDynamic, base, hiddenStates,
+                            nextWeight, out, blockSize, dflashConvGroupSize, dflashRmsNormEps);
+                    }
+                    if (!haveNorm) {
+                        dynamicConvolve(mlpOutput, mlpDynamic, base, 1, buffers.convolvedMlp, &hiddenStates);
+                    }
                 };
                 if (compute && compute->tpBackbone) {
                     buffers.tail.Run(runTail, useComputeGraphs);
@@ -33737,11 +33770,12 @@ namespace fastllm {
                 compute->logged = true;
             }
 
-            RMSNorm(hiddenStates, weight["dflash.norm.weight"],
-                    dflashRmsNormEps, hiddenStates);
+            if (!haveNorm) {
+                RMSNorm(hiddenStates, weight["dflash.norm.weight"], dflashRmsNormEps, hiddenStates);
+            }
+            Data &normed = haveNorm ? compute->layers.back().normalized : hiddenStates;
             Data slotHidden;
-            Split(hiddenStates, 1, 1, runtimeBlockSize, slotHidden);
-
+            Split(normed, 1, 1, runtimeBlockSize, slotHidden);
             // FastLLM's BF16 linear uses a latency-oriented GEMV path below eight
             // rows.  That path is a poor fit for the 248k-vocabulary lm_head: for
             // DFlash B<=8 it launches one reduction block per vocabulary row.
@@ -33750,13 +33784,13 @@ namespace fastllm {
             const int lmHeadRows = std::max(8, blockSize);
             Data lmHeadHidden;
             if (blockSize == lmHeadRows) {
-                Copy(hiddenStates, lmHeadHidden);
+                Copy(normed, lmHeadHidden);
             } else {
                 Data zeroRow, padding;
-                Split(hiddenStates, 1, 0, 1, zeroRow);
+                Split(normed, 1, 0, 1, zeroRow);
                 Mul(zeroRow, 0.0f, zeroRow);
                 Repeat(zeroRow, 1, lmHeadRows - blockSize, padding);
-                Cat(hiddenStates, padding, 1, lmHeadHidden);
+                Cat(normed, padding, 1, lmHeadHidden);
             }
 
             std::vector<int> draftDevices =

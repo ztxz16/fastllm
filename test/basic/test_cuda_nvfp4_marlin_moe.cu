@@ -16,7 +16,6 @@
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -79,8 +78,7 @@ struct Fixture {
 };
 static void Run(Fixture &f, int m, int topk, float limit = 0.0f,
                 float amplitude = .15f, bool expectMarlin = true, bool spreadRoutes = false, bool w4a8 = false,
-                std::vector<uint16_t> *firstRow = nullptr, int referenceStride = 1,
-                std::vector<uint16_t> *allRows = nullptr) {
+                std::vector<uint16_t> *firstRow = nullptr, int referenceStride = 1) {
     const int H=f.hidden,I=f.intermediate,E=f.experts;
     bool bf16 = f.weights[2]->dataType == DataType::NVFP4_BLOCK_16_E4M3_PACKED;
     DataType dtype = bf16 ? DataType::BFLOAT16 : DataType::FLOAT16;
@@ -129,7 +127,6 @@ static void Run(Fixture &f, int m, int topk, float limit = 0.0f,
         half v; std::memcpy(&v,&bits,2); return __half2float(v);
     };
     Cuda(cudaMemcpy(actual.data(),y.cudaData,actual.size()*2,cudaMemcpyDeviceToHost));
-    if (allRows) *allRows = actual;
     if (firstRow) {
         if (firstRow->empty()) {
             firstRow->assign(actual.begin(), actual.begin() + H);
@@ -754,32 +751,14 @@ int main(int argc, char **argv) { try {
     FastllmCudaSetDevice(0); SetThreads(4);
     if (argc == 2 && std::strcmp(argv[1], "--sm89-qwen4") == 0) {
         if (prop.major != 8 || prop.minor != 9 || prop.multiProcessorCount != 128) return 77;
-        std::vector<uint16_t> reference[3];
-        for (int mode = 0; mode <= 5; ++mode) {
-            // Options are cached when each layer is repacked. Recreate identical weights.
-            const auto set = [](const char *key, int value) {
-#ifdef _WIN32
-                Check(_putenv_s(key, std::to_string(value).c_str()) == 0, "set option failed");
-#else
-                Check(setenv(key, std::to_string(value).c_str(), 1) == 0, "set option failed");
-#endif
-            };
-            set("FASTLLM_QWEN4_SM89_MOE_PREFILL", mode);
-            set("FASTLLM_QWEN4_SM89_MOE_DECODE", mode <= 2 ? mode : 0);
-            Fixture f(43, false, true, 2048, 512, 16, true, true);
-            int i = 0;
-            // Cover direct routes, grouped split-K and a long prefix plus split-K tail.
-            for (int rows : {8, 32, 777}) {
-                if (mode > 2 && rows <= 32) { ++i; continue; }
-                std::vector<uint16_t> bits;
-                Run(f, rows, 8, 0.f, .15f, true, true, false, nullptr, rows - 1, &bits);
-                if (mode == 0) reference[i] = bits;
-                else Check(reference[i] == bits, "SM89 NVFP4 output differs from the original Marlin path");
-                ++i;
-            }
-            FastllmCudaReleaseMergeMOEVllmMarlinCache(f.weights[2]);
-        }
-        std::puts("SM89 Qwen4 NVFP4 Marlin PASS"); return 0;
+        Fixture f(43, false, true, 2048, 512, 16, true, true);
+        // Direct and grouped decode, fallback, then the four-stage prefill.
+        // Run checks sampled rows against FP64 and replays the full CUDA graph.
+        for (int rows : {8, 32, 777, 8192})
+            Run(f, rows, 8, 0.f, .15f, true, true, false, nullptr, rows - 1);
+        FastllmCudaReleaseMergeMOEVllmMarlinCache(f.weights[2]);
+        std::puts("SM89 Qwen4 NVFP4 Marlin PASS");
+        return 0;
     }
     if (argc == 1) {
         CheckPlanarSubnormalScales();

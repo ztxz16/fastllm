@@ -2719,6 +2719,23 @@ void LaunchAttentionTC(const AttentionCase &c) {
             using PackT = std::decay_t<decltype(pack)>;
             for (int first = pack.first; first < pack.first + pack.rows;) {
                 const int count = std::min(65535, pack.first + pack.rows - first);
+                if constexpr (D == 256 && H == 8 && Chunk == 128 && std::is_same_v<T, half>) {
+                    if (count == 8 && c.g.heads == 16 && c.g.keyHeads == 2 && splits <= 32 &&
+                        c.kvType == fastllm::FLOAT16 && FastllmCudaRuntimeArch() == 89 &&
+                        Qwen4HasKernelImage<AttentionMergeGate8<PackT>, 89>()) {
+                        if (auto *counters = FastllmCudaSplitKGraphCounters::Scope::Take(count * c.g.keyHeads)) {
+                            auto fused = [&](auto n) {
+                                AttentionMergeGate8<PackT, decltype(n)::value>
+                                    <<<dim3(splits, count, c.g.keyHeads), 128, 0, cudaStreamPerThread>>>(
+                                        pack, c.g, qPtr, c.indices, partialO, partialML, first, gPtr, oPtr, counters);
+                            };
+                            if (splits == 17) fused(std::integral_constant<int, 17>{});
+                            else fused(std::integral_constant<int, 0>{});
+                            first += count;
+                            continue;
+                        }
+                    }
+                }
                 auto attend = [&](auto fp8) {
                     AttentionTC<D, H, Chunk, PackT, decltype(fp8)::value, T>
                         <<<dim3(splits, count, c.g.keyHeads * tiles), 128, 0, cudaStreamPerThread>>>(

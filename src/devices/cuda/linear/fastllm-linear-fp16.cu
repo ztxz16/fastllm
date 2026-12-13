@@ -396,11 +396,6 @@ __global__ void FastllmGemvFp16Fp16Kernel2MultiRow(
 namespace {
     constexpr int FASTLLM_HALF_MULTI_LINEAR_MAX = 4;
 
-    bool Sm89ProjectionEnabled(const char *name, bool defaultEnabled = false) {
-        const char *value = std::getenv(name);
-        return value ? std::strcmp(value, "1") == 0 : defaultEnabled;
-    }
-
     // This is the exact small-batch native GEMV above with blockIdx.x spread
     // across several independent weights. A CTA still owns one output row,
     // so its products, compensated tree and final FP16 rounding are unchanged.
@@ -4364,13 +4359,9 @@ bool FastllmCudaHalfMultiLinear(
     }
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
     const int arch = FastllmCudaRuntimeArch();
-    const bool sm89Decode = arch == 89 && columns == 2048 &&
-        ((count == 4 && operation.widths[0] == 8192 && operation.widths[1] == 4096 &&
-          operation.widths[2] == 32 && operation.widths[3] == 32) ||
-         (count == 3 && operation.widths[0] == 8192 && operation.widths[1] == 512 &&
-          operation.widths[2] == 512));
-    if (sm89Decode && rows == 8 && !fastllm::kernels::Enabled() &&
-        Sm89ProjectionEnabled("FASTLLM_CUDA_SM89_MULTI_WARP", true)) {
+    // Eight warps reduce eight independent rows. Only the input stride
+    // is fixed. Output widths are read from the projection descriptors.
+    if (arch == 89 && rows == 8 && columns == 2048 && count >= 3 && !fastllm::kernels::Enabled()) {
         LaunchHalfMultiLinear<8, true>(operation);
         return cudaGetLastError() == cudaSuccess;
     }
@@ -4420,7 +4411,7 @@ bool FastllmCudaHalfMultiLinear(
                         }
                         const int vecs = operation.total / 8;
                         const dim3 splitGrid((vecs + 255) / 256, rows);
-                        if (sm89Decode && rows == 32 && Sm89ProjectionEnabled("FASTLLM_CUDA_SM89_MULTI_SPLIT", true)) {
+                        if (arch == 89 && rows == 32) {
                             FastllmSplitPackedRowsHalfVec8Kernel<true><<<splitGrid, 256, 0, cudaStreamPerThread>>>(
                                 packedOut, spec, rows);
                         } else {

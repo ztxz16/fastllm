@@ -9,14 +9,14 @@ namespace fastllm::qwen4 {
 class DecodeFusion {
     int arch;
     explicit DecodeFusion(int arch) : arch(arch) {}
-    static bool hasNativeSm75Kernels();
+    static bool hasNativeFusionKernels(int arch);
 public:
     static DecodeFusion Current();
     // A local HC cohort owns at most two M16 fragments. Grouped down
     // can reuse the routes of up to eight M8 tiles in one launch.
     static constexpr int fp8HcRows = 32;
     static constexpr int fp8SharedRows = 64;
-    bool hasLocalKernels() const { return arch == 70 || arch == 75 || arch == 120; }
+    bool hasLocalKernels() const { return arch == 70 || arch == 75 || arch == 89 || arch == 120; }
 
     static bool NeedsHalfProjections(const std::vector<int> &devices, DataType format);
     bool peerDraftHead(int world) const { return arch == 70 && (world == 2 || world == 4); }
@@ -29,7 +29,10 @@ public:
     bool peerPrepack(int rows, int hidden) const {
         return peerTransport() && rows > 0 && rows <= 8 && hidden == 2048;
     }
-    bool privateGraphTemps() const { return arch == 120; }
+    bool privateGraphTemps() const { return arch == 89 || arch == 120; }
+    bool fusedDraftGraph(int rows, int heads, int kvHeads, int convKernel) const {
+        return arch == 89 && rows == 8 && heads == 16 && kvHeads == 2 && convKernel == 2;
+    }
     bool groupSingleDraft() const { return hasLocalKernels(); }
     bool separateDraftRegion() const { return !hasLocalKernels(); }
     int exactVerifyRows() const { return hasLocalKernels() ? 7 : 8; }
@@ -47,7 +50,7 @@ public:
                groups == 4 && kernel == 4 && ngram == 3 && dim >= 128 && dim <= 4096 && dim % 64 == 0;
     }
     bool gdnVerifyConvolved(size_t requests, int rows) const {
-        return arch == 75 && requests == 1 && rows == 8;
+        return (arch == 75 || arch == 89) && requests == 1 && rows == 8;
     }
     bool gdnVerify(DataType input, DataType activation, bool local, size_t requests,
                    int keys, int values, int keyDim, int valueDim) const {

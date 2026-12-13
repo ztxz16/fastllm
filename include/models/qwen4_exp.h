@@ -703,9 +703,6 @@ namespace fastllm {
         int pinnedPleDevice = -1;
         bool pinnedPleTried = false;
         bool EnsurePinnedPleContext(int device);
-        std::mutex plePrefillMutex;
-        std::shared_ptr<PinnedInputStaging> plePrefillBuffers[2];
-        unsigned nextPlePrefillBuffer = 0;
 #endif
         std::vector<int64_t> pleHeadVocabSizes;
         std::vector<int64_t> pleHeadOffsets;
