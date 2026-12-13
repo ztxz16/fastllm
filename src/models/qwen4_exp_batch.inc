@@ -194,6 +194,26 @@ struct Qwen4ExpModel::BatchedRequest {
     bool verify = false;
     int resultIndex = 0;
 
+    // Native MTP and DFlash can stage IDs on device before the host prefix
+    // is available. Only the PLE owner advances the n-gram history.
+    void PublishProposalPrefix(int eos, bool ownsPleHistory = true) {
+        const auto &ids = state->mtpState->proposals;
+        AssertInFastLLM(tokens.size() >= ids.size() + 1, "Qwen4 proposal prefix length mismatch.");
+        std::copy(ids.begin(), ids.end(), tokens.begin() + 1);
+        if (input.cpuData)
+            std::copy(ids.begin(), ids.end(), reinterpret_cast<float *>(input.cpuData) + 1);
+        if (!state->deferredPinnedPleAdvance) return;
+        if (ownsPleHistory) {
+            int p1 = state->previousToken1 < 0 ? eos : state->previousToken1;
+            int p2 = state->previousToken2 < 0 ? eos : state->previousToken2;
+            for (int tok : tokens) AdvancePLEHistory(tok, eos, p1, p2);
+            state->previousToken1 = p1;
+            state->previousToken2 = p2;
+        }
+        state->processedTokens.insert(state->processedTokens.end(), tokens.begin(), tokens.end());
+        state->deferredPinnedPleAdvance = false;
+    }
+
     int DraftGraphRows(int validRows) const {
         return std::max(validRows, state->mtpState->proposals.empty() ? Qwen4MtpDraftsPerStep() + 1 : 1);
     }
@@ -3266,23 +3286,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
                     auto &r = *requests[i];
                     auto &mtp = *r.state->mtpState;
                     mtp.proposals = tp.sharedMaterializedProposals[i];
-                    auto *idFloats = reinterpret_cast<float *>(r.input.cpuData);
-                    for (size_t k = 0; k < mtp.proposals.size(); ++k) {
-                        r.tokens[k + 1] = mtp.proposals[k];
-                        if (idFloats) idFloats[k + 1] = float(mtp.proposals[k]);
-                    }
-                    if (r.state->deferredPinnedPleAdvance) {
-                        if (threadTpRank == 0) {
-                            int p1 = r.state->previousToken1 < 0 ? eosToken : r.state->previousToken1;
-                            int p2 = r.state->previousToken2 < 0 ? eosToken : r.state->previousToken2;
-                            for (int tok : r.tokens) AdvancePLEHistory(tok, eosToken, p1, p2);
-                            r.state->previousToken1 = p1;
-                            r.state->previousToken2 = p2;
-                        }
-                        r.state->processedTokens.insert(r.state->processedTokens.end(),
-                            r.tokens.begin(), r.tokens.end());
-                        r.state->deferredPinnedPleAdvance = false;
-                    }
+                    r.PublishProposalPrefix(eosToken, threadTpRank == 0);
                     if (threadTpRank == 0 && dflash && mtp.dflashSession) {
                         dflash->ClearPendingProposal(*mtp.dflashSession);
                     }
@@ -3300,21 +3304,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
                             FastllmCudaEventSynchronize(pv.readyEvent);
                         }
                         mtp.proposals.assign(pv.hostTokens, pv.hostTokens + pv.slots);
-                        auto *idFloats = reinterpret_cast<float *>(r.input.cpuData);
-                        for (int k = 0; k < pv.slots; ++k) {
-                            r.tokens[k + 1] = mtp.proposals[k];
-                            if (idFloats) idFloats[k + 1] = float(mtp.proposals[k]);
-                        }
-                        if (r.state->deferredPinnedPleAdvance) {
-                            int p1 = r.state->previousToken1 < 0 ? eosToken : r.state->previousToken1;
-                            int p2 = r.state->previousToken2 < 0 ? eosToken : r.state->previousToken2;
-                            for (int tok : r.tokens) AdvancePLEHistory(tok, eosToken, p1, p2);
-                            r.state->previousToken1 = p1;
-                            r.state->previousToken2 = p2;
-                            r.state->processedTokens.insert(r.state->processedTokens.end(),
-                                r.tokens.begin(), r.tokens.end());
-                            r.state->deferredPinnedPleAdvance = false;
-                        }
+                        r.PublishProposalPrefix(eosToken);
                         if (dflash && mtp.dflashSession) dflash->ClearPendingProposal(*mtp.dflashSession);
                         tp.sharedMaterializedProposals[i] = mtp.proposals;
                     }
@@ -3326,16 +3316,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
                         auto &r = *requests[i];
                         auto &mtp = *r.state->mtpState;
                         mtp.proposals = tp.sharedMaterializedProposals[i];
-                        auto *idFloats = reinterpret_cast<float *>(r.input.cpuData);
-                        for (size_t k = 0; k < mtp.proposals.size(); ++k) {
-                            r.tokens[k + 1] = mtp.proposals[k];
-                            if (idFloats) idFloats[k + 1] = float(mtp.proposals[k]);
-                        }
-                        if (r.state->deferredPinnedPleAdvance) {
-                            r.state->processedTokens.insert(r.state->processedTokens.end(),
-                                r.tokens.begin(), r.tokens.end());
-                            r.state->deferredPinnedPleAdvance = false;
-                        }
+                        r.PublishProposalPrefix(eosToken, false);
                     }
                 }
             }
@@ -3584,21 +3565,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
                         FastllmCudaEventSynchronize(pv.readyEvent);
                     }
                     mtp.proposals.assign(pv.hostTokens, pv.hostTokens + pv.slots);
-                    auto *idFloats = reinterpret_cast<float *>(r.input.cpuData);
-                    for (int k = 0; k < pv.slots; ++k) {
-                        r.tokens[k + 1] = mtp.proposals[k];
-                        if (idFloats) idFloats[k + 1] = float(mtp.proposals[k]);
-                    }
-                    if (r.state->deferredPinnedPleAdvance) {
-                        int p1 = r.state->previousToken1 < 0 ? eosToken : r.state->previousToken1;
-                        int p2 = r.state->previousToken2 < 0 ? eosToken : r.state->previousToken2;
-                        for (int tok : r.tokens) AdvancePLEHistory(tok, eosToken, p1, p2);
-                        r.state->previousToken1 = p1;
-                        r.state->previousToken2 = p2;
-                        r.state->processedTokens.insert(r.state->processedTokens.end(),
-                            r.tokens.begin(), r.tokens.end());
-                        r.state->deferredPinnedPleAdvance = false;
-                    }
+                    r.PublishProposalPrefix(eosToken);
                     dflash->ClearPendingProposal(*mtp.dflashSession);
                 }
 #endif
@@ -3725,21 +3692,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
         if (usedAsyncProposal[i]) {
             const auto &pv = asyncViews[i];
             mtp.proposals.assign(pv.hostTokens, pv.hostTokens + pv.slots);
-            auto *idFloats = reinterpret_cast<float *>(r.input.cpuData);
-            for (int k = 0; k < pv.slots; ++k) {
-                r.tokens[k + 1] = mtp.proposals[k];
-                if (idFloats) idFloats[k + 1] = float(mtp.proposals[k]);
-            }
-            if (r.state->deferredPinnedPleAdvance) {
-                int p1 = r.state->previousToken1 < 0 ? eosToken : r.state->previousToken1;
-                int p2 = r.state->previousToken2 < 0 ? eosToken : r.state->previousToken2;
-                for (int tok : r.tokens) AdvancePLEHistory(tok, eosToken, p1, p2);
-                r.state->previousToken1 = p1;
-                r.state->previousToken2 = p2;
-                r.state->processedTokens.insert(r.state->processedTokens.end(),
-                    r.tokens.begin(), r.tokens.end());
-                r.state->deferredPinnedPleAdvance = false;
-            }
+            r.PublishProposalPrefix(eosToken);
             dflash->ClearPendingProposal(*mtp.dflashSession);
         }
 #endif
