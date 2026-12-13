@@ -335,15 +335,15 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [LOAD-04](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#budget) | 每卡 CPU 常驻权重预算 | 已接入每 rank 完整张量预算 | [用户回传](#load-v100-first)单卡恰好达标、完整张量跨过预算、候选耗尽均通过 | 验收成功 | TP4 各 rank 分片预算见 LOAD-06 |
 | [LOAD-05](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#filter) | 参数名筛选与本地卸载清单 | 已接入完整名称片段筛选 | [首轮](#load-v100-first)重叠名称、候选耗尽和无匹配通过，[第三轮](#load-v100-real)匹配充足时按预算停止通过 | 验收成功 | 真实 Qwen3-4B 按 Gate/Up 过滤，单卡选中 3 项、TP4 每 rank 11 项 |
 | [LOAD-06](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#tp) | TP 各 rank 的 CPU 权重分片 | 已接入 TP 本地分片 | [用户回传](#load-v100-tp4)TP4 初始化 9/9，逐 rank 清单、分片内容、预算和放置通过 | 验收成功 | 仅涵盖初始化，分组推理另见 LOAD-20 |
-| [LOAD-07](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#dp) | 普通 DP 各副本的 CPU 常驻权重 | 已接入独立进程 DP 副本 | [用户回传](#load-v100-dp)DP4、DP2×TP2 副本覆盖、各 rank 权重集合和生成通过 | 部分验收 | 补预算加名称筛选和各副本分片内容的逐字节对照 |
-| [LOAD-08](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#attention-ep) | Attention DP/EP 各 rank 的 CPU 常驻权重 | 已接入 Qwen2 MoE Attention DP/EP | [用户回传](#load-v100-tp4)EP4 专家归属、E2 筛选及无匹配 rank 正常运行 | 部分验收 | 补仅预算配置和复制权重、本地专家的逐张量内容 |
+| [LOAD-07](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#dp) | 普通 DP 各副本的 CPU 常驻权重 | 已接入独立进程 DP 副本 | [首轮](#load-v100-dp)副本生成通过，[第六轮](#load-v100-multi)DP4、DP2×TP2 放置 12/12 | 验收成功 | 含仅预算、预算加名称筛选和各副本分片逐字节对照 |
+| [LOAD-08](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#attention-ep) | Attention DP/EP 各 rank 的 CPU 常驻权重 | 已接入 Qwen2 MoE Attention DP/EP | [首轮](#load-v100-tp4)E2 筛选通过，[第六轮](#load-v100-multi)EP4 放置 6/6，逐张量内容通过 | 验收成功 | 两层各 12 个专家，核对本地专家、复制权重和无匹配 rank |
 | [LOAD-09](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-cpu) | 无磁盘层的 CPU 分页专家存储 | 已接入单卡 Qwen2 MoE 完整主机缓存 | [第四轮](#load-v100-paging)4 层共 16 行预算恰好足够，CPU 全行摘要通过，少 1 行拒绝 | 验收成功 | 限 4 层等价容量边界，原 2 层 8 行见 LOAD-09A |
 | [LOAD-09A](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-cpu) | 两层 8 行无磁盘主机容量示例 | 沿用单卡专家分页 | [第五轮](#load-v100-limits)全显存基线、8 行成功和 7 行拒绝均通过 | 验收成功 | 两层各 4 行，单行 336 字节 |
 | [LOAD-10](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-single-gpu) | 专家分页的单卡启动限制 | 入口和 worker 均校验本端拓扑 | [第四轮](#load-v100-paging)磁盘开关两侧的 TP、DP、PP、Attention DP、EP 分别拒绝，双卡 worker 读权重前拒绝，合法单卡启动通过 | 验收成功 | PP 通过配置字段校验，未启动 PP 服务 |
 | [LOAD-11](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-disk) | 磁盘层开启时的初始专家放置 | 已接入专家磁盘层和部分主机驻留 | [第四轮](#load-v100-paging)CPU 全量和部分驻留时，初始内容、GPU 槽及完整磁盘字节均通过 | 验收成功 | 4 层，每层 4 个专家 |
 | [LOAD-12](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#cache-restart) | 原模型重启复用专家磁盘缓存 | 已接入原子发布与重启恢复 | [第四轮](#load-v100-paging)同路径重启命中原缓存，未读源专家，恢复的全部 CPU 行摘要和生成均通过 | 验收成功 | 对照原始权重及全显存基线 |
 | [LOAD-13](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#cache-stale) | 替换源权重后的专家缓存失效 | 已接入源文件版本校验 | [第四轮](#load-v100-paging)同路径替换首层 E2 后使用新缓存，CPU 中 E2 摘要、磁盘字节及新基线生成通过 | 验收成功 | 旧缓存保留且内容不变 |
-| [LOAD-14](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#runtime) | 推理时读取 CPU 常驻权重（单卡、多卡并行及 PD 分离） | 已接入 Qwen 进程 Eager 和单卡稠密 Qwen3 线程 Eager | [用户回传](#load-v100-tp4)单卡、TP4、EP4 生成对照及 TP4 预取复核通过，[普通 DP](#load-v100-dp) 两种拓扑通过，[线程 Eager](#load-v100-batch-retry) 12/12 | 部分验收 | 补 PD 实际前向及各路径缺少的取证 |
+| [LOAD-14](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#runtime) | 推理时读取 CPU 常驻权重（单卡、多卡并行及 PD 分离） | 已接入 Qwen 进程 Eager 和单卡稠密 Qwen3 线程 Eager | [单卡、TP4 和 EP4](#load-v100-tp4)、[普通 DP](#load-v100-dp)、[线程 Eager](#load-v100-batch-retry) 通过，[第六轮](#load-v100-multi)补齐三种四卡拓扑读取证据 | 部分验收 | 补 P/D 实际前向和分端读取证据 |
 | [LOAD-15](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-prefill-only) | PD 仅 P 开启专家分页 | 已接入按 P/D 各自配置启动 | [用户回传复测](#load-v100-pd-retry) P 单卡分页、D 双 rank 默认放置，两端就绪 | 验收成功 | 限两处代表权重，完整清单见 LOAD-17A |
 | [LOAD-16](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-decode-only) | PD 仅 D 开启分组卸载 | 已接入按 P/D 各自配置启动 | [用户回传复测](#load-v100-pd-retry) D 第 3 层 Attention 权重在 CPU，P 默认放置，两端就绪 | 验收成功 | 限两处代表权重，完整清单见 LOAD-17A |
 | [LOAD-17](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-mixed-modes) | P 按预算筛选专家，D 按组卸载 | 已接入 P/D 独立模式 | [用户回传复测](#load-v100-pd-retry) 第 0 层目标专家仅 P 卸载，第 3 层目标 Attention 仅 D 卸载 | 验收成功 | 限两处代表权重，完整清单见 LOAD-17A |
@@ -352,7 +352,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [LOAD-19](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#pd-paging-topology) | PD 专家分页按开启端校验单卡限制 | 已接入服务本地拓扑校验 | [用户回传复测](#load-v100-pd-retry) P 单卡分页就绪，D 因 TP=2 在读取权重前拒绝分页 | 验收成功 | 与 LOAD-15 的 D 默认模式对照 |
 | [LOAD-20](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#group-prefetch) | 分组默认预取、`--offload-prefetch-step` 步长和触发时机对齐 vLLM | 已接入按实际卸载层推进预取 | [第三轮](#load-v100-real)单卡及 TP4 的 36 层默认步长、显式 1/2 的顺序与地址及负步长拒绝通过 | 验收成功 | 36 层覆盖第 3、7、11 层和跨轮复用，步长 0 拒绝见首轮 |
 | [LOAD-21](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-uva) | 普通卸载显式指定 UVA 时的启动校验 | 已接入严格 UVA 设备及映射检查 | [用户回传](#load-v100-tp4)单卡及 TP4 的 UVA 读取、零 H2D 和 EP4 筛选生成通过 | 部分验收 | 补设备不支持或映射失败时的报错和非零退出码 |
-| [LOAD-22](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-copy) | 普通卸载显式指定 copy 后端 | 已接入按模块复制及回收 | [用户回传](#load-v100-capacity)单卡、TP4 显式 copy 的内容摘要、复制地址与生成对照通过 | 部分验收 | 补 DP、EP、PD |
+| [LOAD-22](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-copy) | 普通卸载显式指定 copy 后端 | 已接入按模块复制及回收 | [单卡与 TP4](#load-v100-capacity)、[DP4、DP2×TP2 和 EP4](#load-v100-multi) 显式 copy 的内容、复制与生成通过 | 部分验收 | 补 P/D 显式 copy |
 | [LOAD-23](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-gpu-capacity) | 单卡专家分页通过 `--paged-experts-num-resident` 自动或手动确定每层 GPU 槽位数 | 已接入按 KV 预留或手动槽数分配 | [第四轮](#load-v100-paging)默认与显式 auto、K=2/4/5、非法 K、磁盘上限和 KV 不足拒绝通过 | 验收成功 | top_k=2 验初始容量，top_k=1 验受限显存，其他边界见 LOAD-23A |
 | [LOAD-23A](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-gpu-capacity) | top_k=2 的受限显存容量边界 | 按 KV 预留或固定槽数计算 | [第五轮复测](#load-v100-limits)空闲 4 槽、受限 2 槽和手动建槽后 KV 不足拒绝通过 | 验收成功 | 前向额外预留 352 MiB，仍不足以容纳第三槽 |
 | [LOAD-24](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-gpu-initial-experts) | 单卡专家分页按编号填充 GPU 初始槽位 | 已接入按编号冷启动 | [第四轮](#load-v100-paging)反序分片，首次路由前逐层核对 K=2/4 的槽号、专家编号及完整权重摘要通过 | 验收成功 | 4 层，手动 K=5 截至 4 槽 |
@@ -360,10 +360,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [LOAD-25A](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-host-budget) | 每行 1 GiB 的四层显式 CPU 预算 | 普通路由已接入 | [第五轮](#load-v100-limits)1 GiB 精确预算计算 8/8，实测每行 1 GiB 减 256 字节，四档磁盘开关通过 | 验收成功 | 限 16/10/8/4 GiB 预算与可驻留行数，FP16 权重按实际字节核对 |
 | [LOAD-25B](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-host-budget) | 容器可用量受限时的自动 CPU 预算 | 按主机和容器可用量取小值 | [第五轮](#load-v100-limits)容器快照及现场全量驻留通过 | 部分验收 | 真实 16/14 GiB 受限容器待验，当前 cgroup 只读 |
 | [LOAD-25C](../docs/cpu_offload/INITIALIZATION_AND_TEST_CASES.md#paged-host-budget) | 前置哈希路由层的 CPU 预算 | 待接入 | 普通 Qwen2 MoE 不覆盖哈希路由 | 未验收 | 验半预算阈值和其余层的容量分配 |
-| [LOAD-26](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-copy-oom) | 普通卸载 copy 权重副本分配失败时上报 OOM | 已接入 CUDA 分配错误传播 | [用户回传](#load-v100-capacity)单卡和 TP4 在 rank 0 报预期模块 OOM，权重位置、摘要、回收均通过 | 部分验收 | 已验 768 MiB 副本，原始规模及 DP、EP、PD 另验 |
-| [LOAD-27](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-uva-capacity) | 显存容不下整块权重时通过 UVA 直读计算 | 已接入锁页主机地址映射 | [用户回传](#load-v100-capacity)单卡和 TP4 受限 UVA 映射直读、无副本、生成 exact | 部分验收 | 原始规模及 DP、EP、PD 另验，显式启用失败见 LOAD-21 |
-| [LOAD-28](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#group-prefetch-pool) | 分组预取按步长预分配 GPU 缓冲槽 | 已接入固定的逐布局槽位 | [用户回传复测](#load-v100-capacity)单卡与 TP4 双槽在空闲时建池成功，受限时按预期报建池 OOM | 部分验收 | 原始规模及 DP、EP、PD 另验 |
-| [LOAD-29](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#group-prefetch-reuse) | 分组预取跨层、跨轮复用固定 GPU 槽位 | 已接入复制流和读写事件 | [用户回传复测](#load-v100-capacity)单卡与 TP4 受限单槽的跨层、跨轮地址、复制顺序及生成均通过 | 部分验收 | 已验两层三轮，原始规模及 DP、EP、PD 另验 |
+| [LOAD-26](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-copy-oom) | 普通卸载 copy 权重副本分配失败时上报 OOM | 已接入 CUDA 分配错误传播 | [第二轮](#load-v100-capacity)单卡及 TP4、[第六轮](#load-v100-multi)DP4、DP2×TP2 及 EP4 均在首次申请 768 MiB 副本时按预期 OOM | 部分验收 | 原始规模及 P/D 另验 |
+| [LOAD-27](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#budget-uva-capacity) | 显存容不下整块权重时通过 UVA 直读计算 | 已接入锁页主机地址映射 | [第二轮](#load-v100-capacity)单卡及 TP4、[第六轮](#load-v100-multi)DP4、DP2×TP2 及 EP4 受限 UVA 映射直读、零复制，生成 exact | 部分验收 | 原始规模及 P/D 另验，显式启用失败见 LOAD-21 |
+| [LOAD-28](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#group-prefetch-pool) | 分组预取按步长预分配 GPU 缓冲槽 | 已接入固定的逐布局槽位 | [第二轮](#load-v100-capacity)单卡及 TP4、[第六轮](#load-v100-multi)DP4、DP2×TP2 及 EP4 双槽空闲建池成功、受限建池按预期 OOM | 部分验收 | 原始规模及 P/D 另验 |
+| [LOAD-29](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#group-prefetch-reuse) | 分组预取跨层、跨轮复用固定 GPU 槽位 | 已接入复制流和读写事件 | [第二轮](#load-v100-capacity)单卡及 TP4、[第六轮](#load-v100-multi)DP4、DP2×TP2 及 EP4 受限单槽地址、复制顺序及生成通过 | 部分验收 | 原始规模及 P/D 另验 |
 | [LOAD-30](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#paged-gpu-replacement) | 专家分页在 GPU 槽位已满时原址换入 | 已接入保留本轮专家与 LRU 复用 | [第四轮](#load-v100-paging)B/C 路由保留 B，仅 C 覆盖槽 0。B/A/D 路由淘汰更久未用的 B，地址和内容通过 | 验收成功 | 受限显存下两槽，单行 384 MiB |
 | [LOAD-31](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#paged-gpu-hit) | 无磁盘分页的 GPU 专家命中 | 已接入 GPU 命中直接计算 | [第四轮](#load-v100-paging)仅路由 B 时从槽 1 读取，实际 Gate/Up 和 Down 指针、摘要、零 H2D 及生成通过 | 验收成功 | 计算时剩余显存不足一个完整专家 |
 | [LOAD-32](../docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md#paged-waves) | 同批命中的专家数超过 GPU 槽数时分轮计算 | 已接入按专家槽数分轮执行 | [第四轮](#load-v100-paging)A/B/C/A 在两槽内分轮，逐 Token 路由索引、计算槽和合并后生成通过 | 验收成功 | 单卡 top_k=1，含同一专家多次选中 |
@@ -405,22 +405,32 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [LOAD-V32](#load-v100-limits) | 第五轮 top_k=2 受限显存 | 单卡进程 Eager | 用户回传复测 **7/7**，6 条生成均 exact | 验收成功 | 空闲和双槽配置均通过，手动 K 后 KV 不足按预期拒绝 |
 | [LOAD-V33](#load-v100-limits) | 第五轮大专家显式预算 | 四卡 EP 对照与单卡分页 | 用户回传 **9/9** | 验收成功 | 含 EP4 全显存基线，显式四档预算，专家行比 1 GiB 小 256 字节 |
 | [LOAD-V34](#load-v100-limits) | 第五轮现场自动预算 | 单卡磁盘分页 | 用户回传 **1/1**，实际缓存每层 4 行 | 验收成功 | 本次容器剩余额度足以全驻留 |
-| [LOAD-V35](#load-v100-multi) | 第六轮 DP4 权重放置 | 逐分片内容、预算筛选与实际读写 | 待服务器回传 6 项 | 待验收 | 含同拓扑全显存基线 |
-| [LOAD-V36](#load-v100-multi) | 第六轮 DP4 模块显存边界 | copy 副本 OOM 与 UVA 直读 | 待服务器回传 5 项 | 待验收 | 含同拓扑全显存基线 |
-| [LOAD-V37](#load-v100-multi) | 第六轮 DP4 预取池显存边界 | 双槽 OOM 与单槽复用 | 待服务器回传 5 项 | 待验收 | 含同拓扑全显存基线 |
-| [LOAD-V38](#load-v100-multi) | 第六轮 DP2×TP2 权重放置 | 逐分片内容、预算筛选与实际读写 | 待服务器回传 6 项 | 待验收 | 含同拓扑全显存基线 |
-| [LOAD-V39](#load-v100-multi) | 第六轮 DP2×TP2 模块显存边界 | copy 副本 OOM 与 UVA 直读 | 待服务器回传 5 项 | 待验收 | 含同拓扑全显存基线 |
-| [LOAD-V40](#load-v100-multi) | 第六轮 DP2×TP2 预取池显存边界 | 双槽 OOM 与单槽复用 | 待服务器回传 5 项 | 待验收 | 含同拓扑全显存基线 |
-| [LOAD-V41](#load-v100-multi) | 第六轮 Attention DP4×EP4 权重放置 | 逐分片内容、预算筛选与实际读写 | 待服务器回传 6 项 | 待验收 | 含同拓扑全显存基线 |
-| [LOAD-V42](#load-v100-multi) | 第六轮 Attention DP4×EP4 模块显存边界 | copy 副本 OOM 与 UVA 直读 | 待服务器回传 5 项 | 待验收 | 含同拓扑全显存基线 |
-| [LOAD-V43](#load-v100-multi) | 第六轮 Attention DP4×EP4 预取池显存边界 | 双槽 OOM 与单槽复用 | 待服务器回传 5 项 | 待验收 | 含同拓扑全显存基线 |
+| [LOAD-V35](#load-v100-multi) | 第六轮 DP4 权重放置 | 逐分片内容、预算筛选与实际读写 | 用户回传 **6/6** | 验收成功 | 含同拓扑全显存基线 |
+| [LOAD-V36](#load-v100-multi) | 第六轮 DP4 模块显存边界 | copy 副本 OOM 与 UVA 直读 | 用户回传 **5/5** | 验收成功 | 含同拓扑全显存基线 |
+| [LOAD-V37](#load-v100-multi) | 第六轮 DP4 预取池显存边界 | 双槽 OOM 与单槽复用 | 用户回传 **5/5** | 验收成功 | 含同拓扑全显存基线 |
+| [LOAD-V38](#load-v100-multi) | 第六轮 DP2×TP2 权重放置 | 逐分片内容、预算筛选与实际读写 | 用户回传 **6/6** | 验收成功 | 含同拓扑全显存基线 |
+| [LOAD-V39](#load-v100-multi) | 第六轮 DP2×TP2 模块显存边界 | copy 副本 OOM 与 UVA 直读 | 用户回传 **5/5** | 验收成功 | 含同拓扑全显存基线 |
+| [LOAD-V40](#load-v100-multi) | 第六轮 DP2×TP2 预取池显存边界 | 双槽 OOM 与单槽复用 | 用户回传 **5/5** | 验收成功 | 含同拓扑全显存基线 |
+| [LOAD-V41](#load-v100-multi) | 第六轮 Attention DP4×EP4 权重放置 | 逐分片内容、预算筛选与实际读写 | 用户回传 **6/6** | 验收成功 | 含同拓扑全显存基线 |
+| [LOAD-V42](#load-v100-multi) | 第六轮 Attention DP4×EP4 模块显存边界 | copy 副本 OOM 与 UVA 直读 | 用户回传 **5/5** | 验收成功 | 含同拓扑全显存基线 |
+| [LOAD-V43](#load-v100-multi) | 第六轮 Attention DP4×EP4 预取池显存边界 | 双槽 OOM 与单槽复用 | 用户回传 **5/5** | 验收成功 | 含同拓扑全显存基线 |
 
 <a id="load-v100-multi"></a>
 
-**2026-12-13，第六轮准备。** 用户回传服务器 `ec7db5a3`，四张 V100 各空闲 16145 MiB，磁盘余量 29 GB。
-按[第六轮方案](../docs/cpu_offload/V100_TEST_PLAN.md#第六轮四卡副本和显存边界)覆盖 LOAD-07、08 和
-LOAD-22、26～29 的 DP 与 EP 范围。各组独立核验基线、每个请求的生成与分片证据。压力只施加在逻辑卡 0。
-本轮不下载模型，不更改容器内存限制，保留旧报告。
+**2026-12-13，第六轮服务器验收。** 用户回传四张 V100 各空闲 16145 MiB，磁盘余量 29 GB。
+服务器从 `ec7db5a3` 更新至 `3b9acf1d0076299b6dcc6d8e538b3da3bf9e1619`，按[第六轮方案](../docs/cpu_offload/V100_TEST_PLAN.md#第六轮四卡副本和显存边界)
+执行，汇总 **PASS 48/48**，退出码 0。用户回传报告位置为
+`test/distributed/results/20261213T020841Z_offload_round6_c5c1909e/20261213T020848Z_offload_multi_2ca4d00b/summary.json`。
+
+- DP4、DP2×TP2、Attention DP4×EP4 各 16 项，分别为权重放置 6 项、模块显存边界 5 项、预取池显存边界 5 项。
+  小模型按实际存储逐字节核对，EP 每层本地专家分别为 0/4/8、1/5/9、2/6/10、3/7/11。大模型采用同拓扑全显存分片摘要对照。
+- 42 项完成生成，140 条请求均为 exact，含 30 条基线自检和 110 条卸载对照。
+  6 项为预期 OOM，每种拓扑各有一次 copy 副本分配失败、一次预取双槽建池失败。
+- 只限制逻辑 GPU 0。三种拓扑的 copy 与 UVA 均实测可用 604241920 字节，低于 768 MiB 整块副本。
+  双槽和单槽建池前均有 1107558400 字节可用，单槽跨层、跨轮复用成功。未改变容器内存限制。
+
+六轮按各自实际版本累计 91 + 20 + 19 + 45 + 39 + 48 = **262 项通过**，复测不重复计入。
+本轮覆盖 LOAD-07、08 和 LOAD-14、22、26～29 的 DP 与 EP 范围。P/D 分端前向和原始规模仍按主表单独验收。
 
 <a id="load-v100-limits"></a>
 
