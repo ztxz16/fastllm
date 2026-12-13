@@ -300,7 +300,13 @@ __global__ void Marlin(
     locks += layer * gridDim.x * 4;
   }
   const unsigned partitionBlocks = verify_qkv ? 148 : gridDim.x;
-  static_assert(!parallel_fp32_reduce || (dense_fp32 && m_block_size_8 &&
+  constexpr bool split_nvfp4 = parallel_fp32_reduce && dense_fp32 &&
+      a_type_id == vllm::kFloat16.id() && c_type_id == vllm::kFloat16.id() &&
+      b_type_id == vllm::kFE2M1f.id() && s_type_id == vllm::kFE4M3fn.id() &&
+      threads == 128 && group_blocks == 1 &&
+      ((m_block_size_8 && thread_m_blocks == 1 && thread_n_blocks == 4 && thread_k_blocks == 8) ||
+       (!m_block_size_8 && thread_m_blocks == 2 && thread_n_blocks == 8 && thread_k_blocks == 4));
+  static_assert(!parallel_fp32_reduce || split_nvfp4 || (dense_fp32 && m_block_size_8 &&
       thread_m_blocks == 1 && a_type_id == vllm::kBFloat16.id() &&
       c_type_id == vllm::kBFloat16.id() && b_type_id == vllm::kFE4M3fn.id() &&
       s_type_id == vllm::kFE8M0fnu.id() && group_blocks == 2));
@@ -1718,11 +1724,13 @@ __global__ void Marlin(
     constexpr int th_size = thread_m_blocks * 8;
     // A stripe can split its starting and ending columns. A partial starting
     // at K=0 uses slot 1; a partial starting inside a column uses slot 0.
-    const int own_slot = verify_qkv ? blockIdx.x : 2 * blockIdx.x + (slice_row == 0);
+    // NVFP4 tuning requires iters to divide k_tiles. Each CTA contributes
+    // to exactly one column, so one slot per CTA fits the original scratch.
+    const int own_slot = (verify_qkv || split_nvfp4) ? blockIdx.x : 2 * blockIdx.x + (slice_row == 0);
     if (threadIdx.x < active_threads) {
       int4* fragments = reinterpret_cast<int4*>(&frag_c);
       #pragma unroll
-      for (int k = 0; k < th_size; k += 2)
+      for (int k = 0; k < th_size; k += (m_block_size_8 ? 2 : 1))
         C_tmp[own_slot * c_size + active_threads * k + threadIdx.x] = fragments[k];
     }
     // Publish every writer before the CTA leader's release. The acquire chain
@@ -1766,9 +1774,9 @@ __global__ void Marlin(
         const int first_block = column_start / iters;
         const int last_block = div_ceil(column_start + k_tiles, iters) - 1;
         for (int block = last_block; block >= first_block; --block) {
-          const int slot = 2 * block + (block * iters <= column_start);
+          const int slot = split_nvfp4 ? block : 2 * block + (block * iters <= column_start);
           #pragma unroll
-          for (int k = 0; k < th_size; k += 2) {
+          for (int k = 0; k < th_size; k += (m_block_size_8 ? 2 : 1)) {
             int4 partial = C_tmp[slot * c_size + active_threads * k + threadIdx.x];
             if (block == last_block) fragments[k] = partial;
             else {
@@ -2272,7 +2280,7 @@ __global__ void Marlin(
       if (last || use_atomic_add)
         // only the last block in a slice actually writes the result
         write_result(last);
-      if constexpr (verify_qkv) return;
+      if constexpr (verify_qkv || split_nvfp4) return;
       if constexpr (verify_qb) {
         if (!in_part2) return;
       }

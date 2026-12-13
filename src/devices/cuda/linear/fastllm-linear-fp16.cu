@@ -395,10 +395,15 @@ __global__ void FastllmGemvFp16Fp16Kernel2MultiRow(
 namespace {
     constexpr int FASTLLM_HALF_MULTI_LINEAR_MAX = 4;
 
+    bool Sm89ProjectionEnabled(const char *name, bool defaultEnabled = false) {
+        const char *value = std::getenv(name);
+        return value ? std::strcmp(value, "1") == 0 : defaultEnabled;
+    }
+
     // This is the exact small-batch native GEMV above with blockIdx.x spread
     // across several independent weights. A CTA still owns one output row,
     // so its products, compensated tree and final FP16 rounding are unchanged.
-    template <int PART, bool PDL = false>
+    template <int PART, bool PDL = false, bool WARP_REDUCE = false>
     __global__ void FastllmHalfMultiLinearExactKernel(
             const half *input,
             const half *weight0, const half *weight1,
@@ -408,7 +413,12 @@ namespace {
             int outputRows0, int outputRows1,
             int outputRows2, int outputRows3,
             int columns, int rows) {
-        const int first = blockIdx.y * PART;
+        if constexpr (WARP_REDUCE) {
+            static_assert(PART == 8 && !PDL);
+            columns = 2048;
+            rows = PART;
+        }
+        const int first = WARP_REDUCE ? 0 : blockIdx.y * PART;
         input += (size_t)first * columns;
         __shared__ float partial[PART][256];
         const int tid = threadIdx.x;
@@ -454,7 +464,7 @@ namespace {
         union_half8 packedWeight;
         if ((columns & 7) == 0) {
             for (int column = tid * 8; column < columns;
-                 column += blockDim.x * 8) {
+                 column += WARP_REDUCE ? 2048 : blockDim.x * 8) {
                 packedWeight.in = *reinterpret_cast<const uint4 *>(
                     weight + column);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
@@ -507,52 +517,82 @@ namespace {
         }
         __syncthreads();
 
-        float corrections[PART];
+        if constexpr (WARP_REDUCE) {
+            // One warp per token. Each lane takes over eight leaves of the
+            // same tree, including the correction on each left operand.
+            const int item = tid >> 5, lane = tid & 31;
+            float values[8], corrections[4] = {};
 #pragma unroll
-        for (int item = 0; item < PART; item++) {
-            corrections[item] = 0.0f;
-        }
-        for (int stride = 128; stride >= 32; stride >>= 1) {
-            if (tid < stride) {
+            for (int j = 0; j < 8; ++j) values[j] = partial[item][lane + 32 * j];
 #pragma unroll
-                for (int item = 0; item < PART; item++) {
-                    float other =
-                        partial[item][tid + stride] - corrections[item];
-                    float sum = partial[item][tid] + other;
-                    corrections[item] =
-                        (sum - partial[item][tid]) - other;
-                    partial[item][tid] = sum;
+            for (int step = 4; step > 0; step >>= 1) {
+#pragma unroll
+                for (int j = 0; j < step; ++j) {
+                    const float other = values[j + step] - corrections[j];
+                    const float sum = values[j] + other;
+                    corrections[j] = (sum - values[j]) - other;
+                    values[j] = sum;
                 }
-            }
-            __syncthreads();
-        }
-
-        if (tid < 32) {
-            float values[PART];
-#pragma unroll
-            for (int item = 0; item < PART; item++) {
-                values[item] = partial[item][tid];
             }
 #pragma unroll
             for (int stride = 16; stride > 0; stride >>= 1) {
-#pragma unroll
-                for (int item = 0; item < PART; item++) {
-                    const float rhs = __shfl_down_sync(
-                        0xffffffffu, values[item], stride);
-                    if (tid < stride) {
-                        const float other = rhs - corrections[item];
-                        const float sum = values[item] + other;
-                        corrections[item] =
-                            (sum - values[item]) - other;
-                        values[item] = sum;
-                    }
+                const float rhs = __shfl_down_sync(0xffffffffu, values[0], stride);
+                if (lane < stride) {
+                    const float other = rhs - corrections[0];
+                    const float sum = values[0] + other;
+                    corrections[0] = (sum - values[0]) - other;
+                    values[0] = sum;
                 }
             }
-            if (tid == 0) {
+            if (lane == 0) output[row + (size_t)outputRows * item] = (half)values[0];
+        } else {
+            float corrections[PART];
+#pragma unroll
+            for (int item = 0; item < PART; item++) {
+                corrections[item] = 0.0f;
+            }
+            for (int stride = 128; stride >= 32; stride >>= 1) {
+                if (tid < stride) {
+#pragma unroll
+                    for (int item = 0; item < PART; item++) {
+                        float other =
+                            partial[item][tid + stride] - corrections[item];
+                        float sum = partial[item][tid] + other;
+                        corrections[item] =
+                            (sum - partial[item][tid]) - other;
+                        partial[item][tid] = sum;
+                    }
+                }
+                __syncthreads();
+            }
+
+            if (tid < 32) {
+                float values[PART];
 #pragma unroll
                 for (int item = 0; item < PART; item++) {
-                    if (first + item < rows) output[row + (size_t)outputRows * item] =
-                        (half)values[item];
+                    values[item] = partial[item][tid];
+                }
+#pragma unroll
+                for (int stride = 16; stride > 0; stride >>= 1) {
+#pragma unroll
+                    for (int item = 0; item < PART; item++) {
+                        const float rhs = __shfl_down_sync(
+                            0xffffffffu, values[item], stride);
+                        if (tid < stride) {
+                            const float other = rhs - corrections[item];
+                            const float sum = values[item] + other;
+                            corrections[item] =
+                                (sum - values[item]) - other;
+                            values[item] = sum;
+                        }
+                    }
+                }
+                if (tid == 0) {
+#pragma unroll
+                    for (int item = 0; item < PART; item++) {
+                        if (first + item < rows) output[row + (size_t)outputRows * item] =
+                            (half)values[item];
+                    }
                 }
             }
         }
@@ -579,7 +619,7 @@ struct HalfMultiLinearCase {
     int rows,columns,count,total;
 };
 std::string HalfMultiLinearUnsupported(void *,int) {return "";}
-template<int TILE> void LaunchHalfMultiLinear(const HalfMultiLinearCase &c) {
+template<int TILE, bool WARP_REDUCE = false> void LaunchHalfMultiLinear(const HalfMultiLinearCase &c) {
     // Only physical grid.y is bounded. Large logical batches use more tiles.
     for(int first=0;first<c.rows;) {
         const int rows=std::min(c.rows-first,65535*TILE);
@@ -602,7 +642,7 @@ template<int TILE> void LaunchHalfMultiLinear(const HalfMultiLinearCase &c) {
         }
 #endif
         if (!launchedPdl) {
-            FastllmHalfMultiLinearExactKernel<TILE, false><<<dim3(c.total,(rows+TILE-1)/TILE),256,0,cudaStreamPerThread>>>(
+            FastllmHalfMultiLinearExactKernel<TILE, false, WARP_REDUCE><<<dim3(c.total,(rows+TILE-1)/TILE),256,0,cudaStreamPerThread>>>(
                 c.input+size_t(first)*c.columns,c.weights[0],c.weights[1],c.weights[2],c.weights[3],
                 c.outputs[0]+size_t(first)*c.widths[0],c.outputs[1]?c.outputs[1]+size_t(first)*c.widths[1]:nullptr,
                 c.outputs[2]?c.outputs[2]+size_t(first)*c.widths[2]:nullptr,c.outputs[3]?c.outputs[3]+size_t(first)*c.widths[3]:nullptr,
@@ -3900,6 +3940,7 @@ struct FastllmSplitPackedSpec {
     int total;
 };
 
+template<bool STATIC_PARTS = false>
 __global__ void FastllmSplitPackedRowsHalfVec8Kernel(
         const half * __restrict__ src, FastllmSplitPackedSpec spec, int rows) {
     const int row = blockIdx.y;
@@ -3907,6 +3948,18 @@ __global__ void FastllmSplitPackedRowsHalfVec8Kernel(
     const int col = vecIdx * 8;
     if (row >= rows || col >= spec.total) return;
     const uint4 v = *reinterpret_cast<const uint4 *>(src + size_t(row) * spec.total + col);
+    if constexpr (STATIC_PARTS) {
+        // Constant indices keep all four descriptors in parameter space.
+#pragma unroll
+        for (int i = 0; i < FASTLLM_HALF_MULTI_LINEAR_MAX; ++i) {
+            const int localCol = col - spec.offsets[i];
+            if (i < spec.count && unsigned(localCol) < unsigned(spec.widths[i])) {
+                *reinterpret_cast<uint4 *>(spec.outputs[i] + size_t(row) * spec.widths[i] + localCol) = v;
+                return;
+            }
+        }
+        return;
+    }
     int k = 0;
     while (k + 1 < spec.count && col >= spec.offsets[k + 1]) ++k;
     const int localCol = col - spec.offsets[k];
@@ -4295,6 +4348,16 @@ bool FastllmCudaHalfMultiLinear(
     }
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
     const int arch = FastllmCudaRuntimeArch();
+    const bool sm89Decode = arch == 89 && columns == 2048 &&
+        ((count == 4 && operation.widths[0] == 8192 && operation.widths[1] == 4096 &&
+          operation.widths[2] == 32 && operation.widths[3] == 32) ||
+         (count == 3 && operation.widths[0] == 8192 && operation.widths[1] == 512 &&
+          operation.widths[2] == 512));
+    if (sm89Decode && rows == 8 && !fastllm::kernels::Enabled() &&
+        Sm89ProjectionEnabled("FASTLLM_CUDA_SM89_MULTI_WARP", true)) {
+        LaunchHalfMultiLinear<8, true>(operation);
+        return cudaGetLastError() == cudaSuccess;
+    }
     const int multiTcMaxRows = (arch >= 120) ? 32 : 16;
     constexpr int packedMultiLinearMaxRows = 256;
     const int packedMultiLinearMinRows = (arch == 70 || arch == 75) ? 8 : ((arch >= 120) ? 33 : 24);
@@ -4341,8 +4404,13 @@ bool FastllmCudaHalfMultiLinear(
                         }
                         const int vecs = operation.total / 8;
                         const dim3 splitGrid((vecs + 255) / 256, rows);
-                        FastllmSplitPackedRowsHalfVec8Kernel<<<splitGrid, 256, 0, cudaStreamPerThread>>>(
-                            packedOut, spec, rows);
+                        if (sm89Decode && rows == 32 && Sm89ProjectionEnabled("FASTLLM_CUDA_SM89_MULTI_SPLIT", true)) {
+                            FastllmSplitPackedRowsHalfVec8Kernel<true><<<splitGrid, 256, 0, cudaStreamPerThread>>>(
+                                packedOut, spec, rows);
+                        } else {
+                            FastllmSplitPackedRowsHalfVec8Kernel<false><<<splitGrid, 256, 0, cudaStreamPerThread>>>(
+                                packedOut, spec, rows);
+                        }
                         FastllmCudaFree(packedOut);
                         return cudaGetLastError() == cudaSuccess;
                     }
