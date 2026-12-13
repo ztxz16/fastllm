@@ -10,30 +10,34 @@
 
 namespace fastllm {
 #ifndef USE_ROCM
-// Put four synthetic shards on one GPU to exercise the verifier without
-// requiring a four-way peer topology. The serving test covers peer reads.
+// Synthetic shards exercise both topologies without requiring four GPUs.
+template<int peers>
 static void CheckShardedVerification() {
-    constexpr int width = 64, vocab = 4 * width, rows = 2;
+    constexpr int width = 64, vocab = peers * width, rows = 2, bonus = (peers - 1) * width;
     struct Buffers {
-        float logits[4][rows][width], q[vocab], lse;
+        float logits[peers][rows][width], q[vocab], lse;
         int token;
-        FastllmCudaTopKCandidate top[4][rows][width];
-        float scratch[4][rows * width];
+        FastllmCudaTopKCandidate top[peers][rows][width];
+        float scratch[peers][rows * width];
+        float nextToken[peers], position[peers];
+        int length[peers];
     } host{};
     static_assert(width == FastllmCudaLogitsTopKCapacity);
     // The first two candidates carry 60% and 27%. Top-p=0.68 before
     // top-k=2 keeps both. Renormalizing the top two first would keep one.
     const float prob[4] = {0.27f, 0.11f, 0.60f, 0.02f};
-    for (int r = 0; r < 4; ++r) {
+    for (int r = 0; r < peers; ++r) {
         for (int row = 0; row < rows; ++row) {
             for (int i = 0; i < width; ++i) {
-                float score = i ? -100.f - i : std::log(row ? (r == 3 ? .997f : .001f) : prob[r]);
+                float score = -100.f - i;
+                if (row && i == 0) score = std::log(r == peers - 1 ? .997f : .003f / (peers - 1));
+                if (!row && i < 4 / peers) score = std::log(prob[r * (4 / peers) + i]);
                 host.logits[r][row][i] = score;
                 host.top[r][row][i] = {score, i};
             }
         }
     }
-    host.token = width * 2;
+    host.token = width * (peers / 2);
     std::fill_n(host.q, vocab, -1000.f);
     host.q[host.token] = 0;
     FastllmCudaSetDevice(0);
@@ -41,37 +45,53 @@ static void CheckShardedVerification() {
         static_cast<Buffers *>(FastllmCudaMalloc(sizeof(host))), FastllmCudaFree);
     auto *g = device.get();
     FastllmCudaCopyFromHostToDevice(g, &host, sizeof(host));
-    FastllmMtpVerifyShard shards[4];
-    for (int r = 0; r < 4; ++r)
+    FastllmMtpVerifyShard shards[peers];
+    for (int r = 0; r < peers; ++r)
         if (!FastllmCudaMtpPrepareVerifyShard(shards[r], g->logits[r][0], r * width, width, rows,
                 g->top[r][0], g->scratch[r], sizeof(g->scratch[r])))
             throw std::runtime_error("failed to prepare MTP target mass");
     int ids[rows], accepted;
     auto verify = [&](float p) {
-        return FastllmCudaMtpVerifyShards(shards, 4, {g->q, &g->lse, &g->token},
+        return FastllmCudaMtpVerifyShards(shards, peers, {g->q, &g->lse, &g->token},
                                           vocab, rows, 2, p, ids, accepted);
     };
-    if (FastllmCudaMtpCanVerifyShards(2, rows, 20, .95f) ||
+    if (FastllmCudaMtpCanVerifyShards(3, rows, 20, .95f) ||
         FastllmCudaMtpCanVerifyShards(4, rows, 32, .95f) ||
         FastllmCudaMtpCanVerifyShards(4, rows, 20, 0.f) ||
-        !FastllmCudaMtpCanVerifyShards(4, 9, 31, 1.f))
+        !FastllmCudaMtpCanVerifyShards(peers, 9, 31, 1.f))
         throw std::runtime_error("incorrect MTP shard dispatch bounds");
-    const auto last = shards[3];
-    shards[3] = {};
+    const auto last = shards[peers - 1];
+    shards[peers - 1] = {};
     if (verify(.5f)) throw std::runtime_error("missing MTP shard did not fall back");
-    shards[3] = last;
+    shards[peers - 1] = last;
     if (verify(.60f)) throw std::runtime_error("ambiguous top-p boundary did not fall back");
     if (verify(.997f)) throw std::runtime_error("ambiguous bonus row did not fall back");
-    if (!verify(.5f) || accepted != 1 || ids[0] != host.token || ids[1] != 3 * width)
+    if (!verify(.5f) || accepted != 1 || ids[0] != host.token || ids[1] != bonus)
         throw std::runtime_error("MTP bonus token mismatch");
     int hits = 0;
     for (int i = 0; i < 1024; ++i) {
-        if (!verify(.68f) || (accepted ? ids[0] != host.token || ids[1] != 3 * width : ids[0] != 0))
+        if (!verify(.68f) || (accepted ? ids[0] != host.token || ids[1] != bonus : ids[0] != 0))
             throw std::runtime_error("sharded MTP acceptance or correction mismatch");
         hits += accepted;
     }
     if (std::abs(hits / 1024.f - .60f / .87f) > .11f)
         throw std::runtime_error("sharded MTP acceptance distribution differs");
+
+    FastllmMtpDraftShard parts[peers];
+    for (int r = 0; r < peers; ++r)
+        parts[r] = {g->logits[r][0], r * width, g->nextToken + r, g->position + r, g->length + r};
+    const FastllmMtpDraftStep next{128, 129};
+    int sampled = -1;
+    if (!FastllmCudaMtpSampleDraftShards(parts, peers, {g->q, &g->lse, &g->token, nullptr},
+                                       1.f, vocab, &sampled, &next))
+        throw std::runtime_error("MTP sharded draft failed");
+    FastllmCudaCopyFromDeviceToHost(&host, g, sizeof(host));
+    if (sampled < 0 || sampled >= vocab || host.token != sampled || std::abs(host.lse) > 1.e-5f)
+        throw std::runtime_error("MTP sharded draft normalization mismatch");
+    for (int r = 0; r < peers; ++r)
+        if (host.nextToken[r] != sampled || host.position[r] != next.position || host.length[r] != next.length ||
+            !std::equal(host.logits[r][0], host.logits[r][0] + width, host.q + r * width))
+            throw std::runtime_error("MTP sharded draft logits or feedback mismatch");
 }
 #endif
 
@@ -270,7 +290,8 @@ int main() {
     try {
         fastllm::Qwen4MtpSamplingTestAccess::Run();
 #ifndef USE_ROCM
-        fastllm::CheckShardedVerification();
+        fastllm::CheckShardedVerification<2>();
+        fastllm::CheckShardedVerification<4>();
 #endif
         std::puts("Qwen4 sampled TP MTP: PASS");
         return 0;

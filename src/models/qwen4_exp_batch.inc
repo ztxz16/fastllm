@@ -751,7 +751,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     // TP with host embeddings and single-device Exchange can both stage the
     // residual before replay and bind request state independently of the graph.
     const bool stagedTpVerify = verifyShape && threadTpRank >= 0 && attentionDpRank < 0 &&
-        threadTpOwner && threadTpOwner->hasDFlash && !decodeEmbedding.weight;
+        threadTpOwner && (threadTpOwner->hasDFlash || UsesNativeMtpServingGraphs()) && !decodeEmbedding.weight;
     const bool localHybridVerify = verifyShape && BatchGraph::LocalHybridTarget(*this);
     const bool stagedDecode = independentDecode && rows == 1 && BatchGraph::StagedDecode(*this);
     // Exchange also supports formats that cannot use the fused local MoE tail.
@@ -1807,7 +1807,9 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         const bool carryMix = graph && attentionDpRank < 0 && layer + 1 != pleLayer &&
             !(layer + 1 == endLayer && endLayer < block_cnt);
-        const bool deferMoeReduce = carryMix && flatWholeGraph && canPeerMix();
+        const bool deferMoeReduce = carryMix && flatWholeGraph && canPeerMix() &&
+            (!UsesNativeMtpServingGraphs() ||
+             fusion.deferMtpMoeReduce(weight[nextMixPrefix(layer) + "input_mix_weight_down.weight"].dataType));
         const bool fuseLocalMoeTailHyperMix = carryMix && threadTpRank < 0 &&
             (flatWholeGraph || stagedDecode || (localHybridVerify && graph->indirectVerify)) && canLocalMix();
 #else
@@ -4019,6 +4021,8 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
             RunMtpEmbedding(tokenIds, localEmbeddings);
         }
 #ifdef USE_CUDA
+        if (graph && localEmbeddings.dataDevice == CPU)
+            localEmbeddings.ToDevice(CUDA, std::vector<int>{graph->device});
         if (graph) AssertInFastLLM(Qwen4PrepareDecodeGraphTensor(embeddings, localEmbeddings, graph->device),
             "Qwen batch draft embedding staging failed");
 #endif

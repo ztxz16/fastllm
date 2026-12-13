@@ -22,7 +22,14 @@ public:
     bool peerDraftHead(int world) const { return arch == 70 && (world == 2 || world == 4); }
     bool parallelPrefill(int world) const;
     bool fusedMtp(int world) const;
-    bool peerMtpSampling(int world) const { return arch == 70 && world == 4; }
+    bool peerMtpSampling(int world) const {
+        return (arch == 70 && world == 4) || (arch == 75 && world == 2);
+    }
+    // The SM75 peer mixer can produce nonfinite values from finite residuals
+    // in native MTP verification with packed FP8 HyperConnection weights.
+    bool deferMtpMoeReduce(DataType mixWeight) const {
+        return arch != 75 || mixWeight != FP8_E4M3;
+    }
     bool fusedFp8Projections() const { return arch == 70; }
     // All ranks must agree on the transport before launching.
     bool peerTransport() const { return arch == 70 || arch == 75; }

@@ -160,7 +160,8 @@ bool DecodeFusion::parallelPrefill(int world) const {
 }
 
 bool DecodeFusion::fusedMtp(int world) const {
-    return arch == 70 && (world == 2 || world == 4) && !Sm70StrictReduction();
+    return (arch == 70 && (world == 2 || world == 4) && !Sm70StrictReduction()) ||
+           (arch == 75 && world == 2);
 }
 
 namespace {
@@ -3744,7 +3745,7 @@ bool CanSampleMtpShards(const std::vector<int> &devices, int rank) {
     FastllmVoltaTaggedPeerTransport peer{};
     return DecodeFusion::Current().peerMtpSampling(int(devices.size())) && unsigned(rank) < devices.size() &&
            FastllmGetVoltaTaggedPeerTransport(devices[rank], peer) && peer.rank == rank &&
-           peer.worldSize == 4 && std::equal(devices.begin(), devices.end(), peer.devices);
+           peer.worldSize == int(devices.size()) && std::equal(devices.begin(), devices.end(), peer.devices);
 }
 
 bool TryFusedMtpInput(const Data &token, const Data &table, const Data &hidden,
@@ -3755,7 +3756,8 @@ bool TryFusedMtpInput(const Data &token, const Data &table, const Data &hidden,
         return v.dataDevice == CUDA && v.cudaData && !v.multiDeviceData && v.dataType == dtype &&
                v.dataDeviceIds == std::vector<int>{device} && !(uintptr_t(v.cudaData) & 15);
     };
-    if (FastllmCudaRuntimeArch() != 70 || !valid(token, FLOAT32) || token.Count(0) != 1 ||
+    const int arch = FastllmCudaRuntimeArch();
+    if ((arch != 70 && arch != 75) || !valid(token, FLOAT32) || token.Count(0) != 1 ||
         !valid(table, BFLOAT16) || table.dims.size() != 2 || table.dims[1] != 2048 || table.dims[0] <= 0 ||
         !valid(hidden, FLOAT32) || hidden.dims != std::vector<int>{1, 1, 8192} ||
         !valid(embedNorm, FLOAT32) || embedNorm.Count(0) != 2048 ||

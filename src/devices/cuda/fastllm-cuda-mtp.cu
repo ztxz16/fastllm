@@ -132,18 +132,21 @@ __device__ Partial Reduce(Partial v, Partial *shared) {
     }
     return shared[0];
 }
-struct DraftTp4Feedback {
-    float *tokens[4];
-    float *positions[4];
-    int *lengths[4];
+template<int Peers> struct DraftFeedback {
+    static constexpr int count = Peers;
+    float *tokens[Peers];
+    float *positions[Peers];
+    int *lengths[Peers];
     int position;
     int length;
 };
-struct DraftTp4Row {
-    const float *shards[4];
-    int start[4];
+template<int Peers> struct DraftShardRow {
+    const float *shards[Peers];
+    int start[Peers];
     __device__ __forceinline__ float operator[](size_t id) const {
-        const int rank = (int(id) >= start[1]) + (int(id) >= start[2]) + (int(id) >= start[3]);
+        int rank = 0;
+#pragma unroll
+        for (int i = 1; i < Peers; ++i) rank += int(id) >= start[i];
         return shards[rank][int(id) - start[rank]];
     }
 };
@@ -213,9 +216,9 @@ __global__ void FinishDraftKernel(const Partial *partials, float *lse, int *outp
             lse[row] = normalizer;
             output[row] = token;
             if (floatOutput) floatOutput[row] = (float)token;
-            if constexpr (std::is_same_v<Feedback, DraftTp4Feedback>) {
+            if constexpr (!std::is_same_v<Feedback, std::nullptr_t>) {
 #pragma unroll
-                for (int rank = 0; rank < 4; ++rank) {
+                for (int rank = 0; rank < Feedback::count; ++rank) {
                     *next.tokens[rank] = float(token);
                     *next.positions[rank] = float(next.position);
                     *next.lengths[rank] = next.length;
@@ -656,15 +659,16 @@ bool FastllmCudaMtpSampleDraftLogits(const float *logits, float *saved, float *l
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool FastllmCudaMtpSampleDraftShards(const FastllmMtpDraftShard *shards, int count, const FastllmMtpDraftOutput &out,
-                                    float temperature, int vocab, int *hostToken, const FastllmMtpDraftStep *next) {
-    if (count != 4 || !shards || shards[0].start || !out.logits || !out.logsumexp || !out.token ||
+template<int Peers>
+static bool SampleDraftShards(const FastllmMtpDraftShard *shards, const FastllmMtpDraftOutput &out,
+                              float temperature, int vocab, int *hostToken, const FastllmMtpDraftStep *next) {
+    if (!shards || shards[0].start || !out.logits || !out.logsumexp || !out.token ||
         !(temperature > 0.f) || !std::isfinite(temperature) || vocab <= 0) return false;
-    DraftTp4Row row{};
-    DraftTp4Feedback feedback{};
-    for (int r = 0; r < count; ++r) {
+    DraftShardRow<Peers> row{};
+    DraftFeedback<Peers> feedback{};
+    for (int r = 0; r < Peers; ++r) {
         const auto &s = shards[r];
-        if (!s.logits || s.start >= (r + 1 == count ? vocab : shards[r + 1].start)) return false;
+        if (!s.logits || s.start >= (r + 1 == Peers ? vocab : shards[r + 1].start)) return false;
         row.shards[r] = s.logits;
         row.start[r] = s.start;
         if (next) {
@@ -697,11 +701,18 @@ bool FastllmCudaMtpSampleDraftShards(const FastllmMtpDraftShard *shards, int cou
     return true;
 }
 
+bool FastllmCudaMtpSampleDraftShards(const FastllmMtpDraftShard *shards, int count, const FastllmMtpDraftOutput &out,
+                                    float temperature, int vocab, int *hostToken, const FastllmMtpDraftStep *next) {
+    if (count == 2) return SampleDraftShards<2>(shards, out, temperature, vocab, hostToken, next);
+    if (count == 4) return SampleDraftShards<4>(shards, out, temperature, vocab, hostToken, next);
+    return false;
+}
+
 #ifndef USE_ROCM
 namespace {
-constexpr int VerifyPeers = 4, MassTiles = 32;
+constexpr int MassTiles = 32;
 static_assert(FastllmCudaLogitsTopKCapacity >= 32, "MTP needs one warp of sorted candidates");
-struct MtpTargetShards { FastllmMtpVerifyShard parts[VerifyPeers]; };
+template<int Peers> struct MtpTargetShards { FastllmMtpVerifyShard parts[Peers]; };
 
 __device__ float MtpWarpSum(float x) {
 #pragma unroll
@@ -726,9 +737,10 @@ __global__ void MtpShardMass(const float *logits, const FastllmCudaTopKCandidate
     }
 }
 
-// Four sorted shards, one warp per shard. Compute each candidate's global
+// One warp per sorted shard. Compute each candidate's global
 // rank by lower_bound, keeping a spare entry to detect ambiguous cutoffs.
-__global__ void MtpVerifyCandidates(MtpTargetShards src, FastllmMtpProposalView q,
+template<int VerifyPeers>
+__global__ void MtpVerifyCandidates(MtpTargetShards<VerifyPeers> src, FastllmMtpProposalView q,
         int vocab, int rows, int k, float topP, unsigned long long seed, unsigned long long round, int *results) {
     const int row = blockIdx.x, tid = threadIdx.x, rank = tid >> 5, lane = tid & 31;
     const auto shard = src.parts[rank];
@@ -823,7 +835,7 @@ __global__ void MtpVerifyCandidates(MtpTargetShards src, FastllmMtpProposalView 
 
 bool FastllmCudaMtpCanVerifyShards(int count, int rows, int topK, float topP) {
     // One warp merges the global prefix, with one spare candidate for ties.
-    return count == VerifyPeers && rows >= 2 && rows <= 9 && topK > 0 && topK < 32 && topP > 0 && topP <= 1;
+    return (count == 2 || count == 4) && rows >= 2 && rows <= 9 && topK > 0 && topK < 32 && topP > 0 && topP <= 1;
 }
 
 bool FastllmCudaMtpPrepareVerifyShard(FastllmMtpVerifyShard &out, const float *logits, int start,
@@ -842,16 +854,20 @@ bool FastllmCudaMtpVerifyShards(const FastllmMtpVerifyShard *shards, int count,
         FastllmMtpProposalView q, int vocab, int rows, int topK, float topP, int *tokens, int &accepted) {
     if (!FastllmCudaMtpCanVerifyShards(count, rows, topK, topP) ||
         !shards || !q.logits || !q.logsumexp || !q.tokens || !tokens) return false;
-    MtpTargetShards src;
     for (int r = 0; r < count; ++r) {
         if (!shards[r].top || !shards[r].mass || shards[r].start >= vocab ||
             (r ? shards[r].start <= shards[r - 1].start : shards[r].start != 0)) return false;
-        src.parts[r] = shards[r];
     }
     auto &ws = GetWorkspace();
     if (!ws.Prepare(0, rows * 2)) return false;
-    MtpVerifyCandidates<<<rows, VerifyPeers * 32, 0, cudaStreamPerThread>>>(src, q, vocab, rows, topK, topP,
-        ws.seed ^ 0xab24723ee358a641ULL, ws.verifyRound++, ws.results);
+    auto launch = [&](auto src) {
+        constexpr int peers = std::extent_v<decltype(src.parts)>;
+        std::copy_n(shards, peers, src.parts);
+        MtpVerifyCandidates<<<rows, peers * 32, 0, cudaStreamPerThread>>>(src, q, vocab, rows, topK, topP,
+            ws.seed ^ 0xab24723ee358a641ULL, ws.verifyRound++, ws.results);
+    };
+    if (count == 2) launch(MtpTargetShards<2>{});
+    else launch(MtpTargetShards<4>{});
     if (cudaGetLastError() != cudaSuccess ||
         cudaMemcpyAsync(ws.hostResults, ws.results, rows * 2 * sizeof(int), cudaMemcpyDeviceToHost,
                         cudaStreamPerThread) != cudaSuccess || cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess)

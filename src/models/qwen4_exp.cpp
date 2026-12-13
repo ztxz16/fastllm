@@ -13662,9 +13662,12 @@ namespace fastllm {
         auto *admission = RequestAdmissionCache();
 #ifndef USE_ROCM
         const bool residentTopology = threadTpState ? !threadTpState->hybrid.hostMoe : budgets.size() == 1;
+        // The two-rank peer sampler can stage host embedding rows in the
+        // verifier and draft graphs without a device copy of the full table.
+        const bool stagedTpMtp = threadTpState && threadTpState->peerMtp && threadTpState->devices.size() == 2;
         if (residentTopology && hasMtp && !dflash && !(threadTpState && threadTpState->hasDFlash) &&
             executionMode == ExecutionMode::Gpu && dataType == FLOAT16 && !kvMemConfig.enabled &&
-            GetFastllmEnv().cudaGraph && GetCudaEmbedding() && !GetLowMemMode()) {
+            GetFastllmEnv().cudaGraph && ((GetCudaEmbedding() && !GetLowMemMode()) || stagedTpMtp)) {
             for (auto &target : targets) {
                 target.first->servingCache->nativeMtpVerifiers.resize(linearSlots);
             }

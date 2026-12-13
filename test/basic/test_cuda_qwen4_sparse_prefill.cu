@@ -450,6 +450,8 @@ int main(int argc, char **argv) {
         const auto policy = qwen4::DecodeFusion::Current();
         const bool strict = qwen4::Sm70StrictReduction();
         Check(!strict || arch == 70, "SM70 reduction policy leaked to another architecture");
+        Check(policy.deferMtpMoeReduce(FLOAT16) && policy.deferMtpMoeReduce(FP8_E4M3) == (arch != 75),
+              "wrong MTP HyperConnection reduction policy");
         Check(!qwen4::DecodeFusion::NeedsHalfProjections({}, FP8_E4M3) &&
               !qwen4::DecodeFusion::NeedsHalfProjections({0}, FLOAT16), "invalid projection layout override");
         Check(qwen4::DecodeFusion::NeedsHalfProjections({0}, FP8_E4M3) == (arch == 70),
@@ -457,9 +459,11 @@ int main(int argc, char **argv) {
         for (int world : {1, 2, 3, 4}) {
             const bool supported = arch == 70 && (world == 2 || world == 4);
             Check(policy.parallelPrefill(world) == (supported && !strict), "wrong prefill dispatch");
-            Check(policy.fusedMtp(world) == (supported && !strict), "wrong MTP dispatch");
+            const bool turingTp2 = arch == 75 && world == 2;
+            Check(policy.fusedMtp(world) == ((supported && !strict) || turingTp2), "wrong MTP dispatch");
             Check(policy.peerDraftHead(world) == supported, "wrong draft head transport");
-            Check(policy.peerMtpSampling(world) == (arch == 70 && world == 4), "wrong peer sampling dispatch");
+            Check(policy.peerMtpSampling(world) == ((arch == 70 && world == 4) || turingTp2),
+                  "wrong peer sampling dispatch");
         }
         if (arch == 89 && (argc == 1 || std::string(argv[1]) == "--sm89")) {
             // Partial last query group and alternating union / repeated-index fallback.
