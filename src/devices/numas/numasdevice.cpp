@@ -596,7 +596,7 @@ namespace fastllm {
                 double cpuRoutes = 0.0;
                 gpuLoads.assign(unitCost.size(), 0.0);
                 for (int e : order) {
-                    // Only grouped GGUF pins residents to their owning GPU.
+                    // Match placement's resident-affinity rule in the cost model.
                     bool pinnedResident = false;
                     if (!nativePrefill)
                         for (const auto &device : residents) pinnedResident |= device[e] != 0;
@@ -9940,6 +9940,21 @@ namespace fastllm {
         void *assistSourceEvent = nullptr;
         void *assistHostReadyEvent = nullptr;
         uint8_t *assistPinnedInputHost = nullptr;
+        // Peer copies need only the source event. Do not copy a full chunk
+        // back to the host until a CPU expert or a non-peer worker needs it.
+        bool deferHostInput = false;
+        std::once_flag inputTransfer;
+        auto enqueueHostInput = [&] {
+            std::call_once(inputTransfer, [&] {
+                const int device = FastllmCudaGetDevice();
+                if (device != cudaDeviceId) FastllmCudaSetDevice(cudaDeviceId);
+                AssertInFastLLM(FastllmCudaCopyFromDeviceToPinnedHostAsync(
+                    assistPinnedInputHost, rawInput.cudaData, rawInput.GetBytes(), inputCopyStream),
+                    "NUMA MergeMOE failed to enqueue the input D2H copy.");
+                FastllmCudaEventRecord(assistHostReadyEvent, inputCopyStream);
+                if (device != cudaDeviceId) FastllmCudaSetDevice(device);
+            });
+        };
         const bool inputOnCuda = rawInput.dataDevice == DataDevice::CUDA &&
             rawInput.cudaData != nullptr && !rawInput.multiDeviceData;
         const bool indexOnCuda = rawIndex.dataDevice == DataDevice::CUDA &&
@@ -10020,17 +10035,16 @@ namespace fastllm {
                     FastllmCudaWaitMoeGGUFHostPrefetch(inputCopyStream);
 #endif
                 if (inputOnCuda) {
-                    AssertInFastLLM(
-                        FastllmCudaCopyFromDeviceToPinnedHostAsync(
-                            inputHost, rawInput.cudaData, inputBytes,
-                            inputCopyStream),
-                        "NUMA MergeMOE failed to enqueue the input D2H copy.");
                     assistSourceEvent = sourceReadyEvent;
                     assistHostReadyEvent = fastllmMoeDataManagerNumas.
                         EnsureInputHostReadyEvent(cudaDeviceId);
-                    FastllmCudaEventRecord(
-                        assistHostReadyEvent, inputCopyStream);
                     assistPinnedInputHost = inputHost;
+                    deferHostInput = !independentGpuPrep && rawInput.dims.size() == 2 &&
+                        rawInput.dims[0] >= kNumasMoeGpuPrefillMinRows &&
+                        pipelineWeightCount > 2 && pipelineWeights[2] &&
+                        pipelineWeights[2]->dataType == FP8_E4M3_BLOCK_128 &&
+                        MoeEnvConfig::GetInstance().GetGpuPrefill();
+                    if (!deferHostInput) enqueueHostInput();
                 }
                 if (indexOnCuda) {
                     AssertInFastLLM(
@@ -10097,6 +10111,7 @@ namespace fastllm {
         auto waitForCpuInput = [&]() {
 #ifdef USE_CUDA
             if (inputCopyPending) {
+                if (deferHostInput) enqueueHostInput();
                 FastllmCudaStreamSynchronize(inputCopyStream);
                 inputCopyPending = false;
             }
@@ -11036,8 +11051,7 @@ namespace fastllm {
                 GetNumasMoeCudaInputReplicas(rawInput);
             // 输入延迟搬运的目标卡；worker 线程负责把数据搬上去。
             std::unordered_set<int> deferredStagingDevices;
-            // 只有本层确实发起了 D2H（即有 assistHostReadyEvent 兜底）才敢把
-            // staging 推迟；decode 预取复用 pinned 缓冲的路径继续走老逻辑。
+            // Decode prefetch has no independent fallback event.
             const bool assistStagingReady =
                 assistSourceEvent != nullptr &&
                 assistHostReadyEvent != nullptr &&
@@ -11129,10 +11143,8 @@ namespace fastllm {
                     expertTasks[expertIdx + 1].push_back(std::make_pair(b, value));
                 }
             }
-            // Native experts retain host backing: keep them eligible for CPU
-            // and assist GPUs even when cached on another GPU. Hard affinity
-            // would idle workers in serial PP. Grouped GGUF keeps its ownership.
             std::vector<bool> residentExperts(m+1, false);
+            bool allCacheOwners = false;
 #ifdef USE_CUDA
             std::vector<std::vector<uint8_t>> residentByDevice(
                 cudaInputReplicas.size(), std::vector<uint8_t>(m+1, 0));
@@ -11174,7 +11186,16 @@ namespace fastllm {
                     }
                 }
                 FastllmCudaSetDevice(cudaInputReplicas.front().deviceId);
+                // Preserve placement flexibility for PP and partial deployments.
+                // When all EP owners participate, sending a hot expert to an
+                // assist device would re-upload the same weight on every chunk.
+                const int participants = int(cudaInputReplicas.size());
+                allCacheOwners = participants > 1 &&
+                    std::all_of(cacheOwnerCounts.begin(), cacheOwnerCounts.end(),
+                                [=](int n) { return n == participants; }) &&
+                    std::set<int>(cacheOwnerRanks.begin(), cacheOwnerRanks.end()).size() == cudaInputReplicas.size();
             }
+            const bool groupedFp8 = deferHostInput && allCacheOwners;
 #endif
             // Feed back whole parallel calls, keyed by the actual weight formats
             // and CPU geometry. Mixed GGUF layers must not share a synthetic
@@ -11182,6 +11203,7 @@ namespace fastllm {
             const auto hybridMath = !deepSeekV4Mode ? HybridMoeMath::Standard :
                 activationQuantBlock == 32 ? HybridMoeMath::DeepSeekV41 : HybridMoeMath::Glm5;
             const bool measuredNativePrefill = HybridMoeMeasuredNativePrefill(weights[2], weights[3], hybridMath);
+            const bool allowResidentMigration = measuredNativePrefill && !allCacheOwners;
             const bool measuredV41GGUF = hybridMath == HybridMoeMath::DeepSeekV41 &&
                 weights[2] && weights[3] && weights[2]->dataType == DATA_GGUF_FORMAT &&
                 weights[3]->dataType == DATA_GGUF_FORMAT;
@@ -11221,12 +11243,15 @@ namespace fastllm {
                     double predictCpuMs = 0.0, predictGpuMs = 0.0;
                     measuredLimit = speedTracker->PredictExpertLimit(
                             expertTasks, weights, weightsBatch, gpuDevices,
-                            2, &predictCpuMs, &predictGpuMs, residentByDevice, measuredNativePrefill);
-                    if (measuredLimit <= 0 && !measuredNativePrefill) {
-                        // Preserve bootstrap placement; only re-probe a measured
-                        // all-GPU prediction that would otherwise lose CPU feedback.
+                            2, &predictCpuMs, &predictGpuMs, residentByDevice, allowResidentMigration);
+                    // Single-expert calibration cannot model batched FP8 GEMMs
+                    // or parallel uploads. Bootstrap with the smallest misses
+                    // and use actual layer timings for subsequent splits.
+                    if (measuredLimit <= 0 && (!measuredNativePrefill || groupedFp8)) {
                         measuredLimit = ComputeNumasMoeProbeExpertLimit(
                             expertTasks, weights, weightsBatch, 2, residentExperts);
+                        // Avoid sending a large tied set to CPU just to probe it.
+                        if (groupedFp8) measuredLimit = std::min(measuredLimit, 2);
                     } else if (!measuredNativePrefill) {
                         cpuProbeExperts = speedTracker->SelectCpuProbe(
                             expertTasks, weights, weightsBatch, residentExperts, measuredLimit);
@@ -11246,6 +11271,7 @@ namespace fastllm {
                 } else {
                     const NumasMoeCudaInputReplica &profileReplica =
                         cudaInputReplicas.front();
+                    if (deferHostInput) waitForCpuInput();
                     FastllmCudaSetDevice(profileReplica.deviceId);
                     Data profileInput(
                         input.dataType, input.dims,
@@ -11272,7 +11298,7 @@ namespace fastllm {
                     continue;
                 }
                 if (expertTasks[e].empty()) continue;
-                if ((!residentExperts[e] || measuredNativePrefill) && (int)expertTasks[e].size() < expertLimit) {
+                if ((!residentExperts[e] || allowResidentMigration) && (int)expertTasks[e].size() < expertLimit) {
                     cpuExperts.insert(e);
                 } else {
                     gpuExperts.insert(e);
@@ -11282,6 +11308,22 @@ namespace fastllm {
                 gpuExperts.erase(e);
                 cpuExperts.insert(e);
             }
+#ifdef USE_CUDA
+            // A tiny CPU partition still transfers two entire activations.
+            // Compare against the busiest owner, as the GPUs stage their
+            // cold weights concurrently on independent copy streams.
+            if (groupedFp8 && !hasExpertLimitOverride &&
+                cpuProbeExperts.empty() && !cpuExperts.empty() && !cpuExperts.count(0) && !gpuExperts.empty()) {
+                std::vector<size_t> bytes(cudaInputReplicas.size());
+                for (int e : cpuExperts) {
+                    bytes[(e - 1) % bytes.size()] += weights[2 * e]->GetBytes() + weights[2 * e + 1]->GetBytes();
+                }
+                if (*std::max_element(bytes.begin(), bytes.end()) <= 2 * input.GetBytes()) {
+                    gpuExperts.insert(cpuExperts.begin(), cpuExperts.end());
+                    cpuExperts.clear();
+                }
+            }
+#endif
             // Keep device/CPU partial sums in FP32. Casting each partition to
             // BF16 makes the numerical result depend on the adaptive split.
             // The native V4.1 path already rounds each expert before reduction.
@@ -11303,12 +11345,8 @@ namespace fastllm {
             std::vector<size_t> gpuExpertLoads;
             std::vector<std::unique_ptr<Data> > gpuInputAliases;
             std::vector<std::unique_ptr<Data> > gpuOutputPartials;
-            std::vector<std::thread> gpuThreads;
-            // Reuse one GPU submitter for any supported single-device host MoE.
-            // The format adapter below retains each model's numerical semantics.
-            const bool persistentPrefill = gpuPrefill &&
-                cudaInputReplicas.size() == 1 && !gpuExperts.empty();
-            std::function<void()> prefillGpuTask;
+            std::vector<std::function<void()>> prefillGpuTasks;
+            std::vector<int> prefillDevices{-1}; // Keep the CPU pool on the caller.
             void *cpuOutputStaging = nullptr;
             void *cpuOutputCopyStream = nullptr;
             // 每个 assist worker 的归约落地缓冲（在 root 卡上）与完成事件。
@@ -11354,7 +11392,7 @@ namespace fastllm {
                 for (int expert : orderedGpuExperts) {
                     int worker = -1;
                     for (int i = 0; i < gpuWorkerCount; ++i) {
-                        if (residentExperts[expert] && !measuredNativePrefill && !residentByDevice[i][expert]) continue;
+                        if (residentExperts[expert] && !allowResidentMigration && !residentByDevice[i][expert]) continue;
                         if (!residentExperts[expert] && cacheOwnerCounts[i] > 1 &&
                             (expert - 1) % cacheOwnerCounts[i] != cacheOwnerRanks[i]) continue;
                         if (worker < 0 || predictedMs[i] < predictedMs[worker]) worker = i;
@@ -11449,10 +11487,8 @@ namespace fastllm {
                     fflush(stdout);
                 }
 
-                if (persistentPrefill) {
-                    assistPartialEvents[0] = fastllmMoeDataManagerNumas.EnsureAssistPartialReadyEvent(gpuId);
-                }
-                gpuThreads.reserve(gpuWorkerCount);
+                assistPartialEvents[0] = fastllmMoeDataManagerNumas.EnsureAssistPartialReadyEvent(gpuId);
+                prefillGpuTasks.reserve(gpuWorkerCount);
                 for (int i = 0; i < gpuWorkerCount; i++) {
                     int workerDevice = cudaInputReplicas[i].deviceId;
                     // 尺寸在主线程算好传进去：worker 里不再读 input / partialOutput
@@ -11476,8 +11512,7 @@ namespace fastllm {
                                     workerDevice, replicaData,
                                     cudaDeviceId, rawInput.cudaData,
                                     inputBytes)) {
-                                // 没有 peer 通路时退回 pinned host 中转，
-                                // 依赖已经排在 inputCopyStream 上的那次 D2H。
+                                if (deferHostInput) enqueueHostInput();
                                 FastllmCudaCurrentThreadStreamWaitEvent(
                                     assistHostReadyEvent);
                                 AssertInFastLLM(
@@ -11587,19 +11622,22 @@ namespace fastllm {
                                 assistPartialEvents[i] = nullptr;
                             }
                         }
-                        if (persistentPrefill) {
+                        if (i == 0) {
                             // Native experts may leave the final BF16 cast in
                             // flight. A finished host task is not GPU completion.
                             FastllmCudaEventRecordCurrentThread(assistPartialEvents[0]);
                         }
                     };
-                    if (persistentPrefill) prefillGpuTask = std::move(gpuTask);
-                    else gpuThreads.emplace_back(std::move(gpuTask));
+                    prefillDevices.push_back(workerDevice);
+                    prefillGpuTasks.emplace_back(std::move(gpuTask));
                 }
             }
             phaseLap(phasePrepMs);
 #endif
             auto runCpuPrefill = [&] {
+#ifdef USE_CUDA
+                if (!deferHostInput || !cpuExperts.empty())
+#endif
                 waitForCpuInput();
                 if (!gpuPrefill || gpuExperts.empty()) {
                     ensureCpuOutput();
@@ -11645,17 +11683,17 @@ namespace fastllm {
                 phaseLap(phaseCpuMs);
             };
 #ifdef USE_CUDA
-            if (persistentPrefill) {
+            if (!prefillGpuTasks.empty()) {
                 // Keep the NUMA pool and its placement context on the caller.
                 // GPU workers retain their per-thread CUDA streams across layers.
                 static thread_local PersistentWorkerGroup prefillWorkers;
-                std::vector<std::exception_ptr> errors(2);
-                prefillWorkers.RunWithCaller({-1, cudaInputReplicas[0].deviceId}, [&](int rank) {
+                std::vector<std::exception_ptr> errors(prefillDevices.size());
+                prefillWorkers.RunWithCaller(prefillDevices, [&](int rank) {
                     if (rank == 0) runCpuPrefill();
                     else {
-                        try { prefillGpuTask(); }
+                        try { prefillGpuTasks[rank - 1](); }
                         catch (...) {
-                            FastllmCudaSetDevice(cudaInputReplicas[0].deviceId);
+                            FastllmCudaSetDevice(prefillDevices[rank]);
                             FastllmCudaSyncCurrentThreadStream();
                             throw;
                         }
@@ -11665,7 +11703,8 @@ namespace fastllm {
                 // this layer's input, partialOutput and routing metadata.
                 for (const auto &error : errors) if (error) {
                     FastllmCudaSetDevice(cudaInputReplicas[0].deviceId);
-                    FastllmCudaEventSynchronize(assistPartialEvents[0]);
+                    for (void *event : assistPartialEvents)
+                        if (event) FastllmCudaEventSynchronize(event);
                     std::rethrow_exception(error);
                 }
             } else
@@ -11677,17 +11716,13 @@ namespace fastllm {
                 // this stage's private staging and its exclusively owned GPU.
                 if (numasMoePipelineCpuLock && numasMoePipelineCpuLock->owns_lock())
                     numasMoePipelineCpuLock->unlock();
-                for (std::thread &gpuThread : gpuThreads) {
-                    gpuThread.join();
-                }
                 phaseLap(phaseJoinMs);
                 FastllmCudaSetDevice(gpuId);
-                if (persistentPrefill) FastllmCudaCurrentThreadStreamWaitEvent(assistPartialEvents[0]);
+                FastllmCudaCurrentThreadStreamWaitEvent(assistPartialEvents[0]);
                 Data gpuOutputAlias(
                     partialOutput.dataType, partialOutput.dims,
                     DataDevice::CUDA, partialOutput.cudaData);
-                const bool pipelineOutput = (numasMoePipelineWorkspace >= 0 || persistentPrefill) &&
-                    gpuOutputPartials.size() == 1;
+                const bool pipelineOutput = gpuOutputPartials.size() == 1;
                 if (cpuOutputStaging != nullptr) {
                     if (pipelineOutput) {
                         fastllmMoeDataManagerNumas.WaitPrefillOutputCopy(

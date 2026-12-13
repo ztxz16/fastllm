@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <memory>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 namespace fastllm { class Data; class CudaWorkspace; }
 
@@ -34,6 +36,9 @@ public:
                const float *scores, int rows, int topk,
                const std::unordered_set<int> &selected, bool admit);
     fastllm::Data **Weights();
+    bool TryFp8Batch(const fastllm::Data &input, fastllm::Data &output, int topk,
+            const std::vector<std::vector<std::pair<int, float>>> &tasks,
+            const std::unordered_set<int> &selected);
     void Upload(int slot, void *stream = nullptr);
     void Release(int slot);
     void Store(int expert);

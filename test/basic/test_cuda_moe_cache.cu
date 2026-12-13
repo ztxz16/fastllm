@@ -732,7 +732,8 @@ static void CompareNumaCache(fastllm::DataType dtype, int nodes, int batch,
                 "active cache was not reused");
     }
     if (prefill) {
-        fastllm_prefill_test::Run(layers[1], weights[1], tables, false, 32, dtype);
+        fastllm_prefill_test::Run(layers[1], weights[1], tables, false, 32, dtype,
+            dtype == fastllm::FLOAT32 && weightType == fastllm::FP8_E4M3 && !perchannel);
         for (int backend = 0; backend < 2; ++backend)
             FastllmCudaReleaseMoeCache(weights[backend][0].data(), 2 * (experts + 1));
         for (void *ptr : shards) Check(cudaFreeHost(ptr));
@@ -1171,6 +1172,8 @@ int main(int argc, char **argv) {
         }
         if (argc == 2 && std::strcmp(argv[1], "--prefill") == 0) {
             for (int nodes : {1, 2}) {
+                CompareNumaCache<float>(fastllm::FLOAT32, nodes, 1, 512, 256,
+                    false, false, fastllm::FP8_E4M3, false, false, true);
                 for (int layout = 0; layout < 3; ++layout)
                     CompareNumaCache<__nv_bfloat16>(fastllm::BFLOAT16, nodes, 1, 256, 128,
                         layout == 1, false, fastllm::NVFP4_BLOCK_16_E4M3, false, layout == 2, true);

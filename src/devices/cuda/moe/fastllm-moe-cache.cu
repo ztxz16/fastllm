@@ -4234,6 +4234,8 @@ void FastllmCudaMoePrefillCache::Finish() {
     s.finished = true;
 }
 
+#include "fastllm-moe-fp8-prefill.cuh"
+
 // The tiny decode activation and route arrays share one host readback fence.
 // Write mapped pinned memory in one kernel instead of submitting three copies.
 __global__ void MoeReadbackKernel(const void *input, int inputType, const int32_t *indices,

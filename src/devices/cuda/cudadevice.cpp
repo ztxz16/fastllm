@@ -9507,6 +9507,12 @@ namespace fastllm {
         const bool cachedPrefill = setZero && isCrossSwiglu && gateType == MoeGateSwiglu &&
             cacheLayoutCompatible &&
             prefillCache.Begin(weights, m, indexData, scoreData, batch, topk, experts, cacheAdmission);
+        if (cachedPrefill && !deepSeekV4Mode && swigluLimit <= 0.f && !weights[0] &&
+            prefillCache.TryFp8Batch(input, output, topk, expertTasks, experts)) {
+            prefillCache.Finish();
+            input.FreeCudaTemporary({}, false);
+            return;
+        }
         if (cachedPrefill) weights = prefillCache.Weights();
 #endif
 
