@@ -271,6 +271,7 @@ __global__ void JoinNVFP4Split(const NVFP4SplitBox *box, const NVFP4SplitStep *s
 // Candidate storage is bounded by the number of routes in one sweep.
 constexpr int kNVFP4Promotions = 4;
 constexpr int kNVFP4PromotionThreads = 512;
+template<int Capacity>
 __global__ void PlanNVFP4Promotions(int *candidates, int layers, int topk, const NVFP4Reuse *history,
         fastllm::cuda::ExpertCacheView cache, ExchangeView view, int *keys, int *slots,
         int *count) {
@@ -279,16 +280,17 @@ __global__ void PlanNVFP4Promotions(int *candidates, int layers, int topk, const
     const auto tick = *cache.step;
     const auto epoch = NVFP4Reuse::Sweep(tick, layers);
     const NVFP4Admission admission{history, layers, nullptr};
-    Candidate donors[kNVFP4Promotions];
+    Candidate donors[Capacity];
 #pragma unroll
-    for (int i = 0; i < kNVFP4Promotions; ++i) donors[i] = {ULLONG_MAX, INT_MAX};
+    for (int i = 0; i < Capacity; ++i) donors[i] = {ULLONG_MAX, INT_MAX};
     int n = 0;
     // Valid routes are unique within a table. After a winner is removed,
     // only its thread can need another lookup (none for <= 512 routes).
     const int routes = layers * topk;
     Candidate in{ULLONG_MAX, INT_MAX};
     bool refresh = true;
-    for (int round = 0; round < kNVFP4Promotions; ++round) {
+    int limit = Capacity;
+    for (int round = 0; round < limit; ++round) {
         if (refresh) {
             for (int r = threadIdx.x; r < routes; r += blockDim.x) {
                 const int key = candidates[r];
@@ -298,6 +300,11 @@ __global__ void PlanNVFP4Promotions(int *candidates, int layers, int topk, const
                     in = Earlier(in, Candidate{ULLONG_MAX - NVFP4Reuse::Score(recent), r});
             }
         }
+        if constexpr (Capacity > kNVFP4Promotions) {
+            // Once recurring CPU routes fall below one per layer, keep the
+            // smaller transfer budget so copies stay hidden behind the head.
+            if (!round && __syncthreads_count(in.slot != INT_MAX) < layers) limit = kNVFP4Promotions;
+        }
         const auto pick = BlockMin<kNVFP4PromotionThreads>(in, warps);
         if (pick.slot == INT_MAX) break;
         const int key = candidates[pick.slot];
@@ -305,7 +312,7 @@ __global__ void PlanNVFP4Promotions(int *candidates, int layers, int topk, const
         refresh = in.slot == pick.slot && routes > kNVFP4PromotionThreads;
         if (in.slot == pick.slot) in = {ULLONG_MAX, INT_MAX};
         // Only the selected slot changes rank during this pass. The global
-        // best four must be among the best four of each thread's stripe.
+        // best slots must be among the best of each thread's stripe.
         if (!round) {
             int zeros = 0;
             for (int base = 0; base < view.exclusive; base += blockDim.x) {
@@ -319,7 +326,7 @@ __global__ void PlanNVFP4Promotions(int *candidates, int layers, int topk, const
                 }
                 const bool zero = next.age == 0;
 #pragma unroll
-                for (int i = 0; i < kNVFP4Promotions; ++i) {
+                for (int i = 0; i < Capacity; ++i) {
                     if (next.age < donors[i].age || (next.age == donors[i].age && next.slot < donors[i].slot)) {
                         const auto tmp = donors[i];
                         donors[i] = next;
@@ -328,7 +335,7 @@ __global__ void PlanNVFP4Promotions(int *candidates, int layers, int topk, const
                 }
                 // Zero is the minimum rank and later tiles lose all ties.
                 zeros += __syncthreads_count(zero);
-                if (zeros >= kNVFP4Promotions) break;
+                if (zeros >= limit) break;
             }
         }
         const int slot = BlockMin<kNVFP4PromotionThreads>(donors[0], warps).slot;
@@ -351,8 +358,8 @@ __global__ void PlanNVFP4Promotions(int *candidates, int layers, int topk, const
         }
         if (donors[0].slot == slot) {
 #pragma unroll
-            for (int i = 1; i < kNVFP4Promotions; ++i) donors[i - 1] = donors[i];
-            donors[kNVFP4Promotions - 1] = {ULLONG_MAX, INT_MAX};
+            for (int i = 1; i < Capacity; ++i) donors[i - 1] = donors[i];
+            donors[Capacity - 1] = {ULLONG_MAX, INT_MAX};
         }
         ++n;
         __syncthreads();
@@ -511,8 +518,17 @@ struct NVFP4Split {
         // Make the copy runnable at the fork. If the side stream first
         // scans for victims, the vocabulary projection can fill the GPU
         // before the copy is runnable, delaying it until the head drains.
-        PlanNVFP4Promotions<<<1, kNVFP4PromotionThreads, 0, main>>>(candidates, int(group.tableKeys.size()), topk,
-            history, metadata, view, c.missExperts, c.missSlots, c.missCount);
+        const int layers = int(group.tableKeys.size());
+        auto plan = [&](auto capacity) {
+            PlanNVFP4Promotions<decltype(capacity)::value><<<1, kNVFP4PromotionThreads, 0, main>>>(
+                candidates, layers, topk, history, metadata, view, c.missExperts, c.missSlots, c.missCount);
+        };
+        if (topk >= 8 && layers * topk <= kNVFP4PromotionThreads &&
+            l.weightType == fastllm::DATA_GGUF_FORMAT && l.gateGgmlType == GGML_TYPE_Q8_0 &&
+            l.downGgmlType == GGML_TYPE_Q8_0)
+            plan(std::integral_constant<int, 8>{});
+        else
+            plan(std::integral_constant<int, kNVFP4Promotions>{});
         checkCudaErrors("NVFP4 promotion plan", cudaGetLastError());
         checkCudaErrors("NVFP4 reader fence", cudaEventRecord(readersDone, main));
         checkCudaErrors("NVFP4 exchange fork", cudaStreamWaitEvent(side, readersDone, 0));

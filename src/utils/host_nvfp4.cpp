@@ -436,6 +436,47 @@ static void ForProjectionRows(int count, F dot) {
     if (i < count) tile(std::integral_constant<int, 1>{});
 }
 
+#ifdef FASTLLM_HOST_NVFP4_AVX2
+// The exchange stores ordinary Q8_0 blocks. Keep the same FMA and lane
+// reduction order as CanonicalRowDots without materializing a float row.
+template<int N>
+static void Q8ExchangeDots(const block_q8_0 *weight, const float *input, int cols, float *out, int stride) {
+#ifdef __AVX512F__
+    __m512 sum[N]{};
+#else
+    __m256 sum[N]{};
+#endif
+    for (int c = 0; c < cols; c += QK8_0, ++weight) {
+        const float scale = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(weight->d)));
+#ifdef __AVX512F__
+        for (int j = 0; j < QK8_0; j += 16) {
+            const auto q = _mm_loadu_si128(reinterpret_cast<const __m128i *>(weight->qs + j));
+            const auto v = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q)), _mm512_set1_ps(scale));
+            for (int i = 0; i < N; ++i)
+                sum[i] = _mm512_fmadd_ps(v, _mm512_loadu_ps(input + size_t(i)*cols + c + j), sum[i]);
+        }
+#else
+        for (int j = 0; j < QK8_0; j += 8) {
+            const auto q = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(weight->qs + j));
+            const auto v = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q)), _mm256_set1_ps(scale));
+            for (int i = 0; i < N; ++i)
+                sum[i] = _mm256_fmadd_ps(v, _mm256_loadu_ps(input + size_t(i)*cols + c + j), sum[i]);
+        }
+#endif
+    }
+    for (int i = 0; i < N; ++i) {
+#ifdef __AVX512F__
+        out[size_t(i)*stride] = _mm512_reduce_add_ps(sum[i]);
+#else
+        float lanes[8], value = 0;
+        _mm256_storeu_ps(lanes, sum[i]);
+        for (float v : lanes) value += v;
+        out[size_t(i)*stride] = value;
+#endif
+    }
+}
+#endif
+
 static void CanonicalProjection(const Data &w, const uint8_t *payload, const float *input,
                                 int count, int first, int last, float *out) {
     const int cols = w.dims[1], stride = last - first;
@@ -445,6 +486,17 @@ static void CanonicalProjection(const Data &w, const uint8_t *payload, const flo
             nullptr, out, count, cols, stride, 0, stride).Run();
         return;
     }
+#ifdef FASTLLM_HOST_NVFP4_AVX2
+    if (w.dataType == DATA_GGUF_FORMAT && w.ggmlType == GGML_TYPE_Q8_0 && cols % QK8_0 == 0) {
+        const auto *blocks = reinterpret_cast<const block_q8_0 *>(payload);
+        ForProjectionRows(count, [&](int i, auto n) {
+            for (int row = first; row < last; ++row)
+                Q8ExchangeDots<decltype(n)::value>(blocks + size_t(row)*(cols/QK8_0),
+                    input + size_t(i)*cols, cols, out + size_t(i)*stride + row-first, stride);
+        });
+        return;
+    }
+#endif
 #if defined(__AVX512F__) && defined(FASTLLM_HOST_NVFP4_AVX2)
     if (w.dataType == FP8_E4M3 && cols % 16 == 0 && w.blockM > 0 && w.blockM % 16 == 0) {
         const int blocks = (cols + w.blockM - 1) / w.blockM;

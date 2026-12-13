@@ -412,6 +412,16 @@ __device__ __forceinline__ float Dot(const void *weight, const T *input,
             }
             sum = fmaf(float(DequantizeCast<T>::cast(w)), float(input[b * 32 + lane]), sum);
         }
+    } else if (type == GGML_TYPE_Q8_0 && columns == warps * 512) {
+        // Two full 256-column tiles per warp. Unroll both while keeping
+        // the same lane assignment, weight rounding and FMA order as GEMV.
+        const auto *blocks = static_cast<const block_q8_0 *>(weight);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const int b = (warp + (j / 8) * warps) * 8 + j % 8;
+            const float w = __half2float(blocks[b].d) * blocks[b].qs[lane];
+            sum = fmaf(float(DequantizeCast<T>::cast(w)), float(input[b * 32 + lane]), sum);
+        }
     } else {
         FastllmGgufGemvDotOutput<T> dot{input, &sum, 0};
         for (int b = warp; b < (columns + 255) / 256; b += warps)

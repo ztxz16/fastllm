@@ -68,6 +68,9 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 #include <cuda_bf16.h>
 #include <cub/device/device_radix_sort.cuh>

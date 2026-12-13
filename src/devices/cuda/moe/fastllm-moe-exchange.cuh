@@ -30,10 +30,10 @@ __device__ __forceinline__ void CommitExpertExchange(ExchangeView view, int base
 // Save just the suffix covered by the decode reuse window. The cache step
 // identifies which layers actually belong to the same pass.
 struct NVFP4PromptTable {
-    static_assert(16 * kMaxTopK <= 256, "prompt suffix must fit the merge block");
+    static constexpr int window = sizeof(fastllm::NVFP4Reuse::Mask) * 8;
     unsigned long long end;
     int rows;
-    int32_t ids[16 * kMaxTopK];
+    int32_t ids[window * kMaxTopK];
 };
 
 __global__ void RecordNVFP4Prompt(NVFP4PromptTable *table, unsigned long long *step,
@@ -45,8 +45,9 @@ __global__ void RecordNVFP4Prompt(NVFP4PromptTable *table, unsigned long long *s
         table->end = *step;
         table->rows = rows;
     }
-    const int n = min(rows, 16) * topk;
-    if (threadIdx.x < n) table->ids[threadIdx.x] = ids[size_t(rows) * topk - n + threadIdx.x];
+    const int n = min(rows, NVFP4PromptTable::window) * topk;
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+        table->ids[i] = ids[size_t(rows) * topk - n + i];
 }
 
 __global__ void SeedNVFP4Reuse(const NVFP4PromptTable *prompt, fastllm::NVFP4Reuse *history,
@@ -55,14 +56,14 @@ __global__ void SeedNVFP4Reuse(const NVFP4PromptTable *prompt, fastllm::NVFP4Reu
     const auto &table = prompt[layer], &last = prompt[layers - 1];
     const int rows = last.rows;
     if (table.rows != rows || last.end - table.end != size_t(layers - 1 - layer) * rows) return;
-    __shared__ unsigned touches[256];
+    __shared__ unsigned long long touches[256];
     const int lane = threadIdx.x;
     touches[lane] = 0;
     __syncthreads();
-    const int n = min(rows, 16);
-    if (lane < n * topk) {
-        const unsigned expert = unsigned(table.ids[lane]) - unsigned(first);
-        if (expert < blockDim.x) atomicOr(touches + expert, 1u << (n - 1 - lane / topk));
+    const int n = min(rows, NVFP4PromptTable::window);
+    for (int i = lane; i < n * topk; i += blockDim.x) {
+        const unsigned expert = unsigned(table.ids[i]) - unsigned(first);
+        if (expert < blockDim.x) atomicOr(touches + expert, 1ull << (n - 1 - i / topk));
     }
     __syncthreads();
     if (first + lane >= experts || !touches[lane]) return;
@@ -148,7 +149,7 @@ struct ExpertExchange {
     }
 
     void ObservePrompt(int table, const int32_t *ids, int rows, int experts, int layers, bool borrowed = false) const {
-        RecordNVFP4Prompt<<<1, 16 * kMaxTopK, 0, cudaStreamPerThread>>>(prompt + table, step, ids, rows, topk, borrowed);
+        RecordNVFP4Prompt<<<1, 256, 0, cudaStreamPerThread>>>(prompt + table, step, ids, rows, topk, borrowed);
         checkCudaErrors("NVFP4 prompt routes", cudaGetLastError());
         if (table + 1 != layers) return;
         const dim3 grid(layers, (experts + 255) / 256);
@@ -223,6 +224,11 @@ struct ExpertExchange {
                 w->cpuData = nullptr;
             }
         }
+#ifdef __GLIBC__
+        // Large GGUF matrices may be allocated in separate heap arenas.
+        // Return freed seed pages before sizing the remaining CPU mappings.
+        if (l.weightType == fastllm::DATA_GGUF_FORMAT && view.exclusive) malloc_trim(0);
+#endif
         seeded = true;
         return true;
     }

@@ -1349,9 +1349,10 @@ static void CheckExchangeRegistrationBoundary() {
             "whole expert upload changed payload bytes");
 }
 
+template<int dim = 256, int topk = 4>
 static void CheckTypedExchange(fastllm::DataType dtype, ggml_type gateType = GGML_TYPE_Q4_K) {
     using namespace fastllm;
-    constexpr int dim = 256, experts = 24, topk = 4;
+    constexpr int experts = 24;
     // IQ gates use Q8_1 activations on the GPU and FP32 on the CPU. Make the
     // input exactly representable by both so a route can change device freely.
     const bool iqGate = dtype == DATA_GGUF_FORMAT && ExpectedStages(gateType, GGML_TYPE_Q6_K, 1).gate;
@@ -1368,7 +1369,7 @@ static void CheckTypedExchange(fastllm::DataType dtype, ggml_type gateType = GGM
         const int seed = expert * 2 + part + 1;
         std::unique_ptr<Data> w;
         if (dtype == DATA_GGUF_FORMAT) {
-            const auto type = part ? GGML_TYPE_Q6_K : gateType;
+            const auto type = part && gateType != GGML_TYPE_Q8_0 ? GGML_TYPE_Q6_K : gateType;
             const float scale = type == GGML_TYPE_IQ4_XS ? .00001f : .0001f * (1 + seed % 3);
             w = Weight(type, rows, dim, seed, false, scale);
         } else {
@@ -2431,6 +2432,7 @@ int main(int argc, char **argv) {
             std::puts("PASS: whole expert uploads fit their host registration"); return 0;
         }
         if (argc > 1 && std::strcmp(argv[1], "--typed-exchange") == 0) {
+            CheckTypedExchange<512, 8>(fastllm::DATA_GGUF_FORMAT, GGML_TYPE_Q8_0);
             for (auto type : {fastllm::FLOAT16, fastllm::FP8_E4M3, fastllm::DATA_GGUF_FORMAT}) CheckTypedExchange(type);
             for (auto type : {GGML_TYPE_Q5_K, GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_XS})
                 CheckTypedExchange(fastllm::DATA_GGUF_FORMAT, type);
