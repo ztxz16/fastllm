@@ -1,4 +1,5 @@
 #include "cuda_gguf_data_test.cuh"
+#include <cstdlib>
 #include <random>
 
 static void Fill(Data &data, int seed, float scale = 1.f) {
@@ -76,6 +77,60 @@ static void HalfHyperMixInput() {
     Compare(expected, actual, .0001);
 }
 
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+static void SetProjectionEnv(const char *flag, int enabled) {
+#ifdef _WIN32
+    Check(_putenv_s(flag, enabled < 0 ? "" : (enabled ? "1" : "0")) == 0, "setting projection switch");
+#else
+    if (enabled < 0) Check(unsetenv(flag) == 0, "clearing projection switch");
+    else Check(setenv(flag, enabled ? "1" : "0", 1) == 0, "setting projection switch");
+#endif
+}
+
+template<class Run>
+static void CheckExactSwitch(const char *flag, Run run, Data **outputs, int count) {
+    std::vector<std::vector<unsigned char>> expected(count);
+    for (int enabled : {0, 1, -1}) {
+        SetProjectionEnv(flag, enabled);
+        for (int i = 0; i < count; ++i)
+            Cuda(cudaMemset(outputs[i]->cudaData, enabled ? 0xff : 0, outputs[i]->GetBytes()));
+        Check(run(), flag);
+        Cuda(cudaDeviceSynchronize());
+        for (int i = 0; i < count; ++i) {
+            std::vector<unsigned char> bytes(outputs[i]->GetBytes());
+            Cuda(cudaMemcpy(bytes.data(), outputs[i]->cudaData, bytes.size(), cudaMemcpyDeviceToHost));
+            if (!enabled) expected[i] = bytes;
+            else Check(expected[i] == bytes, flag);
+        }
+    }
+}
+
+static void Sm89DecodeProjections(int rows) {
+    constexpr int hidden = 2048;
+    Data x(FLOAT16, {rows, hidden});
+    Allocate(x);
+    Fill(x, 37);
+    for (const auto &widths : {std::vector<int>{8192, 4096, 32, 32}, std::vector<int>{8192, 512, 512}}) {
+        Data weights[4], outputs[4];
+        const Data *w[4];
+        Data *out[4];
+        for (int i = 0; i < int(widths.size()); ++i) {
+            weights[i].dataType = outputs[i].dataType = FLOAT16;
+            weights[i].Resize({widths[i], hidden});
+            outputs[i].Resize({rows, widths[i]});
+            Allocate(weights[i]);
+            Allocate(outputs[i]);
+            weights[i].isModelWeight = true;
+            Fill(weights[i], 71 + i, .125f);
+            w[i] = &weights[i];
+            out[i] = &outputs[i];
+        }
+        CheckExactSwitch(rows == 8 ? "FASTLLM_CUDA_SM89_MULTI_WARP" : "FASTLLM_CUDA_SM89_MULTI_SPLIT",
+            [&] { return FastllmCudaHalfMultiLinear(x, w, out, widths.size()); }, out, widths.size());
+    }
+}
+#endif
+
 int main() {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
@@ -83,6 +138,12 @@ int main() {
         Cuda(cudaSetDevice(0));
         HalfHyperProjectionOutput();
         HalfHyperMixInput();
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+        if (FastllmCudaRuntimeArch() == 89) {
+            Sm89DecodeProjections(8);
+            Sm89DecodeProjections(32);
+        }
+#endif
         std::puts("Qwen4 HC projection types: PASS");
         return 0;
     } catch (const std::exception &e) {

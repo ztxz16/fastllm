@@ -280,8 +280,9 @@ static void Sparse(int rows, int kh, int group, int dim, int width, int length, 
     std::vector<half> pagedValues(bv.size());
     C(cudaMemcpy(pagedValues.data(), pagedOut.cudaData, pagedValues.size() * 2,
                  cudaMemcpyDeviceToHost));
-    if (!decode && FastllmCudaRuntimeArch() == 120 && rows >= 1024 && dim == 256 &&
-        width >= 512 && group >= 8 && group <= 16) {
+    if (!decode && ((FastllmCudaRuntimeArch() == 120 && rows >= 1024 && dim == 256 &&
+        width >= 512 && group >= 8 && group <= 16) ||
+        (FastllmCudaRuntimeArch() == 89 && alternateDuplicateGroups))) {
         Data gate(FLOAT16, {1, rows, qh * dim}), expected(FLOAT16), actual(FLOAT16);
         GPU(gate);
         Fill(gate, 97);
@@ -459,6 +460,11 @@ int main(int argc, char **argv) {
             Check(policy.fusedMtp(world) == (supported && !strict), "wrong MTP dispatch");
             Check(policy.peerDraftHead(world) == supported, "wrong draft head transport");
             Check(policy.peerMtpSampling(world) == (arch == 70 && world == 4), "wrong peer sampling dispatch");
+        }
+        if (arch == 89 && (argc == 1 || std::string(argv[1]) == "--sm89")) {
+            // Partial last query group and alternating union / repeated-index fallback.
+            Sparse(33, 2, 8, 256, 129, 511, 2, false, true);
+            if (argc > 1) return 0;
         }
         if (argc > 1 && std::string(argv[1]) == "--causal-only") {
             CausalSplit(0, 8192);

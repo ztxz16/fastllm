@@ -4902,6 +4902,22 @@ if (UNIT_TEST)
         fastllm_add_checked_test(cuda_qwen4_sparse_prefill cuda_qwen4_sparse_prefill_test "PASS Qwen4 indexed sparse prefill and HyperMix" 600)
         set_tests_properties(cuda_qwen4_sparse_prefill PROPERTIES LABELS cuda RUN_SERIAL TRUE)
 
+        if (FASTLLM_CUTLASS_FP8_SM89_ENABLED AND NOT USE_ROCM AND NOT CUDA_NO_TENSOR_CORE)
+            add_executable(cuda_qwen4_sm89_test test/basic/test_cuda_qwen4_sm89.cu)
+            add_executable(cuda_marlin_sm89_dense_test test/ops/marlinSm89Nvfp4DenseRegression.cu)
+            foreach(name IN ITEMS cuda_qwen4_sm89 cuda_marlin_sm89_dense)
+                target_link_libraries(${name}_test PRIVATE fastllm)
+                set_target_properties(${name}_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+                add_test(NAME ${name} COMMAND ${name}_test)
+            endforeach()
+            add_test(NAME cuda_qwen4_sm89_moe COMMAND cuda_nvfp4_marlin_moe_test --sm89-qwen4)
+            add_test(NAME cuda_qwen4_sm89_sparse COMMAND cuda_qwen4_sparse_prefill_test --sm89)
+            set_tests_properties(cuda_qwen4_sm89_sparse PROPERTIES ENVIRONMENT "FASTLLM_QWEN4_SM89_QSA_PREFILL=1")
+            set_tests_properties(cuda_qwen4_sm89 cuda_marlin_sm89_dense cuda_qwen4_sm89_moe
+                cuda_qwen4_sm89_sparse PROPERTIES LABELS cuda
+                RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 180)
+        endif()
+
         add_executable(cuda_qwen4_qsa_requests_test test/basic/test_cuda_qwen4_qsa_requests.cu)
         target_include_directories(cuda_qwen4_qsa_requests_test PRIVATE include/devices/cuda)
         target_link_libraries(cuda_qwen4_qsa_requests_test PRIVATE fastllm)
