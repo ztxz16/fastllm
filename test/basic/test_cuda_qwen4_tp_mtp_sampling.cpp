@@ -108,6 +108,32 @@ struct Qwen4MtpSamplingTestAccess {
         tp.caches.erase(&key);
     }
 
+    static void CheckDeferredDraft(Qwen4ExpModel::ThreadTpState &tp) {
+        std::vector<int> expected = {0, 3, 17, 1, 42, 99, 6};
+        auto &p = tp.pendingDraft;
+        p.slots.resize(tp.devices.size());
+        FastllmCudaSetDevice(tp.devices.front());
+        const size_t bytes = expected.size() * sizeof(int);
+        p.tokens = static_cast<int *>(FastllmCudaHostMalloc(bytes));
+        std::unique_ptr<void, decltype(&FastllmCudaFree)> src(FastllmCudaMalloc(bytes), FastllmCudaFree);
+        FastllmCudaCopyFromHostToDevice(src.get(), expected.data(), bytes);
+        std::shared_ptr<Qwen4ExpModel::MtpRuntimeState> states[2];
+        tp.RunRanks([&](int rank) {
+            states[rank] = std::make_shared<Qwen4ExpModel::MtpRuntimeState>();
+            states[rank]->proposals.assign(expected.size(), -1);
+            auto &slot = p.slots[rank];
+            slot.owner = states[rank];
+            slot.done = FastllmCudaEventCreate();
+            if (!rank && !FastllmCudaCopyFromDeviceToHostAsyncCurrentThread(p.tokens, src.get(), bytes))
+                throw std::runtime_error("deferred MTP readback failed");
+            FastllmCudaEventRecordCurrentThread(slot.done);
+        }, false);
+        tp.RunRanks([&](int rank) {
+            if (states[rank]->proposals != expected || p.slots[rank].owner)
+                throw std::runtime_error("MTP proposal was not published before the next rank call");
+        });
+    }
+
     static void Run() {
         constexpr int vocab = 769, drafts = 3, rows = drafts + 1;
         // Unequal shard widths. Exercise the last ID, the boundary on the
@@ -142,6 +168,7 @@ struct Qwen4MtpSamplingTestAccess {
         }
         CheckPendingOutput(tp, false);
         CheckPendingOutput(tp, true);
+        CheckDeferredDraft(tp);
         tp.RunRanks([&](int rank) {
             Qwen4ExpModel::MtpRuntimeState q;
             const auto range = qwen4_tp::VocabRange(vocab, 2, rank);

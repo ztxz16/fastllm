@@ -50,8 +50,32 @@ namespace fastllm {
         }
     }
 
+#ifdef USE_CUDA
+    void Qwen4ExpModel::ThreadTpState::PendingDraft::Publish(int rank) {
+        auto &owner = slots[rank].owner;
+        std::copy_n(tokens, owner->proposals.size(), owner->proposals.begin());
+        owner.reset();
+    }
+
+    void Qwen4ExpModel::ThreadTpState::PendingDraft::Resolve() {
+        if (!Active()) return;
+        // Events also cover tail restore and target checkpoint updates.
+        for (const auto &slot : slots) FastllmCudaEventSynchronize(slot.done);
+        for (size_t rank = 0; rank < slots.size(); ++rank) Publish(rank);
+    }
+#endif
+
     Qwen4ExpModel::ThreadTpState::~ThreadTpState() {
         workers.Stop();
+#ifdef USE_CUDA
+        pendingDraft.Resolve();
+        for (size_t r = 0; r < pendingDraft.slots.size(); ++r) {
+            if (!pendingDraft.slots[r].done) continue;
+            Qwen4CudaDeviceGuard guard({devices[r]});
+            FastllmCudaEventDestroy(pendingDraft.slots[r].done);
+        }
+        if (pendingDraft.tokens) FastllmCudaHostFreeSafe(pendingDraft.tokens);
+#endif
         for (auto &item : caches)
             ReleaseCache(item.first, item.second);
         ReleaseCache(nullptr, idleCache);
@@ -833,6 +857,7 @@ namespace fastllm {
             tp.draftGraphs.resize(count);
             tp.draftShards.resize(count);
             tp.verifyShards.resize(count);
+            tp.pendingDraft.slots.resize(count);
         }
         bool tp2DraftHead = false;
         if (dflash) {
@@ -1491,7 +1516,8 @@ namespace fastllm {
     }
 
 #ifdef USE_CUDA
-    void Qwen4ExpModel::ThreadTpState::RunRanks(const std::function<void(int)> &run, bool syncStreams) {
+    void Qwen4ExpModel::ThreadTpState::RunRanks(const std::function<void(int)> &run, bool syncStreams, bool consumeDraft) {
+        if (!consumeDraft) pendingDraft.Resolve();
         rankFailed.store(false, std::memory_order_release);
         std::vector<std::exception_ptr> errors(devices.size());
         auto rankBody = [&](int r) {
@@ -1535,6 +1561,15 @@ namespace fastllm {
             workers.Run(devices, rankBody, errors);
         }
         if (rankFailed.load(std::memory_order_acquire)) {
+            // A failed rank may not have recorded its publication event.
+            // Do not publish a partial chain or reuse its pinned readback.
+            if (peerMtp && pendingDraft.tokens) {
+                for (int device : devices) {
+                    Qwen4CudaDeviceGuard guard({device});
+                    ForceDeviceSync();
+                }
+                for (auto &slot : pendingDraft.slots) slot.owner.reset();
+            }
             std::lock_guard<std::mutex> lock(barrierMutex);
             arrived = 0;
             generation.fetch_add(1, std::memory_order_release);
@@ -1591,6 +1626,7 @@ namespace fastllm {
                                       generationConfig, lastTokens, logits, token)) return {token};
         }
         std::lock_guard<std::mutex> guard(tp.forwardMutex);
+        tp.pendingDraft.Resolve();
         // Prefix lookup also takes this mutex: publish the rank vector only
         // after its weights and workers are fully initialized.
         PrepareThreadTp();
@@ -1799,6 +1835,9 @@ namespace fastllm {
             return;
         ThreadTpState &tp = *threadTpState;
         std::lock_guard<std::mutex> guard(tp.forwardMutex);
+#ifdef USE_CUDA
+        tp.pendingDraft.Resolve();
+#endif
         if (tp.attentionDp2) {
             auto owner = tp.dpOwners.find(key);
             if (owner != tp.dpOwners.end()) {

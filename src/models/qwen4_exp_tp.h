@@ -62,6 +62,20 @@ namespace fastllm {
         std::vector<FastllmMtpVerifyShard> verifyShards;
         std::function<bool()> PrepareShardVerification(int rank, const ForwardWorkspace &f,
             BatchGraph *graph, const Data &logits, int rows);
+        // One native chain can span two serialized TP calls. The scheduler
+        // consumes only verified output while its proposal IDs are in flight.
+        struct PendingDraft {
+            struct Slot {
+                void *done = nullptr;
+                std::shared_ptr<MtpRuntimeState> owner;
+            };
+            std::vector<Slot> slots;
+            int *tokens = nullptr;
+            const void *deviceTokens = nullptr;
+            bool Active() const { return !slots.empty() && slots.front().owner; }
+            void Publish(int rank);
+            void Resolve();
+        } pendingDraft;
         bool TryDraftChain(Qwen4ExpModel &model, const std::vector<BatchedRequest*> &requests,
                            BatchGraph &first, int count);
         void GatherLogits(int rank, const Data &shard, const std::function<void()> &consume = {},
@@ -107,7 +121,7 @@ namespace fastllm {
         // Destroy workers before the rank models and synchronization state.
         PersistentWorkerGroup workers;
 
-        void RunRanks(const std::function<void(int)> &run, bool syncStreams = true);
+        void RunRanks(const std::function<void(int)> &run, bool syncStreams = true, bool consumeDraft = false);
         struct MtpOutput {
             int pendingToken = -1;
             bool hasProposals = false;

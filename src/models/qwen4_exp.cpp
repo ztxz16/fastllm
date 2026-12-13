@@ -1304,9 +1304,10 @@ namespace fastllm {
         return attentionDpRank < 0 && !SupportsPrefillBatching() && Qwen4EnvFlagEnabled("FASTLLM_PREFIX_CACHE", true);
     }
 
+    constexpr int Qwen4MaxMtpDrafts = 8;
+
     int Qwen4MtpDraftsPerStep() {
-        return std::max(0, std::min(
-            8, Qwen4EnvInt("FASTLLM_QWEN4_ENABLE_MTP", 0)));
+        return std::max(0, std::min(Qwen4MaxMtpDrafts, Qwen4EnvInt("FASTLLM_QWEN4_ENABLE_MTP", 0)));
     }
 
     struct Qwen4ExpModel::PinnedInputStaging {
@@ -5419,8 +5420,22 @@ namespace fastllm {
         };
         std::map<int, Group> groups;
         bool ready = false;
+        int submittedPrefix = 0;
         const void *checkpoint = nullptr;
         int rows = 0;
+
+        bool Matches(const void *source, int prefix) const {
+            return ready && checkpoint == source && prefix > 0 && prefix <= rows;
+        }
+
+        // Only a local, non-deferred update can run ahead of rollback.
+        void SubmitLocalPrefix(const void *source, int prefix) {
+            if (!Matches(source, prefix) || groups.size() != 1) return;
+            const auto &entry = *groups.begin();
+            if (entry.second.updates.empty() || entry.first != FastllmCudaGetDevice()) return;
+            FastllmCudaQwen4LaunchLinearUpdates(entry.second.updates, prefix, nullptr, 0);
+            submittedPrefix = prefix;
+        }
     };
 
     struct Qwen4RuntimeTensorTransfer {
@@ -6267,6 +6282,7 @@ namespace fastllm {
         if (!capture.commitPlan) capture.commitPlan = std::make_shared<Qwen4TargetCommitPlan>();
         auto &plan = *capture.commitPlan;
         plan.ready = false;
+        plan.submittedPrefix = 0;
         plan.checkpoint = capture.runtimeCheckpoint;
         plan.rows = std::numeric_limits<int>::max();
         for (auto &group : plan.groups) {
@@ -6525,7 +6541,7 @@ namespace fastllm {
         const bool canDeferRecurrentCommit = !synchronize && capture.usedDeferredLinearCommit &&
             state.deferredLinearUpdates[capture.usedDeferredLinearSlot].size() == size_t(this->block_cnt);
         auto *plan = capture.commitPlan.get();
-        if (plan && plan->ready && plan->checkpoint == &checkpoint && committedInputs <= plan->rows) {
+        if (plan && plan->Matches(&checkpoint, committedInputs)) {
             // Prepared while target verification/sampling was in flight. No
             // live state is touched until the actual accepted prefix is known.
             plan->ready = false;
@@ -6538,7 +6554,10 @@ namespace fastllm {
                 const bool deferRecurrent = !synchronize && (state.servingSlot || dflash) && checkpoint.transfer &&
                     canDeferRecurrentCommit &&
                     plan->groups.size() == 1 && int(group.layers.size()) == totalLinearLayers;
-                if (defer) {
+                if (plan->submittedPrefix) {
+                    AssertInFastLLM(plan->submittedPrefix == committedInputs && plan->groups.size() == 1,
+                        "Qwen4 MTP commit prefix changed during draft execution.");
+                } else if (defer) {
                     checkpoint.transfer->QueueLinearUpdates(entry.first, group.updates, committedInputs,
                         deferRecurrent ? 1 : 0);
                     if (deferRecurrent) {
@@ -10829,6 +10848,7 @@ namespace fastllm {
         std::vector<unsigned char> *verificationAccepted;
         TargetVerificationCapture *verificationCapture;
 #ifdef USE_CUDA
+        BatchedRequest *pendingMtpInput = nullptr;
         FastllmMtpProposalView ProposalView() const {
             const auto &q = *requestState->mtpState;
             return {static_cast<const float*>(q.proposalLogits.cudaData),

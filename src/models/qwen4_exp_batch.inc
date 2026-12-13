@@ -192,6 +192,7 @@ struct Qwen4ExpModel::BatchedRequest {
     std::vector<int> tokens, positions, output, verified;
     std::vector<unsigned char> accepted;
     bool verify = false;
+    bool overlapDraft = false;
     int resultIndex = 0;
 
     // Native MTP and DFlash can stage IDs on device before the host prefix
@@ -408,7 +409,8 @@ bool Qwen4ExpModel::TryThreadTpDecodeBatch(const std::vector<BatchedRequest*> &r
             model.ForwardMtpBatch(batch, rank == 0 ? publishKv : std::function<void()>{});
             if (rank == 0) for (size_t i = 0; i < requests.size(); ++i)
                 requests[i]->output = std::move(local[i].output);
-        }, !tp.hasDFlash && Qwen4MtpDraftsPerStep() == 0);
+        }, !tp.hasDFlash && Qwen4MtpDraftsPerStep() == 0,
+           tp.pendingDraft.Active() && requests.size() == 1 && requests[0]->verify && tp.caches.size() == 1);
     } catch (...) {
         for (auto *slot : slots) slot->failed = true;
         throw;
@@ -658,6 +660,26 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     BatchGraph::DecodeEmbedding decodeEmbedding;
     const bool dpVerify = attentionDpRank >= 0 && dflash && frames.front()->work->verificationCapture;
     packedEmbedding = decodeEmbedding.Prepare(*this, frames);
+    // The GPU can stage native proposals exactly as DFlash does. The host
+    // needs the IDs only for rollback and checking the sampled prefix.
+    auto resolveMtpInput = [&] {
+        auto &f = *frames.front()->work;
+        auto *r = f.pendingMtpInput;
+        if (!r) return;
+        auto &p = threadTpOwner->pendingDraft;
+        FastllmCudaEventSynchronize(p.slots.front().done);
+        p.Publish(threadTpRank);
+        r->PublishProposalPrefix(eosToken, threadTpRank == 0);
+        r->state->activeDeviceProposalTokens = nullptr;
+        f.pendingMtpInput = nullptr;
+        decodeEmbedding.deviceProposalRows.clear();
+        decodeEmbedding.tokens.assign(r->tokens.begin(), r->tokens.end());
+    };
+#ifndef USE_ROCM
+    if (frames.front()->work->pendingMtpInput &&
+        !ThreadTpAllTrue(packedEmbedding && !pleDiskReader && (threadTpRank != 0 ||
+            (pinnedPleCtx && int64_t(ngramHeads) * ngramHeadDim == pleEmbedDim)))) resolveMtpInput();
+#endif
     // Keep one contiguous CUDA residual from token lookup through graph staging.
     // Individual frames still own KV reservation, PLE history and prefix state.
     if (!packedEmbedding && frames.size() > 1 && executionMode == ExecutionMode::Gpu && GetCudaEmbedding() &&
@@ -829,6 +851,8 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                 FlushDeferredLinearCommit(*f.requestState, f.pastKeyValues);
             }
         }
+        if (frames.front()->work->pendingMtpInput &&
+            !ThreadTpAllTrue(graph && graph->indirectVerify)) resolveMtpInput();
         if (!graph) {
             decodeEmbedding.Stage(graph, hidden[0], hcCount);
             Qwen4WaitDeferredAsyncProposalEvent();
@@ -1122,7 +1146,8 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         const bool allowPeerBcast =
             (threadTpRank >= 0 && threadTpOwner &&
              (threadTpOwner->devices.size() == 2 || threadTpOwner->devices.size() == 4) &&
-             threadTpOwner->sharedAsyncActive && !threadTpOwner->hybrid.hostMoe &&
+             (threadTpOwner->sharedAsyncActive || frames.front()->work->pendingMtpInput) &&
+             !threadTpOwner->hybrid.hostMoe &&
              frames.size() == 1 && fusion.peerTransport() &&
              qwen4::CanFuseDecodeHyperMix(graph->device, dataType, rows, hcCount, embed_dim, hcLowRank, true));
         decodeEmbedding.Stage(graph, hidden[0], hcCount, threadTpRank, allowPeerBcast);
@@ -2148,6 +2173,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     }
 #ifdef USE_CUDA
     auto *graph = lastGraph;
+    resolveMtpInput();
     if (publishKv) publishKv();
     if (graph && independentDecode && (graph->residentExec || (threadTpOwner && graph->complete)))
         graph->StageNextInputs(frames, indexerBudget, indexerCompressRatio);
@@ -3084,8 +3110,18 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         } else
 #endif
         Split(logits, 1, starts[i], starts[i] + sequence, f.logits);
-        if (f.targetMultiHidden)
+        if (f.targetMultiHidden) {
+#ifdef USE_CUDA
+            // A single peer draft reads the verifier's persistent graph storage
+            // before its next replay. Draft and target use separate graph pools.
+            if (graph && graph->indirectVerify && threadTpOwner && threadTpOwner->peerMtp &&
+                frames.size() == 1 && sequence == rows && starts[i] == 0 &&
+                hidden[0].cudaDataBorrowed && hidden[0].dims[1] == sequence) {
+                Qwen4BorrowCudaStorage(*f.targetMultiHidden, hidden[0]);
+            } else
+#endif
             Split(hidden[0], 1, starts[i], starts[i] + sequence, *f.targetMultiHidden);
+        }
         // Share sampling/EOS handling without running a second projection.
         f.logitsReady = true;
         results.push_back(frames[i]->Finish());
@@ -3144,6 +3180,20 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
         r->positions = Qwen4HostInts(r->position);
         r->state->activeDeviceProposalTokens = nullptr;
         r->state->deferredPinnedPleAdvance = false;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        const bool pendingInput = threadTpOwner && threadTpOwner->peerMtp &&
+            threadTpOwner->pendingDraft.slots[threadTpRank].owner != nullptr;
+        if (pendingInput) {
+            auto &p = threadTpOwner->pendingDraft;
+            const auto &slot = p.slots[threadTpRank];
+            AssertInFastLLM(r->verify && requests.size() == 1 && slot.owner == r->state->mtpState,
+                "Qwen4 MTP pending proposal belongs to a different request.");
+            FastllmCudaCurrentThreadStreamWaitEvent(slot.done);
+            if (threadTpRank != 0) FastllmCudaCurrentThreadStreamWaitEvent(p.slots.front().done);
+            r->state->activeDeviceProposalTokens = p.deviceTokens;
+            r->state->activeDeviceProposalAnchor = r->tokens.front();
+        }
+#endif
         if (r->verify) {
             auto &mtp = *r->state->mtpState;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
@@ -3237,6 +3287,9 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             r->verify ? &r->state->mtpState->targetCapture : nullptr,
             !r->verify, false, r->verify, &r->tokens, r->verify, nullptr, nullptr));
         frames.push_back(storage.owned.back().get());
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (pendingInput) frames.back()->work->pendingMtpInput = r;
+#endif
         if (servingCache && i < servingCache->nativeMtpVerifiers.size()) {
             frames.back()->work->mtpVerifierSlot = &servingCache->nativeMtpVerifiers[i];
         }
@@ -3737,7 +3790,41 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             }
 #endif
         } else {
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            // The native draft owns independent KV. Submit it from the accepted
+            // hidden rows while the CPU restores the target checkpoint.
+            const bool overlap = requests.size() == 1 && threadTpOwner && threadTpOwner->peerMtp &&
+                !r.config->IsSimpleGreedy() && minP == 0.f && Qwen4MtpDraftsPerStep() >= 3 &&
+                UsesNativeMtpServingGraphs() && GetFastllmEnv().cudaGraph &&
+                ThreadTpAllTrue(r.hidden.cudaDataBorrowed && executionMode == ExecutionMode::Gpu &&
+                    !threadTpOwner->hybrid.hostMoe && mtp.key.dims.size() == 3 &&
+                    !r.state->UsesMediaPositions() && !kvMemConfig.enabled);
+            if (overlap) {
+                auto &capture = mtp.targetCapture;
+                if (committed < int(r.tokens.size()) && !capture.usedDeferredLinearCommit && capture.commitPlan)
+                    capture.commitPlan->SubmitLocalPrefix(&mtp.targetCheckpoint, committed);
+                BatchedRequest draft;
+                draft.state = r.state;
+                draft.config = r.config;
+                draft.tokens = r.output;
+                draft.positions.assign(r.positions.begin(), r.positions.begin() + committed);
+                Qwen4BatchView(draft.hidden, r.hidden, 0, committed);
+                draft.overlapDraft = true;
+                GenerateMtpProposalBatch({&draft});
+            }
+#endif
             FinishTargetVerification(r.input, r.position, r.tokens, committed, *r.cache, *r.state, false);
+            mtp.pendingOutputTokens.assign(r.output.begin() + 1, r.output.end());
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            if (overlap) {
+                auto &slot = threadTpOwner->pendingDraft.slots[threadTpRank];
+                if (slot.owner) {
+                    if (mtp.targetCheckpoint.transfer) mtp.targetCheckpoint.transfer->WaitOnCurrentStream();
+                    FastllmCudaEventRecordCurrentThread(slot.done);
+                }
+                return;
+            }
+#endif
             if (committed < r.hidden.dims[1]) {
                 Data prefix;
                 Split(r.hidden, 1, 0, committed, prefix);
@@ -3745,7 +3832,6 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             }
             r.tokens = r.output;
             r.positions.resize(committed);
-            mtp.pendingOutputTokens.assign(r.output.begin() + 1, r.output.end());
             drafts.push_back(&r);
         }
     }
@@ -4241,17 +4327,37 @@ bool Qwen4ExpModel::ThreadTpState::TryDraftChain(Qwen4ExpModel &model,
             if (rank != 0) FastllmCudaCurrentThreadStreamWaitEvent(draftGraphs[0]->draftReady);
         }
     }
-    // Suffix KV was never published to the logical cache. Retire extra pages
-    // only once all peer reads and writes have completed.
     copyTail(false);
-    if (rank == 0) {
-        sharedProposals.resize(count);
-        FastllmCudaCopyFromDeviceToHost(sharedProposals.data(), mtp.sampledTokenIds.cudaData, count * sizeof(int));
+    // A page released here may be given to another request immediately.
+    // Keep the blocking publication for page crossings and multiple owners.
+    auto samePages = [previous](const Data &kv) {
+        return kv.pageLen > 0 && int(kv.pageIndex.size()) == (previous + kv.pageLen - 1) / kv.pageLen;
+    };
+    auto &p = pendingDraft;
+    if (r.overlapDraft && rank == 0 && !p.tokens)
+        p.tokens = static_cast<int *>(FastllmCudaTryHostMalloc(Qwen4MaxMtpDrafts * sizeof(int)));
+    const bool async = r.overlapDraft && AllTrue(rank, caches.size() == 1 && (rank || p.tokens) &&
+        !model.pleDiskReader && (rank || model.pinnedPleCtx) &&
+        samePages(mtp.key) && samePages(mtp.value));
+    if (async) {
+        auto &slot = p.slots[rank];
+        if (!slot.done) slot.done = FastllmCudaEventCreate();
+        if (!rank) {
+            p.deviceTokens = mtp.sampledTokenIds.cudaData;
+            AssertInFastLLM(FastllmCudaCopyFromDeviceToHostAsyncCurrentThread(
+                p.tokens, p.deviceTokens, count * sizeof(int)), "Qwen4 MTP token readback failed.");
+        }
+        slot.owner = r.state->mtpState;
+    } else {
+        if (rank == 0) {
+            sharedProposals.resize(count);
+            FastllmCudaCopyFromDeviceToHost(sharedProposals.data(), mtp.sampledTokenIds.cudaData, count * sizeof(int));
+        }
+        Barrier();
+        mtp.proposals = sharedProposals;
+        r.tokens = {mtp.proposals.back()};
+        r.positions = {position + count};
     }
-    Barrier();
-    mtp.proposals = sharedProposals;
-    r.tokens = {mtp.proposals.back()};
-    r.positions = {position + count};
     Qwen4ResizeKVCache(mtp.key, previous);
     Qwen4ResizeKVCache(mtp.value, previous);
     draftGraphs[rank] = nullptr;

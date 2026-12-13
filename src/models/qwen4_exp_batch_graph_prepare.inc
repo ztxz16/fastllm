@@ -798,6 +798,19 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
         auto *part = hidden[i];
         const size_t rowBytes = size_t(part->dims.back()) * part->unitSize;
         const size_t bytes = size_t(part->dims[1]) * part->dims.back() * part->unitSize;
+        if (draft && drafts[i]->overlapDraft && g.requests[i]->rows > part->dims[1]) {
+            // Upload the prefix and repeat its last row in one submission.
+            Qwen4CudaCopyBatch copies;
+            for (int row = 0; row < g.requests[i]->rows; ++row) {
+                const int source = std::min(row, part->dims[1] - 1);
+                copies.destinations.push_back(static_cast<uint8_t*>(g.hidden.cudaData) + offset + row * rowBytes);
+                copies.sources.push_back(static_cast<const uint8_t*>(part->cudaData) + source * rowBytes);
+                copies.sizes.push_back(rowBytes);
+            }
+            AssertInFastLLM(copies.Copy(), "Qwen MTP hidden upload failed");
+            offset += g.requests[i]->rows * rowBytes;
+            continue;
+        }
         AssertInFastLLM(FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(
             static_cast<uint8_t*>(g.hidden.cudaData) + offset, part->cudaData, bytes),
             "Qwen batch hidden upload failed");
