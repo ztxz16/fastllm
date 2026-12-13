@@ -3714,9 +3714,12 @@ bool FastllmCudaBFloat16MatMulFP8E4M3(const fastllm::Data &input, fastllm::Data 
         }
     }
 
-    // Measured crossover: retain GEMV for one row and cuBLAS for large M.
-    if (n > 1 && n <= 64 && bias.dims.empty() && FastllmCudaTryMarlinBFloat16MatMulFP8E4M3(
-            cudaInput, weight, cudaOutput, n, m, k)) {
+    // Reuse a block-32 layout only when an explicit backend prepared it.
+    // Generic linear must not create a permanent Marlin copy on the first
+    // small batch while GEMV and prefill still use the original matrix.
+    if (n > 1 && n <= 64 && bias.dims.empty() && weight.blockK == 32 && weight.blockM == 32 &&
+        weight.extraCudaData.size() > 6 && weight.extraCudaData[4] &&
+        FastllmCudaTryMarlinBFloat16MatMulFP8E4M3(cudaInput, weight, cudaOutput, n, m, k)) {
         FastllmCudaFinishInput(input, cudaInput);
         FastllmCudaFinishOutput(output, cudaOutput);
         return true;
@@ -3767,16 +3770,12 @@ bool FastllmCudaBFloat16MatMulFP8E4M3(const fastllm::Data &input, fastllm::Data 
 
         size_t wsBytes = 0;
         bool ownScratch = false;
-        auto *cachedWeight = weight.blockM == 32 && weight.blockK == 32 &&
-            !weight.IsRepacked && weight.extraCudaData.size() > 7 && weight.extraCudaData[4] ?
-            (__nv_bfloat16 *)weight.extraCudaData[7] : nullptr;
-        __nv_bfloat16 *cudaBF16Weight = cachedWeight;
         const size_t bytesPerRow = size_t(m) * sizeof(__nv_bfloat16);
         size_t requestBytes = bytesPerRow * k;
-        if (!cachedWeight && weight.blockK == 1 && weight.blockM == m && FastllmCudaRuntimeArch() == 70)
+        if (weight.blockK == 1 && weight.blockM == m && FastllmCudaRuntimeArch() == 70)
             requestBytes = FastllmDequantPanelBytes(k, bytesPerRow);
-        if (cachedWeight) wsBytes = requestBytes;
-        else cudaBF16Weight = (__nv_bfloat16 *)FastllmBorrowDequantScratch(requestBytes, &wsBytes, &ownScratch);
+        auto *cudaBF16Weight = static_cast<__nv_bfloat16 *>(
+            FastllmBorrowDequantScratch(requestBytes, &wsBytes, &ownScratch));
         if (!cudaBF16Weight || wsBytes < bytesPerRow) {
             FastllmReleaseDequantScratch(cudaBF16Weight, ownScratch);
             if (FastllmCudaGraphMemoryPoolActive() && FastllmCudaGraphIsCapturingFast()) {
@@ -3812,9 +3811,7 @@ bool FastllmCudaBFloat16MatMulFP8E4M3(const fastllm::Data &input, fastllm::Data 
             int kc = std::min(maxRowsPerChunk, k - kOff);
             const auto *weightChunk = (const uint8_t *)weight.cudaData + (size_t)kOff * m;
             auto *scaleChunk = cudaScales + (size_t)(kOff / blockK) * ms;
-            if (cachedWeight) {
-                // The copy was produced by the identical dequantization kernel.
-            } else if (rowScale) {
+            if (rowScale) {
                 FastllmCudaFP8E4M3UnpackBF16Kernel<true><<<kc, 256>>>(
                     weightChunk, scaleChunk, cudaBF16Weight, m);
             } else if (weight.blockK == 32 && weight.blockM == 32 && m % 32 == 0 &&
@@ -3828,10 +3825,6 @@ bool FastllmCudaBFloat16MatMulFP8E4M3(const fastllm::Data &input, fastllm::Data 
                     (uint8_t *)weightChunk, scaleChunk, cudaBF16Weight,
                     kc, m, weight.blockK, weight.blockM);
             }
-
-            if (!cachedWeight && n > 64 && n <= 256 && kc == k)
-                FastllmCudaCacheBFloat16FP8Weight(weight, cudaBF16Weight,
-                    (size_t)k * m * sizeof(__nv_bfloat16));
 
             // Keep each prompt's original GEMM shape and reduction order. The
             // unpacked panel stays valid for all requests in this forward.
@@ -3852,7 +3845,7 @@ bool FastllmCudaBFloat16MatMulFP8E4M3(const fastllm::Data &input, fastllm::Data 
             FastllmCudaBiasKernel <<< n, 256 >>> (cudaOutput, cudaBF16Bias, k);
         }
 
-        if (!cachedWeight) FastllmReleaseDequantScratch(cudaBF16Weight, ownScratch);
+        FastllmReleaseDequantScratch(cudaBF16Weight, ownScratch);
     } else {
         LaunchFastllmGemmBF16FP8E4M3(cudaInput, (uint8_t*)weight.cudaData, cudaOutput, cudaBF16Bias, cudaScales, n, m, k, weight.blockM, weight.blockK);
     }

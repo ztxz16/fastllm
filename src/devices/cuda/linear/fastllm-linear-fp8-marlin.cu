@@ -49,8 +49,7 @@ constexpr int FP8_GROUP_SIZE = 128;
 // layouts use different slots and keep their existing lifetime management.
 struct BFloatFp8Auxiliary {
     int device = -1;
-    void *packed = nullptr, *scales = nullptr, *locks = nullptr, *dequantized = nullptr;
-    size_t dequantizedBytes = 0;
+    void *packed = nullptr, *scales = nullptr, *locks = nullptr;
     void *verifyPanel = nullptr;
 };
 struct BFloatFp8AuxiliaryRegistry {
@@ -63,7 +62,6 @@ struct BFloatFp8AuxiliaryRegistry {
     std::map<const fastllm::Data *, std::shared_ptr<fastllm::Data>> routerBFloat16;
     std::map<const fastllm::Data *, std::shared_ptr<fastllm::Data>> hcSplit;
     std::map<const fastllm::Data *, BFloatFp8Auxiliary> weights;
-    std::map<int, size_t> dequantizedBytes;
     std::map<const fastllm::Data *, std::map<std::tuple<bool, int, int>,
         std::shared_ptr<fastllm::Data>>> intermediateShards;
     std::map<const fastllm::Data *, std::map<std::pair<int, int>, std::shared_ptr<fastllm::Data>>> rowShards;
@@ -925,7 +923,7 @@ extern "C" bool FastllmCudaPrepareMarlinBFloat16FP8(fastllm::Data &weight,
         weight.extraCudaData[locksIndex] = locks;
         auto &registry = BFloatFp8Registry();
         std::lock_guard<std::mutex> lock(registry.mutex);
-        registry.weights[&weight] = {device, packed, deviceScales, locks, nullptr, 0, verifyPanel};
+        registry.weights[&weight] = {device, packed, deviceScales, locks, verifyPanel};
     }
     return true;
 }
@@ -1333,7 +1331,6 @@ extern "C" void FastllmCudaReleaseBFloat16FP8Auxiliary(fastllm::Data &weight) {
         auto it = registry.weights.find(&weight);
         if (it != registry.weights.end()) {
             owned = it->second;
-            registry.dequantizedBytes[owned.device] -= owned.dequantizedBytes;
             registry.weights.erase(it);
         }
     }
@@ -1348,59 +1345,11 @@ extern "C" void FastllmCudaReleaseBFloat16FP8Auxiliary(fastllm::Data &weight) {
     if (blockScales) checkCudaErrors("Release MXFP8 block scales", cudaFree(blockScales));
     if (rowScales) checkCudaErrors("Release MXFP8 weight scales", cudaFree(rowScales));
     if (owned.verifyPanel) FastllmCudaDirectFree(owned.verifyPanel);
-    void *pointers[] = {owned.packed, owned.scales, owned.locks, owned.dequantized};
-    for (int i = 0; i < 4; ++i) {
+    void *pointers[] = {owned.packed, owned.scales, owned.locks};
+    for (int i = 0; i < 3; ++i) {
         if (pointers[i]) FastllmCudaDirectFree(pointers[i]);
         if (weight.extraCudaData.size() > size_t(i + 4) && weight.extraCudaData[i + 4] == pointers[i])
             weight.extraCudaData[i + 4] = nullptr;
     }
     FastllmCudaSetDevice(previous);
-}
-
-extern "C" void FastllmCudaCacheBFloat16FP8Weight(fastllm::Data &weight,
-                                                const void *dequantized, size_t bytes) {
-    // The large-M cuBLAS path can reuse an exact BF16 materialization. Bound
-    // the cache, retain KV headroom, and never allocate while capturing a graph.
-    constexpr size_t maxWeight = size_t(64) << 20, maxDevice = size_t(4) << 30;
-    if (!dequantized || !bytes || bytes > maxWeight || weight.isFake ||
-        weight.extraCudaData.size() < 7 || !weight.extraCudaData[4] ||
-        (weight.extraCudaData.size() > 7 && weight.extraCudaData[7]) ||
-        FastllmCudaGraphIsCapturingFast()) return;
-    auto &registry = BFloatFp8Registry();
-    const int device = FastllmCudaGetDevice();
-    {
-        std::lock_guard<std::mutex> lock(registry.mutex);
-        auto it = registry.weights.find(&weight);
-        if (it == registry.weights.end() || it->second.device != device ||
-            it->second.dequantizedBytes || registry.dequantizedBytes[device] + bytes > maxDevice) return;
-        it->second.dequantizedBytes = bytes;
-        registry.dequantizedBytes[device] += bytes;
-    }
-    size_t available = 0, total = 0;
-    void *cached = nullptr;
-    bool ok = cudaMemGetInfo(&available, &total) == cudaSuccess &&
-        available >= bytes + (size_t(8) << 30) &&
-        FastllmCudaTryDirectMalloc(&cached, bytes) == FASTLLM_CUDA_TRY_MALLOC_SUCCESS;
-    if (ok) {
-        ok = cudaMemcpyAsync(cached, dequantized, bytes, cudaMemcpyDeviceToDevice,
-                             cudaStreamPerThread) == cudaSuccess;
-        // Publish only after the copy completes, also permitting later use on
-        // another stream. This executes once during eager warmup, never replay.
-        ok = cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess && ok;
-    }
-    if (!ok) {
-        if (cached) FastllmCudaDirectFree(cached);
-        std::lock_guard<std::mutex> lock(registry.mutex);
-        registry.dequantizedBytes[device] -= bytes;
-        registry.weights.at(&weight).dequantizedBytes = 0;
-        return;
-    }
-    {
-        std::lock_guard<std::mutex> lock(registry.mutex);
-        auto &owned = registry.weights.at(&weight);
-        owned.dequantized = cached;
-        owned.dequantizedBytes = bytes;
-        if (weight.extraCudaData.size() <= 7) weight.extraCudaData.resize(8, nullptr);
-        weight.extraCudaData[7] = cached;
-    }
 }
