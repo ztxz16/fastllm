@@ -643,9 +643,13 @@ namespace fastllm {
                 !FastllmCudaGraphIsCapturingFast()) {
                 if (indexTokens > Qwen4KvMem::deviceIndexTokens) {
                     const int blocks = (indexTokens + KvMemLookahead() + ratio - 1) / ratio;
-                    if (!blockCache || !blockCache->cudaDataBorrowed || !sameDevice(*blockCache) ||
-                        Qwen4AxisCapacity(*blockCache, 0) < blocks)
-                        blockCache = Qwen4KvMem::CreateIndex(currentKeysFloat.dataDeviceIds.front(), blocks, indexerHeadDim);
+                    if (!blockCache || !sameDevice(*blockCache) || !blockCache->cudaData ||
+                        Qwen4AxisCapacity(*blockCache, 0) < blocks) {
+                        // Warmup plans the whole logical window before serving allocations exist.
+                        blockCache = Qwen4KvMem::CreateIndex(currentKeysFloat.dataDeviceIds.front(),
+                            blocks, indexerHeadDim, state.kvMemTokens > 0 && !autoWarmupRunning.load(),
+                            prefillReservation);
+                    }
                 } else if (blockCache && blockCache->cudaDataBorrowed) {
                     blockCache.reset();
                 }
@@ -1096,7 +1100,7 @@ namespace fastllm {
                          std::vector<int>({cachedBlocks,
                                            this->indexerHeadDim})),
                     "Qwen4-Exp QSA compressed cache append is inconsistent.");
-                const bool reusableEmptyBlocks = (threadTpRank >= 0 ||
+                const bool reusableEmptyBlocks = (kvMemConfig.enabled || threadTpRank >= 0 ||
                     state.reusableGraphRequest) &&
                     blockCache != nullptr && sameDevice(*blockCache) &&
                     blockCache->dataType == DataType::FLOAT32 &&

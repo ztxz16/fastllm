@@ -163,6 +163,22 @@ static void Equal(Data &a, Data &b) {
     Check(x == y, "KVMem differs from full GPU reference");
 }
 
+static void CheckIndexPlacement() {
+    constexpr int blocks = 128, dim = 128;
+    constexpr size_t bytes = blocks * dim * sizeof(float);
+    auto workspace = std::make_shared<CudaWorkspace>(0, 2 * bytes);
+    // Simulate no unreserved driver memory, without filling the GPU.
+    const float saved = GetGpuMemRatio();
+    SetGpuMemRatio(0.f);
+    auto hot = Qwen4KvMem::CreateIndex(0, blocks, dim, true, workspace);
+    auto spill = Qwen4KvMem::CreateIndex(0, blocks, dim, true, workspace);
+    SetGpuMemRatio(saved);
+    Check(!hot->cudaDataBorrowed && IsCudaWorkspacePointer(hot->cudaData) &&
+          spill->cudaDataBorrowed && workspace->LiveBytes() == bytes, "QSA index workspace reserve");
+    hot.reset();
+    Check(workspace->LiveBytes() == 0, "QSA index workspace leak");
+}
+
 static void CheckMappedIndex() {
     constexpr int dim = 128, rows = 1025;
     auto a = Qwen4KvMem::CreateIndex(0, 4 * rows, dim);
@@ -514,6 +530,7 @@ int main(int argc, char **argv) {
             return 0;
         }
         CheckSparseWorkspace();
+        CheckIndexPlacement();
         CheckMappedIndex();
         ModelPolicy();
         ModelPolicy(FP8_E4M3);

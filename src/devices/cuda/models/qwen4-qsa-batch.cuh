@@ -1899,9 +1899,18 @@ __device__ __forceinline__ void FoldCell(float (&acc)[H], const float *weights, 
         acc[4*i+2]=fmaf(p.z,value,acc[4*i+2]);acc[4*i+3]=fmaf(p.w,value,acc[4*i+3]);
     }
 }
+// A tiered row may live in a hot slot or in mapped backing. Resolve its
+// address once per tile, then share it across all heads and both QK/PV.
+template<bool Tiered, typename T>
+__device__ __forceinline__ const T *TileRow(const T *base, uint64_t offset) {
+    if constexpr (Tiered) return reinterpret_cast<const T *>(offset);
+    return base + offset;
+}
+
 // Eight query heads per KV head on Turing. Two warps share each 16-key
 // tile. The FP32 accumulators cover disjoint 128-channel halves.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750 && !defined(CUDA_NO_TENSOR_CORE)
+template<bool Tiered>
 __device__ __forceinline__ void Sm75Qk8(const Request &r, const half *qbase0,
         const int *ids, const uint64_t *ko, float (*scores)[64]) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -1923,8 +1932,8 @@ __device__ __forceinline__ void Sm75Qk8(const Request &r, const half *qbase0,
             for (int i = 0; i < 8; ++i) reinterpret_cast<half *>(&dst)[i] = src[i];
             return dst;
         };
-        const uint4 a = ids[cell] < 0 ? uint4{} : load(kbase + ko[cell] + j);
-        const uint4 b = ids[cell + 8] < 0 ? uint4{} : load(kbase + ko[cell + 8] + j);
+        const uint4 a = ids[cell] < 0 ? uint4{} : load(TileRow<Tiered>(kbase, ko[cell]) + j);
+        const uint4 b = ids[cell + 8] < 0 ? uint4{} : load(TileRow<Tiered>(kbase, ko[cell + 8]) + j);
         const uint4 qv = load(qbase + j);
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -1946,7 +1955,7 @@ __device__ __forceinline__ void Sm75Qk8(const Request &r, const half *qbase0,
 }
 #endif
 
-template<int D,int H,int Chunk, class Batch = Requests, typename T = half, bool Dense = false>
+template<int D,int H,int Chunk, class Batch = Requests, typename T = half, bool Dense = false, bool Tiered = false>
 __device__ __forceinline__ void AttentionTile(Batch batch,Geometry g,
         const T *query,const int32_t *indices,float *partials,int firstRow) {
     using E = QsaElem<T>;
@@ -1985,12 +1994,20 @@ __device__ __forceinline__ void AttentionTile(Batch batch,Geometry g,
         const int id = Dense ? chunk * Chunk + i :
             (valid && chunk * Chunk + i < width ? indices[uint64_t(row)*width + chunk*Chunk + i] : -1);
         ids[i]=id>=0&&id<length?id:-1;
-        if(ids[i]>=0){ko[i]=r.address.Offset(false,kvh,id,r.keyStride);vo[i]=r.address.Offset(true,kvh,id,r.valueStride);}
+        if (ids[i] >= 0) {
+            if constexpr (Tiered) {
+                ko[i] = reinterpret_cast<uintptr_t>(r.address.Read(false, r.key, kvh, id, r.keyStride));
+                vo[i] = reinterpret_cast<uintptr_t>(r.address.Read(true, r.value, kvh, id, r.valueStride));
+            } else {
+                ko[i] = r.address.Offset(false, kvh, id, r.keyStride);
+                vo[i] = r.address.Offset(true, kvh, id, r.valueStride);
+            }
+        }
     }
     __syncthreads();
     if constexpr (tcQk) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750 && !defined(CUDA_NO_TENSOR_CORE)
-        Sm75Qk8(r, query + (uint64_t(row) * g.heads + kvh * groups + firstHead) * D, ids, ko, scores);
+        Sm75Qk8<Tiered>(r, query + (uint64_t(row) * g.heads + kvh * groups + firstHead) * D, ids, ko, scores);
 #endif
     } else {
         // Two cells share each query read. Masked tails use zero keys, with the
@@ -2000,7 +2017,7 @@ __device__ __forceinline__ void AttentionTile(Batch batch,Geometry g,
 #pragma unroll
             for(int j=0;j<2;++j) {
                 const int c=first+j*8;
-                if(c<Chunk&&ids[c]>=0)LoadKey<D, T>(reinterpret_cast<const T*>(r.key)+ko[c]+lane*(D/32),keys[j]);
+                if(c<Chunk&&ids[c]>=0)LoadKey<D, T>(TileRow<Tiered>(reinterpret_cast<const T*>(r.key), ko[c])+lane*(D/32),keys[j]);
                 else {
 #pragma unroll
                     for(int d=0;d<D/32;++d)keys[j][d]=0;
@@ -2054,7 +2071,7 @@ __device__ __forceinline__ void AttentionTile(Batch batch,Geometry g,
         for(int first=0;first<Chunk;first+=cells) {
             float values[cells];
 #pragma unroll
-            for(int j=0;j<cells;++j)values[j]=ids[first+j]<0?0:E::ToFloat(reinterpret_cast<const T*>(r.value)[vo[first+j]+tid]);
+            for(int j=0;j<cells;++j)values[j]=ids[first+j]<0?0:E::ToFloat(TileRow<Tiered>(reinterpret_cast<const T*>(r.value), vo[first+j])[tid]);
 #pragma unroll
             for(int j=0;j<cells;++j)FoldCell<H>(acc,prob[first+j],values[j]);
         }
@@ -2070,10 +2087,10 @@ __global__ __launch_bounds__(256) void Attention(Batch batch,Geometry g,
 
 // The eight-head Turing tile has enough registers for its QK and PV
 // accumulators. Leave the compiler free to overlap the two cell loads.
-template<class Batch>
+template<bool Tiered, class Batch>
 __global__ __launch_bounds__(256, 1) void AttentionSm75x8(Batch batch, Geometry g,
         const half *query, const int32_t *indices, float *partials, int firstRow) {
-    AttentionTile<256,8,64>(batch,g,query,indices,partials,firstRow);
+    AttentionTile<256,8,64,Batch,half,false,Tiered>(batch,g,query,indices,partials,firstRow);
 }
 
 template<int D, int Chunk, typename T = half>
@@ -2115,8 +2132,9 @@ __global__ void GatePaged(T *context, const T *queryGate, int dim) {
 
 // A short dense row has at most 32 active splits. The last CTA for
 // each row merges its eight heads without a second pass over inactive splits.
+template<bool Tiered = false, class Batch>
 __global__ __launch_bounds__(256) void Sm75QsaDenseMerge8(
-        IndirectRequests batch, Geometry g, const half *query, const half *gate,
+        Batch batch, Geometry g, const half *query, const half *gate,
         float *partials, int *counters, half *out) {
     const int row = blockIdx.y, tid = threadIdx.x;
     const auto &r = batch.items[0];
@@ -2128,7 +2146,7 @@ __global__ __launch_bounds__(256) void Sm75QsaDenseMerge8(
     }
     const int active = (r.meta[0] + row + 64) / 64;
     if (blockIdx.x >= active) return;
-    AttentionTile<256, 8, 64, IndirectRequests, half, true>(batch, g, query, nullptr, partials, 0);
+    AttentionTile<256, 8, 64, Batch, half, true, Tiered>(batch, g, query, nullptr, partials, 0);
     __syncthreads();
     __shared__ int last;
     if (!tid) {
@@ -2173,7 +2191,7 @@ __global__ __launch_bounds__(256) void Sm75QsaDenseMerge8(
 // SM70 fused Compress (blockIdx.x == 0) + Prepare256Fast (blockIdx.x >= 1) for single-request
 // short-context dense verification (rows <= 8, headDim == 256, indexDim == 128, ratio == 4).
 // Updates r.tail, r.tailPositions, r.blocks, r.capture identically to CompressAndIndexQuery128.
-template<class Batch, bool ForMma>
+template<class Batch, bool ForMma, bool Tiered = false>
 __global__ __launch_bounds__(128)
 void Sm70QsaPrepCompress256(
         Batch batch, Geometry g, QsaInvFreq freqs,
@@ -2222,10 +2240,10 @@ void Sm70QsaPrepCompress256(
             if (tid == 0) prePos0 = preSlots > 0 ? r.tailPositions[0] : (nValid > 0 ? r.positions[0] : 0.f);
 
             // All lanes must read slot zero's old position before it is
-            // overwritten. The MMA path mirrors the four-slot ring writes
-            // of CompressAndIndexQuery128, including inactive tail slots.
+            // overwritten. Keep all four ring slots coherent for the
+            // direct tiered and MMA paths, as in CompressAndIndexQuery128.
             __syncthreads();
-            const int count = ForMma ? min(nValid, 4) : min(nValid, totalSlots & 3);
+            const int count = (ForMma || Tiered) ? min(nValid, 4) : min(nValid, totalSlots & 3);
             for (int i = nValid - count; i < nValid; ++i) {
                 const int slot = (preSlots + i) & 3;
                 r.tail[uint64_t(slot) * 128 + tid] = raw[i];
@@ -2297,7 +2315,16 @@ void Sm70QsaPrepCompress256(
     const int token = idx / roles;
     const int role = idx - token * roles;
     if (token >= r.rows) return;
-    if (r.valid && token >= *r.valid) return;
+    const bool valid = !r.valid || token < *r.valid;
+    if constexpr (Tiered) {
+        // Direct QSA also publishes the selected blocks for the caller.
+        // All complete groups are selected while the prefix fits.
+        const int width = g.budget / 4;
+        const int complete = valid ? (r.meta[0] + token + 1) / 4 : 0;
+        const int i = role * blockDim.x + tid;
+        if (i < width) r.selected[uint64_t(token) * width + i] = i < complete ? i : -1;
+    }
+    if (!valid) return;
     const int row = r.start + token;
     if constexpr (ForMma) {
         // The whole prefix fits. Keep logical token order here; the MMA
@@ -2353,21 +2380,27 @@ void Sm70QsaPrepCompress256(
     } else {
         const int cachePos = r.meta[0] + token;
         const half2 v2 = reinterpret_cast<const half2 *>(value + (uint64_t(row) * g.keyHeads + h) * 256)[tid];
-        half *kDst = r.key + r.address.Offset(false, h, cachePos, r.keyStride);
-        half *vDst = r.value + r.address.Offset(true, h, cachePos, r.valueStride);
+        auto store = [&](bool isValue, int col, auto data) {
+            auto *base = isValue ? r.value : r.key;
+            const auto stride = isValue ? r.valueStride : r.keyStride;
+            if constexpr (Tiered) {
+                r.address.StorePrefillPack<half>(isValue, base, h, cachePos, stride, col, data);
+            } else {
+                const auto offset = r.address.Offset(isValue, h, cachePos, stride) + col;
+                *reinterpret_cast<decltype(data) *>(base + offset) = data;
+            }
+        };
         if (tid < halfRot) {
             const float pos = float(int(r.positions[token]));
             const float angle = QsaRopeAngle(pos, tid, g.rotary, g.theta, freqs);
             float si, co;
             rotate(angle, &si, &co);
             const float a = values[tid], b = values[tid + halfRot];
-            kDst[tid] = __float2half_rn(a * co - b * si);
-            kDst[tid + halfRot] = __float2half_rn(a * si + b * co);
+            store(false, tid, __float2half_rn(a * co - b * si));
+            store(false, tid + halfRot, __float2half_rn(a * si + b * co));
         }
-        if (tid * 2 >= g.rotary) {
-            reinterpret_cast<half2 *>(kDst)[tid] = __halves2half2(n0, n1);
-        }
-        reinterpret_cast<half2 *>(vDst)[tid] = v2;
+        if (tid * 2 >= g.rotary) store(false, tid * 2, __halves2half2(n0, n1));
+        store(true, tid * 2, v2);
     }
 }
 
@@ -2601,7 +2634,7 @@ struct AttentionCase {
     fastllm::DataType kvType = fastllm::FLOAT16;
     fastllm::DataType actType = fastllm::FLOAT16;
 };
-enum class SimtKernel { Chunked, Reference, Fp8Lookup, Fp4Lookup, TieredFp8Lookup };
+enum class SimtKernel { Chunked, Reference, Fp8Lookup, Fp4Lookup, TieredFp8Lookup, TieredHalf };
 
 constexpr int QsaTcHeadTile(int groups) {
     return groups <= 8 || (groups % 8 == 0 && groups != 16) ? 8 : 16;
@@ -2631,9 +2664,9 @@ void LaunchAttention(const AttentionCase &c) {
             for (int first = pack.first; first < pack.first + pack.rows;) {
                 const int count = std::min(65535, pack.first + pack.rows - first);
                 const dim3 grid(splits, count, c.g.keyHeads * tiles);
-                if constexpr (kernel == SimtKernel::Chunked) {
+                if constexpr (kernel == SimtKernel::Chunked || kernel == SimtKernel::TieredHalf) {
                     if constexpr (D == 256 && H == 8 && Chunk == 64 && std::is_same_v<T, half>) {
-                        AttentionSm75x8<<<grid,256,0,cudaStreamPerThread>>>(
+                        AttentionSm75x8<kernel == SimtKernel::TieredHalf><<<grid,256,0,cudaStreamPerThread>>>(
                             pack,c.g,qPtr,c.indices,c.scratch,first);
                     } else {
                         Attention<D,H,Chunk,PackT,T><<<grid,256,0,cudaStreamPerThread>>>(
@@ -3037,7 +3070,8 @@ bool FastllmCudaQwen4QSABatchGraph(
     std::vector<Requests> packs;
     const bool tiered = requests.front().key && Qwen4GetKvMem(*requests.front().key);
     if (tiered && (pagedBatchMeta || FastllmCudaRuntimeArch() != 75 || headDim != 256 ||
-                   heads != 8 * keyHeads || requests.front().key->dataType != FP8_E4M3)) return false;
+                   heads != 8 * keyHeads ||
+                   (requests.front().key->dataType != FP8_E4M3 && requests.front().key->dataType != FLOAT16))) return false;
     int rows = 0, capacity = 0, cacheLayouts = 0, maxPageLength = 0, maxRequestRows = 0;
     std::set<const void*> owners, pagedBlockOwners;
     for (const auto &r : requests) {
@@ -3150,10 +3184,36 @@ bool FastllmCudaQwen4QSABatchGraph(
         }
     }
     const QsaInvFreq invFreqs = MakeQsaInvFreq(rotaryDim, theta);
+    // The block capacity is part of the direct graph signature. Require the
+    // entire reservation to fit, so replay cannot cross into sparse selection.
+    if (tiered && kvType == FLOAT16 && requests.size() == 1 && rows == 8 &&
+        keyHeads == 1 && indexDim == 128 && ratio == 4 && rotaryDim <= 128 &&
+        budget <= 2048 && capacity <= budget / ratio &&
+        qwen4::QsaFitsIndexBudget(requests.front().key->dims[1], rows, budget) &&
+        ((uintptr_t(queryGate.cudaData) | uintptr_t(key.cudaData) | uintptr_t(value.cudaData) |
+          uintptr_t(query.cudaData)) & 15u) == 0u) {
+        int *counters = FastllmCudaSplitKGraphCounters::Scope::Take(rows);
+        if (!counters) {
+            // Dense attention needs no selection array.
+            counters = static_cast<int *>(indices.cudaData);
+            if (cudaMemsetAsync(counters, 0, rows * sizeof(int), cudaStreamPerThread) != cudaSuccess)
+                return false;
+        }
+        Sm70QsaPrepCompress256<Requests, false, true><<<2 + (heads + keyHeads) * rows, 128, 0, cudaStreamPerThread>>>(
+            packs.front(), g, invFreqs, (const half *)queryGate.cudaData, (const half *)key.cudaData,
+            (const half *)value.cudaData, (const half *)indexProjection.cudaData,
+            (const float *)queryNorm.cudaData, (const float *)keyNorm.cudaData,
+            (const float *)indexKeyNorm.cudaData, (half *)query.cudaData, nullptr);
+        Sm75QsaDenseMerge8<true><<<dim3((budget + 63) / 64, rows), 256, 0, cudaStreamPerThread>>>(
+            packs.front(), g, (const half *)query.cudaData, (const half *)queryGate.cudaData,
+            (float *)scratch.cudaData, counters, (half *)output.cudaData);
+        AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen tiered dense QSA launch failed");
+        return true;
+    }
     auto prepare = [&](const auto &batches) {
         PrepareQsaRequests(batches, requests, g, invFreqs, queryGate, key, value, indexProjection,
             queryNorm, keyNorm, indexQueryNorm, indexKeyNorm, query, indexQuery, indices,
-            pagedBatchMeta, capacity, maxRequestRows, true);
+            pagedBatchMeta, capacity, maxRequestRows, !tiered);
     };
     if (decode.empty()) prepare(packs); else prepare(decode);
     if (pagedDecode) {
@@ -3188,7 +3248,10 @@ bool FastllmCudaQwen4QSABatchGraph(
                 static_cast<const int32_t *>(r.meta->cudaData), r.rows);
             start += r.rows;
         }
-        LaunchAttention<256, 8, 64, SimtKernel::TieredFp8Lookup>(operation);
+        if (kvType == FLOAT16)
+            LaunchAttention<256, 8, 64, SimtKernel::TieredHalf>(operation);
+        else
+            LaunchAttention<256, 8, 64, SimtKernel::TieredFp8Lookup>(operation);
         AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen tiered QSA graph launch failed");
         return true;
     }
