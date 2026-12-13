@@ -1,4 +1,5 @@
 #include "paged_expert_weights.h"
+#include "weight_trace.h"
 #include "json11.hpp"
 #include <cuda_runtime_api.h>
 #include <algorithm>
@@ -33,7 +34,7 @@ uint64_t Mul(uint64_t a, uint64_t b) {
         throw std::overflow_error("paged expert storage size");
     return a * b;
 }
-uint64_t AvailableHost() {
+uint64_t AvailableHost(bool audit) {
     std::ifstream info("/proc/meminfo");
     std::string key, line;
     uint64_t available = 0;
@@ -47,6 +48,8 @@ uint64_t AvailableHost() {
     if (!available)
         throw std::runtime_error("set --paged-experts-host-memory-gb: missing MemAvailable");
     available = Mul(available, 1024);
+    if (audit)
+        WriteWeightTrace("[page-audit] host available=%llu\n", static_cast<unsigned long long>(available));
     // 容器的限制可能位于本 cgroup 的任一祖先。读取 v2 和 v1 的剩余额度。
     std::ifstream groups("/proc/self/cgroup");
     if (!groups)
@@ -78,6 +81,9 @@ uint64_t AvailableHost() {
                 if (!(std::ifstream(dir / (v2 ? "memory.current" : "memory.usage_in_bytes")) >> used))
                     throw std::runtime_error("set --paged-experts-host-memory-gb: missing cgroup usage");
                 uint64_t max = std::stoull(limit);
+                if (audit)
+                    WriteWeightTrace("[page-audit] cgroup limit=%llu used=%llu\n",
+                                     static_cast<unsigned long long>(max), static_cast<unsigned long long>(used));
                 available = std::min(available, max > used ? max - used : 0);
             }
             if (dir == root || dir == dir.root_path())
@@ -151,6 +157,7 @@ struct PagedExpertWeights::Impl {
     bool disk = false;                    // 只对启用磁盘层的实例打开缓存文件。
     bool restored = false;                // 完整缓存命中后跳过源专家 payload 读取。
     bool trace = false;                   // 显式启用时记录路由、换入和淘汰事件。
+    bool audit = false;                   // 仅诊断时同步读回实际槽内容和路由索引，默认关闭。
     std::vector<LayerCache> layers;       // 以模型层号索引每层缓存。
     std::map<std::string, Slice> slices;  // 最终参数名到只读行内布局的映射。
     fs::path path, temp;                  // 发布路径和构建时的私有文件。
@@ -178,9 +185,41 @@ struct PagedExpertWeights::Impl {
             close(lock);
     }
 
+    /**
+     * 对完整专家行计算 FNV-1a 摘要。设备行分块读回，复用计算流等待写入完成。
+     * @param stage 初始化 cpu/gpu、磁盘补入 fill 或计算前 use。
+     * @param layer 当前层号。
+     * @param row 指向本层主机行或设备槽的引用，调用期间不可复用。
+     * @param gpu 为真时从设备槽读回，否则直接读取锁页主机行。
+     */
+    void TraceRow(const char *stage, int layer, const Row &row, bool gpu) const {
+        const auto &l = layers.at(layer);
+        const auto &rows = gpu ? l.gpu : l.cpu;
+        const auto *src = static_cast<const unsigned char *>(row.ptr);
+        constexpr size_t chunk = 1u << 20;
+        std::vector<unsigned char> host(gpu ? std::min<size_t>(chunk, l.rowBytes) : 0);
+        uint64_t hash = 14695981039346656037ull;
+        for (size_t offset = 0; offset < l.rowBytes; offset += chunk) {
+            size_t bytes = std::min<size_t>(chunk, l.rowBytes - offset);
+            const auto *part = src + offset;
+            if (gpu) {
+                Cuda(cudaMemcpyAsync(host.data(), part, bytes, cudaMemcpyDeviceToHost, stream), "audit expert row");
+                Cuda(cudaStreamSynchronize(stream), "audit expert contents");
+                part = host.data();
+            }
+            for (size_t i = 0; i < bytes; ++i)
+                hash = (hash ^ part[i]) * 1099511628211ull;
+        }
+        WriteWeightTrace("[page-audit] %s layer=%d slot=%zu expert=%d bytes=%llu ptr=%p fnv=%016llx\n",
+                         stage, layer, size_t(&row - rows.data()), row.id,
+                         static_cast<unsigned long long>(l.rowBytes), row.ptr, static_cast<unsigned long long>(hash));
+    }
+
     void DiskRead(int layer, int expert, void *ptr) {
         auto &l = layers[layer];
         Transfer(fd, false, l.diskBase + expert * l.rowBytes, ptr, l.rowBytes);
+        if (audit)
+            WriteWeightTrace("[page-audit] read layer=%d expert=%d dst=%p\n", layer, expert, ptr);
         if (trace)
             std::fprintf(stderr, "[paged-experts] disk layer=%d expert=%d bytes=%llu\n", layer, expert,
                          static_cast<unsigned long long>(l.rowBytes));
@@ -190,6 +229,8 @@ struct PagedExpertWeights::Impl {
         Cuda(cudaMemcpyAsync(dst.ptr, src, l.rowBytes, cudaMemcpyHostToDevice, stream), "expert H2D");
         dst.id = id;
         dst.age = ++l.clock;
+        if (audit)
+            WriteWeightTrace("[page-audit] upload layer=%d expert=%d src=%p dst=%p\n", layer, id, src, dst.ptr);
         if (trace)
             std::fprintf(stderr, "[paged-experts] h2d layer=%d expert=%d bytes=%llu ptr=%p\n", layer, id,
                          static_cast<unsigned long long>(l.rowBytes), dst.ptr);
@@ -213,6 +254,8 @@ PagedExpertWeights::PagedExpertWeights(const std::string &config, const std::vec
     s.disk = cfg["disk"].bool_value();
     s.trace = std::getenv("FASTLLM_WEIGHT_OFFLOAD_TRACE") &&
               std::string(std::getenv("FASTLLM_WEIGHT_OFFLOAD_TRACE")) == "1";
+    s.audit = s.trace && std::getenv("FASTLLM_PAGED_EXPERT_AUDIT") &&
+              std::string(std::getenv("FASTLLM_PAGED_EXPERT_AUDIT")) == "1";
     uint64_t nonpaged = 0;
     // 先按专家内参数名排序，磁盘布局独立于 checkpoint 和装载线程顺序。
     std::vector<std::map<int, std::map<std::string, OffloadParameter>>> parts(layers);
@@ -258,7 +301,7 @@ PagedExpertWeights::PagedExpertWeights(const std::string &config, const std::vec
     if (cfg["budget"].is_string())
         budget = std::stoull(cfg["budget"].string_value());
     else if (s.disk) {
-        uint64_t available = AvailableHost();
+        uint64_t available = AvailableHost(s.audit);
         constexpr uint64_t reserve = 10ull << 30;
         budget = available >= s.fileBytes ? s.fileBytes : (available > reserve ? available - reserve : 0);
     }
@@ -270,6 +313,10 @@ PagedExpertWeights::PagedExpertWeights(const std::string &config, const std::vec
         throw std::runtime_error("insufficient --paged-experts-host-memory-gb");
     size_t free = 0, total = 0;
     Cuda(cudaMemGetInfo(&free, &total), "paged experts capacity");
+    if (s.audit)
+        WriteWeightTrace("[page-audit] capacity free=%zu nonpaged=%llu minimum=%llu kv=%llu\n", free,
+                         static_cast<unsigned long long>(nonpaged), static_cast<unsigned long long>(minGPU),
+                         static_cast<unsigned long long>(kvReserve));
     if (free < nonpaged || free - nonpaged < minGPU)
         throw std::runtime_error("insufficient GPU expert slots");
     uint64_t spare = free - nonpaged - minGPU;
@@ -397,6 +444,14 @@ void PagedExpertWeights::Start() {
         }
     }
     Cuda(cudaStreamSynchronize(s.stream), "initialize expert slots");
+    if (s.audit) {
+        for (size_t i = 0; i < s.layers.size(); ++i) {
+            for (const auto &row : s.layers[i].cpu)
+                s.TraceRow("cpu", i, row, false);
+            for (const auto &row : s.layers[i].gpu)
+                s.TraceRow("gpu", i, row, true);
+        }
+    }
     if (s.trace)
         std::fprintf(stderr, "[paged-experts] ready\n");
 }
@@ -436,11 +491,36 @@ void PagedExpertWeights::Prepare(int layer, const std::vector<int> &order, size_
                              src->id, id, src->ptr);
             s.DiskRead(layer, id, src->ptr);
             src->id = id;
+            if (s.audit)
+                s.TraceRow("fill", layer, *src, false);
         }
         src->age = ++l.clock;
         dst = &Victim(l.gpu, order, begin, end);
         s.Upload(layer, id, *dst, src->ptr);
     }
+}
+
+void PagedExpertWeights::TraceUse(int layer, int expert, const int *indices, int count, int topK,
+                                  const void *gateUp, const void *down) const {
+    auto &s = *impl;
+    if (!s.audit)
+        return;
+    auto *row = Find(s.layers.at(layer).gpu, expert);
+    if (!row || count <= 0 || topK <= 0)
+        throw std::logic_error("invalid expert audit input");
+    size_t free = 0, total = 0;
+    Cuda(cudaMemGetInfo(&free, &total), "audit expert memory");
+    WriteWeightTrace("[page-audit] memory layer=%d expert=%d free=%zu gateup=%p down=%p\n",
+                     layer, expert, free, gateUp, down);
+    s.TraceRow("use", layer, *row, true);
+
+    std::vector<int> map(count);
+    Cuda(cudaMemcpyAsync(map.data(), indices, map.size() * sizeof(int), cudaMemcpyDeviceToHost, s.stream),
+         "audit expert indices");
+    Cuda(cudaStreamSynchronize(s.stream), "audit expert routes");
+    for (int index : map)
+        WriteWeightTrace("[page-audit] token layer=%d expert=%d token=%d choice=%d\n",
+                         layer, expert, index / topK, index % topK);
 }
 
 const void *PagedExpertWeights::Device(const std::string &name) const {

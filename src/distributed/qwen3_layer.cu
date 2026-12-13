@@ -792,6 +792,8 @@ struct Qwen3LayerExecutor::Impl {
             std::string name = prefix + "mlp.experts." + std::to_string(expert) + ".";
             auto gate = Weight(name + "gateup_proj.weight", {uint64_t(2*m), p.hiddenSize});
             auto down = Weight(name + "down_proj.weight", {p.hiddenSize, uint64_t(m)});
+            if (paging)
+                paging->TraceUse(layer, expert, map + expert * rows, hostCounts[expert], k, gate, down);
             if (batchInvariant && weights.Offloaded() &&
                 (reinterpret_cast<uintptr_t>(gate) % 16 || reinterpret_cast<uintptr_t>(down) % 16))
                 throw std::runtime_error("batch-invariant expert weights require 16-byte alignment: " + name);
