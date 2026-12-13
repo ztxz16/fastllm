@@ -887,14 +887,11 @@ bool FastllmCudaHalfMatMulGGUF(const fastllm::Data &input, fastllm::Data &weight
     auto dequant = ggml_get_to_fp16_cuda(ggufType);
     auto has_vec_dot = get_has_vec_dot_q_cuda(ggufType);
     cudaStream_t stream = cudaStreamPerThread;
-    extern void FastllmCudaSetNextQ6KRepackAllowed(bool allowed);
     bool usedMmq = false;
     if (!forceDequant && !allowSmallMmvq) {
-        FastllmCudaSetNextQ6KRepackAllowed(weight.isModelWeight && !weight.isFake && !weight.cudaDataBorrowed);
         usedMmq = FastllmCudaHalfMatMulGGUFMMQ(
             cudaInput, weight.cudaData, cudaOutput, weight.ggmlType,
             n, m, k, stream);
-        FastllmCudaSetNextQ6KRepackAllowed(false);
     }
     const bool usedPlanar = (!forceDequant || allowSmallMmvq) && !usedMmq &&
         GgufTryPlanarProjection(cudaInput, weight.cudaData, cudaOutput,

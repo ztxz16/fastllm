@@ -17,14 +17,10 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
-#include <mutex>
 #include <type_traits>
-#include <unordered_map>
 
-// Q8_0 HC projections. Keeps exact target int8 codes and FP16 scales unchanged.
-// On SM80+, TryPackedHyperRead uses bit-identical tiled planar Q8_0 layouts with
-// FP16 Tensor Core MMA (exact lossless int8 -> fp16 unpack) and PDL overlap across
-// rows 1..32, while retaining the generic SIMT HcQ8Project/HcQ8Mix fallback.
+// The tensor-core and SIMT paths consume the same original GGUF Q8_0
+// blocks. Stage only the current tile in shared memory.
 namespace {
 __device__ __forceinline__ float HcQ8Dot8(const float *x, const block_q8_0 &w, int octet) {
     const float4 a = reinterpret_cast<const float4 *>(x)[2 * octet];
@@ -96,70 +92,23 @@ __device__ __forceinline__ void HcMmaM16N8K16(float (&d)[4], const uint32_t (&a)
 #endif
 }
 
-__device__ __forceinline__ void HcCpAsync16(void *sm, const void *g) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(sm));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(a), "l"(g));
-#else
-    *reinterpret_cast<uint4 *>(sm) = *reinterpret_cast<const uint4 *>(g);
-#endif
+// A 34-byte Q8_0 block is only two-byte aligned. Do not use a vector
+// global load or cp.async on qs. The destination is a warp-local tile.
+template<bool Up>
+__device__ __forceinline__ const block_q8_0 &HcBlock(const block_q8_0 *w, int tile, int row) {
+    if constexpr (Up) {
+        const int stream = ((tile >> 3) & 1) * 2 + (row >> 3);
+        const int col = (tile >> 4) * 8 + (row & 7);
+        return w[(stream * 2048 + col) * 8 + (tile & 7)];
+    }
+    return w[((tile >> 8) * 16 + row) * 256 + (tile & 255)];
 }
 
-__device__ __forceinline__ void HcCpCommit() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
-#endif
+template<bool Up>
+__device__ __forceinline__ void StageHcTile(uint8_t *dst, const block_q8_0 *w, int tile, int lane) {
+    const auto &block = HcBlock<Up>(w, tile, lane >> 1);
+    memcpy(dst + lane * 16, block.qs + (lane & 1) * 16, 16);
 }
-
-template <int N>
-__device__ __forceinline__ void HcCpWait() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
-#endif
-}
-
-// Bit-exact layout repacking kernels (preserve every int8 code and FP16 scale bit).
-__global__ void HcRepackDown16x32Kernel(const block_q8_0 *src, int8_t *dstQ, half *dstD, int M, int K) {
-    const int nBlks = K >> 5;
-    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= size_t(M) * nBlks) return;
-    const int r = static_cast<int>(idx / nBlks);
-    const int blk = static_cast<int>(idx - size_t(r) * nBlks);
-    const int rt = r >> 4, rr = r & 15;
-    const size_t tileIdx = size_t(rt) * nBlks + blk;
-    dstD[tileIdx * 16 + rr] = src[idx].d;
-    int8_t *q = dstQ + (tileIdx * 16 + rr) * 32;
-#pragma unroll
-    for (int i = 0; i < 32; ++i) q[i] = src[idx].qs[i];
-}
-
-__global__ void HcRepackUp8x2Kernel(const block_q8_0 *src, int8_t *dstQ, half *dstD, int W, int R) {
-    const int nBlks = R >> 5;
-    const size_t total = size_t(4) * W * nBlks;
-    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= total) return;
-    const int feat = static_cast<int>(idx / nBlks);
-    const int blk = static_cast<int>(idx - size_t(feat) * nBlks);
-    const int h = feat / W, col = feat - h * W;
-    const int cTile8 = col >> 3, cSub = col & 7;
-    const int pairP = h >> 1, hSub = h & 1;
-    const int rr = hSub * 8 + cSub;
-    const size_t tileIdx = (size_t(cTile8) * 2 + pairP) * nBlks + blk;
-    dstD[tileIdx * 16 + rr] = src[idx].d;
-    int8_t *q = dstQ + (tileIdx * 16 + rr) * 32;
-#pragma unroll
-    for (int i = 0; i < 32; ++i) q[i] = src[idx].qs[i];
-}
-
-__global__ void HcRepackPlanarKernel(const block_q8_0 *src, int8_t *dstQ, half *dstD, size_t nBlocks) {
-    const size_t b = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (b >= nBlocks) return;
-    dstD[b] = src[b].d;
-    int8_t *q = dstQ + b * 32;
-#pragma unroll
-    for (int i = 0; i < 32; ++i) q[i] = src[b].qs[i];
-}
-
 // Kernel 1 (256 or 272 CTAs x 128T): Fused Combine + quarter-stream RMS + Down/Inject TC.
 // Specialized for Qwen4-35B-A3B geometry (groups=4, width=2048, channels=8192, rank=256).
 template <int NTiles>
@@ -169,8 +118,8 @@ __global__ void __launch_bounds__(128, NTiles <= 2 ? 4 : 2) HcTcDownKernel(
         int blkType,
         const float * __restrict__ oldInj,
         const float * __restrict__ nw,
-        const int8_t * __restrict__ downQ, const half * __restrict__ downD,
-        const int8_t * __restrict__ injQ,  const half * __restrict__ injD,
+        const block_q8_0 * __restrict__ downQ,
+        const block_q8_0 * __restrict__ injQ,
         float * __restrict__ res,
         float * __restrict__ cnp,
         float * __restrict__ cns,
@@ -198,19 +147,11 @@ __global__ void __launch_bounds__(128, NTiles <= 2 ? 4 : 2) HcTcDownKernel(
     const int mRow0 = lane >> 2, mRow1 = mRow0 + 8;
     float sc0Arr[4], sc1Arr[4];
     if (!isGate) {
-        HcCpAsync16(mySm0 + lane * 16, downQ + baseTile * 512 + lane * 16);
-        HcCpCommit();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
-        if (lane < 12) {
-            const int bOff = 1 + (lane >> 2);
-            const int cOff = (lane & 3) * 128;
-            asm volatile("prefetch.global.L2 [%0];" :: "l"(downQ + (baseTile + bOff) * 512 + cOff));
-        }
-#endif
+        StageHcTile<false>(mySm0, downQ, baseTile, lane);
 #pragma unroll
         for (int b = 0; b < 4; ++b) {
-            sc0Arr[b] = __half2float(__ldg(&downD[(baseTile + b) * 16 + mRow0]));
-            sc1Arr[b] = __half2float(__ldg(&downD[(baseTile + b) * 16 + mRow1]));
+            sc0Arr[b] = __half2float(HcBlock<false>(downQ, baseTile + b, mRow0).d);
+            sc1Arr[b] = __half2float(HcBlock<false>(downQ, baseTile + b, mRow1).d);
         }
     }
     const float4 gW = __ldg(reinterpret_cast<const float4 *>(nw + qs * CN_W) + tid);
@@ -303,11 +244,7 @@ __global__ void __launch_bounds__(128, NTiles <= 2 ? 4 : 2) HcTcDownKernel(
             const size_t curTile = baseTile + b;
             if (b + 1 < 4) {
                 uint8_t *nxtSm = (b & 1) ? mySm0 : mySm1;
-                HcCpAsync16(nxtSm + lane * 16, downQ + (curTile + 1) * 512 + lane * 16);
-                HcCpCommit();
-                HcCpWait<1>();
-            } else {
-                HcCpWait<0>();
+                StageHcTile<false>(nxtSm, downQ, (curTile + 1), lane);
             }
             __syncwarp();
             const uint8_t *curSm = (b & 1) ? mySm1 : mySm0;
@@ -370,13 +307,13 @@ __global__ void __launch_bounds__(128, NTiles <= 2 ? 4 : 2) HcTcDownKernel(
         float acc[TileR];
 #pragma unroll
         for (int t = 0; t < TileR; ++t) acc[t] = 0.f;
-        const int8_t *qRow = injQ + size_t(warp) * CH + qs * CN_W;
-        const half   *dRow = injD + size_t(warp) * (CH / 32) + qs * (CN_W / 32);
+        const block_q8_0 *dRow = injQ + size_t(warp) * (CH / 32) + qs * (CN_W / 32);
 #pragma unroll
         for (int q = 0; q < 2; ++q) {
             const int j = lane + 32 * q;
-            const uint2 wq = *reinterpret_cast<const uint2 *>(qRow + j * 8);
-            const float sc = __half2float(dRow[j >> 2]);
+            uint2 wq;
+            memcpy(&wq, dRow[j >> 2].qs + (j & 3) * 8, sizeof(wq));
+            const float sc = __half2float(dRow[j >> 2].d);
             const float4 w0 = HcI8x4ToFloat4(wq.x), w1 = HcI8x4ToFloat4(wq.y);
             for (int t = 0; t < curR; ++t) {
                 const half2 *hp = Xh + t * 256 + j * 4;
@@ -461,7 +398,7 @@ __global__ void __launch_bounds__(128, NTiles <= 2 ? 4 : 2) HcTcUp256Kernel(
         const float * __restrict__ cnp,
         const float * __restrict__ cns,
         float * __restrict__ injOut,
-        const int8_t * __restrict__ upQ, const half * __restrict__ upD,
+        const block_q8_0 * __restrict__ upQ,
         Out * __restrict__ mixed,
         int rows, float eps) {
     constexpr int TileR = NTiles * 8;
@@ -485,20 +422,12 @@ __global__ void __launch_bounds__(128, NTiles <= 2 ? 4 : 2) HcTcUp256Kernel(
 
     const int mRow0 = lane >> 2, mRow1 = mRow0 + 8;
     const int epiH = lane >> 3, epiC = lane & 7;
-    HcCpAsync16(mySm0 + lane * 16, upQ + baseTile * 512 + lane * 16);
-    HcCpCommit();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
-    if (lane < 12) {
-        const int bOff = 1 + (lane >> 2);
-        const int cOff = (lane & 3) * 128;
-        asm volatile("prefetch.global.L2 [%0];" :: "l"(upQ + (baseTile + bOff) * 512 + cOff));
-    }
-#endif
+    StageHcTile<true>(mySm0, upQ, baseTile, lane);
     float sc0Arr[4], sc1Arr[4];
 #pragma unroll
     for (int b = 0; b < 4; ++b) {
-        sc0Arr[b] = __half2float(__ldg(&upD[(baseTile + b) * 16 + mRow0]));
-        sc1Arr[b] = __half2float(__ldg(&upD[(baseTile + b) * 16 + mRow1]));
+        sc0Arr[b] = __half2float(HcBlock<true>(upQ, baseTile + b, mRow0).d);
+        sc1Arr[b] = __half2float(HcBlock<true>(upQ, baseTile + b, mRow1).d);
     }
     const float nwEpi = __ldg(&nw[epiH * W + cTile8 * 8 + epiC]);
     fastllm::cuda_launch::DependencyStart();
@@ -576,11 +505,7 @@ __global__ void __launch_bounds__(128, NTiles <= 2 ? 4 : 2) HcTcUp256Kernel(
         const size_t curTile = baseTile + b;
         if (b + 1 < 4) {
             uint8_t *nxtSm = (b & 1) ? mySm0 : mySm1;
-            HcCpAsync16(nxtSm + lane * 16, upQ + (curTile + 1) * 512 + lane * 16);
-            HcCpCommit();
-            HcCpWait<1>();
-        } else {
-            HcCpWait<0>();
+            StageHcTile<true>(nxtSm, upQ, (curTile + 1), lane);
         }
         __syncwarp();
         const uint8_t *curSm = (b & 1) ? mySm1 : mySm0;
@@ -731,8 +656,8 @@ __global__ void __launch_bounds__(256) HcQ8CombineNormFastKernel(
 template <int NTiles, int SK>
 __global__ void __launch_bounds__(128, 4) HcQ8DownTcFastKernel(
         const half * __restrict__ xh,
-        const int8_t * __restrict__ downQ, const half * __restrict__ downD,
-        const int8_t * __restrict__ injQ,  const half * __restrict__ injD,
+        const block_q8_0 * __restrict__ downQ,
+        const block_q8_0 * __restrict__ injQ,
         float * __restrict__ cnp,
         int rows) {
     constexpr int TileR = NTiles * 8;
@@ -761,17 +686,7 @@ __global__ void __launch_bounds__(128, 4) HcQ8DownTcFastKernel(
     const int mRow0 = lane >> 2, mRow1 = mRow0 + 8;
 
     if (!isGate) {
-        HcCpAsync16(mySm0 + lane * 16, downQ + baseTile * 512 + lane * 16);
-        HcCpCommit();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
-        if (lane < 12) {
-            const int bOff = 1 + (lane >> 2);
-            if (bOff < BLOCKS_PER_WARP) {
-                const int cOff = (lane & 3) * 128;
-                asm volatile("prefetch.global.L2 [%0];" :: "l"(downQ + (baseTile + bOff) * 512 + cOff));
-            }
-        }
-#endif
+        StageHcTile<false>(mySm0, downQ, baseTile, lane);
     }
     fastllm::cuda_launch::DependencyStart();
 
@@ -779,8 +694,8 @@ __global__ void __launch_bounds__(128, 4) HcQ8DownTcFastKernel(
     if (!isGate) {
 #pragma unroll
         for (int b = 0; b < BLOCKS_PER_WARP; ++b) {
-            sc0Arr[b] = __half2float(__ldg(&downD[(baseTile + b) * 16 + mRow0]));
-            sc1Arr[b] = __half2float(__ldg(&downD[(baseTile + b) * 16 + mRow1]));
+            sc0Arr[b] = __half2float(HcBlock<false>(downQ, baseTile + b, mRow0).d);
+            sc1Arr[b] = __half2float(HcBlock<false>(downQ, baseTile + b, mRow1).d);
         }
     }
     if (!isGate) {
@@ -796,11 +711,7 @@ __global__ void __launch_bounds__(128, 4) HcQ8DownTcFastKernel(
             const size_t curTile = baseTile + b;
             if (b + 1 < BLOCKS_PER_WARP) {
                 uint8_t *nxtSm = (b & 1) ? mySm0 : mySm1;
-                HcCpAsync16(nxtSm + lane * 16, downQ + (curTile + 1) * 512 + lane * 16);
-                HcCpCommit();
-                HcCpWait<1>();
-            } else {
-                HcCpWait<0>();
+                StageHcTile<false>(nxtSm, downQ, (curTile + 1), lane);
             }
             __syncwarp();
             const uint8_t *curSm = (b & 1) ? mySm1 : mySm0;
@@ -866,13 +777,13 @@ __global__ void __launch_bounds__(128, 4) HcQ8DownTcFastKernel(
 #pragma unroll
         for (int t = 0; t < TileR; ++t) acc[t] = 0.f;
         constexpr int ITERS = K_PER_SPLIT / 256; // 4 for SK=8, 2 for SK=16
-        const int8_t *qRow = injQ + size_t(warp) * CH + sp * K_PER_SPLIT;
-        const half   *dRow = injD + size_t(warp) * (CH / 32) + sp * (K_PER_SPLIT / 32);
+        const block_q8_0 *dRow = injQ + size_t(warp) * (CH / 32) + sp * (K_PER_SPLIT / 32);
 #pragma unroll
         for (int q = 0; q < ITERS; ++q) {
             const int j = lane + 32 * q;
-            const uint2 wq = *reinterpret_cast<const uint2 *>(qRow + j * 8);
-            const float sc = __half2float(__ldg(&dRow[j >> 2]));
+            uint2 wq;
+            memcpy(&wq, dRow[j >> 2].qs + (j & 3) * 8, sizeof(wq));
+            const float sc = __half2float(dRow[j >> 2].d);
             const float4 w0 = HcI8x4ToFloat4(wq.x), w1 = HcI8x4ToFloat4(wq.y);
             const int kOff = sp * K_PER_SPLIT + j * 8;
             for (int t = 0; t < curR; ++t) {
@@ -942,8 +853,7 @@ __global__ void __launch_bounds__(128, 4) HcQ8UpTc256FastKernel(
         const float * __restrict__ rsIn,
         const half * __restrict__ loHIn,
         const float * __restrict__ loScaleIn,
-        const int8_t * __restrict__ upQ,
-        const half * __restrict__ upD,
+        const block_q8_0 * __restrict__ upQ,
         Out * __restrict__ mixed,
         int rows) {
     constexpr int TileR = NTiles * 8;
@@ -965,20 +875,12 @@ __global__ void __launch_bounds__(128, 4) HcQ8UpTc256FastKernel(
     uint8_t *mySm0 = wBuf + warp * 1024;
     uint8_t *mySm1 = mySm0 + 512;
 
-    HcCpAsync16(mySm0 + lane * 16, upQ + baseTile * 512 + lane * 16);
-    HcCpCommit();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
-    if (lane < 12) {
-        const int bOff = 1 + (lane >> 2);
-        const int cOff = (lane & 3) * 128;
-        asm volatile("prefetch.global.L2 [%0];" :: "l"(upQ + (baseTile + bOff) * 512 + cOff));
-    }
-#endif
+    StageHcTile<true>(mySm0, upQ, baseTile, lane);
     float sc0Arr[4], sc1Arr[4];
 #pragma unroll
     for (int b = 0; b < 4; ++b) {
-        sc0Arr[b] = __half2float(__ldg(&upD[(baseTile + b) * 16 + mRow0]));
-        sc1Arr[b] = __half2float(__ldg(&upD[(baseTile + b) * 16 + mRow1]));
+        sc0Arr[b] = __half2float(HcBlock<true>(upQ, baseTile + b, mRow0).d);
+        sc1Arr[b] = __half2float(HcBlock<true>(upQ, baseTile + b, mRow1).d);
     }
     const int epiH = lane >> 3, epiC = lane & 7;
     const int col = cTile8 * 8 + epiC;
@@ -997,11 +899,7 @@ __global__ void __launch_bounds__(128, 4) HcQ8UpTc256FastKernel(
         const size_t curTile = baseTile + b;
         if (b + 1 < 4) {
             uint8_t *nxtSm = (b & 1) ? mySm0 : mySm1;
-            HcCpAsync16(nxtSm + lane * 16, upQ + (curTile + 1) * 512 + lane * 16);
-            HcCpCommit();
-            HcCpWait<1>();
-        } else {
-            HcCpWait<0>();
+            StageHcTile<true>(nxtSm, upQ, (curTile + 1), lane);
         }
         __syncwarp();
         const uint8_t *curSm = (b & 1) ? mySm1 : mySm0;
@@ -1076,34 +974,6 @@ __global__ void __launch_bounds__(128, 4) HcQ8UpTc256FastKernel(
     }
 }
 
-enum class HcQ8Role : int { Down16x32 = 0, Up8x2 = 1, Planar = 2 };
-
-struct HcQ8PackedKey {
-    const fastllm::Data *owner;
-    int device;
-    const void *src;
-    int role;
-    int dim0;
-    int dim1;
-    bool operator==(const HcQ8PackedKey &o) const {
-        return owner == o.owner && device == o.device && src == o.src && role == o.role && dim0 == o.dim0 && dim1 == o.dim1;
-    }
-};
-
-struct HcQ8PackedKeyHash {
-    size_t operator()(const HcQ8PackedKey &k) const {
-        size_t h = std::hash<const void *>{}(k.src);
-        h ^= size_t(k.device) * 0x9e3779b97f4a7c15ULL + size_t(k.role) * 0xbf58476d1ce4e5b9ULL;
-        h ^= (size_t(k.dim0) << 16) ^ size_t(k.dim1);
-        return h;
-    }
-};
-
-struct HcQ8PackedBuf {
-    int8_t *q = nullptr;
-    half *d = nullptr;
-};
-
 struct HcQ8Scratch {
     void *buffer = nullptr;
     float *cnp, *cns, *rs, *loScale;
@@ -1140,53 +1010,6 @@ struct HcQ8Scratch {
     }
 };
 
-static std::mutex gHcQ8CacheMu;
-static std::unordered_map<HcQ8PackedKey, HcQ8PackedBuf, HcQ8PackedKeyHash> gHcQ8Cache;
-
-static bool GetOrRepackHcQ8Weight(int device, const fastllm::Data &w, HcQ8Role role, HcQ8PackedBuf &out) {
-    if (!w.isModelWeight || w.isFake || w.cudaDataBorrowed) return false;
-    const HcQ8PackedKey key{&w, device, w.cudaData, static_cast<int>(role), w.dims[0], w.dims[1]};
-    {
-        std::lock_guard<std::mutex> lock(gHcQ8CacheMu);
-        auto it = gHcQ8Cache.find(key);
-        if (it != gHcQ8Cache.end()) {
-            out = it->second;
-            return true;
-        }
-    }
-    if (FastllmCudaGraphIsCapturingFast()) return false;
-    const size_t nBlocks = size_t(w.dims[0]) * (w.dims[1] >> 5);
-    HcQ8PackedBuf buf{};
-    bool ok = cudaMalloc(&buf.q, nBlocks * 32) == cudaSuccess &&
-              cudaMalloc(&buf.d, nBlocks * sizeof(half)) == cudaSuccess;
-    if (ok) {
-        const int blocks = static_cast<int>((nBlocks + 255) / 256);
-        const auto *src = static_cast<const block_q8_0 *>(w.cudaData);
-        if (role == HcQ8Role::Down16x32) {
-            HcRepackDown16x32Kernel<<<blocks, 256, 0, cudaStreamPerThread>>>(src, buf.q, buf.d, w.dims[0], w.dims[1]);
-        } else if (role == HcQ8Role::Up8x2) {
-            HcRepackUp8x2Kernel<<<blocks, 256, 0, cudaStreamPerThread>>>(src, buf.q, buf.d, w.dims[0] / 4, w.dims[1]);
-        } else {
-            HcRepackPlanarKernel<<<blocks, 256, 0, cudaStreamPerThread>>>(src, buf.q, buf.d, nBlocks);
-        }
-        ok = (cudaGetLastError() == cudaSuccess) && (cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess);
-    }
-    if (!ok) {
-        cudaGetLastError();
-        if (buf.q) cudaFree(buf.q);
-        if (buf.d) cudaFree(buf.d);
-    }
-    if (!ok) return false;
-
-    std::lock_guard<std::mutex> lock(gHcQ8CacheMu);
-    auto [it, inserted] = gHcQ8Cache.emplace(key, buf);
-    if (!inserted) {
-        cudaFree(buf.q);
-        cudaFree(buf.d);
-    }
-    out = it->second;
-    return true;
-}
 #endif
 
 
@@ -1253,21 +1076,6 @@ __global__ void HcQ8Mix(const float *x, const float *activated, const block_q8_0
     }
 }
 }
-
-#ifndef CUDA_NO_TENSOR_CORE
-void FastllmCudaReleasePackedHcQ8(const fastllm::Data *weight) {
-    std::lock_guard<std::mutex> lock(gHcQ8CacheMu);
-    for (auto it = gHcQ8Cache.begin(); it != gHcQ8Cache.end();) {
-        if (it->first.owner == weight) {
-            cudaFree(it->second.q);
-            cudaFree(it->second.d);
-            it = gHcQ8Cache.erase(it);
-        } else {
-            ++it;
-        }
-    }
-}
-#endif
 
 namespace fastllm::qwen4 {
 bool TryPackedHyperRead(const Data &input, const Data *block, const Data *previousInjection,
@@ -1372,10 +1180,10 @@ bool TryPackedHyperRead(const Data &input, const Data *block, const Data *previo
     if (injection && DataOverlap(*injection, mixed)) return false;
     if (residual && injection && DataOverlap(*residual, *injection)) return false;
 
-    HcQ8PackedBuf pDown{}, pUp{}, pInj{};
-    if (!GetOrRepackHcQ8Weight(device, down, HcQ8Role::Down16x32, pDown)) return false;
-    if (!GetOrRepackHcQ8Weight(device, up, HcQ8Role::Up8x2, pUp)) return false;
-    if (inject && !GetOrRepackHcQ8Weight(device, *inject, HcQ8Role::Planar, pInj)) return false;
+    const auto *pDown = static_cast<const block_q8_0 *>(down.cudaData);
+    const auto *pUp = static_cast<const block_q8_0 *>(up.cudaData);
+    const auto *pInj = inject ? static_cast<const block_q8_0 *>(inject->cudaData) : nullptr;
+    if (!pDown || !pUp || (inject && !pInj)) return false;
 
     const float *resForUp = residual ? static_cast<const float *>(residual->cudaData)
                                      : static_cast<const float *>(input.cudaData);
@@ -1404,14 +1212,14 @@ bool TryPackedHyperRead(const Data &input, const Data *block, const Data *previo
         if (fastSK == 16) {
             ok2 = cuda_launch::Launch<HcQ8DownTcFastKernel<2, 16>>(
                 dim3(downGridX, 16, gy), dim3(128), 0, cudaStreamPerThread,
-                sc.xh, pDown.q, pDown.d, pInj.q, pInj.d, sc.cnp, static_cast<int>(rows));
+                sc.xh, pDown, pInj, sc.cnp, static_cast<int>(rows));
             okAct = cuda_launch::Launch<HcQ8ActLoFastKernel<16>>(
                 dim3(static_cast<unsigned>(rows)), dim3(256), 0, cudaStreamPerThread,
                 sc.cnp, sc.lo, sc.loScale, injPtr);
         } else {
             ok2 = cuda_launch::Launch<HcQ8DownTcFastKernel<2, 8>>(
                 dim3(downGridX, 8, gy), dim3(128), 0, cudaStreamPerThread,
-                sc.xh, pDown.q, pDown.d, pInj.q, pInj.d, sc.cnp, static_cast<int>(rows));
+                sc.xh, pDown, pInj, sc.cnp, static_cast<int>(rows));
             okAct = cuda_launch::Launch<HcQ8ActLoFastKernel<8>>(
                 dim3(static_cast<unsigned>(rows)), dim3(256), 0, cudaStreamPerThread,
                 sc.cnp, sc.lo, sc.loScale, injPtr);
@@ -1424,7 +1232,7 @@ bool TryPackedHyperRead(const Data &input, const Data *block, const Data *previo
             return cuda_launch::Launch<HcQ8UpTc256FastKernel<2, OutT>>(
                 dim3(256, gy), dim3(128), 0, cudaStreamPerThread,
                 resForUp, static_cast<const float *>(norm.cudaData),
-                sc.rs, sc.lo, sc.loScale, pUp.q, pUp.d, outPtr, static_cast<int>(rows));
+                sc.rs, sc.lo, sc.loScale, pUp, outPtr, static_cast<int>(rows));
         };
         const bool ok3 = (mixedType == FLOAT16)
             ? launchUpFast(static_cast<half *>(mixed.cudaData))
@@ -1460,7 +1268,7 @@ bool TryPackedHyperRead(const Data &input, const Data *block, const Data *previo
             block ? static_cast<int>(block->dataType) : 0,
             previousInjection ? static_cast<const float *>(previousInjection->cudaData) : nullptr,
             static_cast<const float *>(norm.cudaData),
-            pDown.q, pDown.d, pInj.q, pInj.d,
+            pDown, pInj,
             residual ? static_cast<float *>(residual->cudaData) : nullptr,
             sc.cnp, sc.cns, static_cast<int>(rows), eps);
     };
@@ -1488,34 +1296,34 @@ bool TryPackedHyperRead(const Data &input, const Data *block, const Data *previo
                 dim3(256, gy), dim3(128), smU, cudaStreamPerThread,
                 resForUp, static_cast<const float *>(norm.cudaData),
                 sc.rs, sc.lo, sc.loScale, sc.cnp, sc.cns, injPtr,
-                pUp.q, pUp.d, outPtr, static_cast<int>(rows), eps);
+                pUp, outPtr, static_cast<int>(rows), eps);
         }
         if (nt == 1) {
             return cuda_launch::Launch<HcTcUp256Kernel<1, OutT, false>>(
                 dim3(256, gy), dim3(128), smU, cudaStreamPerThread,
                 resForUp, static_cast<const float *>(norm.cudaData),
                 sc.rs, sc.lo, sc.loScale, sc.cnp, sc.cns, injPtr,
-                pUp.q, pUp.d, outPtr, static_cast<int>(rows), eps);
+                pUp, outPtr, static_cast<int>(rows), eps);
         }
         if (nt == 2) {
             return cuda_launch::Launch<HcTcUp256Kernel<2, OutT, false>>(
                 dim3(256, gy), dim3(128), smU, cudaStreamPerThread,
                 resForUp, static_cast<const float *>(norm.cudaData),
                 sc.rs, sc.lo, sc.loScale, sc.cnp, sc.cns, injPtr,
-                pUp.q, pUp.d, outPtr, static_cast<int>(rows), eps);
+                pUp, outPtr, static_cast<int>(rows), eps);
         }
         if (nt == 3) {
             return cuda_launch::Launch<HcTcUp256Kernel<3, OutT, false>>(
                 dim3(256, gy), dim3(128), smU, cudaStreamPerThread,
                 resForUp, static_cast<const float *>(norm.cudaData),
                 sc.rs, sc.lo, sc.loScale, sc.cnp, sc.cns, injPtr,
-                pUp.q, pUp.d, outPtr, static_cast<int>(rows), eps);
+                pUp, outPtr, static_cast<int>(rows), eps);
         }
         return cuda_launch::Launch<HcTcUp256Kernel<4, OutT, false>>(
             dim3(256, gy), dim3(128), smU, cudaStreamPerThread,
             resForUp, static_cast<const float *>(norm.cudaData),
             sc.rs, sc.lo, sc.loScale, sc.cnp, sc.cns, injPtr,
-            pUp.q, pUp.d, outPtr, static_cast<int>(rows), eps);
+            pUp, outPtr, static_cast<int>(rows), eps);
     };
     ok = (mixedType == FLOAT16)
         ? launchUp(static_cast<half *>(mixed.cudaData))
