@@ -1,4 +1,5 @@
 #include "fastllm.h"
+#include "models/qwen4_kvmem.h"
 #include "fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-graph-workspace.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
@@ -74,7 +75,11 @@ static double Compare(Data &d,const std::vector<float>&ref,double tolerance,cons
         Cuda(cudaMemcpy(values.data(), storage.cudaData, values.size() * sizeof(T), cudaMemcpyDeviceToHost));
         std::transform(values.begin(), values.end(), physical.begin(), [](T f) { return float(f); });
     };
-    if (storage.dataType == FP4_E2M1) {
+    if (auto *tier = Qwen4GetKvMem(storage)) {
+        Cuda(cudaDeviceSynchronize());
+        const auto *data = static_cast<const half *>(storage.cudaData == tier->deviceKey ? tier->hostKey : tier->hostValue);
+        std::transform(data, data + physical.size(), physical.begin(), [](half f) { return float(f); });
+    } else if (storage.dataType == FP4_E2M1) {
         const size_t page = Fp4PageElements(storage);
         std::vector<uint8_t> bytes(physical.size() / 16 * 9);
         Cuda(cudaMemcpy(bytes.data(), storage.cudaData, bytes.size(), cudaMemcpyDeviceToHost));
@@ -115,21 +120,46 @@ struct Request {
     std::vector<float> k,v,t,p,b;
     int rows,valid,previous,kcap,vcap,bcap,start;
 };
-static void Case(int count,int sequence,int heads,int kh,int dim,int ih,int id,int ratio,int budget,bool paged=false,int initialLength=-1,bool pagedDecode=false,DataType cacheType=FLOAT16){
+static void Case(int count,int sequence,int heads,int kh,int dim,int ih,int id,int ratio,int budget,bool paged=false,int initialLength=-1,bool pagedDecode=false,DataType cacheType=FLOAT16,int resident=0){
     PagedCacheManager sharedKeys, sharedValues;
     const int rotary=std::min(64,id);std::vector<std::unique_ptr<Request>> owned;
     std::vector<FastllmCudaQwen4QSARequest> requests;int total=0;
     auto cache=[&](Data &d,int heads,int capacity,int previous,int width){d.Expansion({heads,capacity,width});d.Resize({heads,previous,width});d.ToDevice(CUDA,{0},false);d.Allocate(false);};
     for(int i=0;i<count;++i){owned.emplace_back(new Request);auto &r=*owned.back();r.rows=pagedDecode?1:sequence+(i%3);r.valid=pagedDecode?1:r.rows-(i%2);r.previous=(initialLength<0?budget+17:initialLength)+i*3;r.kcap=r.previous+3*r.rows+17;r.vcap=r.kcap+11;r.bcap=(r.kcap+ratio-1)/ratio;r.start=total;total+=r.rows;
         for (auto *d : {&r.key, &r.value}) { d->dataType = cacheType; d->UpdateUnitSize(); }
-        cache(r.key,kh,r.kcap,r.previous,dim);cache(r.value,kh,r.vcap,r.previous,dim);
+        if (resident) {
+            Check(!paged && kh == 1 && cacheType == FLOAT16, "tiered test geometry");
+            KvMemConfig cfg;
+            cfg.enabled = true;
+            cfg.maxTokens = r.kcap;
+            cfg.residentTokens = resident;
+            cfg.hostBytes = 1ULL << 30;
+            auto tier = std::make_shared<Qwen4KvMem>(cfg, cacheType, kh, dim, 0);
+            tier->Attach(r.key, r.value, tier);
+            r.key.Resize({kh, r.previous, dim});
+            r.value.Resize(r.key.dims);
+            r.kcap = r.vcap = tier->capacity;
+            r.bcap = (r.kcap + ratio - 1) / ratio;
+        } else {
+            cache(r.key,kh,r.kcap,r.previous,dim);cache(r.value,kh,r.vcap,r.previous,dim);
+        }
         r.tail.Resize({ratio,id});r.tailPos.Resize({ratio});r.blocks.Expansion({r.bcap,id});r.blocks.Resize({r.previous/ratio,id});r.pos.Resize({1,r.rows});r.meta.Resize({pagedDecode ? FastllmQwen4PagedDecodeMeta::words : 2});r.scores.Resize({r.rows,r.bcap});r.selected.Resize({r.rows,budget/ratio});r.capture.Resize({r.rows,id});
         for(Data*d:{&r.tail,&r.tailPos,&r.blocks,&r.pos,&r.meta,&r.scores,&r.selected,&r.capture})Allocate(*d);
         r.k=Random(size_t(kh)*r.kcap*dim,11+i,true);r.v=Random(size_t(kh)*r.vcap*dim,29+i,true);r.t=Random(ratio*id,47+i);r.p.resize(ratio);for(int j=0;j<ratio;++j)r.p[j]=r.previous-r.previous%ratio+j;r.b=Random(r.bcap*id,67+i);
         if (cacheType == FP8_E4M3) for (auto *v : {&r.k, &r.v})
             for (float &f : *v) f = float(__nv_fp8_e4m3(f));
         if (cacheType == FP4_E2M1) for (auto *v : {&r.k, &r.v}) RoundFp4(v->data(), v->size());
-        Upload(r.key,r.k);Upload(r.value,r.v);Upload(r.tail,r.t);Upload(r.tailPos,r.p);Upload(r.blocks,r.b);
+        if (auto *tier = Qwen4GetKvMem(r.key)) {
+            auto fill = [](const std::vector<float> &x, void *dst) {
+                std::transform(x.begin(), x.end(), static_cast<half *>(dst), [](float f) { return __float2half_rn(f); });
+            };
+            fill(r.k, tier->hostKey);
+            fill(r.v, tier->hostValue);
+            Check(tier->StagePrefix(tier->deviceKey, tier->deviceValue, tier->resident), "seed hot slots");
+        } else {
+            Upload(r.key,r.k);Upload(r.value,r.v);
+        }
+        Upload(r.tail,r.t);Upload(r.tailPos,r.p);Upload(r.blocks,r.b);
         if(paged){auto convert=[&](Data &d,PagedCacheManager &pool,const std::vector<float>&x,int capacity){const int pageLen=pagedDecode?16:13,pages=((pagedDecode?r.vcap:capacity)+pageLen-1)/pageLen;
             pool.dataType=cacheType;pool.UpdateUnitSize();pool.pageLen=pageLen;pool.Resize({pages+3,pageLen,kh,dim});Allocate(pool);pool.SetMaxPages(pages+3);
             d.FreeSpace();d.isPagedKVCache=true;d.pagedKVCacheData=&pool;d.pageLen=pageLen;d.pageIndex.resize(pages);for(int j=0;j<pages;++j)d.pageIndex[j]=pages+1-j;pool.Pick(d.pageIndex);
@@ -142,7 +172,7 @@ static void Case(int count,int sequence,int heads,int kh,int dim,int ih,int id,i
         requests.push_back({&r.key,&r.value,&r.tail,&r.tailPos,&r.blocks,&r.pos,&r.meta,&r.scores,&r.selected,&r.capture,r.rows});
     }
 #ifndef USE_ROCM
-    if (!paged && count == 1) {
+    if (!paged && !resident && count == 1) {
         std::vector<uint8_t> pack(qwen4::BatchQsaPackBytes(count));
         auto layoutFor = [&](Data &capture) {
             auto replacement = requests;
@@ -346,6 +376,14 @@ int main(int argc,char**argv){try{
         ? R"({"mode":"quick","families":["attention.qsa.requests.fp16"],"force":{"attention.qsa.requests.fp16":"cuda.qsa.requests.reference64"}})"
         : R"({"mode":"quick","families":["attention.qsa.requests.fp16"],"force":{"attention.qsa.requests.fp16":"cuda.qsa.requests.chunk128"}})";
     Check(fastllm_kernel_configure(policy) == 1, "policy");
+    if (arch == 75) {
+        // Replays append across the resident boundary, with both refills
+        // and an oversubscribed selection that reads mapped rows directly.
+        Case(1,8,8,1,256,4,128,4,2048,false,597,false,FLOAT16,1024);
+        Case(1,8,8,1,256,4,128,4,2048,false,2045,false,FLOAT16,2048);
+        Case(2,7,8,1,256,4,128,4,128,false,161,false,FLOAT16,64);
+        Case(1,1,8,1,256,4,128,4,128,false,161,false,FLOAT16,128);
+    }
     // Eight FP16 query heads per KV head. Exercise the verification tile
     // with both contiguous and paged storage as replay crosses the budget.
     for (bool paged : {false, true}) Case(1,8,8,1,256,4,128,4,2048,paged,2032);

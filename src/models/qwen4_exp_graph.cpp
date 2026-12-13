@@ -179,8 +179,21 @@ namespace fastllm {
             if (!Qwen4PrepareDecodeGraphWorkspace(*pagedBatchMeta, INT32, {int(batch.size()), FastllmQwen4PagedDecodeMeta::batchStride},
                     FastllmCudaGetDevice())) return false;
         } else pagedBatchMeta = nullptr;
-        if (indirectQsaPack && !projectionsReady) {
+        auto runProjected = [&] {
+            if (indirectQsaPack) {
+                return qwen4::RunQsaBatchGraphIndirect(batch, *projections.queryGate, *projections.key,
+                    *projections.value, projected, qn, kn, iqn, ikn, unprojected,
+                    num_attention_heads, num_key_value_heads, head_dim, indexerHeads, indexerHeadDim,
+                    indexerCompressRatio, indexerBudget, rotary_dim, rope_base, rms_norm_eps, pagedBatchMeta,
+                    indirectQsaPack, indirectQsaMaxCap);
+            }
+            return FastllmCudaQwen4QSABatchGraph(batch, *projections.queryGate, *projections.key,
+                *projections.value, projected, qn, kn, iqn, ikn, unprojected,
+                num_attention_heads, num_key_value_heads, head_dim, indexerHeads, indexerHeadDim,
+                indexerCompressRatio, indexerBudget, rotary_dim, rope_base, rms_norm_eps, pagedBatchMeta);
+        };
 #if !defined(USE_ROCM)
+        if (!projectionsReady && (indirectQsaPack || Qwen4GetKvMem(*batch.front().key))) {
             const Data *qsaWeights[4] = {
                 &weight[attention + "q_proj.weight"],
                 &weight[attention + "k_proj.weight"],
@@ -191,13 +204,11 @@ namespace fastllm {
                 projections.queryGate, projections.key, projections.value, &projected
             };
             if (qwen4::TryFusedDecodeProjections(typed, qsaWeights, qsaOutputs, 4)) {
-                return qwen4::RunQsaBatchGraphIndirect(batch, *projections.queryGate, *projections.key,
-                    *projections.value, projected, qn, kn, iqn, ikn, unprojected,
-                    num_attention_heads, num_key_value_heads, head_dim, indexerHeads, indexerHeadDim,
-                    indexerCompressRatio, indexerBudget, rotary_dim, rope_base, rms_norm_eps, pagedBatchMeta,
-                    indirectQsaPack, indirectQsaMaxCap);
+                return runProjected();
             }
+        }
 #endif
+        if (indirectQsaPack && !projectionsReady) {
             return qwen4::RunQsaBatchGraphIndirect(batch, *projections.queryGate, *projections.key,
                 *projections.value, projected, qn, kn, iqn, ikn, unprojected,
                 num_attention_heads, num_key_value_heads, head_dim, indexerHeads, indexerHeadDim,
@@ -216,17 +227,7 @@ namespace fastllm {
         }
         if (!projectionsReady) ProjectFullAttention(attention, typed, projections);
         if (projectionRegion) FastllmCudaGraphMarkParallelJoin(projectionRegion);
-        if (indirectQsaPack) {
-            return qwen4::RunQsaBatchGraphIndirect(batch, *projections.queryGate, *projections.key,
-                *projections.value, projected, qn, kn, iqn, ikn, unprojected,
-                num_attention_heads, num_key_value_heads, head_dim, indexerHeads, indexerHeadDim,
-                indexerCompressRatio, indexerBudget, rotary_dim, rope_base, rms_norm_eps, pagedBatchMeta,
-                indirectQsaPack, indirectQsaMaxCap);
-        }
-        return FastllmCudaQwen4QSABatchGraph(batch, *projections.queryGate, *projections.key,
-            *projections.value, projected, qn, kn, iqn, ikn, unprojected,
-            num_attention_heads, num_key_value_heads, head_dim, indexerHeads, indexerHeadDim,
-            indexerCompressRatio, indexerBudget, rotary_dim, rope_base, rms_norm_eps, pagedBatchMeta);
+        return runProjected();
     }
 
     bool Qwen4ExpModel::RunFullAttentionGraph(
