@@ -663,6 +663,7 @@ static __global__ void Sm75Nvfp4Decode(
 
 static void ConfigureSm75Nvfp4DecodeKernels() {
     MarlinMoeKernelFn sm75Kernels[] = {
+        Sm75Nvfp4Decode<true, 4, 8, 128>, Sm75Nvfp4Decode<false, 8, 4, 128>,
         Sm75Nvfp4Decode<true, 4, 8, 256>, Sm75Nvfp4Decode<false, 8, 4, 256>,
         Sm75Nvfp4Decode<true, 4, 8, 512>, Sm75Nvfp4Decode<false, 8, 4, 512>,
     };
@@ -721,7 +722,9 @@ static bool LaunchNvfp4E4M3MarlinMoe(
         // Keep the K tile and its reduction order independent of how many
         // later draft tokens route to this expert.
         const int inter = gate ? (outputColumns / 2) : inputColumns;
-        if (inter == 256) {
+        if (inter == 128) {
+            kernel = gate ? Sm75Nvfp4Decode<true, 4, 8, 128> : Sm75Nvfp4Decode<false, 8, 4, 128>;
+        } else if (inter == 256) {
             kernel = gate ? Sm75Nvfp4Decode<true, 4, 8, 256> : Sm75Nvfp4Decode<false, 8, 4, 256>;
         } else {
             kernel = gate ? Sm75Nvfp4Decode<true, 4, 8, 512> : Sm75Nvfp4Decode<false, 8, 4, 512>;
@@ -1214,12 +1217,20 @@ __global__ void ClearAwqMoeRouteCountsKernel(
 __global__ void CountAwqMoeRoutesKernel(
         const int32_t *__restrict__ indices,
         int32_t *__restrict__ expertCounts, int routes, int experts,
-        int ownerRank, int ownerCount) {
+        int ownerRank, int ownerCount,
+        const uint8_t *__restrict__ localIdxMap = nullptr, int totalExperts = 0) {
     int route = blockIdx.x * blockDim.x + threadIdx.x;
     if (route >= routes) {
         return;
     }
     int expert = indices[route];
+    if (localIdxMap != nullptr) {
+        if ((unsigned int)expert >= (unsigned int)totalExperts) return;
+        const int le = int(localIdxMap[expert]);
+        if (le == 0xFF || le >= experts) return;
+        atomicAdd(expertCounts + le, 1);
+        return;
+    }
     if (expert < 0 || expert % ownerCount != ownerRank) return;
     expert /= ownerCount;
     if ((unsigned int)expert < (unsigned int)experts) {
@@ -1273,7 +1284,8 @@ __global__ void ScatterAwqMoeRoutesStableKernel(
         const int32_t *__restrict__ indices,
         const int32_t *__restrict__ expertStarts,
         int32_t *__restrict__ sortedTokenIds, int routes, int experts,
-        int ownerRank, int ownerCount) {
+        int ownerRank, int ownerCount,
+        const uint8_t *__restrict__ localToGlobal = nullptr) {
     int expert = blockIdx.x;
     if (expert >= experts) {
         return;
@@ -1284,10 +1296,11 @@ __global__ void ScatterAwqMoeRoutesStableKernel(
     __shared__ int tileCount;
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
+    const int targetGlobal = localToGlobal ? int(localToGlobal[expert]) : (expert * ownerCount + ownerRank);
     int outputOffset = expertStarts[expert];
     for (int tile = 0; tile < routes; tile += blockDim.x) {
         int route = tile + threadIdx.x;
-        bool selected = route < routes && indices[route] == expert * ownerCount + ownerRank;
+        bool selected = route < routes && indices[route] == targetGlobal;
         unsigned int mask = __ballot_sync(0xffffffffu, selected);
         if (lane == 0) {
             warpOffsets[warp] = __popc(mask);
@@ -1446,8 +1459,10 @@ static void LaunchAwqMoeRouteMetadata(
         int32_t *downExpertIds, int32_t *numTokensPadded,
         int routes, int experts, int gateBlock, int downBlock,
         cudaStream_t stream, int ownerRank = 0, int ownerCount = 1,
-        int32_t *scratchBlockHist = nullptr) {
-    if (scratchBlockHist != nullptr && ownerCount == 1 && ownerRank == 0 &&
+        int32_t *scratchBlockHist = nullptr,
+        const uint8_t *localIdxMap = nullptr, const uint8_t *localToGlobal = nullptr,
+        int totalExperts = 0) {
+    if (scratchBlockHist != nullptr && localIdxMap == nullptr && ownerCount == 1 && ownerRank == 0 &&
         experts > 0 && experts <= 256 && routes >= 1024 &&
         FastllmCudaRuntimeArch() >= 70) {
         CountAwqMoeBlockHist64Kernel<<<kFastRouteHistBlocks, 32, 0, stream>>>(
@@ -1466,13 +1481,13 @@ static void LaunchAwqMoeRouteMetadata(
         expertCounts, experts);
     CountAwqMoeRoutesKernel<<<
         (routes + threads - 1) / threads, threads, 0, stream>>>(
-        indices, expertCounts, routes, experts, ownerRank, ownerCount);
+        indices, expertCounts, routes, experts, ownerRank, ownerCount, localIdxMap, totalExperts);
     BuildAwqMoeRouteOffsetsKernel<<<1, threads, 0, stream>>>(
         expertCounts, expertStarts, sortedTokenIds, gateExpertIds,
         downExpertIds, numTokensPadded, routes, experts,
         gateBlock, downBlock);
     ScatterAwqMoeRoutesStableKernel<<<experts, threads, 0, stream>>>(
-        indices, expertStarts, sortedTokenIds, routes, experts, ownerRank, ownerCount);
+        indices, expertStarts, sortedTokenIds, routes, experts, ownerRank, ownerCount, localToGlobal);
 }
 
 template <typename T, bool situ = false>
@@ -1534,11 +1549,16 @@ __global__ void SwigluRowsEpKernel(const T *__restrict__ gateUp,
                                    T *__restrict__ output,
                                    const int32_t *__restrict__ indices,
                                    int ownerRank, int ownerCount,
-                                   int rows, int intermediate, float limit = 0.0f) {
+                                   int rows, int intermediate, float limit = 0.0f,
+                                   const uint8_t *__restrict__ localIdxMap = nullptr, int totalExperts = 0) {
     const int row = blockIdx.x;
     if (row >= rows) return;
     const int expert = indices[row];
-    if (expert < 0 || (expert % ownerCount) != ownerRank) return;
+    if (localIdxMap != nullptr) {
+        if ((unsigned int)expert >= (unsigned int)totalExperts || localIdxMap[expert] == 0xFF) return;
+    } else if (expert < 0 || (expert % ownerCount) != ownerRank) {
+        return;
+    }
     const T *input = gateUp + (size_t)row * intermediate * 2;
     T *out = output + (size_t)row * intermediate;
     if constexpr (std::is_same_v<T, half>) {
@@ -1584,7 +1604,8 @@ __global__ void ReduceEpRowsKernel(const T *__restrict__ expertRows,
                                    const int32_t *__restrict__ globalIndices,
                                    OutT *__restrict__ output, int logicalRows,
                                    int topk,
-                                   int ownerRank, int ownerCount, int hidden, const float *shared = nullptr) {
+                                   int ownerRank, int ownerCount, int hidden, const float *shared = nullptr,
+                                   const uint8_t *__restrict__ localIdxMap = nullptr, int totalExperts = 0) {
     int index = blockIdx.x * blockDim.x + threadIdx.x;
     int total = logicalRows * hidden;
     if (index >= total) {
@@ -1593,7 +1614,15 @@ __global__ void ReduceEpRowsKernel(const T *__restrict__ expertRows,
     int row = index / hidden;
     int col = index - row * hidden;
     float value = 0.0f;
-    if (ownerRank >= 0 && ownerCount > 0) {
+    if (localIdxMap != nullptr) {
+        for (int slot = 0; slot < topk; ++slot) {
+            int route = row * topk + slot;
+            int expert = globalIndices[route];
+            if ((unsigned int)expert < (unsigned int)totalExperts && localIdxMap[expert] != 0xFF) {
+                value += ToFloat(expertRows[(size_t)route * hidden + col]);
+            }
+        }
+    } else if (ownerRank >= 0 && ownerCount > 0) {
         for (int slot = 0; slot < topk; ++slot) {
             int route = row * topk + slot;
             int expert = globalIndices[route];
@@ -1775,7 +1804,8 @@ struct alignas(8) Nvfp4Row1Half4Out { half2 a, b; };
 template <typename Output, typename Shared, bool PDL = false, bool EpFilter = false>
 __global__ void SumMarlinRowsAddShared(const ushort4 *rows, const Shared *shared, const half *gate, Output *output,
                                       int topk, int vectors,
-                                      const int32_t *epIndices = nullptr, int epOwnerRank = 0, int epOwnerCount = 1) {
+                                      const int32_t *epIndices = nullptr, int epOwnerRank = 0, int epOwnerCount = 1,
+                                      const uint8_t *epLocalIdxMap = nullptr, int epTotalExperts = 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
     if constexpr (PDL) cudaGridDependencySynchronize();
 #endif
@@ -1793,7 +1823,11 @@ __global__ void SumMarlinRowsAddShared(const ushort4 *rows, const Shared *shared
     for (int slot = 0; slot < topk; ++slot) {
         if constexpr (EpFilter) {
             const int e = epIndices[token * topk + slot];
-            if (e < 0 || (e % epOwnerCount) != epOwnerRank) continue;
+            if (epLocalIdxMap != nullptr) {
+                if ((unsigned int)e >= (unsigned int)epTotalExperts || epLocalIdxMap[e] == 0xFF) continue;
+            } else if (e < 0 || (e % epOwnerCount) != epOwnerRank) {
+                continue;
+            }
         }
         const ushort4 v = rows[base + size_t(slot) * vectors];
         sum.x += __half2float(__ushort_as_half(v.x));
@@ -4331,8 +4365,11 @@ struct Nvfp4E4M3MarlinLayerCache {
     std::atomic<bool> retired {false};
     int device = -1;
     int experts = 0;
+    int totalExperts = 0;
     int epOwnerRank = 0;
     int epOwnerCount = 1;
+    uint8_t *localIdxMap = nullptr;
+    uint8_t *localToGlobal = nullptr;
     int hidden = 0;
     int intermediate = 0;
     int sms = 0;
@@ -4436,6 +4473,8 @@ static void ReleaseNvfp4E4M3CacheStorage(
     ReleaseDirect(cache.downGlobalScale);
     ReleaseDirect(cache.expertCounts);
     ReleaseDirect(cache.expertStarts);
+    ReleaseDirect(cache.localIdxMap);
+    ReleaseDirect(cache.localToGlobal);
     ReleaseAwqRouteStorage(cache.smallRoutes);
     ReleaseAwqRouteStorage(cache.largeRoutes);
     ReleaseDirect(cache.workspace);
@@ -4449,6 +4488,8 @@ static void ReleaseNvfp4E4M3CacheStorage(
     cache.downGlobalScale = nullptr;
     cache.expertCounts = nullptr;
     cache.expertStarts = nullptr;
+    cache.localIdxMap = nullptr;
+    cache.localToGlobal = nullptr;
     cache.workspace = nullptr;
     cache.temporaryOutput = nullptr;
     cache.ready = false;
@@ -4507,23 +4548,42 @@ static bool BuildNvfp4E4M3LayerCache(
     const bool bf16 =
         weights[2]->dataType == fastllm::DataType::NVFP4_BLOCK_16_E4M3_PACKED;
     const int totalExperts = weightsBatch / 2 - 1;
-    int epOwnerRank = 0;
-    int epOwnerCount = 1;
-    if (!bf16 && totalExperts >= 2 && (totalExperts % 2) == 0 &&
-        weights[4] != nullptr && weights[5] != nullptr &&
-        weights[4]->dims.size() == 2 && weights[5]->dims.size() == 2) {
-        if (weights[2]->dims[0] > 0 && weights[4]->dims[0] == 0) {
-            epOwnerCount = 2;
-            epOwnerRank = 0;
-        } else if (weights[2]->dims[0] == 0 && weights[4]->dims[0] > 0) {
-            epOwnerCount = 2;
-            epOwnerRank = 1;
+    if (totalExperts <= 0 || totalExperts > 256) return false;
+    std::vector<int> residentGlobal;
+    residentGlobal.reserve(totalExperts);
+    std::vector<int16_t> localIdxMapHost(totalExperts, -1);
+    for (int ge = 0; ge < totalExperts; ++ge) {
+        const int slot = 2 + ge * 2;
+        if (weights[slot] == nullptr || weights[slot + 1] == nullptr ||
+            weights[slot]->dims.size() != 2 || weights[slot + 1]->dims.size() != 2) {
+            return false;
+        }
+        if (weights[slot]->dims[0] > 0) {
+            localIdxMapHost[ge] = static_cast<int16_t>(residentGlobal.size());
+            residentGlobal.push_back(ge);
         }
     }
-    const int firstGateSlot = 2 + epOwnerRank * 2;
+    if (residentGlobal.empty()) return false;
+    const int experts = static_cast<int>(residentGlobal.size());
+    const bool hasAbsent = (experts < totalExperts);
+    int epOwnerRank = 0;
+    int epOwnerCount = 1;
+    bool isExactEp2 = false;
+    if (!bf16 && hasAbsent && (totalExperts % 2) == 0 && experts == totalExperts / 2) {
+        bool allEven = true, allOdd = true;
+        for (int ge : residentGlobal) {
+            if ((ge & 1) != 0) allEven = false;
+            if ((ge & 1) != 1) allOdd = false;
+        }
+        if (allEven || allOdd) {
+            isExactEp2 = true;
+            epOwnerCount = 2;
+            epOwnerRank = allEven ? 0 : 1;
+        }
+    }
+    const int firstGateSlot = 2 + residentGlobal.front() * 2;
     fastllm::Data *firstGate = weights[firstGateSlot];
     fastllm::Data *firstDown = weights[firstGateSlot + 1];
-    const int experts = totalExperts / epOwnerCount;
     const int gateRows = firstGate->dims[0];
     const int hidden = firstGate->dims[1];
     const int intermediate = gateRows / 2;
@@ -4539,20 +4599,18 @@ static bool BuildNvfp4E4M3LayerCache(
     bool basaltExperts = true;
     for (int ge = 0; ge < totalExperts; ++ge) {
         const int slot = 2 + ge * 2;
-        if (weights[slot] == nullptr || weights[slot + 1] == nullptr ||
-            weights[slot]->dataType != firstGate->dataType ||
+        if (weights[slot]->dataType != firstGate->dataType ||
             weights[slot + 1]->dataType != firstGate->dataType) {
             return false;
         }
-        if ((ge % epOwnerCount) == epOwnerRank) {
+        if (localIdxMapHost[ge] >= 0) {
             basaltExperts = basaltExperts && weights[slot]->isBasaltWeight && weights[slot + 1]->isBasaltWeight;
             if (!ValidateNvfp4E4M3Weight(weights[slot], gateRows, hidden, 2) ||
                 !ValidateNvfp4E4M3Weight(weights[slot + 1], hidden, intermediate, 1)) {
                 return false;
             }
         } else {
-            if (weights[slot]->dims.size() != 2 || weights[slot + 1]->dims.size() != 2 ||
-                weights[slot]->dims[0] != 0 || weights[slot + 1]->dims[1] != 0) {
+            if (weights[slot]->dims[0] != 0 || weights[slot + 1]->dims[1] != 0) {
                 return false;
             }
         }
@@ -4679,18 +4737,20 @@ static bool BuildNvfp4E4M3LayerCache(
     std::vector<uint8_t> hostSource;
     if (stageSource) {
         hostSource.resize(sourceBytes);
-        for (int expert = 0; expert < experts; ++expert) {
-            const int gSlot = 2 + (expert * epOwnerCount + epOwnerRank) * 2;
-            float commonGlobal = 0.0f;
-            if ((!bf16 && (!GetNvfp4E4M3CommonGlobal(*weights[gSlot], commonGlobal) ||
-                !GetNvfp4E4M3CommonGlobal(*weights[gSlot + 1], commonGlobal))) ||
-                cudaMemcpy(hostSource.data() + expertSourceBytes * expert,
-                           weights[gSlot]->cudaData, gateSourceBytes,
-                           cudaMemcpyDeviceToHost) != cudaSuccess ||
-                cudaMemcpy(hostSource.data() + expertSourceBytes * expert + gateSourceBytes,
-                           weights[gSlot + 1]->cudaData, downSourceBytes,
-                           cudaMemcpyDeviceToHost) != cudaSuccess) {
-                return false;
+        {
+            for (int expert = 0; expert < experts; ++expert) {
+                const int gSlot = 2 + residentGlobal[expert] * 2;
+                float commonGlobal = 0.0f;
+                if ((!bf16 && (!GetNvfp4E4M3CommonGlobal(*weights[gSlot], commonGlobal) ||
+                    !GetNvfp4E4M3CommonGlobal(*weights[gSlot + 1], commonGlobal))) ||
+                    cudaMemcpy(hostSource.data() + expertSourceBytes * expert,
+                               weights[gSlot]->cudaData, gateSourceBytes,
+                               cudaMemcpyDeviceToHost) != cudaSuccess ||
+                    cudaMemcpy(hostSource.data() + expertSourceBytes * expert + gateSourceBytes,
+                               weights[gSlot + 1]->cudaData, downSourceBytes,
+                               cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    return false;
+                }
             }
         }
         releaseSourceWeights();
@@ -4716,11 +4776,36 @@ static bool BuildNvfp4E4M3LayerCache(
     cache.bf16 = bf16;
     cache.device = device;
     cache.experts = experts;
+    cache.totalExperts = totalExperts;
     cache.epOwnerRank = epOwnerRank;
     cache.epOwnerCount = epOwnerCount;
     cache.hidden = hidden;
     cache.intermediate = intermediate;
     cache.sms = sms;
+    if (hasAbsent && !isExactEp2) {
+        if (experts >= 255 || totalExperts > 256) {
+            return failBuild();
+        }
+        std::vector<uint8_t> localIdxMapU8(totalExperts, 0xFF);
+        for (int ge = 0; ge < totalExperts; ++ge) {
+            if (localIdxMapHost[ge] >= 0) localIdxMapU8[ge] = static_cast<uint8_t>(localIdxMapHost[ge]);
+        }
+        std::vector<uint8_t> localToGlobalHost(experts);
+        for (int i = 0; i < experts; ++i) localToGlobalHost[i] = static_cast<uint8_t>(residentGlobal[i]);
+        cache.localIdxMap = (uint8_t *)AllocateDirect(size_t(totalExperts));
+        cache.localToGlobal = (uint8_t *)AllocateDirect(size_t(experts));
+        if (!cache.localIdxMap || !cache.localToGlobal ||
+            cudaMemcpy(cache.localIdxMap, localIdxMapU8.data(), size_t(totalExperts), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(cache.localToGlobal, localToGlobalHost.data(), size_t(experts), cudaMemcpyHostToDevice) != cudaSuccess) {
+            return failBuild();
+        }
+    }
+    uint32_t *standardQWeight = nullptr;
+    const size_t gateQWeightCount =
+        (size_t)(hidden / 8) * gateRows;
+    const size_t downQWeightCount =
+        (size_t)(intermediate / 8) * hidden;
+    {
     cache.gateWeight = (uint32_t *)AllocateDirect(
         gateWeightBytes * experts);
     cache.downWeight = (uint32_t *)AllocateDirect(
@@ -4748,23 +4833,24 @@ static bool BuildNvfp4E4M3LayerCache(
         return failBuild();
     }
 
-    const size_t gateQWeightCount =
-        (size_t)(hidden / 8) * gateRows;
-    const size_t downQWeightCount =
-        (size_t)(intermediate / 8) * hidden;
-    uint32_t *standardQWeight = (uint32_t *)AllocateDirect(
+    standardQWeight = (uint32_t *)AllocateDirect(
         scratchBytes);
     if (scratchBytes && standardQWeight == nullptr) {
         return failBuild();
+    }
     }
 
     std::vector<float> gateGlobals(experts * (bf16 || tmaLayout ? 2 : 1));
     std::vector<float> downGlobals(experts);
     cudaStream_t stream = cudaStreamPerThread;
     constexpr int threads = 256;
-    bool success = !workspaceBytes || cudaMemsetAsync(cache.workspace, 0, workspaceBytes, stream) == cudaSuccess;
+    bool success = false;
+    {
+    success = !workspaceBytes ||
+        cudaMemsetAsync(cache.workspace, 0, workspaceBytes, stream) ==
+        cudaSuccess;
     for (int expert = 0; expert < experts && success; ++expert) {
-        const int gSlot = 2 + (expert * epOwnerCount + epOwnerRank) * 2;
+        const int gSlot = 2 + residentGlobal[expert] * 2;
         fastllm::Data &gate = *weights[gSlot];
         fastllm::Data &down = *weights[gSlot + 1];
         float gateCommon = 0.0f;
@@ -4792,9 +4878,9 @@ static bool BuildNvfp4E4M3LayerCache(
         const uint8_t *downSource = (const uint8_t *)down.cudaData;
         if (stageSource) {
             auto *sourceScratch = (uint8_t *)standardQWeight + transposeBytes;
-            success = cudaMemcpyAsync(
+            {               success = cudaMemcpyAsync(
                 sourceScratch, hostSource.data() + expertSourceBytes * expert,
-                expertSourceBytes, cudaMemcpyHostToDevice, stream) == cudaSuccess;
+                expertSourceBytes, cudaMemcpyHostToDevice, stream) == cudaSuccess; }
             if (!success) {
                 break;
             }
@@ -4885,11 +4971,16 @@ static bool BuildNvfp4E4M3LayerCache(
                             downGlobals.size() * sizeof(float),
                             cudaMemcpyHostToDevice, stream) == cudaSuccess;
     }
+    }
     void *layout = nullptr;
     if (success && !tmaLayout) success = cudaGetSymbolAddress(&layout, directMarlinRows) == cudaSuccess;
     cache.directRows = static_cast<const DirectMarlinRows *>(layout);
-    cudaError_t syncState = cudaStreamSynchronize(stream);
+    cudaError_t syncState;
+    {
+        syncState = cudaStreamSynchronize(stream);
+    }
     success = success && syncState == cudaSuccess;
+    {
     ReleaseDirect(standardQWeight);
     if (!success) {
         return failBuild();
@@ -4897,6 +4988,7 @@ static bool BuildNvfp4E4M3LayerCache(
 
     if (!stageSource) {
         releaseSourceWeights();
+    }
     }
 
     if (stageSource) {
@@ -5047,6 +5139,7 @@ static void ReleaseNvfp4E4M3LayerCache(const fastllm::Data *key) {
 static void PrepareNvfp4MoeOutput(const fastllm::Data &input, fastllm::Data &output, fastllm::DataType type) {
     if (output.cudaData && output.dataType != type) output.FreeSpace();
     output.dataType = type;
+    output.UpdateUnitSize();
     output.dataDevice = fastllm::CUDA;
     output.dataDeviceIds = input.dataDeviceIds;
     output.Resize(input.dims);
@@ -5203,8 +5296,8 @@ static bool RunNvfp4E4M3MarlinMoe(
         }
         return false;
     }
-    const bool isEp = (cache->epOwnerCount > 1);
-    const int totalExperts = cache->experts * cache->epOwnerCount;
+    const bool isEp = (cache->localIdxMap != nullptr || cache->epOwnerCount > 1);
+    const int totalExperts = cache->totalExperts > 0 ? cache->totalExperts : (cache->experts * cache->epOwnerCount);
     if (input.dims[1] != cache->hidden || cache->device != FastllmCudaGetDevice() ||
         cache->bf16 != bf16 || weightsBatch != (totalExperts + 1) * 2) {
         FailNvfp4E4M3MarlinAfterRepack(
@@ -5270,6 +5363,7 @@ static bool RunNvfp4E4M3MarlinMoe(
         output.ToDevice(input.dataDevice, input.dataDeviceIds, false);
     }
     gateOutput.dataType = bf16 ? fastllm::DataType::BFLOAT16 : fastllm::DataType::FLOAT16;
+    gateOutput.UpdateUnitSize();
     gateOutput.dataDevice = fastllm::DataDevice::CUDA;
     gateOutput.dataDeviceIds = input.dataDeviceIds;
     const bool useRow1Contig =
@@ -5286,6 +5380,7 @@ static bool RunNvfp4E4M3MarlinMoe(
                        : std::max(cache->hidden, cache->intermediate * 2)});
     gateOutput.Allocate(false);
     activation.dataType = gateOutput.dataType;
+    activation.UpdateUnitSize();
     activation.dataDevice = fastllm::DataDevice::CUDA;
     activation.dataDeviceIds = input.dataDeviceIds;
     const int inputElements = batch * cache->hidden;
@@ -5434,8 +5529,14 @@ static bool RunNvfp4E4M3MarlinMoe(
     }
 
     constexpr int threads = 256;
+    static const bool enableSm75Decode128 = []() {
+        const char *e = std::getenv("FASTLLM_SM75_NVFP4_DECODE_128");
+        return !(e && e[0] == '0');
+    }();
     const bool sm75Decode = !bf16 && smallBatch && batch <= 32 && topk == 8 &&
-        cache->hidden == 2048 && (cache->intermediate == 256 || cache->intermediate == 512) &&
+        cache->hidden == 2048 &&
+        ((enableSm75Decode128 && cache->intermediate == 128) ||
+         cache->intermediate == 256 || cache->intermediate == 512) &&
         FastllmCudaRuntimeArch() == 75;
     // The routes are padded to gateBlock per expert and indexed in downBlock rows.
     const int sm75PrefillRowTiles = sm75Prefill
@@ -5501,7 +5602,8 @@ static bool RunNvfp4E4M3MarlinMoe(
             routeStorage->sortedTokenIds,
             routeStorage->gateExpertIds, routeStorage->downExpertIds,
             routeStorage->numTokensPadded, routes, cache->experts,
-            gateBlock, downBlock, stream, cache->epOwnerRank, cache->epOwnerCount, histScratch);
+            gateBlock, downBlock, stream, cache->epOwnerRank, cache->epOwnerCount, histScratch,
+            cache->localIdxMap, cache->localToGlobal, totalExperts);
     }
     if (cudaPeekAtLastError() != cudaSuccess) {
         FailNvfp4E4M3MarlinAfterRepack(
@@ -5551,7 +5653,8 @@ static bool RunNvfp4E4M3MarlinMoe(
             const int epSwigluThreads = (cache->intermediate % 8 == 0 && cache->intermediate / 8 <= 64) ? 64 : 128;
             SwigluRowsEpKernel<<<routes, epSwigluThreads, 0, stream>>>(
                 (const half *)gateOutput.cudaData, (half *)activation.cudaData, indices,
-                cache->epOwnerRank, cache->epOwnerCount, routes, cache->intermediate, swigluLimit);
+                cache->epOwnerRank, cache->epOwnerCount, routes, cache->intermediate, swigluLimit,
+                cache->localIdxMap, totalExperts);
         } else if (!fuseGate && (cache->intermediate & 7) == 0 &&
                    ((reinterpret_cast<uintptr_t>(gateOutput.cudaData) |
                      reinterpret_cast<uintptr_t>(activation.cudaData)) & 15u) == 0u) {
@@ -5635,7 +5738,8 @@ static bool RunNvfp4E4M3MarlinMoe(
                                            std::remove_cv_t<std::remove_pointer_t<decltype(value)>>, false, true>
                         <<<grid, threads, 0, stream>>>(
                             static_cast<const ushort4 *>(gateOutput.cudaData), value, sharedGate, out,
-                            topk, vectors, indices, cache->epOwnerRank, cache->epOwnerCount);
+                            topk, vectors, indices, cache->epOwnerRank, cache->epOwnerCount,
+                            cache->localIdxMap, totalExperts);
                 } else {
                     SumMarlinRowsAddShared<<<grid, threads, 0, stream>>>(
                         static_cast<const ushort4 *>(gateOutput.cudaData), value, sharedGate, out, topk, vectors);
@@ -5652,11 +5756,13 @@ static bool RunNvfp4E4M3MarlinMoe(
         if (output.dataType == fastllm::DataType::FLOAT32) {
             ReduceEpRowsKernel<half, float, false><<<(outputElements + threads - 1) / threads, threads, 0, stream>>>(
                 (const half *)gateOutput.cudaData, indices, (float *)output.cudaData,
-                batch, topk, cache->epOwnerRank, cache->epOwnerCount, cache->hidden);
+                batch, topk, cache->epOwnerRank, cache->epOwnerCount, cache->hidden, nullptr,
+                cache->localIdxMap, totalExperts);
         } else {
             ReduceEpRowsKernel<half, half, false><<<(outputElements + threads - 1) / threads, threads, 0, stream>>>(
                 (const half *)gateOutput.cudaData, indices, (half *)output.cudaData,
-                batch, topk, cache->epOwnerRank, cache->epOwnerCount, cache->hidden);
+                batch, topk, cache->epOwnerRank, cache->epOwnerCount, cache->hidden, nullptr,
+                cache->localIdxMap, totalExperts);
         }
     } else if (output.dataType == fastllm::DataType::FLOAT32) {
         const int outputElements = batch * cache->hidden;
@@ -6403,6 +6509,46 @@ int FastllmCudaNvfp4ExpertShardAlignment(const std::vector<int> &devices) {
 bool FastllmCudaPrepareNVFP4E4M3Moe(fastllm::Data **weights, int weightsBatch) {
     return fastllm_marlin_moe::GetOrBuildNvfp4E4M3LayerCache(
         weights, weightsBatch) != nullptr;
+}
+
+struct FastllmNvfp4MarlinCacheView {
+    int device = -1;
+    int experts = 0;
+    int hidden = 0;
+    int intermediate = 0;
+    int sms = 0;
+    bool bf16 = false;
+    const uint32_t *gateWeight = nullptr;
+    const uint32_t *downWeight = nullptr;
+    const uint8_t *gateScale = nullptr;
+    const uint8_t *downScale = nullptr;
+    const float *gateGlobalScale = nullptr;
+    const float *downGlobalScale = nullptr;
+    const uint8_t *localIdxMap = nullptr;
+    int totalExperts = 0;
+};
+
+bool FastllmCudaGetNvfp4MarlinCacheView(
+        fastllm::Data **weights, int weightsBatch, FastllmNvfp4MarlinCacheView &view) {
+    auto cache = fastllm_marlin_moe::GetOrBuildNvfp4E4M3LayerCache(weights, weightsBatch);
+    if (!cache || !cache->ready || cache->retired.load(std::memory_order_acquire)) {
+        return false;
+    }
+    view.device = cache->device;
+    view.experts = cache->experts;
+    view.hidden = cache->hidden;
+    view.intermediate = cache->intermediate;
+    view.sms = cache->sms;
+    view.bf16 = cache->bf16;
+    view.gateWeight = cache->gateWeight;
+    view.downWeight = cache->downWeight;
+    view.gateScale = cache->gateScale;
+    view.downScale = cache->downScale;
+    view.gateGlobalScale = cache->gateGlobalScale;
+    view.downGlobalScale = cache->downGlobalScale;
+    view.localIdxMap = cache->localIdxMap;
+    view.totalExperts = cache->totalExperts > 0 ? cache->totalExperts : cache->experts;
+    return true;
 }
 
 void FastllmCudaReleaseMergeMOEVllmMarlinCache(

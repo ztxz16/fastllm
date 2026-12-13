@@ -25987,10 +25987,12 @@ namespace fastllm {
                 "dflash.rope_parameters.rope_theta",
                 getDictValue("dflash.rope_theta", "10000000")).c_str());
             dflashRuntimeBlockSize = dflashCheckpointBlockSize;
+            dflashExplicitBlockSize = false;
             const char *runtimeBlock =
                 std::getenv("FASTLLM_DFLASH_BLOCK_SIZE");
             if (runtimeBlock != nullptr && runtimeBlock[0] != '\0') {
                 dflashRuntimeBlockSize = atoi(runtimeBlock);
+                dflashExplicitBlockSize = (dflashRuntimeBlockSize != dflashCheckpointBlockSize);
             }
             dflashTargetLayerIds.clear();
             const std::string targetLayers = getDictValue(
@@ -30324,14 +30326,22 @@ namespace fastllm {
                 // Single-request and low-memory deployments keep the smaller packed weights.
                 const bool keepControllers = maxBatch != 1 && !GetLowMemMode() &&
                     FastllmCudaRuntimeArch() == 120 && !std::getenv("FASTLLM_DRAFT_QUANT");
-                for (const auto &name : names) {
-                    auto it = weight.weight.find(name);
-                    if (it == weight.weight.end()) continue;
-                    Data &w = it->second;
-                    if (keepControllers && w.dataType == DataType::BFLOAT16 && Qwen35DFlashControllerProjection(name))
-                        continue;
-                    if (!w.multiDeviceData) Qwen35QuantizeDraftWeights({&w}, !Qwen35DFlashMlpDown(w));
-                }
+        const bool keepDownFp16 = []() {
+            const char *e = std::getenv("FASTLLM_DFLASH_KEEP_DOWN_FP16");
+            return e && e[0] == '1';
+        }();
+        for (const auto &name : names) {
+            auto it = weight.weight.find(name);
+            if (it == weight.weight.end()) continue;
+            Data &w = it->second;
+            if (keepControllers && w.dataType == DataType::BFLOAT16 && Qwen35DFlashControllerProjection(name))
+                continue;
+            if (!w.multiDeviceData) {
+                const bool isDown = Qwen35DFlashMlpDown(w);
+                if (isDown && keepDownFp16) continue;
+                Qwen35QuantizeDraftWeights({&w}, !isDown || FastllmCudaRuntimeArch() < 80);
+            }
+        }
             }
             Data &head = DFlashLmHead();
             if (!head.multiDeviceData && supported(head)) {
@@ -31843,15 +31853,60 @@ namespace fastllm {
                 for (float &probability : probabilities) {
                     probability *= inverseSum;
                 }
+                static const bool alignTopP = []() {
+                    const char *e = std::getenv("FASTLLM_DFLASH_ALIGN_TOPP");
+                    return !(e && e[0] == '0');
+                }();
+                if (alignTopP) {
+                    const int effK = (generationConfig.top_k > 0 && generationConfig.top_k < dflashSelectorTopK)
+                        ? generationConfig.top_k : dflashSelectorTopK;
+                    const float effP = (generationConfig.top_p > 0.0f && generationConfig.top_p < 1.0f)
+                        ? generationConfig.top_p : 1.0f;
+                    if (effK < dflashSelectorTopK || effP < 1.0f) {
+                        std::vector<int> order(dflashSelectorTopK);
+                        for (int c = 0; c < dflashSelectorTopK; ++c) order[c] = c;
+                        std::sort(order.begin(), order.end(), [&](int a, int b) {
+                            return scores[a] > scores[b] || (scores[a] == scores[b] && a < b);
+                        });
+                        for (int r = effK; r < dflashSelectorTopK; ++r) probabilities[order[r]] = 0.0f;
+                        float kSum = 0.0f;
+                        for (int r = 0; r < effK; ++r) kSum += probabilities[order[r]];
+                        if (std::isfinite(kSum) && kSum > 0.0f) {
+                            for (int r = 0; r < effK; ++r) probabilities[order[r]] /= kSum;
+                        }
+                        if (effP < 1.0f) {
+                            float mass = 0.0f;
+                            int keep = 0;
+                            while (keep < effK) {
+                                mass += probabilities[order[keep++]];
+                                if (mass >= effP) break;
+                            }
+                            const float boundary = probabilities[order[keep - 1]];
+                            while (keep < effK && probabilities[order[keep]] == boundary) {
+                                mass += probabilities[order[keep++]];
+                            }
+                            for (int r = keep; r < effK; ++r) probabilities[order[r]] = 0.0f;
+                            if (std::isfinite(mass) && mass > 0.0f) {
+                                for (int r = 0; r < keep; ++r) probabilities[order[r]] /= mass;
+                            }
+                        }
+                    }
+                }
                 const float uniform = Qwen35DFlashSelectorUniform();
                 float cumulative = 0.0f;
-                selectedCandidate = dflashSelectorTopK - 1;
+                selectedCandidate = -1;
                 for (int candidate = 0; candidate < dflashSelectorTopK;
                      ++candidate) {
                     cumulative += probabilities[candidate];
-                    if (uniform < cumulative) {
+                    if (probabilities[candidate] > 0.0f && uniform < cumulative) {
                         selectedCandidate = candidate;
                         break;
+                    }
+                }
+                if (selectedCandidate < 0) {
+                    selectedCandidate = dflashSelectorTopK - 1;
+                    for (int c = dflashSelectorTopK - 1; c >= 0; --c) {
+                        if (probabilities[c] > 0.0f) { selectedCandidate = c; break; }
                     }
                 }
             }
@@ -32264,9 +32319,10 @@ namespace fastllm {
                 warmedThread = std::thread::id();
             }
 
-            template<class Body> void Run(Body &&body, bool enabled, Qwen35DFlashComputeWorkspace *tp = nullptr) {
+            template<class Body> void Run(Body &&body, bool enabled, Qwen35DFlashComputeWorkspace *tp = nullptr,
+                                          const std::function<void()> &beforeLaunch = {}) {
                 // Persistent eager buffers do not require graph capture.
-                if (!enabled) { body(); return; }
+                if (!enabled) { if (beforeLaunch) beforeLaunch(); body(); return; }
                 Qwen35CudaGraphPointerTableScope pointerScope(this);
                 const std::thread::id currentThread = std::this_thread::get_id();
                 if (disabled || !warmed || (!exec && warmedThread != currentThread)) {
@@ -32277,6 +32333,7 @@ namespace fastllm {
                         allocations.emplace(&captureAllocations);
                         preparing.emplace();
                     }
+                    if (beforeLaunch) beforeLaunch();
                     body();
                     warmed = true;
                     warmedThread = currentThread;
@@ -32288,7 +32345,7 @@ namespace fastllm {
                     if (tp && tp->splitPeerGraphsReady && !tp->skipSplitPeerLaunch)
                         tp->LaunchSplitPeers();
                 };
-                if (exec) { launch(); return; }
+                if (exec) { if (beforeLaunch) beforeLaunch(); launch(); return; }
                 bool captured = false;
                 {
                 std::lock_guard<std::mutex> capLock(Qwen35DFlashComputeWorkspace::GraphPoolCaptureMutex());
@@ -32343,6 +32400,7 @@ namespace fastllm {
                     FastllmCudaClearGraphError();
                 }
                 }
+                if (beforeLaunch) beforeLaunch();
                 if (captured) { launch(); return; }
                 // Capture never executed the in-place residual operations.
                 // Retry the shared body once against the unchanged input.
@@ -32572,14 +32630,40 @@ namespace fastllm {
         return 0;
     }
 
+    int Qwen3_5Model::EffectiveDFlashBlockSize(int batch) const {
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (dflashExplicitBlockSize || dflashRuntimeBlockSize <= 6 || batch < 4) {
+            return dflashRuntimeBlockSize;
+        }
+        static const int adaptiveMinBatch = []() {
+            const char *e = std::getenv("FASTLLM_DFLASH_ADAPTIVE_BLOCK");
+            if (e && e[0] == '0') return 0;
+            if (FastllmCudaRuntimeArch() != 75 && !(e && e[0] == '1')) return 0;
+            return 4;
+        }();
+        static const int adaptiveBlock = []() {
+            const char *e = std::getenv("FASTLLM_DFLASH_ADAPTIVE_BLOCK_SIZE");
+            if (e && e[0] != '\0') return std::max(2, std::atoi(e));
+            return 6;
+        }();
+        if (adaptiveMinBatch > 0 && batch >= adaptiveMinBatch) {
+            return std::min(dflashRuntimeBlockSize, adaptiveBlock);
+        }
+#else
+        (void)batch;
+#endif
+        return dflashRuntimeBlockSize;
+    }
+
     void Qwen3_5Model::PrepareDFlashTp2DraftHeads(
             const std::vector<int> &devices,
             const std::vector<Data*> &lmHeadShards) {
 #ifdef USE_CUDA
         dflashPeerHeadCache.reset();
+        const int tpSize = int(devices.size());
         const auto &full = weight["lm_head.weight"].dims;
         const int world = int(devices.size());
-        AssertInFastLLM(full.size() == 2 && (world == 2 || world == 4) && lmHeadShards.size() == devices.size(),
+        AssertInFastLLM(full.size() == 2 && (world >= 2 && world <= 5) && lmHeadShards.size() == devices.size(),
                         "Invalid TP draft head layout.");
         bool replicated = true;
         int vocabSum = 0;
@@ -32594,6 +32678,10 @@ namespace fastllm {
         AssertInFastLLM(replicated || vocabSum == full[0],
                         "TP draft head shards do not cover the vocabulary.");
         const int prevDev = FastllmCudaGetDevice();
+        static const bool useNativeHead = []() {
+            const char *e = std::getenv("FASTLLM_DFLASH_NATIVE_HEAD");
+            return !(e && e[0] == '0');
+        }();
         auto original = weight.weight.find(QwenDFlashCheckpointHead);
         const Data *checkpoint = original == weight.weight.end() ? nullptr : &original->second;
         if (checkpoint) {
@@ -32736,7 +32824,141 @@ namespace fastllm {
 #endif
     }
 
-    void Qwen3_5Model::LaunchDFlashTp2PeerDraftHead(int peerDevice, int rows) {
+    bool Qwen3_5Model::HasDFlashDraftBatchExec(int device, int batch) const {
+#ifdef USE_CUDA
+        if (batch <= 0 || !Qwen35CudaGraphEnabled()) return false;
+        auto &workspace = GetQwen35CudaGraphWorkspace(this, device);
+        const int runtimeBlockSize = EffectiveDFlashBlockSize(batch);
+        auto it = workspace.dflashBatches.find({batch, runtimeBlockSize});
+        return it != workspace.dflashBatches.end() && it->second && it->second->proposal.exec != nullptr;
+#else
+        (void)device; (void)batch;
+        return false;
+#endif
+    }
+
+    bool Qwen3_5Model::HasDFlashTp2PeerDraftHeadExec(int peerDevice, int rows) const {
+#ifdef USE_CUDA
+        if (!dflashPeerHeadCache || rows <= 0) return false;
+        const auto &cache = *dflashPeerHeadCache;
+        const int rank = cache.FindPeerRank(peerDevice);
+        if (rank <= 0 || !cache.peerStreams[rank]) return false;
+        auto it = cache.peerEntries[rank].find(rows);
+        return it != cache.peerEntries[rank].end() && it->second && it->second->exec != nullptr;
+#else
+        (void)peerDevice; (void)rows;
+        return false;
+#endif
+    }
+
+    void Qwen3_5Model::CaptureDFlashTp2PeerDraftHeadOnly(int peerDevice, int rows) {
+#ifdef USE_CUDA
+        if (!dflashPeerHeadCache || rows <= 0 || !Qwen35CudaGraphEnabled()) return;
+        auto &cache = *dflashPeerHeadCache;
+        const int rank = cache.FindPeerRank(peerDevice);
+        if (rank <= 0 || !cache.heads[rank] || !cache.peerStreams[rank]) return;
+        auto it = cache.peerEntries[rank].find(rows);
+        if (it == cache.peerEntries[rank].end() || !it->second) return;
+        auto &st = *it->second;
+        if (st.exec || !st.warmed || st.disabled) return;
+        Data &headShard = *cache.heads[rank];
+        const int offsetR = cache.offsets[rank];
+        const int topK = dflashSelectorTopK;
+        FastllmCudaSetDevice(peerDevice);
+        auto peerBody = [&]() {
+            Qwen3CudaDirectRunner &runner = Qwen35DFlashThreadLocalRunner(peerDevice);
+            Data localLogits;
+            Qwen35DFlashComputeWorkspace::PrepareTensor(localLogits, peerDevice,
+                                                       cache.UsesSm70Bf16Head() ? DataType::FLOAT16 : st.localHidden.dataType,
+                                                       {1, rows, headShard.dims[0]});
+#ifndef USE_ROCM
+            if (cache.useSm70Tp4Transport) {
+                AssertInFastLLM(qwen4::FastllmSm70Tp4DraftHeadPeerWaitLoad(rank, st.localHidden.cudaData, st.localHidden.GetBytes()),
+                                "DFlash TP4 peer draft head wait/load failed.");
+            } else
+#endif
+            if (cache.worldSize > 2) {
+                AssertInFastLLM(::FastllmTPDraftHeadPeerWaitLoad(rank - 1, st.localHidden.cudaData, st.localHidden.GetBytes()),
+                                "DFlash TP peer draft head wait/load failed.");
+            } else {
+                AssertInFastLLM(::FastllmTP2DraftHeadPeerWaitLoad(st.localHidden.cudaData, st.localHidden.GetBytes()),
+                                "DFlash TP2 peer draft head wait/load failed.");
+            }
+            bool projected = false;
+            if (cache.useSm70Packed) {
+                projected = FastllmCudaDFlashProjectSm70(st.localHidden, *cache.sm70PackedHeads[rank], headShard, localLogits, true);
+            } else if (cache.useSm70DenseFp16) {
+                projected = FastllmCudaDFlashProjectDenseFp16Sm70(st.localHidden, headShard, localLogits, true);
+            }
+            if (!projected) {
+                Data halfIn;
+                Data *fp16Ptr = &st.localHidden;
+                if (st.localHidden.dataType != DataType::FLOAT16) {
+                    halfIn.CopyFrom(st.localHidden);
+                    qwen3cuda::Qwen3CudaToDataType(runner, halfIn, DataType::FLOAT16);
+                    fp16Ptr = &halfIn;
+                }
+                qwen3cuda::Qwen3CudaLinear(runner, *fp16Ptr, headShard, *GetEmptyData(), localLogits);
+            }
+            localLogits.Reshape({rows, localLogits.dims.back()});
+            AssertInFastLLM(Qwen35DFlashShardTopK(runner, localLogits, st.localPacked, st.localScratch, topK, offsetR),
+                            "DFlash TP peer draft head top-k failed.");
+#ifndef USE_ROCM
+            if (cache.useSm70Tp4Transport) {
+                AssertInFastLLM(qwen4::FastllmSm70Tp4DraftHeadPeerPublish(rank, st.localPacked.cudaData, st.localPacked.GetBytes()),
+                                "DFlash TP4 peer draft head publish failed.");
+            } else
+#endif
+            if (cache.worldSize > 2) {
+                AssertInFastLLM(::FastllmTPDraftHeadPeerPublish(rank - 1, st.localPacked.cudaData, st.localPacked.GetBytes()),
+                                "DFlash TP peer draft head publish failed.");
+            } else {
+                AssertInFastLLM(::FastllmTP2DraftHeadPeerPublish(st.localPacked.cudaData, st.localPacked.GetBytes()),
+                                "DFlash TP2 peer draft head publish failed.");
+            }
+        };
+        FastllmCudaClearThreadError();
+        FastllmCudaClearGraphError();
+        FastllmCudaGraphScratchGroup scratchGroup(&cache.peerEntries[rank]);
+        bool pool = FastllmCudaGraphPrepareCaptureDevice();
+        if (pool) {
+            ForceDeviceSync();
+            pool = !FastllmCudaGetThreadError() && FastllmCudaGraphMemoryPoolBegin();
+        }
+        bool captured = false;
+        if (pool && FastllmCudaGraphBeginCapture()) {
+            try {
+                peerBody();
+            } catch (...) {
+                void *failed = nullptr;
+                FastllmCudaGraphEndCapture(&failed);
+                if (failed) FastllmCudaGraphDestroy(failed);
+                FastllmCudaGraphMemoryPoolAbort();
+                pool = false;
+            }
+            if (pool) {
+                captured = FastllmCudaGraphEndCapture(&st.graph) && st.graph && !FastllmCudaGetThreadError();
+                if (captured) {
+                    captured = FastllmCudaGraphMemoryPoolEnd(st.reserved);
+                    pool = false;
+                }
+                if (captured) captured = FastllmCudaGraphInstantiate(st.graph, &st.exec);
+            }
+        }
+        if (captured && st.exec) return;
+        if (pool) FastllmCudaGraphMemoryPoolAbort();
+        if (st.exec) { FastllmCudaGraphExecDestroy(st.exec); st.exec = nullptr; }
+        if (st.graph) { FastllmCudaGraphDestroy(st.graph); st.graph = nullptr; }
+        if (!st.reserved.empty()) { FastllmCudaGraphMemoryPoolRelease(st.reserved); st.reserved.clear(); }
+        st.disabled = true;
+        FastllmCudaClearThreadError();
+        FastllmCudaClearGraphError();
+#else
+        (void)peerDevice; (void)rows;
+#endif
+    }
+
+    void Qwen3_5Model::LaunchDFlashTp2PeerDraftHead(int peerDevice, int rows, bool allowCapture) {
 #ifdef USE_CUDA
         if (!dflashPeerHeadCache || rows <= 0) return;
         auto &cache = *dflashPeerHeadCache;
@@ -32777,7 +32999,10 @@ namespace fastllm {
                                 "DFlash TP4 peer draft head wait/load failed.");
             } else
 #endif
-            {
+            if (cache.worldSize > 2) {
+                AssertInFastLLM(::FastllmTPDraftHeadPeerWaitLoad(rank - 1, st.localHidden.cudaData, st.localHidden.GetBytes()),
+                                "DFlash TP peer draft head wait/load failed.");
+            } else {
                 AssertInFastLLM(::FastllmTP2DraftHeadPeerWaitLoad(st.localHidden.cudaData, st.localHidden.GetBytes()),
                                 "DFlash TP2 peer draft head wait/load failed.");
             }
@@ -32806,12 +33031,15 @@ namespace fastllm {
                                 "DFlash TP4 peer draft head publish failed.");
             } else
 #endif
-            {
+            if (cache.worldSize > 2) {
+                AssertInFastLLM(::FastllmTPDraftHeadPeerPublish(rank - 1, st.localPacked.cudaData, st.localPacked.GetBytes()),
+                                "DFlash TP peer draft head publish failed.");
+            } else {
                 AssertInFastLLM(::FastllmTP2DraftHeadPeerPublish(st.localPacked.cudaData, st.localPacked.GetBytes()),
                                 "DFlash TP2 peer draft head publish failed.");
             }
         };
-        if (!st.warmed || st.disabled || !peerStream || !Qwen35CudaGraphEnabled()) {
+        if (!allowCapture || !st.warmed || st.disabled || !peerStream || !Qwen35CudaGraphEnabled()) {
             peerBody();
             st.warmed = true;
             return;
@@ -32927,7 +33155,10 @@ namespace fastllm {
                                 "DFlash TP4 host draft head send failed.");
             } else
 #endif
-            {
+            if (world > 2) {
+                AssertInFastLLM(::FastllmTPDraftHeadSend(srcHidden->cudaData, srcHidden->GetBytes()),
+                                "DFlash TP host draft head send failed.");
+            } else {
                 AssertInFastLLM(::FastllmTP2DraftHeadSend(srcHidden->cudaData, srcHidden->GetBytes()),
                                 "DFlash TP2 host draft head send failed.");
             }
@@ -32944,7 +33175,11 @@ namespace fastllm {
                     "DFlash TP4 host draft head recv failed.");
             } else
 #endif
-            {
+            if (world > 2) {
+                AssertInFastLLM(::FastllmTPDraftHeadRecv(
+                    static_cast<uint8_t *>(gathered.cudaData) + packedBytes, packedBytes),
+                    "DFlash TP host draft head recv failed.");
+            } else {
                 AssertInFastLLM(::FastllmTP2DraftHeadRecv(
                     static_cast<uint8_t *>(gathered.cudaData) + packedBytes, packedBytes),
                     "DFlash TP2 host draft head recv failed.");
@@ -33103,9 +33338,12 @@ namespace fastllm {
             FastllmCudaCutlassCanLinearFP8E4M3Block128(head, DataType::BFLOAT16,
                 std::max(8, blockSize), head.dims[1], head.dims[0]);
 #endif
+        const bool useTpHostHeadSingle = devices.size() <= 1 && !useShortlist &&
+            dflashPeerHeadCache && dflashPeerHeadCache->rootDevice == device;
         const bool wantFullGraph = useComputeGraphs && useImplicitAttention && devices.size() <= 1 &&
             !dflashTpBackbonePrepared && !useShortlist &&
-            (voltaDenseHead || blockFp8Head || !dflashNvfp4DraftLmHead.dims.empty()) &&
+            (voltaDenseHead || blockFp8Head || !dflashNvfp4DraftLmHead.dims.empty() || (useTpHostHeadSingle && dflashTpPeerHeadActive)) &&
+            (!useTpHostHeadSingle || dflashTpPeerHeadActive) &&
             dflashHeadDim == 128 && FastllmCudaDFlashGraphAttentionSupported(
                 dflashHeads, dflashKvHeads, blockSize, dflashSlidingWindow);
         const bool greedy = generationConfig.IsSimpleGreedy();
@@ -33160,10 +33398,11 @@ namespace fastllm {
                         const bool bf16Controller = w.dataType == DataType::BFLOAT16 &&
                             Qwen35DFlashControllerProjection(suffix) && FastllmCudaRuntimeArch() == 120;
                         const bool voltaFp16 = wantFullGraph && voltaDenseHead && w.dataType == DataType::FLOAT16;
+                        const bool sm75Fp16 = FastllmCudaRuntimeArch() == 75 && w.dataType == DataType::FLOAT16;
                         const bool bf16Down = Qwen35DFlashBf16Down(w) && FastllmCudaRuntimeArch() == 120;
                         if (w.multiDeviceData || w.dataDevice != DataDevice::CUDA || !w.cudaData ||
                             w.dataDeviceIds != std::vector<int>{device} ||
-                            (!voltaFp16 && !bf16Controller && !bf16Down && (w.dataType != DataType::NVFP4_BLOCK_16 ||
+                            (!voltaFp16 && !sm75Fp16 && !bf16Controller && !bf16Down && (w.dataType != DataType::NVFP4_BLOCK_16 ||
                                                 !FastllmCudaHasNVFP4MarlinLayout(w)))) {
                             ready = false; break;
                         }
@@ -33322,6 +33561,17 @@ namespace fastllm {
                 selection.anchor = anchorToken;
                 selection.vocab = DFlashLmHead().dims[0];
                 selection.temperature = greedy ? 0.0f : std::max(1.e-5f, generationConfig.temperature);
+                selection.topP = std::clamp(generationConfig.top_p, 1.e-6f, 1.0f);
+                selection.topK = generationConfig.top_k > 0 ? generationConfig.top_k : dflashSelectorTopK;
+                static const int dflashSelFlags = []() {
+                    const char *eDp = std::getenv("FASTLLM_DFLASH_BELLMAN_DP");
+                    const char *eTp = std::getenv("FASTLLM_DFLASH_ALIGN_TOPP");
+                    int f = 0;
+                    if (eDp && eDp[0] == '1') f |= 1;
+                    if (!(eTp && eTp[0] == '0')) f |= 2;
+                    return f;
+                }();
+                selection.flags = dflashSelFlags;
                 if (!greedy)
                     for (int pos = 0; pos < slots; ++pos) selection.uniforms[pos] = Qwen35DFlashSelectorUniform();
                 memcpy(packet.data() + selectionOffset, &selection, sizeof(selection));
@@ -34321,13 +34571,16 @@ namespace fastllm {
             const std::vector<int> &anchorTokens,
             const std::vector<const GenerationConfig*> &generationConfigs,
             const std::vector<DFlashContext*> &contexts,
-            DFlashDraftBatchAsync *asyncOut) {
+            DFlashDraftBatchAsync *asyncOut,
+            const std::function<void()> &beforeLaunch) {
 #ifndef USE_CUDA
         (void)device;
         (void)devices;
         (void)anchorTokens;
         (void)generationConfigs;
         (void)contexts;
+        (void)asyncOut;
+        if (beforeLaunch) beforeLaunch();
         return {};
 #else
         const int batch = (int)contexts.size();
@@ -34365,6 +34618,17 @@ namespace fastllm {
             }
             return proposals;
         }
+        bool singleGreedyHasGpuBooks = false;
+        if (batch == 1 && generationConfigs[0] && generationConfigs[0]->IsSimpleGreedy() &&
+            Qwen35CudaGraphEnabled() && dflashHeadDim == 128 && dflashDraftTokenIds.empty()) {
+            auto &ws = GetQwen35CudaGraphWorkspace(this, device);
+            auto &sharedBooks = ws.dflashBatchBooks;
+            Qwen35DFlashComputeWorkspace::PrepareSharedSelectorBooks(sharedBooks, device,
+                weight["dflash.candidate_selector.predecessor_codebook"],
+                weight["dflash.candidate_selector.successor_codebook"], DFlashLmHead().dims[0],
+                dflashSelectorRank, dflashSelectorTopK);
+            singleGreedyHasGpuBooks = (sharedBooks && sharedBooks->selectorBooks != nullptr);
+        }
         const auto embedItEarly = weight.weight.find(language_prefix + "embed_tokens.weight");
         const bool peerCudaEmbedEarly = embedItEarly != weight.weight.end() &&
             embedItEarly->second.dataDevice == DataDevice::CUDA &&
@@ -34372,12 +34636,14 @@ namespace fastllm {
             !embedItEarly->second.dataDeviceIds.empty() &&
             embedItEarly->second.dataDeviceIds[0] != device;
         if (batch == 1 && !dflashTpPeerHeadActive &&
-            ((!peerCudaEmbedEarly && devices.size() <= 1 && (asyncOut == nullptr)) ||
+            ((!peerCudaEmbedEarly && devices.size() <= 1 && (asyncOut == nullptr) && !singleGreedyHasGpuBooks) ||
              !generationConfigs[0] ||
-             generationConfigs[0]->IsSimpleGreedy() || !Qwen35CudaGraphEnabled())) {
+             (generationConfigs[0]->IsSimpleGreedy() && !singleGreedyHasGpuBooks) ||
+             !Qwen35CudaGraphEnabled())) {
             AssertInFastLLM(contexts[0] != nullptr &&
                                 generationConfigs[0] != nullptr,
                             "DFlash single draft input is null.\n");
+            if (beforeLaunch) beforeLaunch();
             return {RunDFlashDraft(device, devices, anchorTokens[0],
                                    *generationConfigs[0], *contexts[0])};
         }
@@ -34390,7 +34656,7 @@ namespace fastllm {
                 [](const GenerationConfig *config) { return config && config->IsSimpleGreedy(); });
         AssertInFastLLM(HasDFlashWeights(),
                         "DFlash draft weights are incomplete.\n");
-        const int runtimeBlockSize = dflashRuntimeBlockSize;
+        const int runtimeBlockSize = EffectiveDFlashBlockSize(batch);
         const int blockSize = dflashCheckpointBlockSize;
         const int slots = runtimeBlockSize - 1;
         const int totalTokens = batch * blockSize;
@@ -34454,8 +34720,6 @@ namespace fastllm {
             draftEmbedWeight->dataDeviceIds[0] == device;
         Qwen35DFlashComputeWorkspace *graph = nullptr;
         Qwen35DFlashComputeWorkspace *books = nullptr;
-        const bool sampled = std::all_of(generationConfigs.begin(), generationConfigs.end(),
-            [](const GenerationConfig *cfg) { return !cfg->IsSimpleGreedy(); });
         const bool useImplicitAttention = Qwen35EnvDefaultEnabled("FASTLLM_CUDA_DFLASH_IMPLICIT_ATTENTION");
         const bool peerDraftHead = !useShortlist && dflashPeerHeadCache && dflashPeerHeadCache->rootDevice == device;
         const bool graphTp = devices.size() > 1 &&
@@ -34472,7 +34736,10 @@ namespace fastllm {
             draftEmbedWeight->dataDeviceIds[0] != device && nativeHostType;
         const bool hostLookup = peerCudaEmbedding ||
             (embedWeight.lockInCPU && embedWeight.dataDevice == CPU && embedWeight.cpuData && nativeHostType);
-        if ((devices.size() <= 1 || graphTp) && dflashHeadDim == 128 && (useCudaEmbedding || hostLookup) && !useShortlist && sampled &&
+        const bool useTpHostHeadBatch = devices.size() <= 1 && !useShortlist &&
+            dflashPeerHeadCache && dflashPeerHeadCache->rootDevice == device;
+        if ((devices.size() <= 1 || graphTp) && (!useTpHostHeadBatch || dflashTpPeerHeadActive) &&
+            dflashHeadDim == 128 && (useCudaEmbedding || hostLookup) && !useShortlist &&
             Qwen35EnvDefaultEnabled("FASTLLM_CUDA_GRAPH") && useImplicitAttention &&
             FastllmCudaDFlashGraphAttentionSupported(dflashHeads, dflashKvHeads, blockSize, dflashSlidingWindow)) {
             auto &workspace = GetQwen35CudaGraphWorkspace(this, device);
@@ -34576,11 +34843,25 @@ namespace fastllm {
                 if (batchPacket) sel.verifyIds = static_cast<float *>(batchPacket->verifyIds.cudaData) + b * (slots + 1);
                 sel.anchor = anchorTokens[b];
                 sel.vocab = lmHeadVocab;
-                sel.temperature = std::max(1.e-5f, generationConfigs[b]->temperature);
+                const bool bGreedy = generationConfigs[b]->IsSimpleGreedy();
+                sel.temperature = bGreedy ? 0.0f : std::max(1.e-5f, generationConfigs[b]->temperature);
+                sel.topP = std::clamp(generationConfigs[b]->top_p, 1.e-6f, 1.0f);
+                sel.topK = generationConfigs[b]->top_k > 0 ? generationConfigs[b]->top_k : dflashSelectorTopK;
+                static const int dflashBatchSelFlags = []() {
+                    const char *eDp = std::getenv("FASTLLM_DFLASH_BELLMAN_DP");
+                    const char *eTp = std::getenv("FASTLLM_DFLASH_ALIGN_TOPP");
+                    int f = 0;
+                    if (eDp && eDp[0] == '1') f |= 1;
+                    if (!(eTp && eTp[0] == '0')) f |= 2;
+                    return f;
+                }();
+                sel.flags = dflashBatchSelFlags;
                 sel.tokens = dst + b * slots;
                 sel.candidateIds = dst + tokenCount + size_t(b)*slots*dflashSelectorTopK;
                 sel.probabilities = reinterpret_cast<float *>(sel.candidateIds + candidateCount);
-                for (int j = 0; j < slots; ++j) sel.uniforms[j] = Qwen35DFlashSelectorUniform();
+                if (!bGreedy) {
+                    for (int j = 0; j < slots; ++j) sel.uniforms[j] = Qwen35DFlashSelectorUniform();
+                }
                 memcpy(packet.data()+selectionOffset+b*sizeof(sel), &sel, sizeof(sel));
             }
             memcpy(packet.data()+viewsBytes,tokenValues.data(),totalTokens*sizeof(float));
@@ -35587,6 +35868,7 @@ namespace fastllm {
             bool ranOnDraftStream = false;
             if (asyncOut != nullptr && !batchPacket && graph->proposal.exec != nullptr) {
                 if (abuf.pinned && abuf.stream && abuf.startEv && abuf.ev) {
+                    if (beforeLaunch) beforeLaunch();
                     FastllmCudaEventRecordCurrentThread(abuf.startEv);
                     FastllmCudaStreamWaitEvent(abuf.stream, abuf.startEv);
                     if (directAsyncKvSrc) {
@@ -35621,7 +35903,7 @@ namespace fastllm {
                 graph->proposal.Run([&] {
                     Data candidateTopK, selectorHidden;
                     computeDraft(candidateTopK, selectorHidden);
-                }, true, graphTp ? graph : nullptr);
+                }, true, graphTp ? graph : nullptr, beforeLaunch);
                 graph->skipSplitPeerLaunch = false;
                 if (batch == 1 && graph->splitPeerGraphsReady && graph->proposal.exec != nullptr &&
                     !graph->proposal.disabled) {
@@ -35684,6 +35966,7 @@ namespace fastllm {
             }
             return drafts;
         }
+        if (beforeLaunch) beforeLaunch();
         Data candidateTopK, selectorHidden;
         computeDraft(candidateTopK, selectorHidden);
         selectorHidden.ToDevice(DataDevice::CPU);

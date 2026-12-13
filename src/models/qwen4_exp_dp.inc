@@ -41,7 +41,7 @@
 #ifdef USE_CUDA
     bool Qwen4ExpModel::AgreeGraph(bool value) {
         return attentionDpRank >= 0 ? attentionDpExpertGroup->AllTrue(attentionDpRank, value)
-                                    : ThreadTpAllTrue(value);
+                                    : ThreadTpAttnAllTrue(value);
     }
 
     void Qwen4ExpModel::BindDpGraphPair(BatchGraph &graph) {
@@ -72,8 +72,12 @@
         }
         const int rows = tp.dpRows[1 - attentionDpRank];
         if (!servingBatchState) servingBatchState = std::make_shared<RequestBatchState>();
-        auto &entry = servingBatchState->Select(1, RequestBatchState::IndirectKey(1, rows), maxBatch);
-        if (!entry) entry = std::make_shared<BatchGraph>();
+        const auto dpKey = RequestBatchState::IndirectKey(1, rows);
+        auto entry = servingBatchState->Select(1, dpKey, maxBatch);
+        if (!entry) {
+            entry = std::make_shared<BatchGraph>();
+            servingBatchState->Store(1, dpKey, entry);
+        }
         auto &graph = *entry;
         graph.device = graph.recorder.device = tp.devices[attentionDpRank];
         BindDpGraphPair(graph);

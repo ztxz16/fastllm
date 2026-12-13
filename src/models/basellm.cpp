@@ -4172,6 +4172,41 @@ namespace fastllm {
                             }
                         }
                         bool requestStorageBlocked = false;
+                        const int packedPrefillMaxB = (!batchPrefill) ? model->GetPackedPrefillMaxBatch() : 0;
+                        const int packedPrefillMaxT = (packedPrefillMaxB > 1) ? model->GetPackedPrefillMaxTokens() : 0;
+                        if (packedPrefillMaxB > 1 && packedPrefillMaxT > 0 && hasPrefillRequests && !deferPrefill) {
+                            const int freeSlots = maxBatch - activeRequests;
+                            const int minDecode = model->GetPackedPrefillMinDecode();
+                            const int waitMs = model->GetPackedPrefillWaitMs();
+                            if (waitMs > 0 && activeDecode >= minDecode && freeSlots >= 2) {
+                                int pCount = 0;
+                                int pToks = 0;
+                                auto oldestP = PrefillBatchPolicy::Clock::time_point::max();
+                                bool anyIneligible = false;
+                                for (const auto &order : orders) {
+                                    auto *c = order.context;
+                                    if (!c || c->isEnding) continue;
+                                    const bool pend = growthReserved ? c->NeedsPrefill() : (c->preTokens == 0);
+                                    if (!pend) continue;
+                                    if (c->cacheLen > 0 || c->replayingKV || c->prefillOffset > 0 ||
+                                        int(c->currentTokens.size()) < 128 ||
+                                        int(c->currentTokens.size()) > packedPrefillMaxT) {
+                                        anyIneligible = true;
+                                        break;
+                                    }
+                                    ++pCount;
+                                    pToks += int(c->currentTokens.size());
+                                    oldestP = std::min(oldestP, c->queuedAt);
+                                }
+                                const int targetB = std::min(packedPrefillMaxB, freeSlots);
+                                if (!anyIneligible && pCount >= 1 && pCount < targetB && pToks < packedPrefillMaxT) {
+                                    const auto elapsed = PrefillBatchPolicy::Clock::now() - oldestP;
+                                    if (elapsed < std::chrono::milliseconds(waitMs)) {
+                                        deferPrefill = true;
+                                    }
+                                }
+                            }
+                        }
                         for (int isPrompt = hasPrefillRequests || !(batchPrefill || sharedKvPool); isPrompt >= 0; --isPrompt) {
                             int cnt = 0;
                             if (isPrompt && deferPrefill) continue; // Keep decoding while collecting prompts.
@@ -4183,8 +4218,15 @@ namespace fastllm {
                             for (const auto &order : orders) {
                                 const auto it = std::make_pair(order.second, order.context);
                                 if (isPrompt && seqLens.size() > 0 && !batchPrefill) {
-                                    // TODO: multicuda支持多prompt一起推理
-                                    continue;
+                                    if (packedPrefillMaxB <= 1 || packedPrefillMaxT <= 0 ||
+                                        int(seqLens.size()) >= packedPrefillMaxB ||
+                                        it.second->cacheLen > 0 || it.second->replayingKV ||
+                                        selectedContexts.front()->cacheLen > 0 || selectedContexts.front()->replayingKV ||
+                                        int(it.second->currentTokens.size()) < 128 ||
+                                        int(selectedContexts.front()->currentTokens.size()) < 128 ||
+                                        cnt + int(it.second->currentTokens.size()) > packedPrefillMaxT) {
+                                        continue;
+                                    }
                                 }
                                 // Filter phases before counting active caches, so
                                 // steady decode does not repeat a prefill scan.
@@ -4286,7 +4328,8 @@ namespace fastllm {
                                         }
                                     }
                                 } else {
-                                    if (!batchPrefill && it.second->currentTokens.size() * 2 < currentMaxLen) {
+                                    if (!batchPrefill && packedPrefillMaxB <= 1 &&
+                                        it.second->currentTokens.size() * 2 < currentMaxLen) {
                                         continue;
                                     }
                                     if (preallocatedPagedCache) {
@@ -4409,7 +4452,9 @@ namespace fastllm {
                                 if (isPrompt) {
                                     cnt += scheduledPrefill ? chunkTokens : it.second->currentTokens.size();
 
-                                    if (batchPrefill ? cnt >= prefillBatchLimit || seqLens[0] > prefillChunk : cnt > 1024) {
+                                    const int promptStopLimit = (packedPrefillMaxB > 1 && packedPrefillMaxT > 0)
+                                        ? packedPrefillMaxT : 1024;
+                                    if (batchPrefill ? cnt >= prefillBatchLimit || seqLens[0] > prefillChunk : cnt >= promptStopLimit) {
                                         break;
                                     }
                                     // break;
@@ -4486,7 +4531,15 @@ namespace fastllm {
                                 mediaForward[row] = true;
                             }
                             if (seqLens.size() > 1) {
-                                if (!model->canDoBatchForward || !mediaForward.empty()) {
+                                bool handledPackedPrefill = false;
+                                if (prefillTokens > 0 && model->GetPackedPrefillMaxBatch() > 1) {
+                                    handledPackedPrefill = model->TryForwardPackedPrefill(
+                                        selectedContexts, inputIds, attentionMasks, positionIds,
+                                        seqLens, generationConfigs, tokensManager, &logits, ret);
+                                }
+                                if (handledPackedPrefill) {
+                                    // Handled by packed multi-request prefill.
+                                } else if (!model->canDoBatchForward || !mediaForward.empty()) {
                                     // Capture request owners under dictLocker above, as
                                     // the single-request and batched paths already do.
                                     // Forward must not block token consumers, new
@@ -4759,6 +4812,10 @@ namespace fastllm {
             }
         }
         mainLoopLocker.unlock();
+
+        if (!multimodalInput.empty()) {
+            this->PreencodeMultimodalInput(multimodalInput);
+        }
 
         dictLocker.lock();
         int handleId = responseContextDict.CreateHandle();
