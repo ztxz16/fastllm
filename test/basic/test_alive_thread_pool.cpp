@@ -19,7 +19,31 @@ struct Work : fastllm::MultiThreadBaseOp {
     }
 };
 
+static void CheckIdleWorkers() {
+    fastllm::AliveThreadPool pool(2);
+    auto waitFor = [](auto ready) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!ready()) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            std::this_thread::yield();
+        }
+        return true;
+    };
+    std::atomic<int> completed{0};
+    Work op(completed);
+    for (int i = 0; i < 16; ++i) {
+        Check(waitFor([&] { return pool.loops[0]->parked.load() && pool.loops[1]->parked.load(); }),
+              "idle workers did not park");
+        pool.PushOp(i % 2, &op);
+        Check(waitFor([&] { return pool.TryWait(i % 2); }), "missed wakeup on idle worker");
+        Check(completed.load() == i + 1, "idle worker lost or repeated a task");
+    }
+    // One worker is parked and the other may still be spinning.
+    pool.Shutdown();
+}
+
 int main() {
+    CheckIdleWorkers();
     fastllm::AliveThreadPool pool(8);
     Check(pool.threads.size() == 8, "initial worker count");
     for (int round = 0; round < 10; ++round) {

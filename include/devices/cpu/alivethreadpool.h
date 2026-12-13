@@ -8,7 +8,9 @@
 #include <atomic>
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 #include <thread>
 #include <vector>
 #if defined(_WIN32) || defined(_WIN64)
@@ -49,6 +51,9 @@ namespace fastllm {
         AliveThreadTask realTask;
         AliveThreadTask *task;
         std::atomic<bool> stopRequested{false};
+        std::atomic<bool> parked{false};
+        std::mutex parkMutex;
+        std::condition_variable wake;
 
         AliveThreadLoop(int id)  {
             this->id = id;
@@ -56,29 +61,41 @@ namespace fastllm {
         }
 
         void operator()() {
-            int cnt = 0;
+            using Clock = std::chrono::steady_clock;
+            unsigned spins = 0;
             uint64_t lastRunId = 0;
-            auto lastRunTime = std::chrono::system_clock::now();
+            auto spinUntil = Clock::now();
             while (true) {
                 uint64_t currentId = task->publishId.load(std::memory_order_acquire);
                 if (currentId != lastRunId) {
                     lastRunId = currentId;
                     task->op->Run();
                     task->doneId.store(currentId, std::memory_order_release);
-                    lastRunTime = std::chrono::system_clock::now();
+                    // Keep short CPU bursts hot, then yield the cores to other
+                    // pools (e.g. the expert workers during hybrid decode).
+                    spinUntil = Clock::now() + std::chrono::milliseconds(1);
+                    continue;
                 } else if (stopRequested.load(std::memory_order_acquire)) {
                     return;
                 }
 
-                cnt = (cnt + 1) & ((1 << 16) - 1);
-                if (cnt == 0) {
-                    auto duration = std::chrono::duration_cast<std::chrono::microseconds> (std::chrono::system_clock::now() - lastRunTime);
-                    double gap = double(duration.count()) * std::chrono::microseconds::period::num / std::chrono::microseconds::period::den;
-                    if (gap > 3) {
-                        std::this_thread::sleep_for(std::chrono::microseconds(2000));
-                    }
-                }
+                if ((++spins & 1023) || Clock::now() < spinUntil) continue;
+                std::unique_lock<std::mutex> lock(parkMutex);
+                // Paired with PushOp: either the publisher observes parked,
+                // or this check observes its new task before going to sleep.
+                parked.store(true, std::memory_order_seq_cst);
+                wake.wait(lock, [&] {
+                    return task->publishId.load(std::memory_order_seq_cst) != lastRunId ||
+                           stopRequested.load(std::memory_order_acquire);
+                });
+                parked.store(false, std::memory_order_relaxed);
             }
+        }
+
+        void RequestStop() {
+            std::lock_guard<std::mutex> lock(parkMutex);
+            stopRequested.store(true, std::memory_order_release);
+            wake.notify_one();
         }
 
         void PushOp(MultiThreadBaseOp *op) {
@@ -87,7 +104,11 @@ namespace fastllm {
             }
             this->task->op = op;
             uint64_t nextId = this->task->publishId.load(std::memory_order_relaxed) + 1;
-            this->task->publishId.store(nextId, std::memory_order_release);
+            this->task->publishId.store(nextId, std::memory_order_seq_cst);
+            if (parked.load(std::memory_order_seq_cst)) {
+                std::lock_guard<std::mutex> lock(parkMutex);
+                wake.notify_one();
+            }
         }
 
         void Wait() {
@@ -147,7 +168,7 @@ namespace fastllm {
             const int oldSize = (int)this->threads.size();
             for (int i = threadNum; i < oldSize; i++) {
                 this->loops[i]->Wait();
-                this->loops[i]->stopRequested.store(true, std::memory_order_release);
+                this->loops[i]->RequestStop();
             }
             for (int i = threadNum; i < oldSize; i++) {
                 this->threads[i]->join();
