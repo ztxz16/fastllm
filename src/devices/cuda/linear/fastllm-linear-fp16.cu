@@ -6535,16 +6535,34 @@ bool FastllmCudaQwen4SharedExpert(
             return false;
         }
     }
+    const uint64_t rows = input.Count(0) / inputWidth;
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
     if (gateUpWeight.dataType == DataType::FP8_E4M3 && downWeight.dataType == DataType::FP8_E4M3 &&
         (gateWeight.dataType == DataType::FP8_E4M3 || gateWeight.dataType == DataType::FLOAT16)) {
+        // Wide verification uses the grouped routed GEMMs. Keep its shared
+        // branch in E4M3 too, without expanding the two projections per layer.
+        if (rows > 64 && rows <= 256 && input.dims.size() == 2 &&
+            inputWidth == 2048 && intermediate == 512 && gateWeight.dataType == DataType::FP8_E4M3 &&
+            input.dataDeviceIds.size() == 1 && input.cudaData && FastllmCudaRuntimeArch() == 120 &&
+            input.dataDeviceIds.front() == FastllmCudaGetDevice()) {
+            Data activation, scalar;
+            const int device = input.dataDeviceIds.front();
+            if (qwen4::PrepareOutput(activation, FLOAT16, input.dims, device) &&
+                qwen4::PrepareOutput(scalar, FLOAT16, {int(rows), 1}, device) &&
+                qwen4::PrepareOutput(output, FLOAT32, input.dims, device)) {
+                const int n = int(rows) * inputWidth;
+                FastllmCudaFloat2HalfKernel<<<(n + 255) / 256, 256, 0, cudaStreamPerThread>>>(
+                    static_cast<float *>(input.cudaData), static_cast<half *>(activation.cudaData), n);
+                if (TryFastllmCudaFp8SharedExpertPrefill(activation, gateUpWeight, downWeight,
+                                                         gateWeight, scalar, output, true)) return true;
+            }
+        }
         if (TryFastllmCudaFp8SharedExpert(
                 input, gateUpWeight, downWeight, gateWeight, gateUp, hidden, gate, output)) {
             return true;
         }
     }
 #endif
-    const uint64_t rows = input.Count(0) / inputWidth;
     const bool isGgufShared = (gateUpWeight.dataType == DataType::DATA_GGUF_FORMAT ||
                                downWeight.dataType == DataType::DATA_GGUF_FORMAT);
     // Keep rows<=7 on native GGUF MMVQ (saves bandwidth in small-batch decode);

@@ -1589,9 +1589,12 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         fusedAttnHyperMix = false;
         if (tryDeferAttnProj && deferredAttnCore.cudaData) {
-            const DataType mlpHyperMixOutType = graph && flatWholeGraph && executionMode == ExecutionMode::Gpu
-                ? qwen4::SelectMoeInput(localExperts, dataType, embed_dim, rows, allVerifying, hyperMixDev)
-                : FLOAT32;
+            DataType mlpHyperMixOutType = FLOAT32;
+            if (graph && flatWholeGraph && executionMode == ExecutionMode::Gpu) {
+                const auto &shared = weight[targetMoePlans[layer].mlpPrefix + "shared_expert.gateup_proj.weight"];
+                mlpHyperMixOutType = qwen4::SelectMoeInput(localExperts, shared.dataType, dataType, embed_dim,
+                                                          rows, allVerifying, hyperMixDev);
+            }
             Data &hyperMixMixedDst = mlpHyperMixOutType == FLOAT32 ? mlpInput : fusedMlpInput;
             fusedAttnHyperMix = qwen4::TryFusedDecodeHyperMix(
                 residual, &deferredAttnCore, &attnOutProjW, &injection,

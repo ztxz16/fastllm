@@ -72,6 +72,12 @@ __device__ __forceinline__ void project32(float *d, const uint4 *w, uint4 x) {
 namespace fastllm::qwen4 {
 namespace {
 
+#if CUDART_VERSION >= 12000 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+#define Q4_GRID_CONSTANT __grid_constant__
+#else
+#define Q4_GRID_CONSTANT
+#endif
+
 // The FP8 HC and router kernels can prefetch weights before their input
 // is ready. Fall back to an ordinary launch only if the launch mode is rejected.
 template<bool Pdl = true, class Kernel, class... Args>
@@ -184,7 +190,8 @@ struct alignas(16) Sm70MoeRouteMeta {
     int32_t rowTopIds[64];            // per-row top-8 expert IDs written by Last8 parallel CTAs
     float rowTopScores[64];           // per-row top-8 softmax weights written by Last8 parallel CTAs
     int32_t numUnique;                // number of unique active experts (<= 64)
-    int32_t pad[3];
+    int32_t downCount;                // gate/up batches reused by FP8-shared down
+    int32_t pad[2];
     // Local offsets for each expert. Adjacent tiles can share a W13 fetch
     // without changing W2 reduction order or the per-request slot layout.
     int spans[256];
@@ -1133,6 +1140,28 @@ __global__ void PackSm70Shared16Kernel(const half * __restrict__ src, uint4 * __
     }
 }
 
+union RouterScratch {
+    float routerSmem[8][64];
+    float sShared[2][4][64];
+    struct {
+        uint32_t sGrpMax[16];
+        uint64_t sCand[64];
+        uint32_t sThresh;
+        int sCandCnt;
+        uint64_t sWarpBest[8];
+    } t8;
+    struct {
+        int sOff[256];
+        int sWarpCnt[8];
+        int sWarpAct[8];
+    } grp;
+};
+
+template<class Gate>
+__device__ __forceinline__ void FinalizeRouterTile(
+        RouterScratch &smem, Sm70MoeRouteMeta *meta, int *arriveCounter,
+        int32_t *outIndex, float *outScore, int rows, float routeScale, Gate sharedGate);
+
 // Coalesced packed FP16 router (64 Split-K=2 router CTAs + (kInter/8) shared-expert W13+SwiGLU CTAs),
 // off-critical-path shared gate, and exact FP32 Top-8 selection + route grouping.
 template <int kInter = 128>
@@ -1172,27 +1201,7 @@ void Qwen4Sm70RouterPacked80HalfKernel(
     const bool validRow = (rLane < rows);
     const half * __restrict__ xRow = validRow ? (input + size_t(rLane) * kHidden) : nullptr;
 
-    __shared__ union {
-        float routerSmem[8][64];
-        float sShared[2][4][64];
-        struct {
-            uint32_t sGrpMax[16];
-            uint64_t sCand[64];
-            uint32_t sThresh;
-            int sCandCnt;
-            uint64_t sWarpBest[8];
-        } t8;
-        struct {
-            int sOff[256];
-            int sWarpCnt[8];
-            int sWarpAct[8];
-        } grp;
-    } smem;
-    __shared__ int sRtrCount[256];
-    __shared__ int32_t sRtrIds[64];
-    __shared__ float sRtrScores[64];
-    __shared__ int sRtrRanks[64];
-    __shared__ int sArr;
+    __shared__ RouterScratch smem;
 
     auto runSharedGateHalf = [&]() {
         if (warp < rows) {
@@ -1357,6 +1366,24 @@ void Qwen4Sm70RouterPacked80HalfKernel(
         meta->routerPartials[sp][rr * 256 + colBase + cc] = sum;
     }
 
+    FinalizeRouterTile(smem, meta, arriveCounter, outIndex, outScore, rows, routeScale, runSharedGateHalf);
+#endif
+}
+
+// The last eight CTAs select the routes. Both projection formats share
+// the same tie handling, ordered scores and cross-tile expert spans.
+template<class Gate>
+__device__ __forceinline__ void FinalizeRouterTile(
+        RouterScratch &smem, Sm70MoeRouteMeta *meta, int *arriveCounter,
+        int32_t *outIndex, float *outScore, int rows, float routeScale, Gate sharedGate) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    __shared__ int sRtrCount[256];
+    __shared__ int32_t sRtrIds[64];
+    __shared__ float sRtrScores[64];
+    __shared__ int sRtrRanks[64];
+    __shared__ int sArr;
+
     __syncthreads();
 
     if (tid == 0) {
@@ -1365,7 +1392,7 @@ void Qwen4Sm70RouterPacked80HalfKernel(
     }
     __syncthreads();
     if (sArr == 1) {
-        runSharedGateHalf();
+        sharedGate();
         return;
     }
     // Last `rows` CTAs (sArr in 65-rows .. 64) execute bit-exact FP32 Top-8 in parallel (1 CTA/row, 1 thread/expert).
@@ -1569,6 +1596,8 @@ void Qwen4Sm70RouterPacked80HalfKernel(
 #endif
 }
 
+#include "qwen4-sm120-fp8-shared.cuh"
+
 // Kernel 2 (Fast Path, hidden=2048, inter=128): software-pipelined 256-thread routed-only NVFP4 W13+SwiGLU.
 template <bool FastDec>
 __global__ __launch_bounds__(256, 4)
@@ -1686,19 +1715,14 @@ struct HalfExpertTable {
     __device__ const uint8_t *operator[](int id) const { return ptrs[id]; }
 };
 
-#if CUDART_VERSION >= 12000 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
-#define Q4_GRID_CONSTANT __grid_constant__
-#else
-#define Q4_GRID_CONSTANT
-#endif
-
-template <int kInter = 128, int kSplitWarps = 8, bool Fp8 = false, typename Table = uint8_t **>
+template <int kInter = 128, int kSplitWarps = 8, bool Fp8 = false, typename Table = uint8_t **,
+          int Span = 4, bool SharedFp8 = false>
 __global__ __launch_bounds__(64 * kSplitWarps, 2)
 void Qwen4Sm70SkinnyW13RoutedOnlyE4M3Kernel(
         const Q4_GRID_CONSTANT Table gateTable,
         const half * __restrict__ xHalfBase,
         const half * __restrict__ zeroRow,
-        const Sm70MoeRouteMeta * __restrict__ meta,
+        Sm70MoeRouteMeta * __restrict__ meta,
         half * __restrict__ routedAct, float *const *blockScales = nullptr) {
 #if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 1200)
 
@@ -1714,12 +1738,12 @@ void Qwen4Sm70SkinnyW13RoutedOnlyE4M3Kernel(
     const int expertId = local.uniqueExperts[u];
     int start = local.uniqueOffsets[u];
     int cnt = local.uniqueOffsets[u + 1] - start;
-    const int base = group & ~3;
-    int spans[4] = {};
+    const int base = group & ~(Span - 1);
+    int spans[Span] = {};
     int skip = 0;
     if (gridDim.y > 1) {
 #pragma unroll
-        for (int t = 0; t < 4; ++t) {
+        for (int t = 0; t < Span; ++t) {
             if (base + t < gridDim.y) spans[t] = meta[base+t].spans[expertId];
             if (base + t < group) skip -= spans[t] & 15;
         }
@@ -1727,14 +1751,14 @@ void Qwen4Sm70SkinnyW13RoutedOnlyE4M3Kernel(
         if (skip >= cnt) return;
         cnt = -skip;
 #pragma unroll
-        for (int t = 0; t < 4; ++t) if (base + t >= group) cnt += spans[t] & 15;
+        for (int t = 0; t < Span; ++t) if (base + t >= group) cnt += spans[t] & 15;
         cnt = min(cnt, 8);
     }
     auto indexFor = [&](int i) {
         int at = i + skip;
         int dst = start + i;
 #pragma unroll
-        for (int t = 0; t < 4; ++t) {
+        for (int t = 0; t < Span; ++t) {
             if (base + t < group || at < 0) continue;
             const int n = spans[t] & 15;
             if (at < n) dst = (base + t) * 64 + (spans[t] >> 4) + at;
@@ -1758,7 +1782,22 @@ void Qwen4Sm70SkinnyW13RoutedOnlyE4M3Kernel(
         const int pos = indexFor(token);
         src = (pos >> 6) * 8 + meta[pos >> 6].routeTokens[pos & 63];
     }
-    const half *x = token < cnt ? xHalfBase + size_t(src) * kHidden : nullptr;
+    if (SharedFp8 && blockIdx.x == 0 && tid < 8) {
+        auto *head = meta + base;
+        int jobId = tid == 0 ? atomicAdd(&head->downCount, 1) : 0;
+        jobId = __shfl_sync(0xff, jobId, 0);
+        Fp8DownJob &job = DownJobs(head)[jobId];
+        if (tid == 0) {
+            job.expert = expertId;
+            job.count = cnt;
+        }
+        if (tid < cnt) job.slots[tid] = indexFor(tid);
+    }
+    const half *x = nullptr;
+    if (token < cnt) {
+        if constexpr (SharedFp8) x = meta[src / 8].inputHalf[src % 8];
+        else x = xHalfBase + size_t(src) * kHidden;
+    }
     float acc[8]={};
     if constexpr (std::is_same_v<Table, HalfExpertTable>) {
         q4sm120::halfExpert<kHidden, kSplitWarps>(acc, basePtr, tile, x, split);
@@ -1767,7 +1806,7 @@ void Qwen4Sm70SkinnyW13RoutedOnlyE4M3Kernel(
     } else {
         q4sm120::expert<kHidden,kN,kSplitWarps>(acc,basePtr,tile,x,split);
     }
-    __shared__ float partial[2][kSplitWarps][8][32];
+    __shared__ float partial[2][kSplitWarps][8][SharedFp8 ? 36 : 32];
 #pragma unroll
     for(int i=0;i<8;++i)
         partial[side][split][2*(lane&3)+(i&1)][token+8*(i>>1)]=acc[i];
@@ -3393,8 +3432,10 @@ static bool CanUseHalfMoeInput(std::vector<Data *> *localWeights, int rows, bool
     return GetLocalFp8Slots(localWeights->data(), int(localWeights->size()), device, slots);
 }
 
-DataType SelectMoeInput(std::vector<Data *> *localWeights, DataType activation, int hidden,
+DataType SelectMoeInput(std::vector<Data *> *localWeights, DataType sharedGateUp, DataType activation, int hidden,
                         int rows, bool verifying, int device) {
+    // FP8 shared experts consume FP32 for the router and convert only the routed activations.
+    if (sharedGateUp == FP8_E4M3 && FastllmCudaRuntimeArch() == 120) return FLOAT32;
     if (activation == FLOAT16 && hidden == 2048 && CanUseHalfMoeInput(localWeights, rows, verifying, device))
         return FLOAT16;
     return FLOAT32;
@@ -3456,7 +3497,12 @@ bool TryFusedDecodeMoe(
                 hidden != 2048 || inter != 512)) return false;
     if (!FitsMoeTiles(rows)) return false;
     const int tiles = (rows + 7) / 8;
-    if (tiles > 1 && (wantDirectPush || !inputIsHalf || !fastInterOk || !grouped ||
+    const bool sharedFp8 = sharedGateUpWeight.dataType == FP8_E4M3;
+    if (sharedFp8 && (arch != 120 || rows > DecodeFusion::fp8SharedRows || inputIsHalf || wantDirectPush ||
+                      hidden != 2048 || inter != 512 ||
+                      expertWeights[2]->dataType != NVFP4_BLOCK_16_S884_E4M3 ||
+                      Sm70StrictReduction() || !fp8_fused::Fp8FusedImageSupports(120))) return false;
+    if (tiles > 1 && (wantDirectPush || (!inputIsHalf && !sharedFp8) || !fastInterOk || !grouped ||
                       arch != 120 || Sm70StrictReduction())) return false;
     if (hidden < 256 || (hidden % 256) != 0 ||
         inter < 32 || (inter % 32) != 0 ||
@@ -3465,10 +3511,17 @@ bool TryFusedDecodeMoe(
     }
     const int device = input.dataDeviceIds.front();
     if ((reinterpret_cast<uintptr_t>(input.cudaData) & 15) != 0 ||
-        !IsLocalHalfMatrix(routerWeight, 256, hidden, device) ||
-        !IsLocalHalfMatrix(sharedGateUpWeight, 2 * inter, hidden, device) ||
-        !IsLocalHalfMatrix(sharedDownWeight, hidden, inter, device) ||
-        !IsLocalHalfMatrix(sharedGateWeight, 1, hidden, device)) {
+        !IsLocalHalfMatrix(routerWeight, 256, hidden, device)) return false;
+    SharedUpScales sharedUp{};
+    SharedDownScales sharedDown{};
+    if (sharedFp8) {
+        sharedUp.halfGate = IsLocalHalfMatrix(sharedGateWeight, 1, hidden, device);
+        if (!ReadBlockScales(sharedGateUpWeight, 1024, 2048, device, sharedUp.gateUp) ||
+            !ReadBlockScales(sharedDownWeight, 2048, 512, device, sharedDown.down) ||
+            (!sharedUp.halfGate && !ReadBlockScales(sharedGateWeight, 1, 2048, device, sharedUp.gate))) return false;
+    } else if (!IsLocalHalfMatrix(sharedGateUpWeight, 2 * inter, hidden, device) ||
+               !IsLocalHalfMatrix(sharedDownWeight, hidden, inter, device) ||
+               !IsLocalHalfMatrix(sharedGateWeight, 1, hidden, device)) {
         return false;
     }
     uint8_t **gateWeights = nullptr;
@@ -3516,7 +3569,13 @@ bool TryFusedDecodeMoe(
     if ((inputIsHalf || grouped) && !fuseSharedInRouter) return false;
 
     // Kernel 1: (64 + inter/8)-CTA Router + Top8 + Parallel SharedExpert W13+SwiGLU + SharedGate + Grouping!
-    if (inputIsHalf) {
+    if (sharedFp8) {
+        if (!LaunchVerifyKernel(Qwen4Fp8RouteShared, dim3(64 + inter/8, tiles), dim3(256), stream,
+            static_cast<const float *>(input.cudaData), static_cast<const half *>(routerWeight.cudaData),
+            sharedGateWeight.cudaData, static_cast<const uint8_t *>(sharedGateUpWeight.cudaData), sharedUp,
+            static_cast<int *>(indexOut.cudaData), static_cast<float *>(scoreOut.cudaData),
+            sharedAct, meta, counter, rows, routeScale)) return false;
+    } else if (inputIsHalf) {
         const uint4 *packedRouterW = GetOrPackSm70RouterOrShared(
             device, true, inter, routerWeight);
         const uint4 *packedSharedW = GetOrPackSm70RouterOrShared(
@@ -3580,7 +3639,14 @@ bool TryFusedDecodeMoe(
     if (fuseSharedInRouter) {
         const half *xHalfPtr = inputIsHalf ? static_cast<const half *>(input.cudaData) : &meta->inputHalf[0][0];
         const dim3 w13Grid(inter / 32, tiles, 64);
-        if (dense) {
+        if (sharedFp8) {
+            auto launch = [&](auto span) {
+                Qwen4Sm70SkinnyW13RoutedOnlyE4M3Kernel<512, 4, false, uint8_t **, decltype(span)::value, true>
+                    <<<w13Grid, 256, 0, stream>>>(gateWeights, nullptr, nullptr, meta, routedAct);
+            };
+            if (tiles <= 4) launch(std::integral_constant<int, 4>{});
+            else launch(std::integral_constant<int, 8>{});
+        } else if (dense) {
             Qwen4Sm70SkinnyW13RoutedOnlyE4M3Kernel<512, 4><<<w13Grid, 256, 0, stream>>>(
                 gateHalf, xHalfPtr, w2Ws->zeroRow2048, meta, routedAct);
         } else if (fp8) {
@@ -3660,7 +3726,18 @@ bool TryFusedDecodeMoe(
                         meta, w2Ws, static_cast<float *>(output.cudaData), sentPeers, rows, slots.downScales);
                 }
             };
-            if (dense) {
+            if (sharedFp8) {
+                // Each expert contributes at most one partial batch in
+                // addition to the full octets of the rows*8 routes.
+                const dim3 grid(32, 1, tiles + std::min(rows * 8, 256 + rows));
+                auto launch = [&](auto *dst) {
+                    Qwen4GroupedDownSharedFp8<<<grid, 128, 0, stream>>>(
+                        routedAct, sharedAct, downWeights, static_cast<const uint8_t *>(sharedDownWeight.cudaData),
+                        sharedDown, meta, w2Ws, dst, rows);
+                };
+                if (fp16Output) launch(static_cast<half *>(output.cudaData));
+                else launch(static_cast<float *>(output.cudaData));
+            } else if (dense) {
                 launchW2E4M3(std::integral_constant<int, 512>{}, std::false_type{}, std::false_type{}, downHalf);
             } else if (fp8) {
                 launchW2E4M3(std::integral_constant<int, 512>{}, std::false_type{}, std::true_type{}, downWeights);

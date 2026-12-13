@@ -62,7 +62,8 @@ public:
     }
     bool fusedMoe(DataType activation, const Data &input, bool localVerify) const {
         return hasLocalKernels() && activation == FLOAT16 && input.dims.size() == 2 && input.dims[0] > 0 &&
-               (input.dims[0] <= 8 || (localVerify && arch == 120 && input.dataType == FLOAT16));
+               (input.dims[0] <= 8 || (localVerify && arch == 120 &&
+                (input.dataType == FLOAT16 || (input.dataType == FLOAT32 && input.dims[0] <= fp8SharedRows))));
     }
 };
 
@@ -84,7 +85,7 @@ public:
 };
 
 // Select the input precision before fusing the preceding HyperMix.
-DataType SelectMoeInput(std::vector<Data *> *localWeights, DataType activation, int hidden,
+DataType SelectMoeInput(std::vector<Data *> *localWeights, DataType sharedGateUp, DataType activation, int hidden,
                         int rows, bool verifying, int device);
 
 // Three kernels for Qwen4 decode/verify: router + shared gate/up, grouped
