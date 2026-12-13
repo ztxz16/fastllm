@@ -832,6 +832,7 @@ namespace fastllm {
         if (tp.peerMtp) {
             tp.draftGraphs.resize(count);
             tp.draftShards.resize(count);
+            tp.verifyShards.resize(count);
         }
         bool tp2DraftHead = false;
         if (dflash) {

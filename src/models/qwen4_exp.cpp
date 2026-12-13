@@ -10828,6 +10828,14 @@ namespace fastllm {
         std::vector<int> *allVerificationTokens;
         std::vector<unsigned char> *verificationAccepted;
         TargetVerificationCapture *verificationCapture;
+#ifdef USE_CUDA
+        FastllmMtpProposalView ProposalView() const {
+            const auto &q = *requestState->mtpState;
+            return {static_cast<const float*>(q.proposalLogits.cudaData),
+                    static_cast<const float*>(q.proposalLogsumexp.cudaData),
+                    static_cast<const int*>(q.sampledTokenIds.cudaData)};
+        }
+#endif
         std::function<void()> samplingSubmitted;
         bool recordPrefixSnapshot;
         bool allowDecodeCudaGraph;
@@ -12657,9 +12665,7 @@ namespace fastllm {
                 "Qwen4 native MTP verification requires the distribution and IDs of the actual draft.");
             for (Data *data : {&q.proposalLogits, &q.proposalLogsumexp, &q.sampledTokenIds})
                 data->ToDevice(CUDA, std::vector<int>{device});
-            views.push_back({static_cast<const float*>(q.proposalLogits.cudaData),
-                             static_cast<const float*>(q.proposalLogsumexp.cudaData),
-                             static_cast<const int*>(q.sampledTokenIds.cudaData)});
+            views.push_back(f->ProposalView());
             temperatures.insert(temperatures.end(), rows, std::max(f->generationConfig.temperature, 1.0e-6f));
             topKs.insert(topKs.end(), rows, f->generationConfig.top_k);
             topPs.insert(topPs.end(), rows, f->generationConfig.top_p);

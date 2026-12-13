@@ -59,6 +59,9 @@ namespace fastllm {
         // Per-rank graph references are borrowed only for a synchronous draft chain.
         std::vector<BatchGraph *> draftGraphs;
         std::vector<FastllmMtpDraftShard> draftShards;
+        std::vector<FastllmMtpVerifyShard> verifyShards;
+        std::function<bool()> PrepareShardVerification(int rank, const ForwardWorkspace &f,
+            BatchGraph *graph, const Data &logits, int rows);
         bool TryDraftChain(Qwen4ExpModel &model, const std::vector<BatchedRequest*> &requests,
                            BatchGraph &first, int count);
         void GatherLogits(int rank, const Data &shard, const std::function<void()> &consume = {},

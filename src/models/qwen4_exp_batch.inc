@@ -202,6 +202,48 @@ struct Qwen4ExpModel::BatchedRequest {
 #include "qwen4_exp_batch_graph_prepare.inc"
 
 #ifdef USE_CUDA
+#ifndef USE_ROCM
+// Each rank prepares its own softmax mass. GatherLogits synchronizes the
+// peers before calling rank zero's verifier. An empty shard selects dense
+// verification before any remote candidate memory is read.
+std::function<bool()> Qwen4ExpModel::ThreadTpState::PrepareShardVerification(
+        int rank, const ForwardWorkspace &f, BatchGraph *graph, const Data &logits, int rows) {
+    auto &shard = verifyShards[rank];
+    shard = {};
+    const auto &cfg = f.generationConfig;
+    const auto range = qwen4_tp::VocabRange(vocabSize, devices.size(), rank);
+    const int width = range.second - range.first;
+    if (!graph || !graph->inGraphTopKValid || graph->inGraphTopKBounded ||
+        graph->inGraphTopKInv != 1.f || graph->inGraphTopKRows != rows || graph->inGraphTopKWidth != width ||
+        logits.Count(0) != uint64_t(rows) * width || cfg.temperature != 1.f ||
+        cfg.output_token_least > 0 || cfg.output_logits || cfg.repeat_penalty != 1.f ||
+        cfg.tool_call_token_mask || !cfg.tool_call_allowed_token_ids.empty() ||
+        !FastllmCudaMtpCanVerifyShards(devices.size(), rows, cfg.top_k, cfg.top_p) ||
+        !qwen4::CanSampleMtpShards(devices, rank)) return {};
+    if (rank == 0) {
+        const auto &q = *f.requestState->mtpState;
+        if (!q.MatchesSampledPrefix(*f.hostInputTokens, rows - 1, vocabSize)) return {};
+        for (const Data *data : {&q.proposalLogits, &q.proposalLogsumexp, &q.sampledTokenIds})
+            if (data->dataDevice != CUDA || !data->cudaData || data->dataDeviceIds.empty() ||
+                data->dataDeviceIds.front() != devices.front()) return {};
+    }
+    auto &sampling = graph->Sampling();
+    if (!FastllmCudaMtpPrepareVerifyShard(shard, static_cast<const float *>(logits.cudaData),
+            range.first, width, rows, static_cast<const FastllmCudaTopKCandidate *>(sampling.candidates.cudaData),
+            sampling.scratch.cudaData, sampling.scratch.GetBytes()) || rank != 0) return {};
+    return [this, &f, rows] {
+        const auto &cfg = f.generationConfig;
+        sharedVerifiedTokens.assign(1, std::vector<int>(rows, -1));
+        int accepted = 0;
+        if (!FastllmCudaMtpVerifyShards(verifyShards.data(), verifyShards.size(), f.ProposalView(),
+                vocabSize, rows, cfg.top_k, cfg.top_p, sharedVerifiedTokens.front().data(), accepted)) return false;
+        sharedAcceptedFlags.assign(1, std::vector<unsigned char>(rows - 1, 0));
+        std::fill_n(sharedAcceptedFlags.front().begin(), accepted, 1);
+        return true;
+    };
+}
+#endif
+
 // Each rank selects the same scaled scores as the dense sampler. The global
 // top-k is contained in the union of shard top-k lists, including ties.
 void Qwen4ExpModel::SampleIndependentTpBatch(BatchGraph &graph,
@@ -2628,6 +2670,17 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
             if (!sparseDone) {
                 ensureMaterializedLogits();
                 qwen4DeferredPleCommit.Flush();
+                std::function<bool()> verifyCandidates;
+                bool commitPrepared = false;
+#ifndef USE_ROCM
+                if (nativeSampled && tp.peerMtp && frames.size() == 1) {
+                    auto &f = *frames.front()->work;
+                    // Overlap descriptor preparation with the verification graph.
+                    PrepareTargetCommitPlan(f.pastKeyValues, *f.verificationCapture);
+                    commitPrepared = true;
+                    verifyCandidates = tp.PrepareShardVerification(threadTpRank, f, graph, logits, rows);
+                }
+#endif
                 tp.GatherLogits(threadTpRank, logits, [&] {
                     tp.sharedVerifiedTokens.assign(frames.size(), std::vector<int>(commonSeq, -1));
                     tp.sharedAcceptedFlags.assign(frames.size(), {});
@@ -2693,10 +2746,10 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                             }
                         }
                     }
-                });
+                }, verifyCandidates);
                 for (size_t b = 0; b < frames.size(); ++b) {
                     auto &f = *frames[b]->work;
-                    if (f.verificationCapture) PrepareTargetCommitPlan(f.pastKeyValues, *f.verificationCapture);
+                    if (!commitPrepared && f.verificationCapture) PrepareTargetCommitPlan(f.pastKeyValues, *f.verificationCapture);
                     if (f.samplingSubmitted) { f.samplingSubmitted(); f.samplingSubmitted = {}; }
                     *f.allVerificationTokens = tp.sharedVerifiedTokens[b];
                     if (f.verificationAccepted && !f.generationConfig.IsSimpleGreedy()) {

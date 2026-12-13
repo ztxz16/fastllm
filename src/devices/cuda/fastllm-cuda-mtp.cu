@@ -4,6 +4,7 @@
 #include <cuda_runtime.h>
 #include <curand_kernel.h>
 #include "devices/cuda/fastllm-cuda-mtp.cuh"
+#include "devices/cuda/fastllm-cuda-sampling.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -19,6 +20,7 @@ namespace {
 constexpr int Threads = 256, Tile = 1024;
 struct Partial { float max, sum, best; int token; };
 struct Workspace {
+    unsigned long long verifyRound = 0;
     int device = 0;
     Partial *partials = nullptr;
     int *results = nullptr, *hostResults = nullptr;
@@ -694,6 +696,175 @@ bool FastllmCudaMtpSampleDraftShards(const FastllmMtpDraftShard *shards, int cou
     *hostToken = ws.hostResults[0];
     return true;
 }
+
+#ifndef USE_ROCM
+namespace {
+constexpr int VerifyPeers = 4, MassTiles = 32;
+static_assert(FastllmCudaLogitsTopKCapacity >= 32, "MTP needs one warp of sorted candidates");
+struct MtpTargetShards { FastllmMtpVerifyShard parts[VerifyPeers]; };
+
+__device__ float MtpWarpSum(float x) {
+#pragma unroll
+    for (int i = 16; i; i >>= 1) x += __shfl_xor_sync(0xffffffff, x, i);
+    return x;
+}
+
+__global__ void MtpShardMass(const float *logits, const FastllmCudaTopKCandidate *top,
+                             float *mass, int width) {
+    int row = blockIdx.y, tile = blockIdx.x;
+    float maxLogit = top[row * FastllmCudaLogitsTopKCapacity].score;
+    float sum = 0;
+    for (int i = tile * blockDim.x + threadIdx.x; i < width; i += MassTiles * blockDim.x)
+        sum += expf(logits[row * width + i] - maxLogit);
+    sum = MtpWarpSum(sum);
+    __shared__ float warps[8];
+    if (!(threadIdx.x & 31)) warps[threadIdx.x >> 5] = sum;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float total = MtpWarpSum(threadIdx.x < 8 ? warps[threadIdx.x] : 0.f);
+        if (!threadIdx.x) mass[row * MassTiles + tile] = total;
+    }
+}
+
+// Four sorted shards, one warp per shard. Compute each candidate's global
+// rank by lower_bound, keeping a spare entry to detect ambiguous cutoffs.
+__global__ void MtpVerifyCandidates(MtpTargetShards src, FastllmMtpProposalView q,
+        int vocab, int rows, int k, float topP, unsigned long long seed, unsigned long long round, int *results) {
+    const int row = blockIdx.x, tid = threadIdx.x, rank = tid >> 5, lane = tid & 31;
+    const auto shard = src.parts[rank];
+    auto c = shard.top[row * FastllmCudaLogitsTopKCapacity + lane];
+    const float sum = MtpWarpSum(shard.mass[row * MassTiles + lane]);
+    __shared__ float maxima[VerifyPeers], masses[VerifyPeers];
+    __shared__ FastllmCudaTopKCandidate local[VerifyPeers * 32], sorted[32];
+    if (lane == 0) {
+        maxima[rank] = c.score;
+        masses[rank] = sum;
+    }
+    // A missing, padded or nonfinite candidate uses the dense verifier.
+    const int end = rank + 1 == VerifyPeers ? vocab : src.parts[rank + 1].start;
+    if (__syncthreads_or(c.token < 0 || c.token >= end - shard.start || !isfinite(c.score) || !isfinite(sum))) {
+        if (!tid) results[row] = results[rows + row] = -1;
+        return;
+    }
+    c.token += shard.start;
+    local[tid] = c;
+    __syncthreads();
+    int order = lane;
+#pragma unroll
+    for (int r = 0; r < VerifyPeers; ++r) {
+        if (rank == r) continue;
+        int n = 0;
+#pragma unroll
+        for (int bit = 16; bit; bit >>= 1) {
+            const auto v = local[32 * r + n + bit - 1];
+            if (Better(v.score, v.token, c.score, c.token)) n += bit;
+        }
+        if (n == 31) {
+            const auto v = local[32 * r + 31];
+            n += Better(v.score, v.token, c.score, c.token);
+        }
+        order += n;
+    }
+    if (order < 32) sorted[order] = c;
+    __syncthreads();
+    if (rank) return;
+    const float maximum = sorted[0].score;
+    float total = 0;
+#pragma unroll
+    for (int r = 0; r < VerifyPeers; ++r) total += masses[r] * expf(maxima[r] - maximum);
+    c = sorted[lane];
+    const float weight = expf(c.score - maximum);
+    float prefix = weight;
+#pragma unroll
+    for (int i = 1; i < 32; i *= 2) {
+        float add = __shfl_up_sync(0xffffffff, prefix, i);
+        if (lane >= i) prefix += add;
+    }
+    const unsigned mask = __ballot_sync(0xffffffff, prefix >= topP * total);
+    const int keep = mask ? min(k, __ffs(mask)) : k;
+    const bool near = topP < 1.f && lane < k - 1 && fabsf(prefix - topP * total) < 2.e-6f * total;
+    if (__any_sync(0xffffffff, near) || !(total > 0) ||
+        sorted[keep - 1].score - sorted[keep].score < 2.e-6f) {
+        if (lane == 0) results[row] = results[rows + row] = -1;
+        return;
+    }
+    const bool bonus = row == rows - 1;
+    const int draft = bonus ? -1 : q.tokens[row];
+    const float norm = __shfl_sync(0xffffffff, prefix, keep - 1);
+    const float logp = lane < keep ? logf(weight / norm) : -INFINITY;
+    float score = logp;
+    bool accept = false;
+    if (!bonus) {
+        float logq = q.logits[size_t(row) * vocab + c.token] - q.logsumexp[row];
+        curandStatePhilox4_32_10_t rng;
+        InitSmallAcceptanceRng(rng, seed, row, rows - 1, round);
+        accept = draft == c.token && isfinite(logp) &&
+            (logp >= logq || logf(Uniform(curand(&rng))) < logp - logq);
+        float delta = logq - logp;
+        score = delta < 0 ? logp + logf(-expm1f(delta)) : -INFINITY;
+    }
+    const bool accepted = __any_sync(0xffffffff, accept);
+    curandStatePhilox4_32_10_t rng;
+    curand_init(seed ^ 0x9e3779b97f4a7c15ULL, tid + row * 32, round * 4, &rng);
+    score += Gumbel(curand(&rng));
+    int token = c.token;
+#pragma unroll
+    for (int i = 16; i; i >>= 1) {
+        float v = __shfl_down_sync(0xffffffff, score, i);
+        int id = __shfl_down_sync(0xffffffff, token, i);
+        if (Better(v, id, score, token)) { score = v; token = id; }
+    }
+    if (!lane) {
+        results[row] = accepted ? draft : (isfinite(score) ? token : -1);
+        results[rows + row] = accepted;
+    }
+}
+}
+
+bool FastllmCudaMtpCanVerifyShards(int count, int rows, int topK, float topP) {
+    // One warp merges the global prefix, with one spare candidate for ties.
+    return count == VerifyPeers && rows >= 2 && rows <= 9 && topK > 0 && topK < 32 && topP > 0 && topP <= 1;
+}
+
+bool FastllmCudaMtpPrepareVerifyShard(FastllmMtpVerifyShard &out, const float *logits, int start,
+        int width, int rows, const FastllmCudaTopKCandidate *top, void *scratch, size_t bytes) {
+    out = {};
+    if (!logits || !top || !scratch || start < 0 || rows < 2 || rows > 9 || width < FastllmCudaLogitsTopKCapacity ||
+        width > INT_MAX / rows || bytes < rows * MassTiles * sizeof(float)) return false;
+    float *mass = static_cast<float *>(scratch);
+    MtpShardMass<<<dim3(MassTiles, rows), 256, 0, cudaStreamPerThread>>>(logits, top, mass, width);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    out = {top, mass, start};
+    return true;
+}
+
+bool FastllmCudaMtpVerifyShards(const FastllmMtpVerifyShard *shards, int count,
+        FastllmMtpProposalView q, int vocab, int rows, int topK, float topP, int *tokens, int &accepted) {
+    if (!FastllmCudaMtpCanVerifyShards(count, rows, topK, topP) ||
+        !shards || !q.logits || !q.logsumexp || !q.tokens || !tokens) return false;
+    MtpTargetShards src;
+    for (int r = 0; r < count; ++r) {
+        if (!shards[r].top || !shards[r].mass || shards[r].start >= vocab ||
+            (r ? shards[r].start <= shards[r - 1].start : shards[r].start != 0)) return false;
+        src.parts[r] = shards[r];
+    }
+    auto &ws = GetWorkspace();
+    if (!ws.Prepare(0, rows * 2)) return false;
+    MtpVerifyCandidates<<<rows, VerifyPeers * 32, 0, cudaStreamPerThread>>>(src, q, vocab, rows, topK, topP,
+        ws.seed ^ 0xab24723ee358a641ULL, ws.verifyRound++, ws.results);
+    if (cudaGetLastError() != cudaSuccess ||
+        cudaMemcpyAsync(ws.hostResults, ws.results, rows * 2 * sizeof(int), cudaMemcpyDeviceToHost,
+                        cudaStreamPerThread) != cudaSuccess || cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess)
+        return false;
+    // Decide on fallback independently of the randomly accepted prefix.
+    for (int i = 0; i < rows; ++i) if (ws.hostResults[i] < 0) return false;
+    accepted = 0;
+    while (accepted < rows - 1 && ws.hostResults[rows + accepted]) ++accepted;
+    std::copy_n(ws.hostResults, accepted + 1, tokens);
+    return true;
+}
+
+#endif
 
 bool FastllmCudaMtpReserveSmallRejection(int vocab) {
     const size_t blocks = (size_t(vocab) + Tile - 1) / Tile;
