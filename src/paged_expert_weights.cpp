@@ -1,4 +1,5 @@
 #include "paged_expert_weights.h"
+#include "paged_expert_budget.h"
 #include "weight_trace.h"
 #include "json11.hpp"
 #include <cuda_runtime_api.h>
@@ -8,7 +9,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -33,65 +33,6 @@ uint64_t Mul(uint64_t a, uint64_t b) {
     if (b && a > uint64_t(INT64_MAX) / b)
         throw std::overflow_error("paged expert storage size");
     return a * b;
-}
-uint64_t AvailableHost(bool audit) {
-    std::ifstream info("/proc/meminfo");
-    std::string key, line;
-    uint64_t available = 0;
-    while (info >> key) {
-        if (key == "MemAvailable:") {
-            info >> available;
-            break;
-        }
-        std::getline(info, line);
-    }
-    if (!available)
-        throw std::runtime_error("set --paged-experts-host-memory-gb: missing MemAvailable");
-    available = Mul(available, 1024);
-    if (audit)
-        WriteWeightTrace("[page-audit] host available=%llu\n", static_cast<unsigned long long>(available));
-    // 容器的限制可能位于本 cgroup 的任一祖先。读取 v2 和 v1 的剩余额度。
-    std::ifstream groups("/proc/self/cgroup");
-    if (!groups)
-        throw std::runtime_error("set --paged-experts-host-memory-gb: missing /proc/self/cgroup");
-    while (std::getline(groups, line)) {
-        size_t a = line.find(':'), b = line.find(':', a + 1);
-        if (a == std::string::npos || b == std::string::npos)
-            continue;
-        auto controllers = line.substr(a + 1, b - a - 1);
-        bool v2 = controllers.empty();
-        if (!v2 && ("," + controllers + ",").find(",memory,") == std::string::npos)
-            continue;
-        fs::path root = v2 ? "/sys/fs/cgroup" : "/sys/fs/cgroup/memory";
-        fs::path dir = root / fs::path(line.substr(b + 1)).lexically_normal().relative_path();
-        // cgroup namespace 可能只挂载当前容器的根，宿主路径在挂载点内不可见。
-        if (!fs::is_directory(dir))
-            dir = root;
-        if (!fs::is_directory(root))
-            throw std::runtime_error("set --paged-experts-host-memory-gb: missing cgroup mount");
-        for (;;) {
-            std::string limit;
-            auto limitPath = dir / (v2 ? "memory.max" : "memory.limit_in_bytes");
-            if (!fs::exists(limitPath) && (!v2 || dir != root))
-                throw std::runtime_error("set --paged-experts-host-memory-gb: missing " + limitPath.string());
-            if (fs::exists(limitPath) && !(std::ifstream(limitPath) >> limit))
-                throw std::runtime_error("set --paged-experts-host-memory-gb: cannot read " + limitPath.string());
-            if (!limit.empty() && limit != "max") {
-                uint64_t used;
-                if (!(std::ifstream(dir / (v2 ? "memory.current" : "memory.usage_in_bytes")) >> used))
-                    throw std::runtime_error("set --paged-experts-host-memory-gb: missing cgroup usage");
-                uint64_t max = std::stoull(limit);
-                if (audit)
-                    WriteWeightTrace("[page-audit] cgroup limit=%llu used=%llu\n",
-                                     static_cast<unsigned long long>(max), static_cast<unsigned long long>(used));
-                available = std::min(available, max > used ? max - used : 0);
-            }
-            if (dir == root || dir == dir.root_path())
-                break;
-            dir = dir.parent_path();
-        }
-    }
-    return available;
 }
 void Transfer(int fd, bool write, uint64_t offset, void *data, size_t bytes) {
     auto p = static_cast<char *>(data);
@@ -300,17 +241,13 @@ PagedExpertWeights::PagedExpertWeights(const std::string &config, const std::vec
     uint64_t budget = s.fileBytes;
     if (cfg["budget"].is_string())
         budget = std::stoull(cfg["budget"].string_value());
-    else if (s.disk) {
-        uint64_t available = AvailableHost(s.audit);
-        constexpr uint64_t reserve = 10ull << 30;
-        budget = available >= s.fileBytes ? s.fileBytes : (available > reserve ? available - reserve : 0);
-    }
+    else if (s.disk)
+        budget = expert_budget::Automatic(expert_budget::AvailableHost(s.audit), s.fileBytes);
     if (s.trace)
         std::fprintf(stderr, "[paged-experts] budget bytes=%llu full_bytes=%llu disk=%d\n",
                      static_cast<unsigned long long>(budget), static_cast<unsigned long long>(s.fileBytes),
                      int(s.disk));
-    if (!s.disk && budget < s.fileBytes)
-        throw std::runtime_error("insufficient --paged-experts-host-memory-gb");
+    expert_budget::CheckStorage(s.disk, budget, s.fileBytes);
     size_t free = 0, total = 0;
     Cuda(cudaMemGetInfo(&free, &total), "paged experts capacity");
     if (s.audit)
@@ -331,10 +268,8 @@ PagedExpertWeights::PagedExpertWeights(const std::string &config, const std::vec
         auto &l = s.layers[i];
         if (!l.rowBytes)
             continue;
-        size_t rows = budget >= s.fileBytes ? experts : std::min<uint64_t>(experts, budget / layers / l.rowBytes);
         int k = automatic ? topK : std::min(experts, cfg["resident"].int_value());
-        if (k < topK || size_t(k) > rows)
-            throw std::runtime_error("expert slots exceed CPU budget or are below top_k");
+        size_t rows = expert_budget::HostRows(budget, s.fileBytes, layers, experts, l.rowBytes, k, topK);
         l.cpu.resize(rows);
         l.gpu.resize(k);
         limits[i] = rows;
