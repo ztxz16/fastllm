@@ -168,6 +168,7 @@ namespace fastllm {
         std::map<std::string, std::vector<Data*>> dataPtrVectorMap;
     };
 
+    /** 模型实例持有权重和生成配置，供各请求共享。特殊 Token 编号在模型加载时确定。 */
     class basellm {
     public:
         basellm() {};
@@ -496,9 +497,9 @@ namespace fastllm {
         std::string pre_prompt; // 最初对话的提示语
         std::string user_role, bot_role, history_sep; // 用于生成每一轮的prompt
 
-        int bos_token_id;
-        int eos_token_id;
-        std::set <int> eos_token_ids;
+        int bos_token_id;                 // 模型配置的起始 Token。
+        int eos_token_id = -1;            // 单个终止 Token，未配置时为 -1，不能用作 logits 下标。
+        std::set <int> eos_token_ids;     // 加载时收集的终止 Token 集合，可为空或独立于单值配置。
         int embed_dim = 4096;
         int num_attention_heads = 32;
         int num_key_value_heads = num_attention_heads;

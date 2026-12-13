@@ -3872,6 +3872,25 @@ namespace fastllm {
         return resetLengths;
     }
 
+    /**
+     * 在最小生成长度内屏蔽当前词表中有效的终止 Token，与 CUDA 端采用相同的范围检查。
+     * @param row 当前请求的一行 FP32 logits。
+     * @param stride 单行元素数，行外编号及缺省的 -1 不参与写入。
+     * @param model 提供单个和集合形式的 EOS 配置。
+     * @param config 提供请求级停止 Token。
+     */
+    static void MaskStopTokens(float *row, size_t stride, const basellm &model, const GenerationConfig &config) {
+        auto mask = [&](int id) {
+            if (id >= 0 && (size_t)id < stride)
+                row[id] = -1.0e30f;
+        };
+        mask(model.eos_token_id);
+        for (int id : model.eos_token_ids)
+            mask(id);
+        for (int id : config.stop_token_ids)
+            mask(id);
+    }
+
     void basellm::ResetLogitsOfEOS(int batch, Data *logits, std::vector <std::pair <Data, Data> > &pastKeyValues,
             const GenerationConfig &generationConfig) {
         auto &config = generationConfig;
@@ -3902,12 +3921,8 @@ namespace fastllm {
             for (int b = 0; b < batch; b++) {
                 if (config.output_token_least > cacheLen - config.input_token_length) {
                     ToDataType(*logits, DataType::FLOAT32);
-                    float *logit = ((float*)logits->cpuData) + logits->Count(0) / batch * b;
-                    logit[this->eos_token_id] = -1.0e30f;
-                    for (auto id: this->eos_token_ids)
-                        logit[id] = -1.0e30f;
-                    for (auto id: config.stop_token_ids)
-                        logit[id] = -1.0e30f;
+                    const size_t stride = logits->Count(0) / batch;
+                    MaskStopTokens((float*)logits->cpuData + stride * b, stride, *this, config);
                 }
             }
         }
@@ -3970,12 +3985,8 @@ namespace fastllm {
             for (int b = 0; b < batch; b++) {
                 auto &config = generationConfigs[b];
                 if (resetLengths[b] > 0) {
-                    float *logit = ((float*)logits->cpuData) + logits->Count(0) / batch * b;
-                    logit[this->eos_token_id] = -1.0e30f;
-                    for (auto id: this->eos_token_ids)
-                        logit[id] = -1.0e30f;
-                    for (auto id: config.stop_token_ids)
-                        logit[id] = -1.0e30f;
+                    const size_t stride = logits->Count(0) / batch;
+                    MaskStopTokens((float*)logits->cpuData + stride * b, stride, *this, config);
                 }
             }
         }
