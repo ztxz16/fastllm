@@ -110,8 +110,8 @@ echo "$!" > "$run_dir/pid"
 
 ## 第五轮专家分页容量边界
 
-[Python 入口 run_weight_offload_limits.py:333](../../test/distributed/run_weight_offload_limits.py#L333)
-接收 `--build`、`--output` 和可选 `--family`。默认 39 项，含独立 CPU 预算验证 19 项和实际模型流程 20 项。
+[Python 入口 run_weight_offload_limits.py:355](../../test/distributed/run_weight_offload_limits.py#L355)
+接收 `--build`、`--output` 和可重复的 `--family`。默认 39 项，含独立 CPU 预算验证 19 项和实际模型流程 20 项。
 先确认 4 张 GPU 空闲，运行时单卡分页仅使用 GPU 0。测试自行生成稀疏文件，实际执行采用稠密 FP16 矩阵。
 模型生成后至少留 17 GiB 给缓存和报告。测试不修改服务器 cgroup。
 
@@ -123,17 +123,20 @@ echo "$!" > "$run_dir/pid"
 | host | 10 | 4 层各 4 个专家，EP4 全显存对照，单卡磁盘开关各测 16/10/8/4 GiB，再读实际容器可用量自动规划。 |
 
 [C++ 容量规划 paged_expert_budget.h:21](../../src/paged_expert_budget.h#L21) 读取主机和容器信息，
-[自动预算 paged_expert_budget.h:89](../../src/paged_expert_budget.h#L89) 与[逐层行数 paged_expert_budget.h:116](../../src/paged_expert_budget.h#L116)
+[自动预算 paged_expert_budget.h:91](../../src/paged_expert_budget.h#L91) 与[逐层行数 paged_expert_budget.h:118](../../src/paged_expert_budget.h#L118)
 由推理进程和[独立预算程序 paged_expert_budget_check.cpp:10](../../test/distributed/paged_expert_budget_check.cpp#L10) 共用。
 后者读取 Python 生成的隔离文件快照，不分配权重。推理进程始终读取实际系统路径。
 [CUDA C++ 连续 KV 预留 qwen3_layer.cu:1003](../../src/distributed/qwen3_layer.cu#L1003)
-失败时报告申请字节数和 CUDA 错误。[Python 检查 run_weight_offload_limits.py:193](../../test/distributed/run_weight_offload_limits.py#L193)
+失败时报告申请字节数和 CUDA 错误。[Python 检查 run_weight_offload_limits.py:198](../../test/distributed/run_weight_offload_limits.py#L198)
 要求两个手动槽已装入正确权重，且可用显存不足以再容纳 384 MiB KV。
+[Python 显存校准 run_weight_offload_limits.py:289](../../test/distributed/run_weight_offload_limits.py#L289)
+用空闲卡建槽前到专家计算时的显存差减去全部权重与 KV，向上取整到 16 MiB 再加 32 MiB。
+实测仍须满足预留 KV 后仅够两槽，计算时也放不下第三槽。手动 K 的 KV 负例仍按独立的 224 MiB 余量执行。
 
 单个路由专家含三个等大的 FP16 矩阵，行长必须是 6 的倍数。实测维度为 5464 × 32752，
 每行 1073741568 字节，距 1 GiB 少 256 字节。显式预算仍按完整 GiB 设置。
 四层全量权重加运行开销超出单张 16 GB 卡，因此仅该组用同一模型的四卡 EP 全显存输出作跨拓扑对照。
-[Python 逐块核对 run_weight_offload_limits.py:139](../../test/distributed/run_weight_offload_limits.py#L139)
+[Python 逐块核对 run_weight_offload_limits.py:144](../../test/distributed/run_weight_offload_limits.py#L144)
 对照原始分片的全部专家字节。所有生成使用相同输入和贪心配置，含基线自检，禁用 Graph 和前缀缓存，不计性能。
 
 ## 判定与报告
