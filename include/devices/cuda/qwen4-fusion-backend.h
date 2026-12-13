@@ -15,6 +15,7 @@ bool TryFusedPlePrefillInplace(
     int hcCount, int convKernel, int dilation, float eps);
 // Choose the graph input representation before allocating stable metadata.
 bool PreferIndexedQsaDecode(size_t requests, int headDim, int64_t selectedWidth);
+bool SupportsShortQsa(int keyHeads, int headDim, int indexDim, int ratio);
 // Graph identity and kernel selection must agree for the whole verification tile.
 inline bool QsaFitsIndexBudget(int previous, int rows, int budget) {
     return int64_t(previous) + rows <= budget;
@@ -233,7 +234,8 @@ bool TryBatchGdnSequenceCaptureFusedGate(const Data &qkv, const Data &alpha, con
                                          bool tiledOutput, const void *deviceSpec = nullptr);
 bool FillBatchQsaPack(void *hostOut, const std::vector<FastllmCudaQwen4QSARequest> &requests,
                       int keyHeads, int headDim, int indexDim, int ratio, int budget, int device,
-                      int &maxCap, int &cacheLayouts, int &maxPageLen, bool &allowTC);
+                      int &maxCap, int &cacheLayouts, int &maxPageLen, bool &allowTC,
+                      bool forceIndexed = false);
 bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &requests,
                               const Data &queryGate, const Data &key, const Data &value,
                               const Data &indexProjection, const Data &queryNorm,
@@ -243,7 +245,8 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
                               int ratio, int budget, int rotaryDim, float theta, float eps,
                               Data *pagedBatchMeta, const void *devicePack, int overrideCapacity,
                               const std::function<void()> &projectIndex = {},
-                              const std::function<void()> &projectQkv = {});
+                              const std::function<void()> &projectQkv = {},
+                              bool forceIndexed = false);
 bool TryBatchGdnOutput(const std::vector<GdnDecodeRow> &requests, const Data &alpha, const Data &beta,
                        const Data &z, const Data &aLog, const Data &dtBias, const Data &norm,
                        int keyHeads, int valueHeads, int valueDim, float normEps, Data &output,

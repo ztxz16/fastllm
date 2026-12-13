@@ -494,7 +494,8 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
         bool allowTC = false;
         if (!qwen4::FillBatchQsaPack(host, qsaReqs,
                 num_key_value_heads, head_dim, indexerHeadDim, indexerCompressRatio, indexerBudget,
-                device, maxCap, cacheLayouts, maxPageLen, allowTC)) return false;
+                device, maxCap, cacheLayouts, maxPageLen, allowTC,
+                servingCache && servingCache->preCapturingIndexedQsa)) return false;
         g.qsaMaxCaps[layer] = maxCap;
         qsaSig.push_back(uint64_t(maxCap));
         qsaSig.push_back(uint64_t(cacheLayouts));

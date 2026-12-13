@@ -396,6 +396,9 @@ namespace fastllm {
             // graphs, so the first group's verification records survive both.
             int graphBatchStride = 0;
             bool preCapturingGraphs = false;
+            // Exercise the indexed graph with real, short warmup KV. The
+            // indexer selects all visible blocks until the budget is exceeded.
+            bool preCapturingIndexedQsa = false;
             static int GraphBatchPrefix(int batch, int limit, int stride) {
                 if (stride <= 1 || batch <= stride || batch == limit) return batch;
                 return batch - batch % stride;

@@ -179,13 +179,14 @@ namespace fastllm {
             if (!Qwen4PrepareDecodeGraphWorkspace(*pagedBatchMeta, INT32, {int(batch.size()), FastllmQwen4PagedDecodeMeta::batchStride},
                     FastllmCudaGetDevice())) return false;
         } else pagedBatchMeta = nullptr;
+        const bool forceIndexed = servingCache && servingCache->preCapturingIndexedQsa;
         auto runProjected = [&] {
             if (indirectQsaPack) {
                 return qwen4::RunQsaBatchGraphIndirect(batch, *projections.queryGate, *projections.key,
                     *projections.value, projected, qn, kn, iqn, ikn, unprojected,
                     num_attention_heads, num_key_value_heads, head_dim, indexerHeads, indexerHeadDim,
                     indexerCompressRatio, indexerBudget, rotary_dim, rope_base, rms_norm_eps, pagedBatchMeta,
-                    indirectQsaPack, indirectQsaMaxCap);
+                    indirectQsaPack, indirectQsaMaxCap, {}, {}, forceIndexed);
             }
             return FastllmCudaQwen4QSABatchGraph(batch, *projections.queryGate, *projections.key,
                 *projections.value, projected, qn, kn, iqn, ikn, unprojected,
@@ -215,7 +216,7 @@ namespace fastllm {
                 indexerCompressRatio, indexerBudget, rotary_dim, rope_base, rms_norm_eps, pagedBatchMeta,
                 indirectQsaPack, indirectQsaMaxCap,
                 [&]() { Linear(typed, weight[indexer + "index_qk_proj.weight"], Data(), projected); },
-                [&]() { ProjectFullAttention(attention, typed, projections); });
+                [&]() { ProjectFullAttention(attention, typed, projections); }, forceIndexed);
         }
         // The two projections read the same packed input and have disjoint outputs.
         // Their scratch lifetimes are recorded by the common graph scheduler.

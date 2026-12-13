@@ -9731,8 +9731,12 @@ bool TryFusedDecodeProjections(
         Data *const *outputs,
         int count, const void *convSpec, const float *convWeight, int width) {
     if (convSpec && (!convWeight || width != 8 || count != 4 || (uintptr_t(convWeight) & 15))) return false;
-    if (!DecodeFusion::Current().hasLocalKernels()) return false;
     if (!weights || !outputs || count < 2 || count > 4) return false;
+    // Keep Volta's packed FP8 projection. Other architectures can dispatch
+    // QKV and the indexer through the common multi-linear backend.
+    const bool fp8Qsa = !convSpec && count == 4 && weights[0] && weights[0]->dataType == FP8_E4M3;
+    const int arch = FastllmCudaRuntimeArch();
+    if (!fp8Qsa && !DecodeFusion::Current().hasLocalKernels()) return false;
     if (input.dataDevice != CUDA || input.dataType != FLOAT16 || !input.cudaData ||
         input.multiDeviceData || input.dims.empty() || input.dims.back() <= 0) {
         return false;
@@ -9744,28 +9748,19 @@ bool TryFusedDecodeProjections(
     const uint64_t totalElems = input.Count(0);
     const uint64_t rows64 = totalElems / K;
     if (rows64 == 0 || totalElems != rows64 * K || (convSpec && rows64 % width != 0)) return false;
-    // An already materialized index projection lets short QSA use the
-    // same dense prepare and attention pair as the half checkpoint.
-    if (!convSpec && count == 4 && rows64 <= 32 && FastllmCudaRuntimeArch() == 120 &&
-        weights[0] && weights[0]->dataType == FP8_E4M3) {
+    if (fp8Qsa && arch != 70) {
+        if (rows64 > 32) return false;
         // Projection helpers lazily bind the weight scales to this device.
         Data *matrices[4];
         for (int i = 0; i < 4; ++i) matrices[i] = const_cast<Data *>(weights[i]);
         return TryProjectQsaWithIndexer(input, matrices, outputs);
     }
-    if (PreferWideVerifyGemm(rows64) || (rows64 > 8 && FastllmCudaRuntimeArch() != 120)) return false;
+    if (PreferWideVerifyGemm(rows64) || (rows64 > 8 && arch != 120)) return false;
     const int rows = int(rows64);
     const int device = input.dataDeviceIds.empty() ? FastllmCudaGetDevice() : input.dataDeviceIds[0];
 
-    // The indirect QSA graph supplies the indexer alongside Q/K/V.
-    if (!convSpec && count == 4 && rows == 8 && K == 2048 && FastllmCudaRuntimeArch() == 75 &&
-        weights[0] && weights[0]->dataType == FP8_E4M3) {
-        Data *fp8[4];
-        for (int i = 0; i < 4; ++i) fp8[i] = const_cast<Data *>(weights[i]);
-        return TryProjectQsaWithIndexer(input, fp8, outputs);
-    }
     const bool fp8 = weights[0] && weights[0]->dataType == FP8_E4M3;
-    if (fp8 && (FastllmCudaRuntimeArch() != 70 || convSpec || K != 2048 || count != 4)) return false;
+    if (fp8 && (arch != 70 || convSpec || K != 2048 || count != 4)) return false;
     const half *wPtrs[4] = {nullptr, nullptr, nullptr, nullptr};
     int widths[4] = {0, 0, 0, 0};
     int colOffsets[5] = {0, 0, 0, 0, 0};

@@ -2188,10 +2188,9 @@ __global__ __launch_bounds__(256) void Sm75QsaDenseMerge8(
     }
 }
 
-// SM70 fused Compress (blockIdx.x == 0) + Prepare256Fast (blockIdx.x >= 1) for single-request
-// short-context dense verification (rows <= 8, headDim == 256, indexDim == 128, ratio == 4).
-// Updates r.tail, r.tailPositions, r.blocks, r.capture identically to CompressAndIndexQuery128.
-template<class Batch, bool ForMma, bool Tiered = false>
+// Each request has two compression CTAs followed by one CTA per token/head.
+// Keep index state and rollback captures even when every token fits the budget.
+template<class Batch, bool ForMma, bool Tiered = false, bool Quantized = false>
 __global__ __launch_bounds__(128)
 void Sm70QsaPrepCompress256(
         Batch batch, Geometry g, QsaInvFreq freqs,
@@ -2206,7 +2205,7 @@ void Sm70QsaPrepCompress256(
     const int warp = tid >> 5;
     const int halfRot = g.rotary >> 1;
     auto rotate = [](float angle, float *si, float *co) {
-        if constexpr (ForMma) sincosf(angle, si, co);
+        if constexpr (ForMma || Quantized) sincosf(angle, si, co);
         else __sincosf(angle, si, co);
     };
 
@@ -2239,11 +2238,9 @@ void Sm70QsaPrepCompress256(
             __shared__ float prePos0;
             if (tid == 0) prePos0 = preSlots > 0 ? r.tailPositions[0] : (nValid > 0 ? r.positions[0] : 0.f);
 
-            // All lanes must read slot zero's old position before it is
-            // overwritten. Keep all four ring slots coherent for the
-            // direct tiered and MMA paths, as in CompressAndIndexQuery128.
-            __syncthreads();
-            const int count = (ForMma || Tiered) ? min(nValid, 4) : min(nValid, totalSlots & 3);
+            // Mirror the four-slot ring writes of CompressAndIndexQuery128,
+            // including inactive tail slots.
+            const int count = min(nValid, 4);
             for (int i = nValid - count; i < nValid; ++i) {
                 const int slot = (preSlots + i) & 3;
                 r.tail[uint64_t(slot) * 128 + tid] = raw[i];
@@ -2334,6 +2331,11 @@ void Sm70QsaPrepCompress256(
         for (int i = role * blockDim.x + tid; i < width; i += roles * blockDim.x)
             denseIndices[uint64_t(row) * width + i] = i < length ? i : -1;
     }
+    if constexpr (Quantized) {
+        // Match sparse RoPE, half rounding and the E4M3 or block16 E2M1 stores.
+        Prepare256Tile(batch, g, freqs, qgate, key, value, qn, kn, query, row, role);
+        return;
+    }
     const bool isQ = role < g.heads;
     const int h = isQ ? role : role - g.heads;
     const half *src = isQ ? qgate + (uint64_t(row) * g.heads + h) * 512
@@ -2404,8 +2406,8 @@ void Sm70QsaPrepCompress256(
     }
 }
 
-// SM70 fused Dense Attention + Split-Merge + Sigmoid Gate for short contexts (kvLen + rows <= budget),
-// heads in {4, 8, 16}, keyHeads in {1, 2}, headDim == 256, non-paged FP16 KV cache.
+// Fused Dense Attention + Split-Merge + Sigmoid Gate for short contexts (kvLen + rows <= budget),
+// heads in {4, 8, 16}, keyHeads in {1, 2}, headDim == 256, contiguous or paged KV.
 // Grid: dim3(kSplits, heads, rows), Block: 256 threads (8 warps).
 // 1 head/CTA with Q pinned in registers (ZERO sQ smem, exp2f + kScaleLog2) -> ~1.7x faster!
 __device__ __forceinline__ float Sm70QsaFastExp2(float x) {
@@ -2418,7 +2420,7 @@ __device__ __forceinline__ float Sm70QsaFastExp2(float x) {
     return r;
 }
 
-template<class Batch, int kSplits = 10>
+template<class Batch, int kSplits, fastllm::DataType KV>
 __global__ __launch_bounds__(256, 4)
 void Sm70QsaDenseAttnMerge256(
         Batch batch, Geometry g,
@@ -2470,10 +2472,17 @@ void Sm70QsaDenseAttnMerge256(
         float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
 
         for (int t = tBegin + warp; t < tEnd; t += 8) {
-            const uint4 kRaw = __ldg(reinterpret_cast<const uint4 *>(
-                r.key + r.address.Offset(false, kvHead, t, r.keyStride) + dBase));
-            const uint4 vRaw = __ldg(reinterpret_cast<const uint4 *>(
-                r.value + r.address.Offset(true, kvHead, t, r.valueStride) + dBase));
+            auto load = [&](bool value, const half *base, uint64_t stride) {
+                if constexpr (KV == fastllm::FP4_E2M1) {
+                    return r.address.ReadFp4Row(value, base, kvHead, t, stride).Load8(dBase);
+                } else {
+                    const auto offset = r.address.Offset(value, kvHead, t, stride) + dBase;
+                    if constexpr (KV == fastllm::FP8_E4M3) return Qwen4Fp8Load8(base, offset);
+                    else return __ldg(reinterpret_cast<const uint4 *>(base + offset));
+                }
+            };
+            const uint4 kRaw = load(false, r.key, r.keyStride);
+            const uint4 vRaw = load(true, r.value, r.valueStride);
             const half2 *kh = reinterpret_cast<const half2 *>(&kRaw);
             half2 d2 = __hmul2(kh[0], qh0);
             d2 = __hfma2(kh[1], qh1, d2);
@@ -2915,7 +2924,8 @@ static void PrepareQsaRequestsTyped(const std::vector<Batch> &batches,
     // Merge only the independent prep tiles; keep score selection dynamic.
     const bool joint = std::is_same_v<Batch, Requests> && !projectIndex && !projectQkv &&
         maxRequestRows > 1 && maxRequestRows <= 16 && g.dim == 256 && g.indexDim == 128 && g.ratio == 4 &&
-        g.rotary <= 128 && !(g.rotary & 1) && FastllmCudaRuntimeArch() == 120 &&
+        g.rotary <= 128 && !(g.rotary & 1) &&
+        Qwen4HasKernelImage<CompressAndIndexQuery128<Batch, T, true>, 70>() &&
         ((uintptr_t(queryGate.cudaData) | uintptr_t(key.cudaData) | uintptr_t(value.cudaData) |
           uintptr_t(query.cudaData)) & 3u) == 0;
     const int region = joint ? 0 : FastllmCudaGraphBeginIndependentRegion();
@@ -3283,25 +3293,34 @@ int BatchQsaPackCapacity() {
     return 65535;
 }
 
+bool SupportsShortQsa(int keyHeads, int headDim, int indexDim, int ratio) {
+    // The warp reduction and split counter require Volta synchronization.
+    return FastllmCudaRuntimeArch() >= 70 && (keyHeads == 1 || keyHeads == 2) &&
+           headDim == 256 && indexDim == 128 && ratio == 4;
+}
+
 // Use exactly the same predicate for graph identity and graph construction:
 // a single long or differently backed request needs the sparse path.
-static bool CanFuseShortQsa(const std::vector<FastllmCudaQwen4QSARequest> &requests, int budget) {
+static bool CanFuseShortQsa(const std::vector<FastllmCudaQwen4QSARequest> &requests,
+                            int keyHeads, int headDim, int indexDim, int ratio, int budget) {
     using namespace fastllm;
-    const int arch = FastllmCudaRuntimeArch();
-    if (arch != 120 && (requests.size() != 1 || (arch != 70 && arch != 75))) return false;
-    if (arch == 75 && (requests.front().rows != 8 || budget > 2048)) return false;
+    if (!SupportsShortQsa(keyHeads, headDim, indexDim, ratio)) return false;
+    int rows = 0;
     for (const auto &r : requests) {
-        if (r.rows <= 0 || r.rows > 8 || r.key->dataType != FLOAT16 ||
+        const auto type = r.key->dataType;
+        if (r.rows <= 0 || r.rows > 8 || (type != FLOAT16 && !Qwen4IsQuantizedKV(type)) ||
             !QsaFitsIndexBudget(r.key->dims[1], r.rows, budget)) return false;
+        rows += r.rows;
+        if (rows > 65535) return false; // grid.z for SIMT, grid.y for MMA
         const auto addr = Qwen4GetCacheAddress(*r.key, *r.value);
-        if (addr.fp8 || addr.fp4Blocks || addr.residentSlots ||
+        if (addr.residentSlots ||
             ((uintptr_t(Qwen4CachePayload(*r.key)) | uintptr_t(Qwen4CachePayload(*r.value))) & 15u)) return false;
     }
     return true;
 }
 bool FillBatchQsaPack(void *hostOut, const std::vector<FastllmCudaQwen4QSARequest> &requests,
                       int keyHeads, int headDim, int indexDim, int ratio, int budget, int device,
-                      int &maxCap, int &cacheLayouts, int &maxPageLen, bool &allowTC) {
+                      int &maxCap, int &cacheLayouts, int &maxPageLen, bool &allowTC, bool forceIndexed) {
     using namespace fastllm;
     using namespace fastllm_qsa_batch;
     if (!hostOut || requests.empty() || requests.size() > 65535 ||
@@ -3376,11 +3395,9 @@ bool FillBatchQsaPack(void *hostOut, const std::vector<FastllmCudaQwen4QSAReques
     constexpr int alignedDecodeLayout = 1 << 2;
     if (rows == int(requests.size()) && FastllmCudaRuntimeArch() == 75 && AlignedFp16QsaDecodeRequests(requests))
         cacheLayouts |= alignedDecodeLayout;
-    // Encode SM7x short-context dense QSA fast-path eligibility so graphs automatically
-    // re-capture with sparse selection the first step a request crosses indexerBudget.
+    // The short graph omits selection and cannot serve an over-budget row.
     constexpr int denseShortLayout = 1 << 6;
-    if (CanFuseShortQsa(requests, budget) &&
-        headDim == 256 && indexDim == 128 && ratio == 4) {
+    if (!forceIndexed && CanFuseShortQsa(requests, keyHeads, headDim, indexDim, ratio, budget)) {
         cacheLayouts |= denseShortLayout;
     }
     return true;
@@ -3395,7 +3412,7 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
                               int ratio, int budget, int rotaryDim, float theta, float eps,
                               Data *pagedBatchMeta, const void *devicePack, int overrideCapacity,
                               const std::function<void()> &projectIndex,
-                              const std::function<void()> &projectQkv) {
+                              const std::function<void()> &projectQkv, bool forceIndexed) {
     using namespace fastllm;
     using namespace fastllm_qsa_batch;
     if (!devicePack || requests.empty() || requests.size() > 65535 ||
@@ -3419,7 +3436,6 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
         return onDevice(queryGate, actType) && onDevice(key, actType) &&
                onDevice(value, actType) && onDevice(indexProjection, actType);
     };
-    if (!deferredProj && !projectionsReady()) return false;
     for (const Data *d : {&queryNorm, &keyNorm, &indexQueryNorm, &indexKeyNorm})
         if (!onDevice(*d, FLOAT32)) return false;
     int rows = 0, maxRequestRows = 0, capacity = overrideCapacity;
@@ -3429,8 +3445,22 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
         const int cap = r.blocks->expansionDims.size() == 2 ? r.blocks->expansionDims[0] : r.blocks->dims[0];
         capacity = std::max(capacity, cap);
     }
-    if (!deferredProj) {
-        if (queryGate.Count(0) != uint64_t(rows) * heads * headDim * 2 ||
+    const bool shortQsa = !forceIndexed && actType == FLOAT16 && (heads == 4 || heads == 8 || heads == 16) &&
+        CanFuseShortQsa(requests, keyHeads, headDim, indexDim, ratio, budget);
+    // A backend without joint QKV/index projection can still use the same
+    // short attention. Materialize both inputs exactly once before the fused CTA.
+    if (shortQsa && deferredProj) {
+        const int region = projectIndex && projectQkv ? FastllmCudaGraphBeginIndependentRegion() : 0;
+        if (projectIndex) projectIndex();
+        if (region) {
+            FastllmCudaGraphMarkParallelFirstDone(region);
+            FastllmCudaGraphMarkParallelSecondBegin(region);
+        }
+        if (projectQkv) projectQkv();
+        if (region) FastllmCudaGraphMarkParallelJoin(region);
+    }
+    if (!deferredProj || shortQsa) {
+        if (!projectionsReady() || queryGate.Count(0) != uint64_t(rows) * heads * headDim * 2 ||
             key.Count(0) != uint64_t(rows) * keyHeads * headDim || value.Count(0) != key.Count(0) ||
             indexProjection.Count(0) != uint64_t(rows) * (indexHeads + 1) * indexDim) return false;
     }
@@ -3456,25 +3486,15 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
 
     // Dense eligibility is part of the graph key. Preserve the index cache
     // and rollback capture even when scoring and selection can be skipped.
-    const bool shortQsa = actType == FLOAT16 && kvType == FLOAT16 &&
-        (FastllmCudaRuntimeArch() != 75 || (heads == 8 && keyHeads == 1)) &&
-        (heads == 4 || heads == 8 || heads == 16) && (keyHeads == 1 || keyHeads == 2) &&
-        headDim == 256 && indexDim == 128 && ratio == 4 &&
-        rotaryDim <= 128 && (rotaryDim & 1) == 0 && CanFuseShortQsa(requests, budget);
-    const bool tensorDense = shortQsa && kvSupportsTC && rows > 8 && FastllmCudaRuntimeArch() == 120;
-    const bool wideDense = tensorDense && rows > 32 && projectIndex && projectQkv;
-    if (wideDense) {
-        projectIndex();
-        projectQkv();
-    }
-    const bool alignedDense = shortQsa && (!deferredProj || (wideDense && projectionsReady())) &&
+    const bool tensorDense = shortQsa && kvSupportsTC && rows > 8;
+    const bool alignedDense = shortQsa &&
         ((uintptr_t(queryGate.cudaData) | uintptr_t(key.cudaData) | uintptr_t(value.cudaData) |
           uintptr_t(query.cudaData)) & 15u) == 0u;
-    auto prepareDense = [&](auto forMma) {
+    auto prepareDense = [&](auto forMma, auto quantized) {
         constexpr bool mma = decltype(forMma)::value;
         int32_t *denseIndices = mma ? static_cast<int32_t *>(indices.cudaData) : nullptr;
         const dim3 prep(2 + (heads + keyHeads) * maxRequestRows, requests.size());
-        Sm70QsaPrepCompress256<IndirectRequests, mma><<<prep, 128, 0, cudaStreamPerThread>>>(
+        Sm70QsaPrepCompress256<IndirectRequests, mma, false, decltype(quantized)::value><<<prep, 128, 0, cudaStreamPerThread>>>(
             indirectPacks.front(), g, invFreqs,
             (const half *)queryGate.cudaData, (const half *)key.cudaData,
             (const half *)value.cudaData, (const half *)indexProjection.cudaData,
@@ -3496,39 +3516,47 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
             }
         }
         if (rowCounters) {
-            const bool sm75 = FastllmCudaRuntimeArch() == 75;
-            const int denseSplits = sm75 ? ((budget + 63) / 64) : ((heads == 4) ? 10 : 5);
-            Data denseScratch(FLOAT32, {rows, denseSplits, heads, headDim + 2});
-            denseScratch.ToDevice(CUDA, std::vector<int>{device}, false);
-            denseScratch.Allocate(false);
-            prepareDense(std::false_type{});
-            const auto &pack = indirectPacks.front();
-            if (sm75) {
-                Sm75QsaDenseMerge8<<<dim3(denseSplits, rows), 256, 0, cudaStreamPerThread>>>(
-                    pack, g, (const half *)query.cudaData, (const half *)queryGate.cudaData,
-                    (float *)denseScratch.cudaData, rowCounters, (half *)output.cudaData);
-            } else if (heads == 4) {
-                Sm70QsaDenseAttnMerge256<IndirectRequests, 10><<<dim3(10, 4, rows), 256, 0, cudaStreamPerThread>>>(
-                    pack, g, (const half *)query.cudaData, (const half *)queryGate.cudaData,
-                    (float *)denseScratch.cudaData, rowCounters, (half *)output.cudaData);
-            } else {
-                Sm70QsaDenseAttnMerge256<IndirectRequests, 5><<<dim3(5, heads, rows), 256, 0, cudaStreamPerThread>>>(
-                    pack, g, (const half *)query.cudaData, (const half *)queryGate.cudaData,
-                    (float *)denseScratch.cudaData, rowCounters, (half *)output.cudaData);
-            }
-            AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen SM7x dense QSA launch failed");
+            // The Turing kernel addresses request zero and merges up to 32 active splits.
+            const bool sm75Tile = FastllmCudaRuntimeArch() == 75 && kvType == FLOAT16 &&
+                requests.size() == 1 && rows == 8 && heads == 8 && keyHeads == 1 && budget <= 2048;
+            const int splitCount = sm75Tile ? (budget + 63) / 64 : (heads == 4 ? 10 : 5);
+            Data partials(FLOAT32, {rows, splitCount, heads, headDim + 2});
+            partials.ToDevice(CUDA, std::vector<int>{device}, false);
+            partials.Allocate(false);
+            auto launchDense = [&](auto cacheType) {
+                constexpr auto type = decltype(cacheType)::value;
+                prepareDense(std::false_type{}, std::bool_constant<type != FLOAT16>{});
+                auto attend = [&](auto splits) {
+                    Sm70QsaDenseAttnMerge256<IndirectRequests, decltype(splits)::value, type>
+                        <<<dim3(splitCount, heads, rows), 256, 0, cudaStreamPerThread>>>(
+                            indirectPacks.front(), g, (const half *)query.cudaData, (const half *)queryGate.cudaData,
+                            (float *)partials.cudaData, rowCounters, (half *)output.cudaData);
+                };
+                if (heads == 4) attend(std::integral_constant<int, 10>{});
+                else attend(std::integral_constant<int, 5>{});
+            };
+            if (sm75Tile) {
+                prepareDense(std::false_type{}, std::false_type{});
+                Sm75QsaDenseMerge8<<<dim3(splitCount, rows), 256, 0, cudaStreamPerThread>>>(
+                    indirectPacks.front(), g, (const half *)query.cudaData, (const half *)queryGate.cudaData,
+                    (float *)partials.cudaData, rowCounters, (half *)output.cudaData);
+            } else if (kvType == FP4_E2M1) launchDense(std::integral_constant<DataType, FP4_E2M1>{});
+            else if (kvType == FP8_E4M3) launchDense(std::integral_constant<DataType, FP8_E4M3>{});
+            else launchDense(std::integral_constant<DataType, FLOAT16>{});
+            AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen dense QSA launch failed");
             DeviceSync();
             return true;
         }
     }
 
     if (tensorDense && alignedDense) {
-        prepareDense(std::true_type{});
+        if (Qwen4IsQuantizedKV(kvType)) prepareDense(std::true_type{}, std::true_type{});
+        else prepareDense(std::true_type{}, std::false_type{});
     } else {
         PrepareQsaRequests(indirectPacks, requests, g, invFreqs, queryGate, key, value, indexProjection,
                 queryNorm, keyNorm, indexQueryNorm, indexKeyNorm, query, indexQuery, indices,
                 pagedBatchMeta, capacity, maxRequestRows, FastllmCudaRuntimeArch() == 75,
-                wideDense ? nullptr : projectIndex, wideDense ? nullptr : projectQkv);
+                shortQsa ? nullptr : projectIndex, shortQsa ? nullptr : projectQkv);
     }
 
     const bool allowTC = kvSupportsTC && (reinterpret_cast<uintptr_t>(queryGate.cudaData) % 16 == 0);

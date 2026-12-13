@@ -13047,12 +13047,14 @@ namespace fastllm {
         } clearWarmup(autoWarmupRunning);
 
         std::vector<std::vector<std::pair<Data, Data>>> caches(maxBs);
-        auto setPreCapturing = [&](bool active) {
+        auto setPreCapturing = [&](bool active, bool indexed = false) {
+            auto setMode = [&](ServingCache &target) {
+                target.preCapturingGraphs = active;
+                target.preCapturingIndexedQsa = indexed;
+            };
             if (isTp) {
-                for (auto &rank : threadTpState->ranks) rank->servingCache->preCapturingGraphs = active;
-            } else {
-                servingCache->preCapturingGraphs = active;
-            }
+                for (auto &rank : threadTpState->ranks) setMode(*rank->servingCache);
+            } else setMode(*servingCache);
         };
         auto cleanupAll = [&]() {
             setPreCapturing(false);
@@ -13146,11 +13148,7 @@ namespace fastllm {
                 return true;
             };
 
-            int capturedCount = 0;
-            // Smaller serial replays can use scratch pinned at the largest shape.
-            if (stride) std::reverse(warmBatches.begin(), warmBatches.end());
-            for (int bs : warmBatches) {
-                if (!hasFreeHeadroom()) break;
+            auto captureShape = [&](int bs) {
                 int realRounds = 0;
                 while (realRounds < 2 || (!allRanksCaptured(bs) && realRounds < 4)) {
                     for (int i = 0; i < bs; ++i) drainPending(i);
@@ -13178,7 +13176,26 @@ namespace fastllm {
                     }
                     ++realRounds;
                 }
-                if (allRanksCaptured(bs)) ++capturedCount;
+                return allRanksCaptured(bs);
+            };
+            // Smaller serial replays can use scratch pinned at the largest shape.
+            if (stride) std::reverse(warmBatches.begin(), warmBatches.end());
+            std::vector<int> indexedBatches;
+            int capturedCount = 0, indexedCount = 0;
+            for (int bs : warmBatches) {
+                if (!hasFreeHeadroom()) break;
+                if (!captureShape(bs)) continue;
+                ++capturedCount;
+                if (std::min(max_positions, tokensLimit) > indexerBudget &&
+                    RequestBatchState::ShortQsa(*nativeOwner, bs, verifyRows))
+                    indexedBatches.push_back(bs);
+            }
+            // Capture with the actual serving pages and real positions. Only
+            // the topology changes; no synthetic long KV or index entries.
+            setPreCapturing(true, true);
+            for (int bs : indexedBatches) {
+                if (!hasFreeHeadroom()) break;
+                if (captureShape(bs)) ++indexedCount;
             }
             const double secs = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - t0).count();
@@ -13190,6 +13207,9 @@ namespace fastllm {
             }
             std::printf("[Fastllm] Qwen4 pre-captured %s graphs: %d/%d (bs=1..%d, rows=%d) in %.2fs.\n",
                         graphName, capturedCount, int(warmBatches.size()), maxBs, verifyRows, secs);
+            if (!indexedBatches.empty())
+                std::printf("[Fastllm] Qwen4 pre-captured indexed QSA variants: %d/%zu.\n",
+                            indexedCount, indexedBatches.size());
             std::fflush(stdout);
         } catch (const std::exception &e) {
             std::fprintf(stderr, "[Fastllm] Qwen4 serving graph pre-capture skipped: %s\n", e.what());

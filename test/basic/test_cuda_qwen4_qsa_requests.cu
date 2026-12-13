@@ -120,7 +120,13 @@ struct Request {
     std::vector<float> k,v,t,p,b;
     int rows,valid,previous,kcap,vcap,bcap,start;
 };
-static void Case(int count,int sequence,int heads,int kh,int dim,int ih,int id,int ratio,int budget,bool paged=false,int initialLength=-1,bool pagedDecode=false,DataType cacheType=FLOAT16,int resident=0){
+enum class GraphMode { Direct, Indirect, Indexed };
+
+static void Case(int count, int sequence, int heads, int kh, int dim, int ih, int id, int ratio, int budget,
+                 bool paged = false, int initialLength = -1, bool pagedDecode = false,
+                 DataType cacheType = FLOAT16, int resident = 0, GraphMode mode = GraphMode::Direct) {
+    const bool indirect = mode != GraphMode::Direct;
+    const bool forceIndexed = mode == GraphMode::Indexed;
     PagedCacheManager sharedKeys, sharedValues;
     const int rotary=std::min(64,id);std::vector<std::unique_ptr<Request>> owned;
     std::vector<FastllmCudaQwen4QSARequest> requests;int total=0;
@@ -234,7 +240,42 @@ static void Case(int count,int sequence,int heads,int kh,int dim,int ih,int id,i
             }
         }
     };
-    auto run=[&]{return FastllmCudaQwen4QSABatchGraph(requests,qg,key,value,index,qn,kn,iqn,ikn,output,heads,kh,dim,ih,id,ratio,budget,rotary,1000000.f,1e-6f,pagedMeta.cudaData ? &pagedMeta : nullptr);};
+    Data pack(INT8);
+    int capacity = 0;
+    bool dense = false;
+    if (indirect) {
+        std::vector<uint8_t> host(qwen4::BatchQsaPackBytes(count));
+        int layout, pageLength;
+        bool allowTC;
+        Check(qwen4::FillBatchQsaPack(host.data(), requests, kh, dim, id, ratio, budget,
+                                      0, capacity, layout, pageLength, allowTC, forceIndexed), "indirect QSA pack");
+        dense = (layout & (1 << 6)) != 0;
+        const bool fits = std::all_of(requests.begin(), requests.end(), [=](const auto &r) {
+            return r.key->dims[1] + r.rows <= budget;
+        });
+        Check(dense == (!forceIndexed && FastllmCudaRuntimeArch() >= 70 && fits), "short QSA layout");
+        pack.Resize({int(host.size())});
+        Allocate(pack);
+        Cuda(cudaMemcpy(pack.cudaData,host.data(),host.size(),cudaMemcpyHostToDevice));
+    }
+    auto run=[&]{
+        if (indirect) {
+            // Model unfused projection backends with the same precomputed input tensors.
+            const bool deferred = count > 1 || !paged;
+            int indexCalls = 0, qkvCalls = 0;
+            std::function<void()> projectIndex, projectQkv;
+            if (deferred) {
+                projectIndex = [&]{ ++indexCalls; };
+                projectQkv = [&]{ ++qkvCalls; };
+            }
+            bool ok = qwen4::RunQsaBatchGraphIndirect(requests,qg,key,value,index,qn,kn,iqn,ikn,output,
+                heads,kh,dim,ih,id,ratio,budget,rotary,1000000.f,1e-6f,nullptr,pack.cudaData,capacity,
+                projectIndex,projectQkv,forceIndexed);
+            Check(indexCalls == int(deferred) && qkvCalls == int(deferred), "QSA projection count");
+            return ok;
+        }
+        return FastllmCudaQwen4QSABatchGraph(requests,qg,key,value,index,qn,kn,iqn,ikn,output,heads,kh,dim,ih,id,ratio,budget,rotary,1000000.f,1e-6f,pagedMeta.cudaData ? &pagedMeta : nullptr);
+    };
     auto oracle=[&]{std::vector<float> result(size_t(total)*heads*dim),query(size_t(total)*heads*dim),iq(size_t(total)*ih*id);
         for(auto &ptr:owned){auto &r=*ptr;std::vector<float>raw(size_t(r.rows)*id);
             for(int t=0;t<r.rows;++t){int row=r.start+t,pos=r.previous+t;const float *x=iv.data()+size_t(row)*(ih+1)*id+ih*id;std::copy(x,x+id,raw.begin()+size_t(t)*id);if(t>=r.valid)continue;
@@ -261,7 +302,10 @@ static void Case(int count,int sequence,int heads,int kh,int dim,int ih,int id,i
             Compare(r.capture,raw,0,"raw verifier capture");Compare(r.key,r.k,.001,"key cache and untouched regions");Compare(r.value,r.v,0,"value cache and untouched regions");Compare(r.tail,r.t,0,"tail state");Compare(r.tailPos,r.p,0,"tail positions");Compare(r.blocks,r.b,2e-5,"compressed blocks and untouched regions");
             for(int t=0;t<r.valid;++t){int row=r.start+t,length=r.previous+t+1,blocks=length/ratio,choose=std::min(blocks,budget/ratio);std::vector<float>scores(blocks);std::vector<int>order(blocks);std::iota(order.begin(),order.end(),0);
                 for(int b=0;b<blocks;++b){float s=0;for(int h=0;h<ih;++h){float dot=0;for(int d=0;d<id;++d)dot+=iq[(size_t(row)*ih+h)*id+d]*r.b[size_t(b)*id+d];s+=std::max(dot,0.f);}scores[b]=s/std::sqrt(float(id));}
-                std::stable_sort(order.begin(),order.end(),[&](int a,int b){return scores[a]>scores[b];});order.resize(choose);std::sort(order.begin(),order.end());std::vector<int>chosen(choose);Cuda(cudaMemcpy(chosen.data(),(int32_t*)r.selected.cudaData+size_t(t)*(budget/ratio),choose*4,cudaMemcpyDeviceToHost));Check(chosen==order,"top-k set or tie order mismatch");
+                std::stable_sort(order.begin(),order.end(),[&](int a,int b){return scores[a]>scores[b];});order.resize(choose);std::sort(order.begin(),order.end());
+                if (!dense) {
+                    std::vector<int>chosen(choose);Cuda(cudaMemcpy(chosen.data(),(int32_t*)r.selected.cudaData+size_t(t)*(budget/ratio),choose*4,cudaMemcpyDeviceToHost));Check(chosen==order,"top-k set or tie order mismatch");
+                } else Check(choose == blocks, "dense QSA exceeded its budget");
                 std::vector<int>ids;for(int b:order)for(int j=0;j<ratio;++j)ids.push_back(b*ratio+j);for(int j=blocks*ratio;j<length;++j)ids.push_back(j);
                 for(int h=0;h<heads;++h){const int khead=h/(heads/kh);std::vector<float>logits(ids.size());float maximum=-INFINITY;for(size_t j=0;j<ids.size();++j){float dot=0;for(int d=0;d<dim;++d)dot+=query[(size_t(row)*heads+h)*dim+d]*r.k[(size_t(khead)*r.kcap+ids[j])*dim+d];logits[j]=dot/std::sqrt(float(dim));maximum=std::max(maximum,logits[j]);}float sum=0;for(auto &x:logits){x=std::exp(x-maximum);sum+=x;}
                     for(int d=0;d<dim;++d){float a=0;for(size_t j=0;j<ids.size();++j)a+=logits[j]*r.v[(size_t(khead)*r.vcap+ids[j])*dim+d];float gate=qv[(size_t(row)*heads+h)*2*dim+dim+d];float p=Half(1.f/Half(1.f+Half(std::exp(-gate))));result[(size_t(row)*heads+h)*dim+d]=Half(Half(a/sum)*p);}
@@ -274,8 +318,10 @@ static void Case(int count,int sequence,int heads,int kh,int dim,int ih,int id,i
     {FastllmCudaAllocationRecorder recorder(&allocations);Check(run(),"batch rejected");}
     double maximum=oracle();
     // A malformed last request must not update any earlier request.
-    auto saved=requests.back().value;requests.back().value=requests.back().key;
-    Check(!run(),"aliased KV accepted");requests.back().value=saved;
+    if (!indirect) {
+        auto saved=requests.back().value;requests.back().value=requests.back().key;
+        Check(!run(),"aliased KV accepted");requests.back().value=saved;
+    }
     for(auto &p:owned){Compare(p->key,p->k,.001,"rejection changed state");p->previous+=p->valid;}
     Check(FastllmCudaReserveGraphWorkspace(allocations),"reserve graph scratch");
     Check(FastllmCudaGraphPrepareCaptureDevice(),"prepare graph");
@@ -404,6 +450,19 @@ int main(int argc,char**argv){try{
     // then exercise top-k selection on a contiguous cache longer than its budget.
     Case(2,8,8,1,256,4,128,4,2048,true,56,false,FP8_E4M3);
     Case(1,1,8,1,256,4,128,4,128,false,132,false,FP8_E4M3);
+    // Indirect verification: fused attention, ragged MMA and one over-budget request.
+    for (auto type : {FLOAT16, FP8_E4M3, FP4_E2M1}) {
+        // Capture the indexed variant on short KV, then replay across the
+        // budget with the same graph. Compare both outputs and cache writes.
+        Case(1,8,8,1,256,4,128,4,128,true,112,false,type,0,GraphMode::Indexed);
+        Case(1,8,8,1,256,4,128,4,128,true,49,false,type,0,GraphMode::Indirect);
+        Case(1,8,16,2,256,4,128,4,128,true,49,false,type,0,GraphMode::Indirect);
+        Case(2,3,8,1,256,4,128,4,128,true,51,false,type,0,GraphMode::Indirect);
+        Case(3,6,16,2,256,4,128,4,128,true,57,false,type,0,GraphMode::Indirect);
+        Case(2,7,16,2,256,4,128,4,128,true,118,false,type,0,GraphMode::Indirect);
+    }
+    // A contiguous FP4 cache stores scales per head row instead of per page.
+    Case(1,8,4,1,256,4,128,4,128,false,31,false,FP4_E2M1,0,GraphMode::Indirect);
     if (FastllmCudaFlashInferSupported()) {
         Case(1,1,4,1,128,2,128,4,128,true,17,true);
         Case(1,1,4,1,128,2,128,4,128,true,130,true);

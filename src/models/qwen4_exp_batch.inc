@@ -56,7 +56,19 @@ struct Qwen4ExpModel::RequestBatchState {
     Data draftEmbeddingIds;
     Data draftPeaks;
     static constexpr uint64_t kIndirectKeyTag = 0xfeedfacecafebeefULL;
-    struct Entry { std::shared_ptr<BatchGraph> graph; uint64_t used = 0; size_t rows = 0; };
+    // Keep both QSA topologies in one LRU entry. They share the rank's target
+    // workspace, but own their graph executables and request upload buffers.
+    struct Entry {
+        std::shared_ptr<BatchGraph> graph, shortGraph;
+        uint64_t used = 0;
+        size_t rows = 0;
+    };
+    static bool ShortQsa(const Qwen4ExpModel &m, size_t batch, int rows) {
+        return rows > 0 && rows <= 8 && batch <= size_t(65535 / rows) &&
+            m.dataType == FLOAT16 && !m.kvMemConfig.enabled &&
+            !(m.servingCache && m.servingCache->preCapturingIndexedQsa) &&
+            qwen4::SupportsShortQsa(m.num_key_value_heads, m.head_dim, m.indexerHeadDim, m.indexerCompressRatio);
+    }
     using Key = std::vector<uint64_t>;
     static Key IndirectKey(size_t batch, int rowsPerRequest) {
         return {kIndirectKeyTag, uint64_t(batch), uint64_t(rowsPerRequest)};
@@ -66,7 +78,8 @@ struct Qwen4ExpModel::RequestBatchState {
     std::map<int, std::map<Key, Entry>> graphs;
     std::map<int, size_t> peakRows;
     uint64_t clock = 0;
-    std::shared_ptr<BatchGraph> &Select(int phase, const Key &key, int capacity, const ServingCache *cache = nullptr) {
+    std::shared_ptr<BatchGraph> &Select(int phase, const Key &key, int capacity,
+                                       const ServingCache *cache = nullptr, bool shortQsa = false) {
         auto &variants = graphs[phase];
         const bool isIndirect = IsIndirect(key);
         size_t rows = 0;
@@ -77,8 +90,7 @@ struct Qwen4ExpModel::RequestBatchState {
         }
         peakRows[phase] = std::max(peakRows[phase], rows);
         if (isIndirect) {
-            // Persistent indirect graphs are keyed solely by (batch, rowsPerReq) and
-            // reused across all waves and tail shrinks without recapture.
+            // The retention bound counts shapes, not individual QSA layouts.
             const size_t maxEntries = std::max<size_t>(64, size_t(std::max(1, capacity)) * 2);
             if (!variants.count(key)) {
                 while (variants.size() >= maxEntries) {
@@ -95,7 +107,7 @@ struct Qwen4ExpModel::RequestBatchState {
                 }
             }
             auto &entry = variants[key]; entry.used = ++clock; entry.rows = rows;
-            return entry.graph;
+            return shortQsa ? entry.shortGraph : entry.graph;
         }
         // Cache reuse must not restore the old quadratic graph-memory budget.
         // Keep at most two largest observed row worksets per stage, with an
@@ -166,7 +178,11 @@ bool Qwen4ExpModel::HasCapturedIndirectGraph(int batch, int rowsPerRequest, bool
     auto ph = servingBatchState->graphs.find(draft ? 0 : -1);
     if (ph == servingBatchState->graphs.end()) return false;
     auto it = ph->second.find(RequestBatchState::IndirectKey(batch, rowsPerRequest));
-    return it != ph->second.end() && it->second.graph && it->second.graph->CanReplay();
+    if (it == ph->second.end()) return false;
+    const auto &entry = it->second;
+    const auto &graph = RequestBatchState::ShortQsa(*this, batch, rowsPerRequest)
+        ? entry.shortGraph : entry.graph;
+    return graph && graph->CanReplay();
 #else
     (void)batch; (void)rowsPerRequest; (void)draft;
     return false;
@@ -747,8 +763,10 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         (dataType == FLOAT16 || (executionMode == ExecutionMode::Gpu && dataType == BFLOAT16)) &&
         linearConvKernel == 4 && head_k_dim == 128 && head_v_dim == 128 &&
         frames.size() <= 65535 && Qwen4CudaOnlyDeviceMap(deviceMap);
+    bool shortQsa = useIndirectVerifyGraph && RequestBatchState::ShortQsa(*this, frames.size(), uniformVerifyRows);
     for (size_t i = 0; useIndirectVerifyGraph && i < frames.size(); ++i) {
         const auto &f = *frames[i]->work;
+        shortQsa &= qwen4::QsaFitsIndexBudget(f.qsaPreviousLength, uniformVerifyRows, indexerBudget);
         if (f.inputIds.dims[1] != uniformVerifyRows || !f.qsaDeviceCompatibleMask ||
             f.pastKeyValues.size() < size_t(block_cnt) ||
             (!independentDecode && (!f.verificationCapture || !f.verificationCapture->runtimeCheckpoint))) {
@@ -830,7 +848,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         if (!stageIndirectVerify)
             for (auto *frame : frames) materializeRecurrent(*frame->work);
         auto &ownedGraph = frames.front()->work->requestState->batchState->Select(
-            -1 - firstLayer, graphKey, maxBatch, servingCache.get());
+            -1 - firstLayer, graphKey, maxBatch, servingCache.get(), shortQsa);
         BatchGraph *graph = PrepareBatchGraph(ownedGraph, frames, {}, initial, firstLayer, endLayer, stageInput,
                 decodeEmbedding.weight != nullptr, stageIndirectVerify)
             ? ownedGraph.get() : nullptr;
@@ -3892,7 +3910,13 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
     if (ThreadTpAllTrue(indirect)) {
         // All draft steps with this shape execute the same layer. The sampler owns
         // the per-step RNG and proposal slot outside the graph.
-        auto &owned = pool.Select(0, RequestBatchState::IndirectKey(requests.size(), rowsPerRequest), maxBatch);
+        const bool shortQsa = RequestBatchState::ShortQsa(*this, requests.size(), rowsPerRequest) &&
+            std::all_of(requests.begin(), requests.end(), [&](const auto *r) {
+                const auto &key = r->state->mtpState->key;
+                return key.dims.size() == 3 && qwen4::QsaFitsIndexBudget(key.dims[1], rowsPerRequest, indexerBudget);
+            });
+        auto &owned = pool.Select(0, RequestBatchState::IndirectKey(requests.size(), rowsPerRequest),
+                                  maxBatch, nullptr, shortQsa);
         if (ThreadTpAllTrue(PrepareBatchGraph(owned, {}, requests, hidden, 0, -1, nullptr, false, true)))
             graph = owned.get();
     }
@@ -4233,7 +4257,11 @@ bool Qwen4ExpModel::ThreadTpState::TryDraftChain(Qwen4ExpModel &model,
     auto &mtp = *r.state->mtpState;
     const int rank = model.threadTpRank, device = devices[rank], layer = model.block_cnt;
     auto &pool = *r.state->batchState;
-    auto &owned = pool.Select(0, RequestBatchState::IndirectKey(1, 1), model.maxBatch);
+    // The continuation replays one graph for the entire suffix. Do not replay
+    // a short-only graph past the index budget, even for its final proposal.
+    const bool shortQsa = RequestBatchState::ShortQsa(model, 1, 1) && mtp.key.dims.size() == 3 &&
+        qwen4::QsaFitsIndexBudget(mtp.key.dims[1], 1, model.indexerBudget);
+    auto &owned = pool.Select(0, RequestBatchState::IndirectKey(1, 1), model.maxBatch, nullptr, shortQsa);
     const int world = int(devices.size());
     const auto range = qwen4_tp::VocabRange(vocabSize, world, rank);
     const auto blocks = mtp.attentionState.indexerBlockKeyTensors.find(layer);
@@ -4248,6 +4276,7 @@ bool Qwen4ExpModel::ThreadTpState::TryDraftChain(Qwen4ExpModel &model,
             !Qwen4IsPagedKV(mtp.key) || !Qwen4IsPagedKV(mtp.value) ||
             blocks == mtp.attentionState.indexerBlockKeyTensors.end() || !blocks->second ||
             !Qwen4IsPagedIndex(*blocks->second) || mtp.key.dims.size() != 3 ||
+            (shortQsa && !qwen4::QsaFitsIndexBudget(mtp.key.dims[1], count - 1, model.indexerBudget)) ||
             int64_t(mtp.key.dims[1]) + count - 1 > int64_t(Qwen4AxisCapacity(*blocks->second, 0)) * model.indexerCompressRatio)
             return false;
         return qwen4::CanSampleMtpShards(devices, rank);
