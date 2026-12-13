@@ -82,6 +82,17 @@ def write_model(path, config):
         require(output.tell() == 8 + len(text) + size, 'incomplete safetensors')
 
 
+def save_tokenizer(model, cfg):
+    """/** 为固定 Token ID 的合成 Qwen3 模型保存词表并返回正式入口使用的分词器。 */"""
+    from tokenizers import Tokenizer, models
+    from transformers import PreTrainedTokenizerFast
+    vocab = {f'w{i}': i for i in range(cfg['vocab_size'])}
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(models.WordLevel(vocab, unk_token='w0')),
+                                        unk_token='w0')
+    tokenizer.save_pretrained(model)
+    return tokenizer
+
+
 def rank_sizes(cfg, tp):
     """/** 由源矩阵独立计算均匀 TP 分片及 QKV、Gate/Up 融合后的本地 FP16 字节数。 */"""
     shapes = tensor_shapes(dict(cfg, tie_word_embeddings=False))  # 共享源词嵌入时仍生成独立的本地输出头。
@@ -135,7 +146,7 @@ def pressure(cuda, row, overhead):
         while free_bytes(cuda) < before - 64 * MIB and time.monotonic() < deadline:
             time.sleep(0.2)
         row['recovered_bytes'] = free_bytes(cuda)
-        require(row['recovered_bytes'] >= before - 64 * MIB, 'GPU 0 memory not recovered')
+        require(row['recovered_bytes'] >= before - 64 * MIB, 'target GPU memory not recovered')
 
 
 def flags_for(mode, step):
