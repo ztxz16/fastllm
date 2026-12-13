@@ -382,6 +382,20 @@ namespace fastllm {
         // 一组提前读取的权重读取结束，模型可统一删除已消费的源权重占位。
         virtual void OnWeightLoadGroupFinished() {}
 
+        // Optional bounded source-tensor path. A model may ask the loader to
+        // read a paired tensor in small byte ranges instead of calling the
+        // whole-tensor CreateBuffer path. The default keeps every existing
+        // model unchanged.
+        virtual bool WantsChunkedWeight(const std::string &) const { return false; }
+        virtual std::string ChunkedWeightPair(const std::string &) const { return {}; }
+        virtual uint64_t ChunkedWeightBytes(const std::string &, uint64_t totalBytes) const {
+            return totalBytes;
+        }
+        virtual bool ConsumeWeightChunk(const std::string &,
+                const std::vector<uint64_t> &, const std::string &, uint64_t,
+                const uint8_t *, size_t) { return false; }
+        virtual void FinishChunkedWeight(const std::string &) {}
+
         // 所有权重完成加载后，允许模型做收尾合成。
         virtual void OnModelWeightsLoaded() {}
 
