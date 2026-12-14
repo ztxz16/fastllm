@@ -855,7 +855,19 @@ MatmulStreamKCompact(const uint8_t *const *weights, int part,
         blockIdx.x, 0, 0, padded / ggml_cuda_type_traits<Type>::qk);
 }
 
-template<ggml_type Type, int Tile, class OutputT>
+#include "fastllm-gguf-moe-soa-sm75.cuh"
+
+// Keep device-dependent MMA/DP4A traits out of the CUDA kernel symbol.
+template<bool Soa> struct MatrixLayout {
+    template<int X, int Y, int Warps, bool Check, ggml_type Type>
+    using Traits = GroupedStreamTraits<X, Y, Warps, Check, Type>;
+};
+template<> struct MatrixLayout<true> {
+    template<int X, int Y, int Warps, bool Check, ggml_type Type>
+    using Traits = SoaStreamTraits<X, Y, Warps, Check, Type>;
+};
+
+template<ggml_type Type, int Tile, class OutputT, bool Soa = false>
 __global__ void __launch_bounds__(MMQ_NWARPS * 32, (Tile <= 32) ? 2 : 1)
 MatmulStreamK(const uint8_t *const *weights, int part,
               const block_q8_1_mmq *input, OutputT *output,
@@ -869,7 +881,7 @@ MatmulStreamK(const uint8_t *const *weights, int part,
     int tileRows = counts[e] - localRow;
     if (tileRows > Tile) tileRows = Tile;
     const int padded = ((columns + 255) / 256) * 256;
-    mul_mat_q_process_tile<Type, Tile, MMQ_NWARPS, true, false, GroupedStreamTraits, (Tile > kTile), OutputT>(
+    mul_mat_q_process_tile<Type, Tile, MMQ_NWARPS, true, false, MatrixLayout<Soa>::template Traits, (Tile > kTile), OutputT>(
         reinterpret_cast<const char *>(weights[2 * e + part]),
         reinterpret_cast<const char *>(input + begin + localRow),
         output + size_t(begin + localRow) * width,
@@ -896,7 +908,7 @@ static void LaunchMatrixStreamKCompact(const uint8_t *const *weights, int part, 
             int(ggml_row_size(Type, columns)));
 }
 
-template<ggml_type Type, int Tile, class OutputT>
+template<ggml_type Type, int Tile, class OutputT, bool Soa = false>
 static void LaunchMatrixStreamK(const uint8_t *const *weights, int part, Workspace &w, OutputT *products,
                                 int experts, int columns, int width, cudaStream_t stream) {
     const int device = ggml_cuda_get_device();
@@ -905,10 +917,10 @@ static void LaunchMatrixStreamK(const uint8_t *const *weights, int part, Workspa
     const int shared = mmq_get_shmem<Type>(Tile, outputTile, cc);
     static std::once_flag initialized[GGML_CUDA_MAX_DEVICES];
     std::call_once(initialized[device], [shared]() {
-        CUDA_CHECK(cudaFuncSetAttribute(MatmulStreamK<Type, Tile, OutputT>,
+        CUDA_CHECK(cudaFuncSetAttribute(MatmulStreamK<Type, Tile, OutputT, Soa>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, shared));
     });
-    MatmulStreamK<Type, Tile, OutputT><<<dim3((width + outputTile - 1) / outputTile, w.activeRows / kTile),
+    MatmulStreamK<Type, Tile, OutputT, Soa><<<dim3((width + outputTile - 1) / outputTile, w.activeRows / kTile),
         dim3(32, MMQ_NWARPS), shared, stream>>>(weights, part, w.quantized, products,
             w.counts, w.offsets, w.tileExperts, experts, columns, width, w.capacity,
             int(ggml_row_size(Type, columns)));
@@ -1704,10 +1716,27 @@ static void PrepareRoutes(const uint8_t *const *weights, const int *indices,
 #include "fastllm-gguf-moe-v41.cuh"
 #include "fastllm-gguf-moe-glm5.cuh"
 template<class T>
+static void MatrixSoa(int type, const uint8_t *const *weights, int part, Workspace &w, T *out,
+                      int experts, int columns, int width, cudaStream_t stream) {
+    auto launch = [&](auto t) {
+        constexpr ggml_type ty = decltype(t)::value;
+        LaunchMatrixStreamK<ty, 64, T, true>(weights, part, w, out, experts, columns, width, stream);
+    };
+    switch (type) {
+        case GGML_TYPE_IQ3_S:   return launch(std::integral_constant<ggml_type, GGML_TYPE_IQ3_S>{});
+        case GGML_TYPE_IQ3_XXS: return launch(std::integral_constant<ggml_type, GGML_TYPE_IQ3_XXS>{});
+        case GGML_TYPE_IQ2_XXS: return launch(std::integral_constant<ggml_type, GGML_TYPE_IQ2_XXS>{});
+        case GGML_TYPE_IQ2_XS:  return launch(std::integral_constant<ggml_type, GGML_TYPE_IQ2_XS>{});
+        case GGML_TYPE_IQ2_S:   return launch(std::integral_constant<ggml_type, GGML_TYPE_IQ2_S>{});
+        default: GGML_ABORT("Unsupported SM75 packed expert type");
+    }
+}
+
+template<class T>
 static bool Run(const T *input, T *gate, T *output, const uint8_t *const *weights,
                  const int *indices, const float *scores, void *workspace, size_t workspaceBytes,
                  int gt, int dt, int rows, int hidden, int inter, int experts, int topk,
-                 bool deepSeekV41, float swigluLimit, cudaEvent_t downWeightsReady) {
+                 bool deepSeekV41, float swigluLimit, cudaEvent_t downWeightsReady, bool soa = false) {
     const auto stream = cudaStreamPerThread;
 #ifdef FASTLLM_HAS_GGUF_W8A8_SM120
     if constexpr (std::is_same<T, half>::value) {
@@ -1730,11 +1759,11 @@ static bool Run(const T *input, T *gate, T *output, const uint8_t *const *weight
         }
     }
     if constexpr (std::is_same<T, half>::value) {
-        if (!deepSeekV41 && RunPrefillFusedHmma(input, output, weights, scores, w,
+        if (!soa && !deepSeekV41 && RunPrefillFusedHmma(input, output, weights, scores, w,
                 gt, dt, rows, hidden, inter, experts, topk, swigluLimit, downWeightsReady, stream)) {
             return true;
         }
-        if (!deepSeekV41 && RunPrefillCublasHalf(input, output, weights, scores, w,
+        if (!soa && !deepSeekV41 && RunPrefillCublasHalf(input, output, weights, scores, w,
                 gt, dt, rows, hidden, inter, experts, topk, downWeightsReady, stream)) {
             return true;
         }
@@ -1759,7 +1788,7 @@ static bool Run(const T *input, T *gate, T *output, const uint8_t *const *weight
     }
     const bool gtStreamK = StreamKType(gt);
     const bool dtStreamK = StreamKType(dt);
-    const bool canCompact = w.inputRows >= FastllmCudaGGUFExpertGroups::wideBatchRows &&
+    const bool canCompact = !soa && w.inputRows >= FastllmCudaGGUFExpertGroups::wideBatchRows &&
         experts < 65536 && w.capacity / kTile < 65536;
     const auto &dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
     int compactDown = canCompact && dtStreamK ? CompactTileWidth(dt, dev) : 0;
@@ -1792,7 +1821,8 @@ static bool Run(const T *input, T *gate, T *output, const uint8_t *const *weight
         }
         if (gtStreamK) {
             T *tProducts = reinterpret_cast<T *>(w.products);
-            MatrixStreamK<T>(gt, weights, 0, w, tProducts, experts, routes, hidden, 2*inter, compactGate, stream);
+            if (soa) MatrixSoa(gt, weights, 0, w, tProducts, experts, hidden, 2*inter, stream);
+            else MatrixStreamK<T>(gt, weights, 0, w, tProducts, experts, routes, hidden, 2*inter, compactGate, stream);
             for (int row0 = 0; row0 < w.capacity; row0 += 32768) {
                 const int chunk = std::min(32768, w.capacity - row0);
                 if constexpr (std::is_same<T, half>::value) {
@@ -1814,7 +1844,8 @@ static bool Run(const T *input, T *gate, T *output, const uint8_t *const *weight
                         tProducts, w.quantized, w.groupRoutes, w.offsets+experts, inter, w.capacity, row0);
             }
         } else {
-            Matrix(gt, weights, 0, w, experts, hidden, 2*inter, stream, false, true);
+            if (soa) MatrixSoa(gt, weights, 0, w, w.products, experts, hidden, 2*inter, stream);
+            else Matrix(gt, weights, 0, w, experts, hidden, 2*inter, stream, false, true);
             for (int row0 = 0; row0 < w.capacity; row0 += 32768) {
                 const int chunk = std::min(32768, w.capacity - row0);
                 if (NeedsDs4(dt))
@@ -1833,7 +1864,8 @@ static bool Run(const T *input, T *gate, T *output, const uint8_t *const *weight
                 w.counts, w.tileExperts, w.cursors, w.tileMeta, experts, w.capacity / kTile, compactDown);
         }
         T *tProducts = reinterpret_cast<T *>(w.products);
-        MatrixStreamK<T>(dt, weights, 1, w, tProducts, experts, routes, inter, hidden, compactDown, stream);
+        if (soa) MatrixSoa(dt, weights, 1, w, tProducts, experts, inter, hidden, stream);
+        else MatrixStreamK<T>(dt, weights, 1, w, tProducts, experts, routes, inter, hidden, compactDown, stream);
         if constexpr (sizeof(T) == 2) {
             if ((hidden & 7) == 0 && (reinterpret_cast<uintptr_t>(output) & 15) == 0 &&
                 (reinterpret_cast<uintptr_t>(tProducts) & 15) == 0) {
@@ -1848,7 +1880,8 @@ static bool Run(const T *input, T *gate, T *output, const uint8_t *const *weight
                 w.routeGroups, scores, rows, hidden, topk);
         }
     } else {
-        Matrix(dt, weights, 1, w, experts, inter, hidden, stream, false, true);
+        if (soa) MatrixSoa(dt, weights, 1, w, w.products, experts, inter, hidden, stream);
+        else Matrix(dt, weights, 1, w, experts, inter, hidden, stream, false, true);
         Reduce<T, float><<<(rows*hidden+255)/256, 256, 0, stream>>>(w.products, output,
             w.routeGroups, scores, rows, hidden, topk);
     }

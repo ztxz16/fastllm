@@ -5939,7 +5939,12 @@ __device__ __forceinline__ void Qwen4SharedTile(
         for (int idx = tid; idx < W_VECS; idx += WARPS * 32) {
             const int r = idx / (K_STEP / 8);
             const int c = (idx % (K_STEP / 8)) * 8;
+#if __CUDA_ARCH__ >= 800
             FastllmStage16Cg(&smemW[stage][r][c], weight + size_t(weightRow(r)) * M + kBase + c);
+#else
+            *reinterpret_cast<int4 *>(&smemW[stage][r][c]) =
+                __ldcs(reinterpret_cast<const int4 *>(weight + size_t(weightRow(r)) * M + kBase + c));
+#endif
         }
         constexpr int A_VECS = (8 * K_STEP) / 4;
         for (int idx = tid; idx < A_VECS; idx += WARPS * 32) {
@@ -6005,7 +6010,7 @@ __device__ __forceinline__ void Qwen4SharedTile(
                 const int idx = tid + it * WARPS * 32;
                 const int r = idx / (K_STEP / 8);
                 const int c = (idx % (K_STEP / 8)) * 8;
-                wPref[it] = *reinterpret_cast<const int4 *>(weight + size_t(weightRow(r)) * M + nkBase + c);
+                wPref[it] = __ldcs(reinterpret_cast<const int4 *>(weight + size_t(weightRow(r)) * M + nkBase + c));
             }
             const int r = tid / (K_STEP / 4);
             const int c = (tid % (K_STEP / 4)) * 4;
@@ -6083,12 +6088,14 @@ void FastllmQwen4SharedTCKernel(
 __global__ __launch_bounds__(256) void Qwen4RouteSharedUp(
         const float *input, const half *router, const half *up, const half *gate,
         half *hidden, float *gates, float *logits, int *counter, int *ids, float *scores,
-        int inter, float scale) {
-    if (blockIdx.x < 64) {
-        Qwen4RouterPairs<8, false, 2>(blockIdx.x, input, router, logits, counter, ids, scores, 8, 2048, scale);
-    } else {
+        int inter, int rows, float scale) {
+    const int sharedTiles = inter / 8 + 1;
+    if (blockIdx.x < sharedTiles) {
         Qwen4SharedTile(
-            input, up, hidden, gate, gates, 8, 2048, 2 * inter, blockIdx.x - 64);
+            input, up, hidden, gate, gates, rows, 2048, 2 * inter, blockIdx.x);
+    } else {
+        Qwen4RouterPairs<8, false, 2>(
+            blockIdx.x - sharedTiles, input, router, logits, counter, ids, scores, rows, 2048, scale);
     }
 }
 
@@ -6432,11 +6439,14 @@ bool LaunchGgufRouterShared(const Data &input, const Data &router, const Data &u
     if (!sc.PrepareRaw(8 * 256, 1)) return false;
     downPtr = w2;
     const int inter = down.dims[1];
+    if (FastllmCudaRuntimeArch() == 75) {
+        (void)fastllm::sm75::LinearReady<Qwen4RouteSharedUp, true>();
+    }
     Qwen4RouteSharedUp<<<64 + inter / 8 + 1, 256, 0, cudaStreamPerThread>>>(
         static_cast<const float *>(input.cudaData), static_cast<const half *>(router.cudaData),
         w13, static_cast<const half *>(gate.cudaData), static_cast<half *>(hidden.cudaData),
         static_cast<float *>(gates.cudaData), sc.partials, sc.counters, static_cast<int *>(ids.cudaData),
-        static_cast<float *>(scores.cudaData), inter, scale);
+        static_cast<float *>(scores.cudaData), inter, input.dims[0], scale);
     return cudaGetLastError() == cudaSuccess;
 #else
     return false;

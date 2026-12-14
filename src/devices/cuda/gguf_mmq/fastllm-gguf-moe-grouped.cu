@@ -8,6 +8,7 @@
 #include "fastllm-gguf-w8a8.h"
 #include "../moe/fastllm-moe-v41-q8.cuh"
 
+#include "../moe/fastllm-moe-gguf-soa-layout.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <mutex>
@@ -159,6 +160,24 @@ bool fastllm_gguf_mmq::RunGrouped(const fastllm::Data &input, fastllm::Data &gat
         GROUPED_RUN(FLOAT16, half)
         GROUPED_RUN(BFLOAT16, __nv_bfloat16)
 #undef GROUPED_RUN
+        default: return false;
+    }
+}
+
+bool fastllm_moe_soa_sm75::RunGrouped(const fastllm::Data &input, fastllm::Data &gate,
+        fastllm::Data &output, const void *table, const int32_t *indices, const float *scores,
+        void *workspace, size_t bytes, int gateType, int downType) {
+    auto run = [&](auto *data) {
+        using T = std::remove_pointer_t<decltype(data)>;
+        return fastllm_gguf_mmq::grouped_moe::Run(data, static_cast<T *>(gate.cudaData),
+            static_cast<T *>(output.cudaData), static_cast<const uint8_t *const *>(table),
+            indices, scores, workspace, bytes, gateType, downType, input.dims[0],
+            kDModel, kDFf, kMaxExperts, 8, false, 0.0f, nullptr, true);
+    };
+    switch (input.dataType) {
+        case fastllm::FLOAT32: return run(static_cast<float *>(input.cudaData));
+        case fastllm::FLOAT16: return run(static_cast<half *>(input.cudaData));
+        case fastllm::BFLOAT16: return run(static_cast<__nv_bfloat16 *>(input.cudaData));
         default: return false;
     }
 }

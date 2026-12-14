@@ -1641,6 +1641,13 @@ if (UNIT_TEST)
         fastllm_add_checked_test(cuda_gguf_iq_r4 cuda_gguf_iq_r4_test "PASS: IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS R4 CUDA" 60)
         set_tests_properties(cuda_gguf_iq_r4 PROPERTIES LABELS cuda RUN_SERIAL TRUE)
 
+        add_executable(cuda_sm75_weight_move_test test/basic/test_cuda_sm75_weight_move.cpp)
+        target_link_libraries(cuda_sm75_weight_move_test PRIVATE fastllm)
+        target_include_directories(cuda_sm75_weight_move_test PRIVATE src/devices/cuda include/devices/cuda
+            third_party/gguf ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        add_test(NAME cuda_sm75_weight_move COMMAND cuda_sm75_weight_move_test)
+        set_tests_properties(cuda_sm75_weight_move PROPERTIES LABELS "cuda;gguf;moe" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 120)
+
         add_executable(cuda_gguf_moe_cache_test test/basic/test_cuda_gguf_moe_cache.cu)
         target_include_directories(cuda_gguf_moe_cache_test PRIVATE include/devices/cuda third_party/gguf ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
         target_link_libraries(cuda_gguf_moe_cache_test PRIVATE fastllm)

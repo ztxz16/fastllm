@@ -3802,7 +3802,7 @@ bool TryFusedDecodeMoe(
     gSm70W2PrepushedRows = 0;
     const int arch = FastllmCudaRuntimeArch();
     if (!DecodeFusion::Current().hasLocalKernels()) return false;
-    if (arch == 120 && !wantDirectPush && normalize && topK == 8 && expertWeightCount == 514 &&
+    if ((arch == 120 || arch == 75) && !wantDirectPush && normalize && topK == 8 && expertWeightCount == 514 &&
         expertWeights && expertWeights[2] && expertWeights[2]->dataType == DATA_GGUF_FORMAT) {
         return TryGgufRoutedMoe(input, routerWeight, sharedGateUpWeight, sharedDownWeight, sharedGateWeight,
                                 expertWeights, expertWeightCount, routeScale, indexOut, scoreOut,
