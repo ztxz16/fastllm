@@ -1675,6 +1675,7 @@ static bool TryEnsureResidentSoa(ResidentLayer &layer, int topk, cudaStream_t st
         !Qwen4HasKernelImage<KBatchPrepareSoaSubwarp64Kernel<4>, 75>() ||
         !Qwen4HasKernelImage<fastllm_moe_soa_sm75::Sm75PersistentSliceMoeNWKernel<21, 21, 8, 4>, 75>() ||
         !Qwen4HasKernelImage<fastllm_moe_soa_sm75::Sm75PersistentSliceMoeNWKernel<21, 21, 16, 2>, 75>() ||
+        !Qwen4HasKernelImage<fastllm_moe_soa_sm75::ReduceMoeSlices, 75>() ||
         !Qwen4HasKernelImage<fastllm_moe_soa_sm75::Sm75SingleRowSliceMoeKernel<21, 21>, 75>()) {
         return false;
     }
@@ -1720,7 +1721,8 @@ static bool RunSoaResidentChunks(const fastllm::Data &input, fastllm::Data &outp
     const size_t grpBytes = Align16(sizeof(fastllm_moe_soa_sm75::MoeSoaLptGroups));
     const bool needTmpOut = (input.dataType != fastllm::FLOAT32);
     const size_t outTmpBytes = needTmpOut ? Align16(size_t(maxChunk) * 2048u * sizeof(float)) : 0u;
-    const size_t totalBytes = qBytes + grpBytes + outTmpBytes;
+    const size_t partialOffset = qBytes + grpBytes + outTmpBytes;
+    const size_t totalBytes = partialOffset + fastllm_moe_soa_sm75::SlicePartialBytes(maxChunk);
     if (totalBytes > size_t(INT32_MAX)) return false;
 
     AllocateTensor(output, input.dataType, {rows, 2048}, device);
@@ -1772,7 +1774,8 @@ static bool RunSoaResidentChunks(const fastllm::Data &input, fastllm::Data &outp
         }
         if (!fastllm_moe_soa_sm75::LaunchPersistentSliceMoe(
                 layer.gateType, layer.downType, table, grp, idxChunk, scChunk,
-                qInput, 0.0f, outF32, count, stream)) {
+                qInput, 0.0f, reinterpret_cast<float *>(static_cast<uint8_t *>(workspace.cudaData) + partialOffset),
+                outF32, count, stream)) {
             return false;
         }
         if (deferJoin) {
@@ -1985,7 +1988,8 @@ bool fastllm::TryGgufRoutedMoe(const Data &input, const Data &router, const Data
 #if !defined(USE_ROCM)
     if (TryEnsureResidentSoa(*layer, 8, cudaStreamPerThread)) {
         const size_t qBytes = Align16(Q8Bytes(rows, 2048));
-        const size_t soaBytes = qBytes + Align16(sizeof(fastllm_moe_soa_sm75::MoeSoaLptGroups));
+        const size_t partialOffset = qBytes + Align16(sizeof(fastllm_moe_soa_sm75::MoeSoaLptGroups));
+        const size_t soaBytes = partialOffset + fastllm_moe_soa_sm75::SlicePartialBytes(rows);
         Data hidden, gates;
         AllocateTensor(hidden, FLOAT16, {rows, down.dims[1]}, device);
         AllocateTensor(gates, FLOAT32, {rows}, device);
@@ -2034,7 +2038,9 @@ bool fastllm::TryGgufRoutedMoe(const Data &input, const Data &router, const Data
                 static_cast<const float *>(input.cudaData), qInput, table, idxPtr, grp, outF32, nullptr, branch, rows);
         }
         return fastllm_moe_soa_sm75::LaunchPersistentSliceMoe(
-            layer->gateType, layer->downType, table, grp, idxPtr, scPtr, qInput, 0.0f, outF32, rows, stream) &&
+            layer->gateType, layer->downType, table, grp, idxPtr, scPtr, qInput, 0.0f,
+            reinterpret_cast<float *>(static_cast<uint8_t *>(workspace.cudaData) + partialOffset),
+            outF32, rows, stream) &&
             cudaGetLastError() == cudaSuccess;
     }
 #endif

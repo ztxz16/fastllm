@@ -213,8 +213,8 @@ static bool CanRunVerifyCohort(int device) {
 }
 
 template <typename Launch>
-static void DispatchSm70Reduction(Launch launch) {
-    if (Sm70StrictReduction()) launch(std::true_type{});
+static void DispatchSm70Reduction(Launch launch, bool ordered = Sm70StrictReduction()) {
+    if (ordered) launch(std::true_type{});
     else launch(std::false_type{});
 }
 
@@ -4184,7 +4184,12 @@ struct alignas(128) Sm70HyperMixWorkspace {
     Sm75Fp8MixScratch fp8Mix;
     float sumSq[2][8][4];          // Double-buffered RMSNorm sumSq (256 B)
     float injectSum[2][8][4];      // Double-buffered inject projection sum (256 B)
-    float downPartials[8][8][256]; // [sp 0..7][row 0..7][col 0..255] = 64 KB
+    // Local HC and PLE run in sequence and fully overwrite their partials.
+    struct PlePartials { float key[64], query[64], dot[64], gated[64]; };
+    union {
+        float downPartials[8][8][256];
+        PlePartials plePartials[8][4];
+    };
     alignas(16) float gdnCore[8][32][128]; // [tok 0..7][vh 0..31][128] = 128 KB
     float gdnTileSumSq[8][32][16];         // [tok 0..7][vh 0..31][tile 0..15] = 16 KB
     float pleSumKey[8][4];
@@ -4226,6 +4231,13 @@ struct Sm70HyperMixWorkspaceOrdered : Sm70HyperMixWorkspace {
 static std::mutex gSm70HyperMixWsMutex;
 static std::unordered_map<int, Sm70HyperMixWorkspace *> gSm70HyperMixWs;
 
+// The per-device workspace and every captured local HC launch must use
+// the same layout. On Turing, unordered FP32 sums can change Q8 rounding
+// and the experts selected in later layers.
+static bool OrderedLocalHyperMix() {
+    return FastllmCudaRuntimeArch() == 75 || Sm70StrictReduction();
+}
+
 static Sm70HyperMixWorkspace *GetSm70HyperMixWorkspace(int device) {
     thread_local int cachedDev = -1;
     thread_local Sm70HyperMixWorkspace *cachedWs = nullptr;
@@ -4242,7 +4254,7 @@ static Sm70HyperMixWorkspace *GetSm70HyperMixWorkspace(int device) {
     cudaGetDevice(&prev);
     if (prev != device && cudaSetDevice(device) != cudaSuccess) return nullptr;
     Sm70HyperMixWorkspace *ws = nullptr;
-    const size_t bytes = Sm70StrictReduction() ? sizeof(Sm70HyperMixWorkspaceOrdered) : sizeof(Sm70HyperMixWorkspace);
+    const size_t bytes = OrderedLocalHyperMix() ? sizeof(Sm70HyperMixWorkspaceOrdered) : sizeof(Sm70HyperMixWorkspace);
     if (cudaMalloc(&ws, bytes) != cudaSuccess ||
         cudaMemset(ws, 0, bytes) != cudaSuccess ||
         cudaDeviceSynchronize() != cudaSuccess) {
@@ -7112,7 +7124,7 @@ bool TryEnsureSm75HcFp16Repacked(const Data &down, const Data &up, int device, c
     if (down.name.empty() || up.name.empty()) return false;
     FastllmVoltaTaggedPeerTransport peer{};
     if (FastllmGetVoltaTaggedPeerTransport(device, peer)) return false;
-    if (!Qwen4HasKernelImage<Qwen4Sm70FusedHyperMixLocalKernel<true, false, true, half, false, half, true>, 75>() ||
+    if (!Qwen4HasKernelImage<Qwen4Sm70FusedHyperMixLocalKernel<true, false, true, half, true, half, true>, 75>() ||
         !Qwen4HasKernelImage<RepackSm75HcDownKernel, 75>() ||
         !Qwen4HasKernelImage<RepackSm75HcUpKernel, 75>()) {
         return false;
@@ -7471,7 +7483,7 @@ bool TryFusedDecodeHyperMix(
                     if (hcPacked) { run(std::true_type{}); return; }
                 }
                 run(std::false_type{});
-            });
+            }, OrderedLocalHyperMix());
         };
         if (!blockInput) {
             if (injectWeight) launchLocal(std::false_type{}, std::false_type{}, std::true_type{}, bIn);
@@ -8641,6 +8653,27 @@ void Qwen4Sm70LinearFp16ToBf16Kernel(
 // + PLECausalConv + PLEUpdateHistory (+ optional in-place AddTo hyperInput).
 // Grid: 64 CTAs, Block: 256 threads.
 // ============================================================================
+// One warp consumes a single (row, group) after each grid barrier.
+// Store each CTA separately on Turing to avoid order-dependent gate values.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+constexpr bool kOrderedPleTail = true;
+#else
+constexpr bool kOrderedPleTail = false;
+#endif
+
+__device__ __forceinline__ void StorePlePartial(float *sum, float *parts, int bid, float value) {
+    if constexpr (kOrderedPleTail) parts[bid] = value;
+    else atomicAdd(sum, value);
+}
+
+__device__ __forceinline__ float LoadPleSum(const float *sum, const float *parts, int lane) {
+    if constexpr (!kOrderedPleTail) return *sum;
+    float v = LoadGlobalCgF32Early(parts + lane) + LoadGlobalCgF32Early(parts + lane + 32);
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d);
+    return v;
+}
+
 __global__ __launch_bounds__(256, 1)
 void Qwen4Sm70PleTailFusedKernel(
         const float * __restrict__ keyIn,
@@ -8679,7 +8712,7 @@ void Qwen4Sm70PleTailFusedKernel(
     int localSense = LoadAcquireGpuS32(&ws->barrierSense);
 
     // Zero Phase 2 & 3 accumulators before Barrier 1.
-    if (bid == 0 && tid < 32) {
+    if (!kOrderedPleTail && bid == 0 && tid < 32) {
         ws->pleDot[tid >> 2][tid & 3] = 0.0f;
         ws->pleSumGated[tid >> 2][tid & 3] = 0.0f;
     }
@@ -8706,8 +8739,8 @@ void Qwen4Sm70PleTailFusedKernel(
                 sq += __shfl_xor_sync(0xffffffffu, sq, d);
             }
             if (lane == 0) {
-                atomicAdd(&ws->pleSumKey[rr][g], sk);
-                atomicAdd(&ws->pleSumQry[rr][g], sq);
+                StorePlePartial(&ws->pleSumKey[rr][g], ws->plePartials[rr][g].key, bid, sk);
+                StorePlePartial(&ws->pleSumQry[rr][g], ws->plePartials[rr][g].query, bid, sq);
             }
         }
     }
@@ -8720,8 +8753,8 @@ void Qwen4Sm70PleTailFusedKernel(
         for (int g = 0; g < 4; ++g) {
             const int ch = g * kHidden + cBase + lane;
             const size_t idx = size_t(rr) * kChannels + ch;
-            const float invK = rsqrtf(ws->pleSumKey[rr][g] * (1.0f / float(kHidden)) + eps);
-            const float invQ = rsqrtf(ws->pleSumQry[rr][g] * (1.0f / float(kHidden)) + eps);
+            const float invK = rsqrtf(LoadPleSum(&ws->pleSumKey[rr][g], ws->plePartials[rr][g].key, lane) * (1.0f / float(kHidden)) + eps);
+            const float invQ = rsqrtf(LoadPleSum(&ws->pleSumQry[rr][g], ws->plePartials[rr][g].query, lane) * (1.0f / float(kHidden)) + eps);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
             const float2 knqn = __fmul2_rn(__fmul2_rn(make_float2(keyIn[idx],hyperInOut[idx]),
                 make_float2(invK,invQ)),make_float2(__ldg(normKeyW+ch),__ldg(normQryW+ch)));
@@ -8733,13 +8766,13 @@ void Qwen4Sm70PleTailFusedKernel(
 #endif
 #pragma unroll
             for (int d = 16; d > 0; d >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, d);
-            if (lane == 0) atomicAdd(&ws->pleDot[rr][g], dot);
+            if (lane == 0) StorePlePartial(&ws->pleDot[rr][g], ws->plePartials[rr][g].dot, bid, dot);
         }
     }
     GridBarrier64(&ws->barrierCounter, &ws->barrierSense, localSense);
 
     // Reset Phase 1 accumulators for next call!
-    if (bid == 0 && tid < 32) {
+    if (!kOrderedPleTail && bid == 0 && tid < 32) {
         ws->pleSumKey[tid >> 2][tid & 3] = 0.0f;
         ws->pleSumQry[tid >> 2][tid & 3] = 0.0f;
     }
@@ -8750,14 +8783,14 @@ void Qwen4Sm70PleTailFusedKernel(
         const int rr = warp;
 #pragma unroll
         for (int g = 0; g < 4; ++g) {
-            float gate = ws->pleDot[rr][g] * invSqrtH;
+            float gate = LoadPleSum(&ws->pleDot[rr][g], ws->plePartials[rr][g].dot, lane) * invSqrtH;
             if (gate != 0.0f) gate = copysignf(sqrtf(fmaxf(fabsf(gate), 1e-6f)), gate);
             const float prob = 1.0f / (1.0f + expf(-gate));
             const float gv = valIn[size_t(rr) * kHidden + cBase + lane] * prob;
             float sg = gv * gv;
 #pragma unroll
             for (int d = 16; d > 0; d >>= 1) sg += __shfl_xor_sync(0xffffffffu, sg, d);
-            if (lane == 0) atomicAdd(&ws->pleSumGated[rr][g], sg);
+            if (lane == 0) StorePlePartial(&ws->pleSumGated[rr][g], ws->plePartials[rr][g].gated, bid, sg);
         }
     }
     GridBarrier64(&ws->barrierCounter, &ws->barrierSense, localSense);
@@ -8772,10 +8805,10 @@ void Qwen4Sm70PleTailFusedKernel(
         float gated[8];
         float normed[8];
         for (int r = 0; r < rows; ++r) {
-            float gate = ws->pleDot[r][g] * invSqrtH;
+            float gate = LoadPleSum(&ws->pleDot[r][g], ws->plePartials[r][g].dot, lane) * invSqrtH;
             if (gate != 0.0f) gate = copysignf(sqrtf(fmaxf(fabsf(gate), 1e-6f)), gate);
             const float prob = 1.0f / (1.0f + expf(-gate));
-            const float invG = rsqrtf(ws->pleSumGated[r][g] * (1.0f / float(kHidden)) + eps);
+            const float invG = rsqrtf(LoadPleSum(&ws->pleSumGated[r][g], ws->plePartials[r][g].gated, lane) * (1.0f / float(kHidden)) + eps);
             const float gv = valIn[size_t(r) * kHidden + (ch & (kHidden - 1))] * prob;
             const float nv = gv * invG * nwConv;
             gated[r] = gv;

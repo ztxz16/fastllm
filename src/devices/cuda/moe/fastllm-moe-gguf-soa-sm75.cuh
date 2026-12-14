@@ -1247,15 +1247,16 @@ __device__ __forceinline__ void BuildMoeSoaLptGroups(
     int experts, int routes,
     MoeSoaLptGroups *__restrict__ grp) {
     const int tid = int(threadIdx.x); // 0..255
-    __shared__ int sCount[256];
+    // Two masks cover eight tokens with eight distinct top-k routes each.
+    // Keep each expert's tail tile independent of warp arrival order.
+    __shared__ unsigned sRoutes[2][256];
     __shared__ int sRouteExp[64];
     __shared__ int sPosInBucket[256];
     __shared__ int sExpToGroup[256];
     __shared__ int sBucketCount[9];
     __shared__ int sBucketOff[9];
-    __shared__ int sGroupFill[64];
 
-    sCount[tid] = 0;
+    sRoutes[0][tid] = sRoutes[1][tid] = 0;
     if (tid < 9) sBucketCount[tid] = 0;
     if (tid < 64) {
         int e = -1;
@@ -1266,17 +1267,16 @@ __device__ __forceinline__ void BuildMoeSoaLptGroups(
             }
         }
         sRouteExp[tid] = e;
-        sGroupFill[tid] = 0;
     }
     __syncthreads();
 
     if (tid < routes) {
         const int e = sRouteExp[tid];
-        if (e >= 0) atomicAdd(&sCount[e], 1);
+        if (e >= 0) atomicOr(&sRoutes[tid >> 5][e], 1u << (tid & 31));
     }
     __syncthreads();
 
-    const int c = (tid < experts) ? sCount[tid] : 0;
+    const int c = __popc(sRoutes[0][tid]) + __popc(sRoutes[1][tid]);
     if (c >= 1 && c <= 8) {
         sPosInBucket[tid] = atomicAdd(&sBucketCount[c], 1);
     }
@@ -1305,7 +1305,9 @@ __device__ __forceinline__ void BuildMoeSoaLptGroups(
         const int e = sRouteExp[tid];
         if (e >= 0) {
             const int g = sExpToGroup[e];
-            const int k = atomicAdd(&sGroupFill[g], 1);
+            const unsigned earlier = (1u << (tid & 31)) - 1;
+            const int k = __popc(sRoutes[tid >> 5][e] & earlier) +
+                          (tid >= 32 ? __popc(sRoutes[0][e]) : 0);
             if (k < 8) grp->slot[g][k] = uint8_t(tid);
         }
     }
@@ -1322,7 +1324,7 @@ __global__ void __launch_bounds__(512, 1) Sm75SingleRowSliceMoeKernel(
     const float *__restrict__ scores,
     const block_q8_1 *__restrict__ x_tok,
     float clamp_limit,
-    float *__restrict__ out_f32) {
+    float *__restrict__ partials) {
     static_assert(IsSoaMoeType(GU_T) && IsSoaMoeType(DN_T));
     constexpr bool kSameFmt = (GU_T == DN_T);
     constexpr int kGridGu = MoeSoaTraits<GU_T>::kGridWords;
@@ -1445,14 +1447,14 @@ __global__ void __launch_bounds__(512, 1) Sm75SingleRowSliceMoeKernel(
         const DnRaw<DN_T> nxt_dn = LoadDnRaw<DN_T>(dn_base + t64_1, lr64, d_ptr, row_1);
         float acc[1];
         EvalDnRaw<DN_T, 1>(cur_dn, s_dn_grid, s_hq4, s_hd, 0, 1, kSliceSb * 2, kSliceSb, acc, s_hs);
-        atomicAdd(out_f32 + row_0, rw * acc[0]);
+        partials[(route * 8 + sl) * kDModel + row_0] = rw * acc[0];
         row_0 = row_1;
         cur_dn = nxt_dn;
     }
     {
         float acc[1];
         EvalDnRaw<DN_T, 1>(cur_dn, s_dn_grid, s_hq4, s_hd, 0, 1, kSliceSb * 2, kSliceSb, acc, s_hs);
-        atomicAdd(out_f32 + row_0, rw * acc[0]);
+        partials[(route * 8 + sl) * kDModel + row_0] = rw * acc[0];
     }
 }
 
@@ -1465,7 +1467,7 @@ Sm75PersistentSliceMoeNWKernel(
     const float *__restrict__ scores,
     const block_q8_1 *__restrict__ x_tok,
     float clamp_limit,
-    float *__restrict__ out_f32) {
+    float *__restrict__ partials) {
     static_assert(IsSoaMoeType(GU_T) && IsSoaMoeType(DN_T));
     static_assert(WARPS == 8 || WARPS == 16);
     static_assert(MAX_M == 2 || MAX_M == 4);
@@ -1643,17 +1645,17 @@ Sm75PersistentSliceMoeNWKernel(
                 }
                 __syncthreads();
 
-                // Phase 2: pipelined slice-rotated Down projection -> atomicAdd into out_f32
-                int tok_r[M_TOK];
+                // Phase 2: pipelined slice-rotated Down projection -> each slice owns a private FP32 row
+                int route_r[M_TOK];
                 float rw_r[M_TOK];
 #pragma unroll
                 for (int t = 0; t < M_TOK; ++t) {
                     if (M_TOK < 4 || t < active_m) {
                         const int slot_t = int(grp->slot[g_idx][m_off + t]);
-                        tok_r[t] = slot_t >> 3;
+                        route_r[t] = slot_t;
                         rw_r[t] = scores[slot_t];
                     } else {
-                        tok_r[t] = 0;
+                        route_r[t] = 0;
                         rw_r[t] = 0.0f;
                     }
                 }
@@ -1667,7 +1669,7 @@ Sm75PersistentSliceMoeNWKernel(
 #pragma unroll
                     for (int t = 0; t < M_TOK; ++t) {
                         if (M_TOK < 4 || t < active_m) {
-                            atomicAdd(out_f32 + size_t(tok_r[t]) * kDModel + row_out, rw_r[t] * acc[t]);
+                            partials[(route_r[t] * 8 + sl) * kDModel + row_out] = rw_r[t] * acc[t];
                         }
                     }
                 };
@@ -1716,7 +1718,7 @@ template <int GU_T, int DN_T, int WARPS, int MAX_M>
 inline void LaunchPersistentNWTyped(
     const uint8_t *const *table, MoeSoaLptGroups *grp,
     const float *scores, const block_q8_1 *x_tok,
-    float clamp_limit, float *out_f32, int rows, cudaStream_t st) {
+    float clamp_limit, float *partials, int rows, cudaStream_t st) {
     static thread_local int carvedDevice = -1;
     auto k = Sm75PersistentSliceMoeNWKernel<GU_T, DN_T, WARPS, MAX_M>;
     const int device = FastllmCudaGetDevice();
@@ -1728,7 +1730,7 @@ inline void LaunchPersistentNWTyped(
     const int max_tasks = rows * 64;
     const int ctasPerSm = (WARPS == 16) ? 1 : 2;
     const int grid = std::min(sms * ctasPerSm, max_tasks);
-    k<<<unsigned(grid), dim3(32, WARPS), 0, st>>>(table, grp, scores, x_tok, clamp_limit, out_f32);
+    k<<<unsigned(grid), dim3(32, WARPS), 0, st>>>(table, grp, scores, x_tok, clamp_limit, partials);
 }
 
 // Instantiate the valid gate/down combinations once, independently of the
@@ -1745,21 +1747,56 @@ inline bool DispatchIq(int type, const Launch &launch) {
     }
 }
 
+// A route has eight down-projection slices. Reducing floating-point
+// contributions in CTA completion order perturbs later Q8 rounding and top-k.
+// Use the original top-k slot, independent of the persistent scheduling order.
+inline size_t SlicePartialBytes(int rows) {
+    return size_t(rows) * 8 * 8 * kDModel * sizeof(float);
+}
+
+__global__ void ReduceMoeSlices(const uint8_t *const *__restrict__ table,
+                               const int32_t *__restrict__ indices,
+                               const float *__restrict__ partials, float *output) {
+    const int row = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int route = threadIdx.y;
+    const int col = blockIdx.x * 32 + lane;
+    const int slot = row * 8 + route;
+    const int expert = indices[slot];
+    __shared__ float sums[8][32];
+    float value = 0.0f;
+    if (unsigned(expert) < kMaxExperts && table[2 * expert] && table[2 * expert + 1]) {
+#pragma unroll
+        for (int slice = 0; slice < 8; ++slice)
+            value += partials[(slot * 8 + slice) * kDModel + col];
+    }
+    sums[route][lane] = value;
+    __syncthreads();
+    if (!route) {
+        const int idx = row * kDModel + col;
+        float total = output[idx];
+#pragma unroll
+        for (int r = 0; r < 8; ++r) total += sums[r][lane];
+        output[idx] = total;
+    }
+}
+
 inline bool LaunchPersistentSliceMoe(
     int gateType, int downType, const uint8_t *const *table, MoeSoaLptGroups *grp,
     const int32_t *indices, const float *scores, const block_q8_1 *x_tok,
-    float clamp_limit, float *out_f32, int rows, cudaStream_t st) {
+    float clamp_limit, float *partials, float *output, int rows, cudaStream_t st) {
     auto launch = [&](auto gate, auto down) {
         constexpr int G = decltype(gate)::value;
         constexpr int D = decltype(down)::value;
         if (rows == 1) {
             Sm75SingleRowSliceMoeKernel<G, D><<<64, dim3(32, 16), 0, st>>>(
-                table, indices, scores, x_tok, clamp_limit, out_f32);
+                table, indices, scores, x_tok, clamp_limit, partials);
         } else if (rows == 2) {
-            LaunchPersistentNWTyped<G, D, 16, 2>(table, grp, scores, x_tok, clamp_limit, out_f32, rows, st);
+            LaunchPersistentNWTyped<G, D, 16, 2>(table, grp, scores, x_tok, clamp_limit, partials, rows, st);
         } else {
-            LaunchPersistentNWTyped<G, D, 8, 4>(table, grp, scores, x_tok, clamp_limit, out_f32, rows, st);
+            LaunchPersistentNWTyped<G, D, 8, 4>(table, grp, scores, x_tok, clamp_limit, partials, rows, st);
         }
+        ReduceMoeSlices<<<dim3(kDModel / 32, rows), dim3(32, 8), 0, st>>>(table, indices, partials, output);
         return true;
     };
     if (gateType == kTypeIQ1M)
