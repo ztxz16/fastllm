@@ -102,20 +102,24 @@ void AttentionPartialsTC(Batch batch, Geometry g, const T * __restrict__ query,
     }
 
     __shared__ __align__(16) uint4 sKV[2][16][D / 8];
-    // Skew the reduction and probability rows on Ada only. Keep the
-    // original shared-memory footprint on other architectures.
-    constexpr int pad = __CUDA_ARCH__ == 890 ? 1 : 0;
-    __shared__ float sRed[WARPS][16][H + pad];
-    __shared__ float sScores[H][Chunk + pad];
-    __shared__ T     sProb[H][Chunk + 8 * pad];
+    constexpr bool warpKV = __CUDA_ARCH__ == 1200 && D == 256 && H == 8 && Chunk == 128 &&
+                            Packed == 0 && std::is_same_v<T, half>;
+    // With eight heads each warp stores four adjacent scores per head.
+    // Skew rows by four FP32 values to spread these stores across all 32 banks.
+    constexpr int adaPad = __CUDA_ARCH__ == 890 ? 1 : 0;
+    __shared__ float sRed[WARPS][16][H + adaPad];
+    __shared__ float sScores[H][Chunk + (warpKV ? 4 : adaPad)];
+    __shared__ T     sProb[H][Chunk + (warpKV ? 8 : 8 * adaPad)];
 
     auto loadTile = [&](const Row *ptrs, int tBase, int buf) {
         constexpr int TOTAL_VECS = 16 * (D / 8);
         constexpr int COLS8 = D / 8;
 #pragma unroll
         for (int idx = tid; idx < TOTAL_VECS; idx += 128) {
-            const int rr = idx / COLS8;
-            const int c8 = idx % COLS8;
+            // Each SM120 warp copies the same 64 columns that its ldmatrix
+            // consumes, with eight lanes per 128-byte segment.
+            const int rr = warpKV ? (idx / 128) * 4 + lane / 8 : idx / COLS8;
+            const int c8 = warpKV ? warp * 8 + lane % 8 : idx % COLS8;
             const int t = tBase + rr;
             const Row base = ptrs[t];
             auto &dst = sKV[buf][rr][QsaSwizzle8(rr, c8)];
@@ -238,7 +242,10 @@ void AttentionPartialsTC(Batch batch, Geometry g, const T * __restrict__ query,
         } else {
             if constexpr (!Packed) asm volatile("cp.async.wait_group 0;\n" ::: "memory");
         }
-        __syncthreads();
+        // The first tile needs all warps' probabilities. Later V tiles are
+        // warp-local, including the barrier before reusing a buffer.
+        if (warpKV && tt != 0) __syncwarp();
+        else __syncthreads();
 
         uint32_t pFrag[N_TILES][2];
 #pragma unroll
@@ -261,11 +268,15 @@ void AttentionPartialsTC(Batch batch, Geometry g, const T * __restrict__ query,
                 E::Mma16x8x16(outAcc[mt][nt], a0, a1, a2, a3, pFrag[nt][0], pFrag[nt][1]);
             }
         }
-        if (tt + 1 < T_TILES) __syncthreads();
+        if (tt + 1 < T_TILES) {
+            if constexpr (warpKV) __syncwarp();
+            else __syncthreads();
+        }
     }
 
     __syncthreads();
-    constexpr int OUT_STRIDE = pad && H * (D + 4) * sizeof(float) <= sizeof(sKV) ? D + 4 : D;
+    constexpr int outPad = warpKV ? 8 : 4 * adaPad;
+    constexpr int OUT_STRIDE = H * (D + outPad) * sizeof(float) <= sizeof(sKV) ? D + outPad : D;
     float (*sOut)[OUT_STRIDE] = reinterpret_cast<float (*)[OUT_STRIDE]>(&sKV[0][0][0]);
 #pragma unroll
     for (int mt = 0; mt < M_TILES; ++mt) {

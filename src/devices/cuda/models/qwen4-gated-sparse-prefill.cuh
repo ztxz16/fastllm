@@ -735,7 +735,7 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
         uint8_t * __restrict__ quantOut = nullptr, float * __restrict__ scalesOut = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #if __CUDA_ARCH__ == 1200
-    constexpr bool warpPlan = !FP8 && FusedGate && QuantFp8;
+    constexpr bool warpPlan = FusedGate && std::is_same_v<T, half>;
 #else
     constexpr bool warpPlan = Pipeline;
 #endif
@@ -853,24 +853,31 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
         }
         auto *shV = Pipeline ? shQ + 32 : shKV;
         const uint32_t warpBitMask = 0x03030303u << (warp * 2);
-        auto issueHalf = [&](bool isVal, int sStart, uint64_t laneOff, unsigned validPages) {
-            const T *basePtr = static_cast<const T *>(isVal ? value : key);
+        auto stagePages = [&](bool isVal, int sStart, uint64_t laneOff, unsigned validPages) {
+            const void *base = isVal ? value : key;
 #pragma unroll
             for (int ds = 0; ds < 4; ++ds) {
                 const int s = sStart + ds;
                 const int r = s * 4 + kvRowOff;
                 const bool valid = (validPages & (1u << s)) != 0;
                 const uint64_t off = __shfl_sync(0xffffffffu, laneOff, s) + kvCol;
-                const T *ptr = valid ? (basePtr + off) : basePtr;
-                CpAsync16Cg(&(isVal ? shV : shKV)[r][SwizzleCol8(r, kvCol8) << 3], ptr, valid);
+                T *dst = &(isVal ? shV : shKV)[r][SwizzleCol8(r, kvCol8) << 3];
+                if constexpr (FP8) {
+                    // Expand packed KV before publishing it to the MMA readers.
+                    *reinterpret_cast<uint4 *>(dst) = valid ? address.LoadVector8<true>(base, off)
+                                                            : make_uint4(0, 0, 0, 0);
+                } else {
+                    const T *src = static_cast<const T *>(base);
+                    CpAsync16Cg(dst, valid ? src + off : src, valid);
+                }
             }
-            CpAsyncCommitGroup();
+            if constexpr (!FP8) CpAsyncCommitGroup();
         };
         LanePage current = readPage(0);
         if (pageCount > 0) {
             const unsigned v0 = __ballot_sync(0xffffffffu, current.valid);
-            issueHalf(false, 0, current.key, v0);
-            issueHalf(false, 4, current.key, v0);
+            stagePages(false, 0, current.key, v0);
+            stagePages(false, 4, current.key, v0);
         }
         for (int pBase = 0; pBase < pageCount; pBase += 8) {
             const uint32_t laneMask = current.mask;
@@ -888,11 +895,11 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
             // Stage V while computing QK. Each wait and CTA barrier also
             // protects the previous tile from reuse by the next copy.
             if constexpr (Pipeline) CpAsyncWaitGroup<0>();
-            else CpAsyncWaitGroup<1>();
+            else if constexpr (!FP8) CpAsyncWaitGroup<1>();
             __syncthreads();
             if constexpr (Pipeline) {
-                issueHalf(true, 0, laneVal, validPages);
-                issueHalf(true, 4, laneVal, validPages);
+                stagePages(true, 0, laneVal, validPages);
+                stagePages(true, 4, laneVal, validPages);
             }
             if (Pipeline || hasLo) {
                 constexpr int Unroll = Pipeline ? 16 : 2;
@@ -918,8 +925,8 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
             }
             if constexpr (!Pipeline) {
                 __syncthreads();
-                issueHalf(true, 0, laneVal, validPages);
-                CpAsyncWaitGroup<1>();
+                stagePages(true, 0, laneVal, validPages);
+                if constexpr (!FP8) CpAsyncWaitGroup<1>();
                 __syncthreads();
                 if (hasHi) {
 #pragma unroll 2
@@ -932,7 +939,7 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
                     }
                 }
                 __syncthreads();
-                issueHalf(true, 4, laneVal, validPages);
+                stagePages(true, 4, laneVal, validPages);
             }
 
             const bool hasNext = (pBase + 8 < pageCount);
@@ -1012,11 +1019,11 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
             }
 
             if constexpr (Pipeline) CpAsyncWaitGroup<0>();
-            else CpAsyncWaitGroup<1>();
+            else if constexpr (!FP8) CpAsyncWaitGroup<1>();
             __syncthreads();
             if (Pipeline && hasNext) {
-                issueHalf(false, 0, current.key, nextValid);
-                issueHalf(false, 4, current.key, nextValid);
+                stagePages(false, 0, current.key, nextValid);
+                stagePages(false, 4, current.key, nextValid);
             }
             if (Pipeline || ((any0 || any1) && hasLo)) {
                 const int vr = vLdRow;
@@ -1039,9 +1046,9 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
             if constexpr (!Pipeline) {
                 __syncthreads();
                 if (hasNext) {
-                    issueHalf(false, 0, current.key, nextValid);
-                    CpAsyncWaitGroup<1>();
-                } else {
+                    stagePages(false, 0, current.key, nextValid);
+                    if constexpr (!FP8) CpAsyncWaitGroup<1>();
+                } else if constexpr (!FP8) {
                     CpAsyncWaitGroup<0>();
                 }
                 __syncthreads();
@@ -1066,17 +1073,12 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
             }
             if constexpr (!Pipeline) {
                 __syncthreads();
-                if (hasNext) issueHalf(false, 4, current.key, nextValid);
+                if (hasNext) stagePages(false, 4, current.key, nextValid);
             }
         }
     } else {
         for (int pBase = 0; pBase < pageCount; pBase += 8) {
             int tokIds[8];
-            auto lookupValue = [&](int s, bool &valid) -> uint64_t {
-                const int tok = tokIds[s];
-                valid = unsigned(tok) < unsigned(keyLen);
-                return valid ? resolveOff(true, tok) + kvCol : 0;
-            };
 #pragma unroll
             for (int s = 0; s < 8; ++s) {
                 const int r = s * 4 + kvRowOff;
@@ -1102,6 +1104,11 @@ __global__ __launch_bounds__(128, 2) void UnionPage4FullDSm80(
             }
             __syncthreads();
 
+            auto lookupValue = [&](int s, bool &valid) -> uint64_t {
+                const int tok = tokIds[s];
+                valid = unsigned(tok) < unsigned(keyLen);
+                return valid ? resolveOff(true, tok) + kvCol : 0;
+            };
             float qk[4][4];
 #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {

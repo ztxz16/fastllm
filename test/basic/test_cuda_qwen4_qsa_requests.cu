@@ -357,21 +357,29 @@ static void CheckFp4SnapshotCopy() {
     }
 }
 
-static void CheckFp4Prefill() {
+static void CheckPackedPrefill(DataType packed, bool gated) {
     constexpr int rows = 1024, heads = 8, dim = 256, width = 513, pageLen = 17, pages = 63;
     Data query(FLOAT16, {heads, rows, dim}), indices(INT32, {rows, width});
     Allocate(query);
     Upload(query, Random(query.Count(0), 194, true));
     Allocate(indices);
     std::vector<int> ids(rows * width);
-    for (int i = 0; i < rows * width; ++i) ids[i] = (17 * (i % width) + i / width) % (pages * pageLen);
+    // Repeated IDs select the per-row fallback. For the gated path use
+    // distinct IDs so the eight-query page plan can be consumed directly.
+    const int step = gated ? 1 : pageLen;
+    for (int i = 0; i < rows * width; ++i) ids[i] = (step * (i % width) + i / width) % (pages * pageLen);
     Cuda(cudaMemcpy(indices.cudaData, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
 
     Data expected(FLOAT16, query.dims), actual(FLOAT16, query.dims);
     Allocate(expected);
     Allocate(actual);
+    Data gate(FLOAT16, {1, rows, heads * dim}), gatedRef(FLOAT16);
+    if (gated) {
+        Allocate(gate);
+        Upload(gate, Random(gate.Count(0), 211, true));
+    }
     // Use independently rounded FP16 values as the oracle for the packed prefill path.
-    for (auto type : {FLOAT16, FP4_E2M1}) {
+    for (auto type : {FLOAT16, packed}) {
         PagedCacheManager keys, values;
         Data k(type, {1, pages * pageLen, dim}), v(type, k.dims);
         for (auto *view : {&k, &v}) {
@@ -382,7 +390,10 @@ static void CheckFp4Prefill() {
             pool.Resize({pages, pageLen, 1, dim});
             Allocate(pool);
             auto input = Random(pool.Count(0), isKey ? 171 : 189, true);
-            if (type == FLOAT16) RoundFp4(input.data(), input.size());
+            if (type == FLOAT16) {
+                if (packed == FP4_E2M1) RoundFp4(input.data(), input.size());
+                else for (float &v : input) v = float(__nv_fp8_e4m3(v));
+            }
             Upload(pool, input);
             std::vector<int> table(pages);
             for (int i = 0; i < pages; ++i) table[i] = isKey ? pages - 1 - i : (i + 1) % pages;
@@ -394,14 +405,24 @@ static void CheckFp4Prefill() {
             view->pagedKVCacheData = &pool;
             view->pageLen = pageLen;
         }
-        Check(FastllmCudaQwen4SparsePrefill(query, k, v, indices, type == FLOAT16 ? expected : actual,
-                                            heads, 1.f / std::sqrt(float(dim))), "packed prefill dispatch");
+        const float scale = 1.f / std::sqrt(float(dim));
+        if (gated && type == packed) {
+            Check(FastllmCudaQwen4GatedSparsePrefill(query, k, v, indices, gate, actual, scale), "gated packed prefill");
+        } else {
+            Check(FastllmCudaQwen4SparsePrefill(query, k, v, indices, type == FLOAT16 ? expected : actual,
+                                                heads, scale), "packed prefill dispatch");
+        }
     }
-    std::vector<half> result(expected.Count(0));
-    Cuda(cudaMemcpy(result.data(), expected.cudaData, result.size() * sizeof(half), cudaMemcpyDeviceToHost));
+    if (gated) Check(FastllmCudaQwen4AttentionOutput(expected, gate, gatedRef), "reference output gate");
+    const auto &ref = gated ? gatedRef : expected;
+    Check(actual.dims == ref.dims, "packed prefill shape");
+    std::vector<half> result(ref.Count(0));
+    Cuda(cudaMemcpy(result.data(), ref.cudaData, result.size() * sizeof(half), cudaMemcpyDeviceToHost));
     std::vector<float> reference(result.begin(), result.end());
     const double error = Compare(actual, reference, 0.003, "packed prefill attention");
-    printf("PASS paged FP4 prefill versus independently dequantized FP16 L2=%g\n", error);
+    if (gated) Check(error == 0, "gated prefill differs from dequantized FP16");
+    printf("PASS paged FP%d prefill gated=%d versus dequantized FP16 L2=%g\n",
+           packed == FP4_E2M1 ? 4 : 8, gated, error);
 }
 
 int main(int argc,char**argv){try{
@@ -414,7 +435,7 @@ int main(int argc,char**argv){try{
     const int arch = FastllmCudaRuntimeArch();
     if (arch == 70 || arch >= 75) {
         CheckFp4SnapshotCopy();
-        CheckFp4Prefill();
+        CheckPackedPrefill(FP4_E2M1, false);
     }
     if (argc > 1 && std::string(argv[1]) == "--fp4-prefill") return 0;
     const bool reference = argc > 1 && std::string(argv[1]) == "--reference";
@@ -450,6 +471,18 @@ int main(int argc,char**argv){try{
     // then exercise top-k selection on a contiguous cache longer than its budget.
     Case(2,8,8,1,256,4,128,4,2048,true,56,false,FP8_E4M3);
     Case(1,1,8,1,256,4,128,4,128,false,132,false,FP8_E4M3);
+    if (arch == 120) {
+        CheckPackedPrefill(FP8_E4M3, true);
+        CheckPackedPrefill(FP4_E2M1, true);
+        for (bool paged : {false, true}) {
+            // Five splits of 8 warps consume 1280 rows per 32-lane offset batch.
+            // Replay across the refill boundary with unequal strides and remapped pages.
+            Case(1,1,16,2,256,4,128,4,2048,paged,1279,false,FLOAT16,0,GraphMode::Indirect);
+            // Indexed 128-token tiles with a partial tail and a batch crossing the index budget.
+            Case(1,2,16,2,256,4,128,4,2048,paged,8191,false,FLOAT16,0,GraphMode::Indexed);
+            Case(1,8,16,2,256,4,128,4,2048,paged,2045,false,FLOAT16,0,GraphMode::Indexed);
+        }
+    }
     // Indirect verification: fused attention, ragged MMA and one over-budget request.
     for (auto type : {FLOAT16, FP8_E4M3, FP4_E2M1}) {
         // Capture the indexed variant on short KV, then replay across the

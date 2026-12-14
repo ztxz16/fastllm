@@ -2474,9 +2474,29 @@ void Sm70QsaDenseAttnMerge256(
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
         float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
 
-        for (int t = tBegin + warp; t < tEnd; t += 8) {
+        const int first = tBegin + warp;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+        constexpr bool warpOffsets = KV == fastllm::FLOAT16;
+#else
+        constexpr bool warpOffsets = false;
+#endif
+        uint64_t keyRow = 0, valueRow = 0;
+        for (int t = first; t < tEnd; t += 8) {
+            // Resolve the next 32 KV rows in parallel. Each iteration consumes
+            // one lane's offsets in the original online softmax order.
+            const int slot = ((t - first) / 8) & 31;
+            if constexpr (warpOffsets) {
+                const int next = t + lane * 8;
+                if (slot == 0 && next < tEnd) {
+                    keyRow = r.address.Offset(false, kvHead, next, r.keyStride);
+                    valueRow = r.address.Offset(true, kvHead, next, r.valueStride);
+                }
+            }
             auto load = [&](bool value, const half *base, uint64_t stride) {
-                if constexpr (KV == fastllm::FP4_E2M1) {
+                if constexpr (warpOffsets) {
+                    const auto offset = __shfl_sync(0xffffffffu, value ? valueRow : keyRow, slot);
+                    return __ldg(reinterpret_cast<const uint4 *>(base + offset + dBase));
+                } else if constexpr (KV == fastllm::FP4_E2M1) {
                     return r.address.ReadFp4Row(value, base, kvHead, t, stride).Load8(dBase);
                 } else {
                     const auto offset = r.address.Offset(value, kvHead, t, stride) + dBase;
