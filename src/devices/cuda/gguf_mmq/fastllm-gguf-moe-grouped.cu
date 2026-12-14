@@ -63,6 +63,10 @@ void LaunchColdMmqStreamKCompactHalf(
     if (type == GGML_TYPE_Q4_K) dispatch(std::integral_constant<ggml_type, GGML_TYPE_Q4_K>{});
     else if (type == GGML_TYPE_Q5_K) dispatch(std::integral_constant<ggml_type, GGML_TYPE_Q5_K>{});
     else if (type == GGML_TYPE_Q6_K) dispatch(std::integral_constant<ggml_type, GGML_TYPE_Q6_K>{});
+    else if (type == GGML_TYPE_IQ1_M) dispatch(std::integral_constant<ggml_type, GGML_TYPE_IQ1_M>{});
+    else if (type == GGML_TYPE_IQ2_XXS) dispatch(std::integral_constant<ggml_type, GGML_TYPE_IQ2_XXS>{});
+    else if (type == GGML_TYPE_IQ2_XS) dispatch(std::integral_constant<ggml_type, GGML_TYPE_IQ2_XS>{});
+    else if (type == GGML_TYPE_IQ2_S) dispatch(std::integral_constant<ggml_type, GGML_TYPE_IQ2_S>{});
     else if (type == GGML_TYPE_IQ3_S) dispatch(std::integral_constant<ggml_type, GGML_TYPE_IQ3_S>{});
     else if (type == GGML_TYPE_IQ3_XXS) dispatch(std::integral_constant<ggml_type, GGML_TYPE_IQ3_XXS>{});
     else if (type == GGML_TYPE_IQ4_XS) dispatch(std::integral_constant<ggml_type, GGML_TYPE_IQ4_XS>{});

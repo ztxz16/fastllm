@@ -3,6 +3,7 @@
 #include "utils/hybrid_moe.h"
 #include "fastllm.h"
 #include "fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-cuda-gguf-projections.h"
 #include "devices/cuda/fastllm-cuda-moe-policy.h"
 #include "devices/cuda/fastllm-moe-prefetch.h"
 #include "devices/cuda/fastllm-moe-exchange.h"
@@ -14,6 +15,7 @@
 #include <cuda_bf16.h>
 #include "../../src/devices/cuda/moe/fastllm-moe-gguf-restore.cuh"
 #include "../../src/devices/cuda/fastllm-gguf-mmvq-dispatch.cuh"
+#include "../../src/devices/cuda/gguf_mmq/fastllm-gguf-w8a8.h"
 #include "cuda_delayed_down_upload.h"
 #include <algorithm>
 #include <chrono>
@@ -134,11 +136,15 @@ template<class T> static void CheckReference(ggml_type type, fastllm::DataType d
         const std::vector<std::vector<float>> &decoded,
         const std::vector<T> &x, const std::vector<float> &score,
         const std::vector<int32_t> &routes, const std::vector<T> &actual, bool gateQ8, bool downQ8,
-        const std::vector<T> &actualGate = {}) {
+        const std::vector<T> &actualGate = {}, const std::vector<float> &groupedQ8 = {}) {
         // MMQ changes the FP32 reduction order. A tiny activation difference
         // can cross a Q8 rounding boundary, so validate both stages separately:
         // CPU gate/up + SwiGLU, then CPU down using the validated GPU activation.
-        Require(actualGate.empty() || actualGate.size() == size_t(batch*topk*inter), "gate size mismatch");
+        const size_t gateSize = size_t(batch) * topk * inter;
+        Require(actualGate.empty() || actualGate.size() == gateSize, "gate size mismatch");
+        Require(groupedQ8.empty() || (downQ8 && inter % 32 == 0 && groupedQ8.size() == gateSize),
+                "invalid grouped Q8 reference");
+        const float gateTolerance = dtype == fastllm::FLOAT32 ? 0.0001f : dtype == fastllm::FLOAT16 ? 0.002f : 0.02f;
         std::vector<float> expected(batch * hidden), magnitude(batch * hidden);
         for (int r = 0; r < batch; ++r) for (int k = 0; k < topk; ++k) {
             const int e = routes[r * topk + k];
@@ -164,12 +170,10 @@ template<class T> static void CheckReference(ggml_type type, fastllm::DataType d
                 activated[i] = Cast<T>(gf / (1 + std::exp(-gf)) * uf);
                 if (!actualGate.empty()) {
                     const T observed = actualGate[(r*topk+k)*inter+i];
-                    const float tolerance = dtype == fastllm::FLOAT32 ? 0.0001f :
-                        dtype == fastllm::FLOAT16 ? 0.002f : 0.02f;
                     // A nearly cancelled dot can be amplified by the other
                     // SwiGLU factor. Bound FP32 reduction error in the two
                     // dots before comparing their nonlinear product.
-                    const double allowed = tolerance*std::max(1.0f, std::fabs(float(activated[i]))) +
+                    const double allowed = gateTolerance*std::max(1.0f, std::fabs(float(activated[i]))) +
                         8*std::numeric_limits<float>::epsilon() *
                         (std::fabs(uf)*gMagnitude + std::fabs(gf)*uMagnitude);
                     if (!std::isfinite(float(observed)) ||
@@ -183,7 +187,21 @@ template<class T> static void CheckReference(ggml_type type, fastllm::DataType d
                 }
             }
             std::vector<float> midQ8;
-            if (downQ8) midQ8 = Q8Reference(activated.data(), inter);
+            if (!groupedQ8.empty()) {
+                // A fused MMQ gate leaves only Q8 in scratch. Check each
+                // decoded value within half a quantization step plus FP16
+                // scale rounding, then independently project that exact Q8.
+                auto first = groupedQ8.begin() + (r * topk + k) * inter;
+                midQ8.assign(first, first + inter);
+                for (int b = 0; b < inter; b += 32) {
+                    float peak = 0;
+                    for (int i = b; i < b + 32; ++i) peak = std::max(peak, std::fabs(float(activated[i])));
+                    const float rounding = peak * (0.5f / 127 + 0.0005f) + 127 * 0x1p-25f;
+                    for (int i = b; i < b + 32; ++i)
+                        Require(std::fabs(midQ8[i] - float(activated[i])) <= rounding + gateTolerance * std::max(1.f, peak),
+                                "grouped Q8 activation disagrees with decoded gate/up");
+                }
+            } else if (downQ8) midQ8 = Q8Reference(activated.data(), inter);
             for (int h = 0; h < hidden; ++h) {
                 double sum = 0;
                 for (int c = 0; c < inter; ++c)
@@ -634,8 +652,9 @@ template<class T> static void RunSubwarp(ggml_type type, ggml_type downType,
         // adaptive CPU/GPU split. Each graph contains the same 32 MoE calls.
         constexpr int unroll = 32, repeats = 20;
         cudaEvent_t begin, end; Cuda(cudaEventCreate(&begin)); Cuda(cudaEventCreate(&end));
-        for (const char *mode : {"0", "1"}) {
-            view.exactSubwarp = std::strcmp(mode, "1") == 0; compute();
+        for (bool mode : {false, true}) {
+            view.exactSubwarp = mode;
+            compute();
             Cuda(cudaStreamSynchronize(cudaStreamPerThread));
             Cuda(cudaStreamBeginCapture(cudaStreamPerThread,cudaStreamCaptureModeThreadLocal));
             for (int i = 0; i < unroll; ++i) compute();
@@ -646,7 +665,7 @@ template<class T> static void RunSubwarp(ggml_type type, ggml_type downType,
             for (int i = 0; i < repeats; ++i) Cuda(cudaGraphLaunch(exec,cudaStreamPerThread));
             Cuda(cudaEventRecord(end,cudaStreamPerThread)); Cuda(cudaEventSynchronize(end));
             float ms; Cuda(cudaEventElapsedTime(&ms,begin,end));
-            std::printf("BENCH subwarp gate=%d down=%d rows=%d numa=%d mode=%s us=%.4f\n",
+            std::printf("BENCH subwarp gate=%d down=%d rows=%d numa=%d mode=%d us=%.4f\n",
                 type,downType,rows,int(numa),mode,ms*1000/(unroll*repeats));
             Cuda(cudaGraphExecDestroy(exec)); Cuda(cudaGraphDestroy(graph));
         }
@@ -863,6 +882,42 @@ template<class T> static void RunRoutedBatch(ggml_type gateType, ggml_type downT
                 rows, gateType, downType, dtype, int(numa));
 }
 
+// For the small grouped fixtures below, down uses the MMQ D4 layout
+// (four FP16-rounded scales followed by four 32-element signed blocks).
+static std::vector<float> ReadGroupedQ8(const fastllm::Data &workspace, int rows, int hidden, int inter,
+                                        int experts, int topk, const std::vector<int32_t> &routes) {
+    if (rows <= 32) return {};
+    struct Block { float scale[4]; int8_t q[128]; };
+    const auto w = FastllmCudaGGUFExpertGroupsView(workspace.cudaData, rows, hidden, inter, experts, topk);
+    std::vector<int> positions(routes.size());
+    std::vector<Block> blocks(size_t(w.capacity) * ((inter + 127) / 128));
+    Cuda(cudaMemcpy(positions.data(), w.routeGroups, positions.size() * sizeof(int), cudaMemcpyDeviceToHost));
+    Cuda(cudaMemcpy(blocks.data(), w.activationScratch, blocks.size() * sizeof(Block), cudaMemcpyDeviceToHost));
+    std::vector<float> values(routes.size() * inter);
+    for (size_t i = 0; i < routes.size(); ++i) {
+        const int p = positions[i];
+        if (routes[i] < 0 || routes[i] >= experts) {
+            Require(p == -1, "invalid route admitted to MMQ group");
+            continue;
+        }
+        Require(p >= 0 && p < w.capacity, "invalid MMQ group position");
+        for (int c = 0; c < inter; ++c) {
+            const auto &b = blocks[(c / 128) * w.capacity + p];
+            values[i * inter + c] = b.scale[(c / 32) % 4] * b.q[c % 128];
+        }
+    }
+    return values;
+}
+
+// Grouped kernels can use a one-element gate placeholder. KBatch may skip it entirely.
+template<class T> static std::vector<T> ReadResidentGate(const fastllm::Data &gate, size_t count) {
+    if (!gate.cudaData || gate.GetBytes() == sizeof(T)) return {};
+    Require(gate.GetBytes() == count * sizeof(T), "unexpected resident gate size");
+    std::vector<T> values(count);
+    Cuda(cudaMemcpy(values.data(), gate.cudaData, gate.GetBytes(), cudaMemcpyDeviceToHost));
+    return values;
+}
+
 template<class T> static void RunResident(ggml_type type, fastllm::DataType dtype,
                                         int device, int hidden = 256, int inter = 256, int batch = 1,
                                         ggml_type downType = GGML_TYPE_Q2_0) {
@@ -900,8 +955,8 @@ template<class T> static void RunResident(ggml_type type, fastllm::DataType dtyp
     input.dataType = fastllm::INT32;
     Require(!launch() && !output.cudaData, "unsupported resident activation modified output");
     input.dataType = dtype;
-    input.Resize({4097, hidden});
-    Require(!launch(), "oversized batch admitted to resident kernel");
+    input.Resize({batch, hidden - 1});
+    Require(!launch() && !output.cudaData, "resident kernel accepted mismatched input width");
     input.Resize({batch, hidden});
     // Cold graph capture must reject before allocating/uploading metadata.
     cudaGraph_t cold{};
@@ -912,6 +967,13 @@ template<class T> static void RunResident(ggml_type type, fastllm::DataType dtyp
     const auto stages = ExpectedStages(type, downType, batch, true);
     cudaGraph_t graph{}; cudaGraphExec_t exec{};
     std::vector<int32_t> routes(batch*topk);
+    std::vector<T> actual(batch*hidden);
+    auto check = [&](int pass) {
+        Cuda(cudaMemcpy(actual.data(), output.cudaData, actual.size()*sizeof(T), cudaMemcpyDeviceToHost));
+        CheckReference(type, dtype, pass, batch, hidden, inter, topk, decoded, x, score, routes,
+                       actual, stages.gate, stages.down, ReadResidentGate<T>(gate, batch*topk*inter),
+                       ReadGroupedQ8(workspace, batch, hidden, inter, experts, topk, routes));
+    };
     for (int pass = 0; pass < 5; ++pass) {
         for (int k = 0; k < batch*topk; ++k) routes[k] = (7*pass+k)%experts;
         if (batch > 32 && pass == 1) std::fill(routes.begin(), routes.end(), 0);
@@ -931,13 +993,7 @@ template<class T> static void RunResident(ggml_type type, fastllm::DataType dtyp
             Cuda(cudaGraphLaunch(exec, cudaStreamPerThread));
         }
         Cuda(cudaStreamSynchronize(cudaStreamPerThread));
-        std::vector<T> actual(batch*hidden);
-        Cuda(cudaMemcpy(actual.data(), output.cudaData, actual.size()*sizeof(T), cudaMemcpyDeviceToHost));
-        std::vector<T> actualGate(batch*topk*inter);
-        if (!actualGate.empty()) Cuda(cudaMemcpy(actualGate.data(), gate.cudaData,
-            actualGate.size()*sizeof(T), cudaMemcpyDeviceToHost));
-        CheckReference(type, dtype, pass, batch, hidden, inter, topk,
-                       decoded, x, score, routes, actual, stages.gate, stages.down, actualGate);
+        check(pass);
         // A verifier row must compute exactly the same result as decode. This
         // catches row-dependent quantization/rounding that changes acceptance.
         if (pass == 2 && batch > 1 && batch <= 32) {
@@ -965,12 +1021,7 @@ template<class T> static void RunResident(ggml_type type, fastllm::DataType dtyp
     owned[6]->ToDevice(fastllm::CUDA, {device}, true);
     Require(launch(), "resident table failed to rebuild after weight migration");
     Cuda(cudaStreamSynchronize(cudaStreamPerThread));
-    std::vector<T> actual(batch*hidden);
-    Cuda(cudaMemcpy(actual.data(), output.cudaData, actual.size()*sizeof(T), cudaMemcpyDeviceToHost));
-    std::vector<T> actualGate(batch*topk*inter);
-    if (!actualGate.empty()) Cuda(cudaMemcpy(actualGate.data(), gate.cudaData,
-        actualGate.size()*sizeof(T), cudaMemcpyDeviceToHost));
-    CheckReference(type, dtype, 5, batch, hidden, inter, topk, decoded, x, score, routes, actual, stages.gate, stages.down, actualGate);
+    check(5);
     int devices = 0; Cuda(cudaGetDeviceCount(&devices));
     if (devices > 1) {
         const int foreign = (device+1)%devices;
@@ -1054,10 +1105,9 @@ template<class T> static void RunTPShards(ggml_type type, fastllm::DataType dtyp
             "GGUF TP resident kernel rejected 320-column shard");
         std::vector<T> actual(batch*hidden);
         Cuda(cudaMemcpy(actual.data(),output.cudaData,actual.size()*sizeof(T),cudaMemcpyDeviceToHost));
-        std::vector<T> actualGate(batch > 32 ? batch*topk*localInter : 0);
-        if (!actualGate.empty()) Cuda(cudaMemcpy(actualGate.data(), gate.cudaData,
-            actualGate.size()*sizeof(T), cudaMemcpyDeviceToHost));
-        CheckReference(type,dtype,rank,batch,hidden,localInter,topk,decoded[rank],x,score,routes,actual,stages.gate,stages.down,actualGate);
+        CheckReference(type, dtype, rank, batch, hidden, localInter, topk, decoded[rank], x, score,
+                       routes, actual, stages.gate, stages.down, ReadResidentGate<T>(gate, batch*topk*localInter),
+                       ReadGroupedQ8(workspace, batch, hidden, localInter, experts, topk, routes));
     }
     std::printf("PASS GGUF TP shards type=%d dtype=%d batch=%d: packed bytes, ownership, 320/320, two-rank CPU oracle\n",type,dtype,batch);
 }
@@ -2282,16 +2332,134 @@ static void RunGroupedMMQTiles(ggml_type gateType, ggml_type downType) {
     }
 }
 
+// Mixed hot/cold routing, including both sides of the 64-row split.
+// Compare sampled rows with independently decoded CPU weights.
+static void RunIQPrefill(ggml_type gt, ggml_type dt, bool boundary = false) {
+    constexpr int hidden = 512, inter = 256;
+    const int rows = boundary ? 8192 : 512, experts = boundary ? 8 : 5, topk = boundary ? 8 : 2;
+    std::vector<std::unique_ptr<fastllm::Data>> weights;
+    std::vector<void *> pointers;
+    std::vector<std::vector<float>> decoded;
+    for (int i = 0; i < 2 * experts; ++i) {
+        auto w = Weight(i % 2 ? dt : gt, i % 2 ? hidden : 2 * inter, i % 2 ? inter : hidden,
+                        i, true, 0.0009765625f);
+        decoded.push_back(Decode(*w));
+        w->ToDevice(fastllm::CUDA);
+        pointers.push_back(w->cudaData);
+        weights.push_back(std::move(w));
+    }
+    const size_t bytes = FastllmCudaMoeGGUFGroupedWorkspaceBytes(gt, dt, rows, hidden, inter, experts, topk);
+    Require(bytes > 0, "IQ grouped workspace rejected");
+    fastllm::Data table(fastllm::INT32, {int(pointers.size() * sizeof(void *) / sizeof(int))});
+    fastllm::Data input(fastllm::FLOAT16, {rows, hidden}), output(fastllm::FLOAT16, {rows, hidden});
+    fastllm::Data gate(fastllm::FLOAT16, {rows * topk, inter}), ids(fastllm::INT32, {rows, topk});
+    fastllm::Data scores(fastllm::FLOAT32, {rows, topk}), workspace(fastllm::INT8, {int(bytes)});
+    for (auto *d : {&input, &output, &gate, &ids, &scores, &workspace, &table}) Gpu(*d);
+    std::vector<half> x(rows * hidden), actual(rows * hidden);
+    std::vector<int> route(rows * topk);
+    std::vector<float> score(rows * topk);
+    for (int i = 0; i < rows * hidden; ++i) x[i] = half(i < hidden ? 0.f : .37f * std::sin(i * .713f));
+    for (int r = 0; r < rows; ++r) {
+        if (boundary) {
+            // The last output depends entirely on route 65535, in a second IQ1Gate launch.
+            for (int k = 0; k < topk; ++k) route[topk*r+k] = k;
+            score[topk*r+topk-1] = 1.f;
+        } else {
+            route[topk*r] = 0;
+            route[topk*r+1] = r < 31 ? 1 : r < 94 ? 2 : r < 158 ? 3 : 4;
+            score[topk*r] = 0.25f;
+            score[topk*r+1] = 0.75f;
+        }
+    }
+    Cuda(cudaMemcpy(table.cudaData, pointers.data(), table.GetBytes(), cudaMemcpyHostToDevice));
+    Cuda(cudaMemcpy(input.cudaData, x.data(), input.GetBytes(), cudaMemcpyHostToDevice));
+    Cuda(cudaMemcpy(ids.cudaData, route.data(), ids.GetBytes(), cudaMemcpyHostToDevice));
+    Cuda(cudaMemcpy(scores.cudaData, score.data(), scores.GetBytes(), cudaMemcpyHostToDevice));
+    Require(FastllmCudaMoeGGUFGrouped(input, gate, output, table.cudaData, static_cast<int *>(ids.cudaData),
+        static_cast<float *>(scores.cudaData), workspace.cudaData, gt, dt, hidden, inter, experts, topk),
+        "mixed IQ prefill rejected");
+    Cuda(cudaMemcpy(actual.data(), output.cudaData, output.GetBytes(), cudaMemcpyDeviceToHost));
+    for (int r : {0, 1, 30, 31, 93, 94, 157, 158, rows - 1}) {
+        std::vector<float> expected(hidden);
+        for (int k = 0; k < topk; ++k) {
+            const int e = route[topk*r+k];
+            const auto &gu = decoded[2*e], &down = decoded[2*e+1];
+            for (int i = 0; i < inter; ++i) {
+                float g = 0, u = 0;
+                for (int j = 0; j < hidden; ++j) {
+                    g += float(x[r*hidden+j]) * gu[i*hidden+j];
+                    u += float(x[r*hidden+j]) * gu[(inter+i)*hidden+j];
+                }
+                const float v = score[topk*r+k] * (g / (1.f + std::exp(-g))) * u;
+                for (int j = 0; j < hidden; ++j) expected[j] += v * down[j*inter+i];
+            }
+        }
+        double err = 0, norm = 0;
+        for (int j = 0; j < hidden; ++j) {
+            const double diff = float(actual[r*hidden+j]) - expected[j];
+            err += diff * diff;
+            norm += double(expected[j]) * expected[j];
+        }
+        Require(norm == 0 ? err == 0 : err < 0.0025 * norm, "IQ prefill relative L2 exceeds 5%");
+    }
+    std::printf("PASS IQ prefill %d/%d rows=%d topk=%d\n", gt, dt, rows, topk);
+}
+
+static void RunIQ4DensePrefill() {
+    constexpr int rows = 512, cols = 512, width = 1024;
+    auto w = Weight(GGML_TYPE_IQ4_XS, width, cols, 3);
+    const auto decoded = Decode(*w);
+    w->ToDevice(fastllm::CUDA);
+    fastllm::Data input(fastllm::FLOAT16, {rows, cols}), output(fastllm::FLOAT16, {rows, width});
+    Gpu(input);
+    Gpu(output);
+    std::vector<half> x(rows * cols, half(0.f)), y(rows * width);
+    for (int i = cols; i < rows * cols; ++i) x[i] = half(.3f * std::cos(i * .351f));
+    Cuda(cudaMemcpy(input.cudaData, x.data(), input.GetBytes(), cudaMemcpyHostToDevice));
+    Require(FastllmCudaHalfMatMulGGUFMMQ(input.cudaData, w->cudaData, output.cudaData, GGML_TYPE_IQ4_XS,
+                                       rows, cols, width, cudaStreamPerThread), "IQ4_XS dense projection rejected");
+    Cuda(cudaMemcpy(y.data(), output.cudaData, output.GetBytes(), cudaMemcpyDeviceToHost));
+    for (int r : {0, 1, 255, rows - 1}) {
+        double err = 0, norm = 0;
+        for (int j = 0; j < width; ++j) {
+            float expected = 0;
+            for (int c = 0; c < cols; ++c) expected += float(x[r*cols+c]) * decoded[j*cols+c];
+            double diff = double(y[r*width+j]) - expected;
+            err += diff * diff;
+            norm += double(expected) * expected;
+        }
+        Require(norm == 0 ? err == 0 : err < 0.0004 * norm, "IQ4_XS dense relative L2 exceeds 2%");
+    }
+}
+
 int main(int argc, char **argv) {
     try {
-        int count = 0; Cuda(cudaGetDeviceCount(&count)); if (!count) { std::puts("SKIP: no CUDA device"); return 0; }
+        const bool iqPrefill = argc == 2 && std::strcmp(argv[1], "--iq-prefill") == 0;
+        const bool iqSm120 = iqPrefill || (argc == 2 && std::strcmp(argv[1], "--iq-sm120") == 0);
+        int count = 0; Cuda(cudaGetDeviceCount(&count));
+        if (!count) { std::puts("SKIP: no CUDA device"); return iqSm120 ? 77 : 0; }
         Cuda(cudaSetDevice(0));
+        if (iqSm120) {
+            if (FastllmCudaRuntimeArch() != 120) {
+                std::puts("SKIP: IQ tests require SM120");
+                return 77;
+            }
+            const std::pair<ggml_type, ggml_type> pairs[] = {
+                {GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS}, {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS},
+                {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S}, {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_S},
+                {GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_S}, {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS}
+            };
+            RunIQ4DensePrefill();
+            RunIQPrefill(GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS, true);
+            for (auto pair : pairs) RunIQPrefill(pair.first, pair.second);
+            std::puts("PASS: GGUF IQ grouped prefill");
+            return 0;
+        }
         if (argc == 2 && std::strcmp(argv[1], "--grouped-mmq-tiles") == 0) {
             cudaDeviceProp prop{};
             Cuda(cudaGetDeviceProperties(&prop, 0));
             const int sm = 10 * prop.major + prop.minor;
-            const char *mode = std::getenv("FASTLLM_GGUF_W8A8");
-            if (sm < 61 || (sm < 75 && mode && !std::strcmp(mode, "0"))) {
+            if (sm < 61 || (sm < 75 && !fastllm_gguf_mmq::GgufW8A8Enabled())) {
                 Require(!FastllmCudaMoeGGUFGroupedWorkspaceBytes(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K,
                     1089, 256, 256, 9, 2), "unexpected DP4A grouped MMQ admission");
                 std::puts("PASS: grouped MMQ fallback.");

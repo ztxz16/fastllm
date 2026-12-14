@@ -723,19 +723,6 @@ __global__ void Matmul(const uint8_t *const *weights, int part,
         blockIdx.x, localTile, 0, (Type == GGML_TYPE_Q2_0 ? columns : padded)/ggml_cuda_type_traits<Type>::qk);
 }
 
-template<class T>
-__global__ void Activate(const float *products, T *gate, const int *routeGroups,
-                         int routes, int inter) {
-    const int i = blockIdx.x*blockDim.x+threadIdx.x;
-    if (i >= routes*inter) return;
-    const int row = routeGroups[i/inter], col = i%inter;
-    float g = 0, u = 0;
-    if (row >= 0) {
-        g = mmq_io<T>::to_float(mmq_io<T>::from_float(products[size_t(row)*2*inter+col]));
-        u = mmq_io<T>::to_float(mmq_io<T>::from_float(products[size_t(row)*2*inter+inter+col]));
-    }
-    gate[i] = mmq_io<T>::from_float(g/(1.0f+expf(-g))*u);
-}
 template<class T, class ProdT = float>
 __global__ void Reduce(const ProdT *products, T *output, const int *routeGroups,
                        const float *scores, int rows, int hidden, int topk) {
@@ -1605,16 +1592,15 @@ __global__ void ActivateAndQuantizeVecHalf(const half * __restrict__ products, b
     }
 }
 
-// IQ1_M retains its existing Q8 dot arithmetic until an MMQ tile loader is
-// available. This is only the gate/up fallback; its down still uses MMQ.
+// Q8 dot fallback for gate/up when the W8A8 path is unavailable.
 template<class T>
 __global__ void IQ1Gate(const block_q8_1 *input, T *gate,
                         const uint8_t *const *weights, const int *indices,
-                        int experts, int hidden, int inter, int topk, int stride) {
+                        int experts, int hidden, int inter, int topk, int stride, int firstRoute) {
     __shared__ uint64_t grid[2048];
     extern __shared__ uint32_t activation[];
     gguf_cache_q8::StageGrid<GGML_TYPE_IQ1_M>(grid);
-    const int route = blockIdx.y;
+    const int route = firstRoute + blockIdx.y;
     const auto *x = input + size_t(route/topk)*(hidden/32);
     for (int i = threadIdx.x; i < hidden/32*int(sizeof(block_q8_1))/4; i += blockDim.x)
         activation[i] = reinterpret_cast<const uint32_t *>(x)[i];
@@ -1773,9 +1759,12 @@ static bool Run(const T *input, T *gate, T *output, const uint8_t *const *weight
     auto *q = reinterpret_cast<block_q8_1 *>(w.products);
     quantize_mmvq_q8_1<<<dim3((hidden+255)/256, rows), 256, 0, stream>>>(input, q, hidden);
     if (gt == GGML_TYPE_IQ1_M) {
-        IQ1Gate<<<dim3((inter+7)/8, routes), 256, hidden/32*sizeof(block_q8_1), stream>>>(
-            q, gate, weights, indices, experts, hidden, inter, topk,
-            int(ggml_row_size(GGML_TYPE_IQ1_M, hidden)));
+        // grid.y is limited to 65535, including for 8192 rows with top-8.
+        for (int first = 0; first < routes; first += 65535) {
+            IQ1Gate<<<dim3((inter+7)/8, std::min(65535, routes-first)), 256, hidden/32*sizeof(block_q8_1), stream>>>(
+                q, gate, weights, indices, experts, hidden, inter, topk,
+                int(ggml_row_size(GGML_TYPE_IQ1_M, hidden)), first);
+        }
         for (int row0 = 0; row0 < w.capacity; row0 += 32768) {
             const int chunk = std::min(32768, w.capacity - row0);
             if (NeedsDs4(dt))

@@ -1,5 +1,5 @@
 // SM120 (Blackwell) TMA Warp-Specialized W8A8 INT8 Tensor-Core Dense GGUF Linear Prefill
-// On-the-fly GGUF (Q8_0 / Q5_K / Q4_K / Q6_K) -> W8 decode + shared A8 quant across multi-linear
+// On-the-fly GGUF (Q8_0 / Q5_K / Q4_K / Q6_K / IQ4_XS) -> W8 decode + shared A8 quant across multi-linear
 // jobs (e.g. qkv+z, q+k+v) + 3-stage 2D TMA IMMA.16832.S8.S8 GEMM.
 // Zero extra persistent GPU memory; uses one scale per 256 values.
 
@@ -100,7 +100,17 @@ decode_q8_0_w8_blk(const void * __restrict__ srcRaw, int8_t * __restrict__ dst, 
 
 template <ggml_type T>
 static __device__ __forceinline__ void decode_kquant_8elems(const void *srcRaw, size_t gid, int lane, float v[8]) {
-    if constexpr (T == GGML_TYPE_Q4_K) {
+    if constexpr (T == GGML_TYPE_IQ4_XS) {
+        const auto *b = reinterpret_cast<const block_iq4_xs *>(srcRaw) + gid;
+        const int sub = lane / 4, k = lane % 4;
+        const int ls = ((b->scales_l[sub / 2] >> (4 * (sub & 1))) & 15) |
+                       (((b->scales_h >> (2 * sub)) & 3) << 4);
+        const float d = __half2float(b->d) * float(ls - 32);
+        const uint8_t *q = b->qs + 16 * sub + (k & 1) * 8;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i)
+            v[i] = d * float(kvalues_iq4nl[(q[i] >> (4 * (k / 2))) & 15]);
+    } else if constexpr (T == GGML_TYPE_Q4_K) {
         const block_q4_K *b = reinterpret_cast<const block_q4_K *>(srcRaw) + gid;
         const int sub = lane >> 2, k = lane & 3;
         const float2 dm = __half22float2(__ldg(reinterpret_cast<const half2 *>(b)));
@@ -403,7 +413,7 @@ bool TryRunDenseLinearW8A8Sm120(
     for (int j = 0; j < jobs; ++j) {
         const int t = types[j];
         if (t != GGML_TYPE_Q8_0 && t != GGML_TYPE_Q5_K &&
-            t != GGML_TYPE_Q4_K && t != GGML_TYPE_Q6_K) return false;
+            t != GGML_TYPE_Q4_K && t != GGML_TYPE_Q6_K && t != GGML_TYPE_IQ4_XS) return false;
         if (!weights[j] || !outputs[j]) return false;
         if ((reinterpret_cast<uintptr_t>(weights[j]) & 3u) != 0u) return false;
         if ((reinterpret_cast<uintptr_t>(outputs[j]) & 15u) != 0u) return false;
@@ -453,6 +463,8 @@ bool TryRunDenseLinearW8A8Sm120(
         const size_t nb256 = size_t(N) * (cols / 256);
         if (t == GGML_TYPE_Q8_0) {
             decode_q8_0_w8_blk<<<static_cast<unsigned int>((nb256 + 7) / 8), 256, 0, stream>>>(weights[j], dWq, dWs, nb256);
+        } else if (t == GGML_TYPE_IQ4_XS) {
+            decode_kquant_w8_blk<GGML_TYPE_IQ4_XS><<<static_cast<unsigned int>((nb256 + 7) / 8), 256, 0, stream>>>(weights[j], dWq, dWs, nb256);
         } else if (t == GGML_TYPE_Q5_K) {
             decode_kquant_w8_blk<GGML_TYPE_Q5_K><<<static_cast<unsigned int>((nb256 + 7) / 8), 256, 0, stream>>>(weights[j], dWq, dWs, nb256);
         } else if (t == GGML_TYPE_Q4_K) {

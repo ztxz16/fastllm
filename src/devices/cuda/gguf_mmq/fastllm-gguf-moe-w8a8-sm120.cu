@@ -34,13 +34,17 @@ static constexpr int kHostTileSlots = 32;
 
 static inline size_t Align256(size_t n) { return (n + 255) & ~size_t(255); }
 
-static bool IsSupportedWeightType(int t) {
-    return t == GGML_TYPE_IQ3_XXS || t == GGML_TYPE_IQ3_S || t == GGML_TYPE_IQ4_XS ||
-           t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K;
+static constexpr bool IsLowBitIQ(int t) {
+    return t == GGML_TYPE_IQ1_M || t == GGML_TYPE_IQ2_XXS ||
+           t == GGML_TYPE_IQ2_XS || t == GGML_TYPE_IQ2_S;
 }
 
 static bool IsKQuantType(int t) {
     return t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K;
+}
+
+static bool IsSupportedWeightType(int t) {
+    return IsKQuantType(t) || IsLowBitIQ(t) || t == GGML_TYPE_IQ3_XXS || t == GGML_TYPE_IQ3_S || t == GGML_TYPE_IQ4_XS;
 }
 
 static bool NeedsDs4Type(int t) {
@@ -48,7 +52,7 @@ static bool NeedsDs4Type(int t) {
 }
 
 static int DefaultHotThresh(int gt, int dt) {
-    return (IsKQuantType(gt) && IsKQuantType(dt)) ? 64 : 128;
+    return IsLowBitIQ(gt) || IsLowBitIQ(dt) || (IsKQuantType(gt) && IsKQuantType(dt)) ? 64 : 128;
 }
 
 static void ChooseChunkPlan(int rows, int &chunk0, int &chunkSize) {
@@ -299,7 +303,8 @@ static __device__ __forceinline__ uint32_t sign_mask4(uint32_t s4) {
 
 template<ggml_type Type>
 struct FastDecoded8 {
-    static constexpr bool kIntPacked = (Type == GGML_TYPE_IQ3_XXS || Type == GGML_TYPE_IQ3_S || Type == GGML_TYPE_IQ4_XS);
+    static constexpr bool kIntPacked = IsLowBitIQ(Type) || Type == GGML_TYPE_IQ3_XXS ||
+                                       Type == GGML_TYPE_IQ3_S || Type == GGML_TYPE_IQ4_XS;
     uint32_t q0, q1;
     float dSub;
     float v[8];
@@ -307,7 +312,52 @@ struct FastDecoded8 {
 
     __device__ __forceinline__ void decode(const uint8_t *wBase, int row, int blocksPerRow, int blk,
                                            int sub, int k, const uint32_t *sGrid, float &outD) {
-        if constexpr (Type == GGML_TYPE_IQ3_XXS) {
+        if constexpr (Type == GGML_TYPE_IQ1_M) {
+            const auto *b = reinterpret_cast<const block_iq1_m *>(wBase) + size_t(row) * blocksPerRow + blk;
+            const auto *sc = reinterpret_cast<const uint16_t *>(b->scales);
+            iq1m_scale_t scale;
+            scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0xf0) | ((sc[2] >> 4) & 0xf00) | (sc[3] & 0xf000);
+            outD = __half2float(scale.f16) * 0.125f;
+            dSub = float(1 + 2 * ((sc[sub / 2] >> (6 * (sub & 1) + 3 * (k / 2))) & 7));
+            const int high = b->qh[2 * sub + k / 2] >> (4 * (k & 1));
+            const uint64_t grid = iq1s_grid[b->qs[4 * sub + k] | ((high & 7) << 8)];
+            // Keep the signed 1/8 offset exact until the block-wide W8 rounding.
+            const uint32_t delta = (high & 8) ? 0xffffffffu : 0x01010101u;
+            q0 = __vadd4((uint32_t(grid) << 3) & 0xf8f8f8f8u, delta);
+            q1 = __vadd4((uint32_t(grid >> 32) << 3) & 0xf8f8f8f8u, delta);
+            amax = float(max_u8x8(__vabs4(q0), __vabs4(q1))) * dSub;
+        } else if constexpr (Type == GGML_TYPE_IQ2_XXS || Type == GGML_TYPE_IQ2_XS || Type == GGML_TYPE_IQ2_S) {
+            const size_t offset = size_t(row) * blocksPerRow + blk;
+            const int i = sub * 4 + k;
+            uint64_t grid;
+            uint32_t signs;
+            if constexpr (Type == GGML_TYPE_IQ2_XXS) {
+                const auto *b = reinterpret_cast<const block_iq2_xxs *>(wBase) + offset;
+                const auto *qs = reinterpret_cast<const uint8_t *>(b->qs + 4 * sub);
+                const uint32_t aux = load_u1_b2(qs + 4);
+                grid = iq2xxs_grid[qs[k]];
+                signs = ksigns_iq2xs[(aux >> (7 * k)) & 127];
+                outD = __half2float(b->d) * 0.25f;
+                dSub = 0.5f + float(aux >> 28);
+            } else {
+                using Block = std::conditional_t<Type == GGML_TYPE_IQ2_XS, block_iq2_xs, block_iq2_s>;
+                const auto *b = reinterpret_cast<const Block *>(wBase) + offset;
+                if constexpr (Type == GGML_TYPE_IQ2_XS) {
+                    grid = iq2xs_grid[b->qs[i] & 511];
+                    signs = ksigns_iq2xs[b->qs[i] >> 9];
+                } else {
+                    grid = iq2s_grid[b->qs[i] | ((b->qh[sub] << (8 - 2 * k)) & 0x300)];
+                    signs = b->qs[QK_K / 8 + i];
+                }
+                outD = __half2float(b->d) * 0.25f;
+                dSub = 0.5f + float((b->scales[sub] >> (4 * (k / 2))) & 15);
+            }
+            const uint32_t lo = uint32_t(grid), hi = uint32_t(grid >> 32);
+            const uint32_t m0 = sign_mask4(signs), m1 = sign_mask4(signs >> 4);
+            q0 = (lo ^ m0) + (m0 & 0x01010101u);
+            q1 = (hi ^ m1) + (m1 & 0x01010101u);
+            amax = float(max_u8x8(lo, hi)) * dSub;
+        } else if constexpr (Type == GGML_TYPE_IQ3_XXS) {
             const block_iq3_xxs *b = reinterpret_cast<const block_iq3_xxs *>(wBase) + size_t(row) * blocksPerRow + blk;
             const uint8_t *qs = b->qs, *scAndSgn = b->qs + QK_K / 4;
             const uint32_t aux32 = load_u1_b2(scAndSgn + 4 * sub);
@@ -485,6 +535,10 @@ static void launch_decode(int type, const uint8_t *const *weights, int part,
             weights, part, dstQ, dstScale, expertIds, numExperts, rowsPerExpert, cols);
     };
     switch (type) {
+        case GGML_TYPE_IQ1_M:   dispatch(std::integral_constant<ggml_type, GGML_TYPE_IQ1_M>{}); break;
+        case GGML_TYPE_IQ2_XXS: dispatch(std::integral_constant<ggml_type, GGML_TYPE_IQ2_XXS>{}); break;
+        case GGML_TYPE_IQ2_XS:  dispatch(std::integral_constant<ggml_type, GGML_TYPE_IQ2_XS>{}); break;
+        case GGML_TYPE_IQ2_S:   dispatch(std::integral_constant<ggml_type, GGML_TYPE_IQ2_S>{}); break;
         case GGML_TYPE_IQ3_XXS: dispatch(std::integral_constant<ggml_type, GGML_TYPE_IQ3_XXS>{}); break;
         case GGML_TYPE_IQ3_S:   dispatch(std::integral_constant<ggml_type, GGML_TYPE_IQ3_S>{}); break;
         case GGML_TYPE_IQ4_XS:  dispatch(std::integral_constant<ggml_type, GGML_TYPE_IQ4_XS>{}); break;
