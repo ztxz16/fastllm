@@ -75,13 +75,14 @@ class CudaWeightSlabDefaultsTest(unittest.TestCase):
         self.load(other)
         self.llm.set_cuda_slab.assert_called_with(0)
 
-    def test_hf_host_offload_does_not_inherit_gguf_default(self):
+    def test_hf_and_gguf_host_offload_use_the_same_slab_default(self):
         self.load()
         model = self.root / "hf"
         model.mkdir()
         (model / "config.json").write_text(json.dumps({"model_type": "qwen4_exp"}))
         self.load(model)
-        self.assertEqual(self.llm.set_cuda_slab.call_args_list, [call(64), call(0)])
+        self.assertEqual(self.llm.set_cuda_slab.call_args_list, [call(64), call(64)])
+        self.assertEqual(self.llm.set_cuda_graph.call_args_list, [call(False), call(False)])
 
     def test_gpu_expert_default_and_explicit_opt_out(self):
         self.load(moe="cuda:0")
