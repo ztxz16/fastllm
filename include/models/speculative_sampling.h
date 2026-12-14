@@ -99,7 +99,7 @@ inline std::vector<float> SpeculativeDistribution(
     if (std::abs(config.repeat_penalty - 1.0f) > 1e-6f) {
         int previous = -1;
         for (int token : tokens.tokenSet) {
-            if (config.last_n <= 0 && token == previous) continue;
+            if (token == previous) continue;
             previous = token;
             if (token >= 0 && token < vocab)
                 values[token] = values[token] < 0 ? values[token] * config.repeat_penalty :

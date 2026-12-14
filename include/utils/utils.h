@@ -253,8 +253,8 @@ namespace fastllm {
         float dict[65536];
 
         BF16ToFP32Manager() {
-            for (uint16_t i = 0; i < 65535; i++) {
-                uint32_t x = (i << 16);
+            for (int i = 0; i < 65536; i++) {
+                uint32_t x = (static_cast<uint32_t>(i) << 16);
                 dict[i] = *((float*)&x);
             }
         }
@@ -264,8 +264,8 @@ namespace fastllm {
         uint16_t dict[65536];
 
         BF16ToFP16Manager() {
-            for (uint16_t i = 0; i < 65535; i++) {
-                uint32_t x = (i << 16);
+            for (int i = 0; i < 65536; i++) {
+                uint32_t x = (static_cast<uint32_t>(i) << 16);
                 dict[i] = float_to_half(*((float*)&x));
             }
         }

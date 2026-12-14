@@ -193,10 +193,11 @@ CudaWorkspace::CudaWorkspace(int device, std::vector<Region> regions,
 CudaWorkspace::~CudaWorkspace() {
     const int previous = FastllmCudaGetDevice();
     FastllmCudaSetDevice(device);
-    for (const auto &item : pending) {
-        FastllmCudaEventSynchronize(item.event);
-        FastllmCudaEventDestroy(item.event);
+    for (auto &fence : streamFences) {
+        if (fence.seq > 0 && fence.event) FastllmCudaEventSynchronize(fence.event);
+        if (fence.event) FastllmCudaEventDestroy(fence.event);
     }
+    streamFences.clear();
     if (release) {
         if (GetFastllmEnv().printProfile) std::fprintf(stderr,
             "[Fastllm] Borrowed workspace cuda:%d: peak %.2f MiB / %.2f MiB.\n",
@@ -230,25 +231,33 @@ void *CudaWorkspace::Allocate(size_t bytes) {
     if (bytes > std::numeric_limits<size_t>::max() - alignment + 1) return nullptr;
     bytes = std::max(alignment, (bytes + alignment - 1) / alignment * alignment);
     std::lock_guard<std::mutex> guard(mutex);
-    // Reuse across host/GPU worker streams with device-side dependencies;
-    // keep at most one latest event per producer stream (streams are FIFO),
-    // and skip redundant self-stream waits/queries on the calling thread stream.
-    void *myTag = CurrentThreadStreamTag();
-    const int myDevice = pending.empty() ? -1 : FastllmCudaGetDevice();
-    size_t pendingCount = 0;
-    for (auto item : pending) {
-        if (item.threadTag == myTag && item.device == myDevice) {
-            pending[pendingCount++] = item;
-        } else if (FastllmCudaEventComplete(item.event)) {
-            FastllmCudaEventDestroy(item.event);
-        } else {
-            // A later allocation may use a different stream and another slice
-            // of this released range. Keep the fence until it completes.
-            FastllmCudaCurrentThreadStreamWaitEvent(item.event);
-            pending[pendingCount++] = item;
+    // Reuse across host/GPU worker streams with O(streams) device-side fences;
+    // same-thread per-thread default stream on this->device is FIFO so no
+    // redundant self-waits or per-free event creation/query storms occur.
+    if (!streamFences.empty()) {
+        void *callerTag = CurrentThreadStreamTag();
+        auto &waited = waitedFenceSeq[callerTag];
+        if (waited.size() < streamFences.size()) waited.resize(streamFences.size(), 0);
+        int previous = -1;
+        bool switched = false;
+        for (size_t i = 0; i < streamFences.size(); ++i) {
+            const auto &fence = streamFences[i];
+            if (fence.seq == 0) continue;
+            if (fence.isCurrentThread && fence.threadTag == callerTag) continue;
+            if (waited[i] < fence.seq) {
+                if (!switched) {
+                    previous = FastllmCudaGetDevice();
+                    if (previous != device) {
+                        FastllmCudaSetDevice(device);
+                        switched = true;
+                    }
+                }
+                FastllmCudaCurrentThreadStreamWaitEvent(fence.event);
+                waited[i] = fence.seq;
+            }
         }
+        if (switched) FastllmCudaSetDevice(previous);
     }
-    pending.resize(pendingCount);
     auto best = available.end();
     for (auto it = available.begin(); it != available.end(); ++it) {
         if (it->second >= bytes && (best == available.end() || it->second < best->second)) best = it;
@@ -269,25 +278,38 @@ void CudaWorkspace::Free(void *pointer) {
 }
 
 void CudaWorkspace::FreeAfterStream(void *pointer, void *stream, bool currentThread) {
-    // An explicit stream may be cudaStreamPerThread on several host threads.
-    // The per-thread default stream is distinct on each CUDA device.
-    void *tag = currentThread ? CurrentThreadStreamTag() : nullptr;
-    const int producerDevice = currentThread ? FastllmCudaGetDevice() : -1;
+    // An explicit stream may be cudaStreamPerThread (0x2) or default stream on
+    // several host threads; key sentinel streams per calling thread as well,
+    // and always keep this->device active for event creation and recording.
+    const bool perThreadKey = currentThread || reinterpret_cast<std::uintptr_t>(stream) <= 2;
+    void *tag = perThreadKey ? CurrentThreadStreamTag() : nullptr;
+    void *keyStream = currentThread ? nullptr : stream;
     std::lock_guard<std::mutex> guard(mutex);
     FreeLocked(pointer);
-    void *event = nullptr;
-    for (auto &item : pending) {
-        if (tag && item.threadTag == tag && item.device == producerDevice) {
-            event = item.event;
+    size_t idx = streamFences.size();
+    for (size_t i = 0; i < streamFences.size(); ++i) {
+        if (streamFences[i].isCurrentThread == currentThread &&
+            streamFences[i].threadTag == tag &&
+            streamFences[i].stream == keyStream) {
+            idx = i;
             break;
         }
     }
-    if (!event) {
-        event = FastllmCudaEventCreate();
-        pending.push_back({tag, producerDevice, event});
+    const int previous = FastllmCudaGetDevice();
+    if (previous != device) FastllmCudaSetDevice(device);
+    if (idx == streamFences.size()) {
+        StreamFence fence;
+        fence.isCurrentThread = currentThread;
+        fence.threadTag = tag;
+        fence.stream = keyStream;
+        fence.event = FastllmCudaEventCreate();
+        streamFences.push_back(fence);
     }
-    if (currentThread) FastllmCudaEventRecordCurrentThread(event);
-    else FastllmCudaEventRecord(event, stream);
+    StreamFence &fence = streamFences[idx];
+    if (currentThread) FastllmCudaEventRecordCurrentThread(fence.event);
+    else FastllmCudaEventRecord(fence.event, stream);
+    if (previous != device) FastllmCudaSetDevice(previous);
+    ++fence.seq;
 }
 
 void CudaWorkspace::FreeLocked(void *pointer) {

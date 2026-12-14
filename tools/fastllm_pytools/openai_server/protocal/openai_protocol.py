@@ -102,6 +102,8 @@ class ChatCompletionRequest(BaseModel):
     presence_penalty: Optional[float] = 0.0
     frequency_penalty: Optional[float] = 0.0
     repetition_penalty: Optional[float] = None
+    min_p: Optional[float] = None
+    logit_bias: Optional[Dict[str, float]] = None
     do_sample: Optional[bool] = None
     clover_options: Optional[Dict[str, Any]] = None
     user: Optional[str] = None
@@ -330,6 +332,9 @@ class CompletionRequest(BaseModel):
     echo: Optional[bool] = False
     presence_penalty: Optional[float] = 0.0
     frequency_penalty: Optional[float] = 0.0
+    repetition_penalty: Optional[float] = None
+    min_p: Optional[float] = None
+    logit_bias: Optional[Dict[str, float]] = None
     user: Optional[str] = None
     use_beam_search: Optional[bool] = False
     best_of: Optional[int] = None
