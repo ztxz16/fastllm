@@ -71,12 +71,12 @@ static __device__ __forceinline__ float DotXXS(
         const unsigned s7 = (aux32 >> (7*k0/2)) & 0x7F;
         const int signs_packed = s7 | ((__popc(s7) & 1) << 7);
 
-        const int signs0 = __vcmpne4(((signs_packed & 0x03) << 7) | ((signs_packed & 0x0C) << 21), 0x00000000);
+        const int signs0 = SignMask4(signs_packed);
         const int grid0 = ((grid_pos[0] ^ signs0) + ((signs0) & 0x01010101u));
         const int u0 = get_int_b4(bq8_1[iqs/2].qs, k0 + 0);
         sumi = ggml_cuda_dp4a(grid0, u0, sumi);
 
-        const int signs1 = __vcmpne4(((signs_packed & 0x30) << 3) | ((signs_packed & 0xC0) << 17), 0x00000000);
+        const int signs1 = SignMask4(signs_packed >> 4);
         const int grid1 = ((grid_pos[1] ^ signs1) + ((signs1) & 0x01010101u));
         const int u1 = get_int_b4(bq8_1[iqs/2].qs, k0 + 1);
         sumi = ggml_cuda_dp4a(grid1, u1, sumi);
@@ -122,8 +122,8 @@ static __device__ __forceinline__ float DotXS(
     for (int l0 = 0; l0 < 8; l0 += 2) {
         const uint32_t * grid_pos = (const uint32_t *)(grid + (q2[l0/2] & 0x000001FF));
         const unsigned s7 = q2[l0/2] >> 9;
-        const unsigned s8 = (s7 | ((__popc(s7) & 1) << 7)) * 0x01010101u;
-        const uint32_t signs[2] = {__vcmpne4(s8 & 0x08040201, 0), __vcmpne4(s8 & 0x80402010, 0)};
+        const unsigned s8 = s7 | ((__popc(s7) & 1) << 7);
+        const uint32_t signs[2] = {SignMask4(s8), SignMask4(s8 >> 4)};
 
         const int grid_l = ((grid_pos[0] ^ signs[0]) + ((signs[0]) & 0x01010101u));
         const int grid_h = ((grid_pos[1] ^ signs[1]) + ((signs[1]) & 0x01010101u));
@@ -335,8 +335,8 @@ static __device__ __forceinline__ float DotIQ3S(
             grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
             grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
 
-        const int signs0 = __vcmpne4(((signs_packed_8[l0/2] & 0x03) << 7) | ((signs_packed_8[l0/2] & 0x0C) << 21), 0x00000000);
-        const int signs1 = __vcmpne4(((signs_packed_8[l0/2] & 0x30) << 3) | ((signs_packed_8[l0/2] & 0xC0) << 17), 0x00000000);
+        const int signs0 = SignMask4(signs_packed_8[l0/2]);
+        const int signs1 = SignMask4(signs_packed_8[l0/2] >> 4);
 
         const int grid_l = ((grid_pos.x ^ signs0) + (signs0 & 0x01010101u));
         const int grid_h = ((grid_pos.y ^ signs1) + (signs1 & 0x01010101u));
@@ -410,6 +410,19 @@ template<ggml_type Type> struct Format {
         Type == GGML_TYPE_IQ3_S ? 256 : Type == GGML_TYPE_IQ3_XXS ? 128 : 0;
 };
 
+__host__ __device__ constexpr bool IsIQ2(int type) {
+    return type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_XXS;
+}
+
+template<ggml_type Type, bool Packed = false>
+__device__ __forceinline__ float DotIQ2(const void *weight, const block_q8_1 *x,
+        int b, int part, const uint64_t *grid, int packedRow = 0) {
+    static_assert(IsIQ2(Type));
+    if constexpr (Type == GGML_TYPE_IQ2_S) return DotS<Packed>(weight, x, b, part, grid, packedRow);
+    else if constexpr (Type == GGML_TYPE_IQ2_XS) return DotXS<Packed>(weight, x, b, part, grid, packedRow);
+    else return DotXXS<Packed>(weight, x, b, part, grid, packedRow);
+}
+
 // A physical lane can own several virtual lanes of the original 32-lane
 // projection. Retain each virtual lane's k += 32 accumulation, then fold the
 // missing shuffle stages in the original order. Merely using k += subgroup
@@ -428,9 +441,8 @@ __device__ __forceinline__ float RowDotExactWarp(const void *weight, const block
                 k < columns / 32; k += 32) {
             const int b = k/F::parts, part = F::step*(k%F::parts);
             const auto *xb = x + b*F::parts;
-            if constexpr (Type == GGML_TYPE_IQ2_S) sum += DotS<Packed>(weight, xb, b, part, grid, packedRow);
-            else if constexpr (Type == GGML_TYPE_IQ2_XS) sum += DotXS<Packed>(weight, xb, b, part, grid, packedRow);
-            else if constexpr (Type == GGML_TYPE_IQ2_XXS) sum += DotXXS<Packed>(weight, xb, b, part, grid, packedRow);
+            if constexpr (IsIQ2(Type))
+                sum += DotIQ2<Type, Packed>(weight, xb, b, part, grid, packedRow);
             else if constexpr (Type == GGML_TYPE_IQ1_M) sum += DotIQ1M(weight, xb, b, part, grid);
             else if constexpr (Type == GGML_TYPE_IQ3_XXS)
                 sum += DotIQ3XXS<Packed>(weight, xb, b, part, reinterpret_cast<const uint32_t *>(grid), packedRow);
@@ -469,9 +481,8 @@ __device__ __forceinline__ float RowDot(const void *weight, const block_q8_1 *x,
     for (int k = threadIdx.x % ThreadsPerRow; k < columns/32; k += ThreadsPerRow) {
         const int b = k/F::parts, part = F::step*(k%F::parts);
         const auto *xb = x + b*F::parts;
-        if constexpr (Type == GGML_TYPE_IQ2_S) sum += DotS<Packed>(weight, xb, b, part, grid, packedRow);
-        else if constexpr (Type == GGML_TYPE_IQ2_XS) sum += DotXS<Packed>(weight, xb, b, part, grid, packedRow);
-        else if constexpr (Type == GGML_TYPE_IQ2_XXS) sum += DotXXS<Packed>(weight, xb, b, part, grid, packedRow);
+        if constexpr (IsIQ2(Type))
+            sum += DotIQ2<Type, Packed>(weight, xb, b, part, grid, packedRow);
         else if constexpr (Type == GGML_TYPE_IQ1_M) sum += DotIQ1M(weight, xb, b, part, grid);
         else if constexpr (Type == GGML_TYPE_IQ3_XXS)
             sum += DotIQ3XXS<Packed>(weight, xb, b, part, reinterpret_cast<const uint32_t *>(grid), packedRow);

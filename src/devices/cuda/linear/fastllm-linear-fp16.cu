@@ -5108,11 +5108,12 @@ __global__ void FastllmGemvFp16Fp16AddToNoBiasKernel2MultiRow(half *A, half *B, 
 }
 
 template <int THREAD_PER_BLOCK, int PART, int FIXED_INPUT_SIZE = 0,
-          bool EXTRA_GATE = false, bool GATED = false, bool ROW_TILES = false>
+          bool EXTRA_GATE = false, bool GATED = false, bool ROW_TILES = false, bool SWIGLU = false>
 __global__ void FastllmGemvFp32Fp16Kernel2MultiRow(
         float *A, half *B, float *C, float *bias, int m, int k,
         const half *gateWeight = nullptr, float *gateOutput = nullptr,
         const float *outputGate = nullptr) {
+    static_assert(!SWIGLU || (PART == 2 && FIXED_INPUT_SIZE > 0 && EXTRA_GATE && !GATED && !ROW_TILES));
     if constexpr (ROW_TILES) {
         A += size_t(blockIdx.y) * PART * m;
         C += size_t(blockIdx.y) * PART * k;
@@ -5136,10 +5137,16 @@ __global__ void FastllmGemvFp32Fp16Kernel2MultiRow(
 #pragma unroll
         for (int i = tid * 4; i + 3 < FIXED_INPUT_SIZE;
              i += THREAD_PER_BLOCK * 4) {
-            regB.in = *reinterpret_cast<const uint2 *>(baseB + i);
+            if constexpr (!SWIGLU) regB.in = *reinterpret_cast<const uint2 *>(baseB + i);
 #pragma unroll
             for (int x = 0; x < PART; x++) {
-                regA = FETCH_FLOAT4(A[i + x * FIXED_INPUT_SIZE]);
+                // For one token the two accumulators share A and project the
+                // matching gate/up rows. Keep the original compensated tree.
+                if constexpr (SWIGLU) {
+                    const int offset = p == k ? 0 : x * k * FIXED_INPUT_SIZE;
+                    regB.in = *reinterpret_cast<const uint2 *>(baseB + offset + i);
+                }
+                regA = FETCH_FLOAT4(A[i + (SWIGLU ? 0 : x * FIXED_INPUT_SIZE)]);
                 float sum = 0.0f;
                 sum += regA.x * __low2float(regB.out2[0]);
                 sum += regA.y * __high2float(regB.out2[0]);
@@ -5228,10 +5235,13 @@ __global__ void FastllmGemvFp32Fp16Kernel2MultiRow(
     if (tid == 0) {
         if (EXTRA_GATE && p == k) {
 #pragma unroll
-            for (int x = 0; x < PART; x++) {
+            for (int x = 0; x < (SWIGLU ? 1 : PART); x++) {
                 const float projected = __fadd_rn(sdata[x][0], 0.0f);
                 gateOutput[x] = 1.0 / (1.0 + expf(-projected));
             }
+        } else if constexpr (SWIGLU) {
+            const float g = sdata[0][0];
+            C[p] = (g / (1.0f + expf(-g))) * sdata[1][0];
         } else if (GATED) {
 #pragma unroll
             for (int x = 0; x < PART; x++) {
@@ -6743,8 +6753,10 @@ bool FastllmCudaQwen4SharedExpert(
 #endif
     Data *outputs[] = {&gateUp, &hidden, &gate, &output};
     const int widths[] = {2 * intermediate, intermediate, 1, inputWidth};
+    const bool singleSwiGlu = rows == 1 && inputWidth == 2048 && intermediate == 512 &&
+                               FastllmCudaRuntimeArch() == 120;
     // The fused projection writes hidden directly, without a gate/up tensor.
-    for (int i = fusedSwiGlu ? 1 : 0; i < 4; ++i) {
+    for (int i = (fusedSwiGlu || singleSwiGlu) ? 1 : 0; i < 4; ++i) {
         outputs[i]->ToDevice(DataDevice::CUDA, input.dataDeviceIds, false);
         auto dims = input.dims;
         dims.back() = widths[i];
@@ -6937,35 +6949,21 @@ bool FastllmCudaQwen4SharedExpert(
         auto launchSe = [&](auto nTag) -> bool {
             constexpr int N = decltype(nTag)::value;
             const int guK = 2 * intermediate;
-            if constexpr (N <= 4) {
-                FastllmGemvFp32Fp16WarpStreamSm120Kernel<N, 2, 1, true, false>
-                    <<<(guK + 1 + 1) / 2, 32, 0, cudaStreamPerThread>>>(
-                        (const float *)input.cudaData, (const half *)gateUpWeight.cudaData,
-                        (float *)gateUp.cudaData, nullptr, inputWidth, guK,
-                        (const half *)gateWeight.cudaData, (float *)gate.cudaData);
-                FastllmCudaSwiglu(gateUp, hidden);
-                FastllmGemvFp32Fp16WarpStreamSm120Kernel<N, 1, 4, false, true>
-                    <<<(inputWidth + 3) / 4, 128, 0, cudaStreamPerThread>>>(
-                        (const float *)hidden.cudaData, (const half *)downWeight.cudaData,
-                        (float *)output.cudaData, nullptr, intermediate, inputWidth,
-                        nullptr, nullptr, (const float *)gate.cudaData);
-            } else {
-                FastllmGemvFp32Fp16WarpStreamSm120Kernel<N, 2, 1, true, false>
-                    <<<(guK + 1 + 1) / 2, 32, 0, cudaStreamPerThread>>>(
-                        (const float *)input.cudaData, (const half *)gateUpWeight.cudaData,
-                        (float *)gateUp.cudaData, nullptr, inputWidth, guK,
-                        (const half *)gateWeight.cudaData, (float *)gate.cudaData);
-                FastllmCudaSwiglu(gateUp, hidden);
-                FastllmGemvFp32Fp16WarpStreamSm120Kernel<N, 2, 2, false, true>
-                    <<<(inputWidth + 3) / 4, 64, 0, cudaStreamPerThread>>>(
-                        (const float *)hidden.cudaData, (const half *)downWeight.cudaData,
-                        (float *)output.cudaData, nullptr, intermediate, inputWidth,
-                        nullptr, nullptr, (const float *)gate.cudaData);
-            }
+            FastllmGemvFp32Fp16WarpStreamSm120Kernel<N, 2, 1, true, false>
+                <<<guK / 2 + 1, 32, 0, cudaStreamPerThread>>>(
+                    (const float *)input.cudaData, (const half *)gateUpWeight.cudaData,
+                    (float *)gateUp.cudaData, nullptr, inputWidth, guK,
+                    (const half *)gateWeight.cudaData, (float *)gate.cudaData);
+            FastllmCudaSwiglu(gateUp, hidden);
+            constexpr int warps = N <= 4 ? 4 : 2;
+            FastllmGemvFp32Fp16WarpStreamSm120Kernel<N, 4 / warps, warps, false, true>
+                <<<inputWidth / 4, warps * 32, 0, cudaStreamPerThread>>>(
+                    (const float *)hidden.cudaData, (const half *)downWeight.cudaData,
+                    (float *)output.cudaData, nullptr, intermediate, inputWidth,
+                    nullptr, nullptr, (const float *)gate.cudaData);
             return cudaGetLastError() == cudaSuccess;
         };
         switch (rows) {
-            case 1: return launchSe(std::integral_constant<int, 1>{});
             case 2: return launchSe(std::integral_constant<int, 2>{});
             case 3: return launchSe(std::integral_constant<int, 3>{});
             case 4: return launchSe(std::integral_constant<int, 4>{});
@@ -6977,6 +6975,16 @@ bool FastllmCudaQwen4SharedExpert(
     }
 #endif
     if (rows > 7) return false;
+    if (singleSwiGlu) {
+        FastllmGemvFp32Fp16Kernel2MultiRow<256, 2, 2048, true, false, false, true>
+            <<<intermediate + 1, 256, 0, cudaStreamPerThread>>>(
+                (float *)input.cudaData, (half *)gateUpWeight.cudaData, (float *)hidden.cudaData,
+                nullptr, inputWidth, intermediate, (half *)gateWeight.cudaData, (float *)gate.cudaData);
+        LaunchFastllmGemmFp32Fp16SmallRows<1, true>(
+            (float *)hidden.cudaData, (half *)downWeight.cudaData, (float *)output.cudaData,
+            nullptr, intermediate, inputWidth, (float *)gate.cudaData);
+        return true;
+    }
 #define LAUNCH_PROJECT(N) case N: \
         if (N == 1 && inputWidth == 2560 && 2 * intermediate >= 1024) { \
             FastllmGemvFp32Fp16M2560WarpRowsKernel<true> \

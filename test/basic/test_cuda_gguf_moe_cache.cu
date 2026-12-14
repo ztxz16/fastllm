@@ -14,6 +14,7 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include "../../src/devices/cuda/moe/fastllm-moe-gguf-restore.cuh"
+#include "../../src/devices/cuda/moe/fastllm-moe-gguf-resident.h"
 #include "../../src/devices/cuda/fastllm-gguf-mmvq-dispatch.cuh"
 #include "../../src/devices/cuda/gguf_mmq/fastllm-gguf-w8a8.h"
 #include "cuda_delayed_down_upload.h"
@@ -2432,6 +2433,149 @@ static void RunIQ4DensePrefill() {
     }
 }
 
+bool FastllmCudaQwen4FusedRouter256Top8(const void *, const void *, void *, void *, int, int, float);
+
+struct IQExpertTable {
+    std::vector<std::unique_ptr<fastllm::Data>> owned;
+    std::vector<fastllm::Data *> weights;
+
+    IQExpertTable(ggml_type gt, ggml_type dt, int hidden, int inter, int uniqueExperts, int experts)
+        : weights(2, nullptr) {
+        for (int i = 0; i < 2 * uniqueExperts; ++i) {
+            auto w = Weight(i % 2 ? dt : gt, i % 2 ? hidden : 2 * inter, i % 2 ? inter : hidden,
+                            i, true, .0009765625f);
+            w->isModelWeight = true;
+            w->ToDevice(fastllm::CUDA, {0}, true);
+            owned.push_back(std::move(w));
+        }
+        for (int i = 0; i < 2 * experts; ++i) weights.push_back(owned[i % owned.size()].get());
+    }
+};
+
+// Compare the 8-row packed route with separate router, shared and resident
+// projections. Reuse a small set of weights while keeping 256 expert IDs.
+static void RunIQ2Routed() {
+    using namespace fastllm;
+    constexpr int rows = 8, hidden = 2048, inter = 512, topk = 8, experts = 256;
+    IQExpertTable table(GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_S, hidden, inter, topk, experts);
+    auto &weights = table.weights;
+    Data router(FLOAT16, {experts, hidden}), up(FLOAT16, {2 * inter, hidden});
+    Data down(FLOAT16, {hidden, inter}), gate(FLOAT16, {1, hidden});
+    Data input(FLOAT32, {rows, hidden}), refIds(INT32, {rows, topk}), refScores(FLOAT32, {rows, topk});
+    for (auto *d : {&input, &refIds, &refScores}) Gpu(*d);
+    uint32_t seed = 17;
+    auto value = [&]() {
+        seed = seed * 1664525u + 1013904223u;
+        return (int(seed >> 16) - 32768) / 1048576.f;
+    };
+    for (auto *d : {&router, &up, &down, &gate}) {
+        Gpu(*d);
+        std::vector<half> w(d->Count(0));
+        for (auto &v : w) v = __float2half(value());
+        Cuda(cudaMemcpy(d->cudaData, w.data(), d->GetBytes(), cudaMemcpyHostToDevice));
+    }
+    Data ids, scores, output, workspace, shared, ref, act, tmp, gateUp, mid, g, refShared;
+    std::vector<float> x(rows * hidden), expected(x.size()), actual(x.size()), s(x.size());
+    for (int pass = 0; pass < 4; ++pass) {
+        for (auto &v : x) v = value() * 16;
+        Cuda(cudaMemcpy(input.cudaData, x.data(), input.GetBytes(), cudaMemcpyHostToDevice));
+        Require(FastllmCudaQwen4FusedRouter256Top8(input.cudaData, router.cudaData, refIds.cudaData,
+            refScores.cudaData, rows, hidden, 1.f), "IQ2 reference router rejected");
+        Require(FastllmCudaQwen4SharedExpert(input, up, down, gate, gateUp, mid, g, refShared),
+            "IQ2 reference shared expert rejected");
+        Require(FastllmCudaMergeMOEGGUFResidentIndexed(input, act, tmp, ref, weights.data(), int(weights.size()),
+            static_cast<int *>(refIds.cudaData), static_cast<float *>(refScores.cudaData), topk),
+            "IQ2 reference experts rejected");
+        Require(TryGgufRoutedMoe(input, router, up, down, gate, weights.data(), int(weights.size()), 1.f,
+            ids, scores, output, workspace, shared), "packed IQ2 experts rejected");
+        for (auto pair : {std::make_pair(&refIds, &ids), std::make_pair(&refScores, &scores)}) {
+            std::vector<uint8_t> a(pair.first->GetBytes()), b(pair.second->GetBytes());
+            Cuda(cudaMemcpy(a.data(), pair.first->cudaData, a.size(), cudaMemcpyDeviceToHost));
+            Cuda(cudaMemcpy(b.data(), pair.second->cudaData, b.size(), cudaMemcpyDeviceToHost));
+            Require(a == b, "packed IQ2 changed IDs or scores");
+        }
+        Cuda(cudaMemcpy(expected.data(), ref.cudaData, ref.GetBytes(), cudaMemcpyDeviceToHost));
+        Cuda(cudaMemcpy(s.data(), refShared.cudaData, refShared.GetBytes(), cudaMemcpyDeviceToHost));
+        Cuda(cudaMemcpy(actual.data(), output.cudaData, output.GetBytes(), cudaMemcpyDeviceToHost));
+        for (int i = 0; i < rows * hidden; ++i)
+            Require(actual[i] == expected[i] + s[i], "packed IQ2 changed output");
+    }
+    std::puts("PASS packed IQ2 router, shared expert and ordered reduction");
+}
+
+
+static void RunIQSharedDecode(ggml_type gt, ggml_type dt, int rows = 1) {
+    constexpr int hidden = 2048, inter = 512, topk = 8;
+    IQExpertTable table(gt, dt, hidden, inter, topk, topk);
+    auto &weights = table.weights;
+    fastllm::Data input(fastllm::FLOAT32, {rows, hidden}), shared(fastllm::FLOAT32, {rows, hidden});
+    fastllm::Data ids(fastllm::INT32, {rows, topk}), scores(fastllm::FLOAT32, {rows, topk});
+    fastllm::Data gate, scratch, ref, temp, output;
+    for (auto *d : {&input, &shared, &ids, &scores}) Gpu(*d);
+    const int elements = rows * hidden;
+    std::vector<float> x(elements), s(elements), expected(elements), actual(elements);
+    std::vector<int> routes(rows * topk);
+    std::vector<float> score(rows * topk);
+    const float initial[topk] = {.25f,.25f,.125f,.125f,.0625f,.0625f,.0625f,.0625f};
+    auto fused = [&] {
+        Require(fastllm::TryGgufExpertsWithShared(input, ids, scores, shared, output, temp,
+            weights.data(), int(weights.size()), -1), "IQ shared decode rejected");
+        Require(temp.GetBytes() < size_t(topk) * elements * sizeof(float),
+                "fused down projection still reserves all route partials");
+    };
+    cudaGraph_t graph{};
+    cudaGraphExec_t exec{};
+    for (int pass = 0; pass < 32; ++pass) {
+        // Vary token order, repeated experts and invalid routes on graph replay.
+        const int phase = pass > 2 ? pass : 0;
+        for (int i = 0; i < elements; ++i) {
+            x[i] = .37f * std::sin(i * .713f + phase);
+            s[i] = .02f * std::cos(i * .51f - phase);
+        }
+        for (int t = 0; t < rows; ++t) {
+            for (int k = 0; k < topk; ++k) {
+                const int e = (k + t + phase) % topk;
+                routes[t * topk + k] = e;
+                score[t * topk + k] = phase ? (1 + e) / 36.f : initial[k];
+            }
+            if (pass == 3) {
+                // One hot expert spans multiple tiles and leaves an odd tail.
+                for (int k = 0; k < topk; ++k) routes[t * topk + k] = (t + k) % 3;
+                routes[t * topk] = t == 0 ? topk - 1 : -1;
+            }
+            if (pass == 4) {
+                for (int k = 0; k < topk; ++k) routes[t * topk + k] = -1;
+            }
+            if ((pass == 1 || pass == 2) && t % 2 == 0) {
+                routes[t * topk] = -1;
+                routes[t * topk + 1] = topk;
+                routes[t * topk + 2] = 3 + pass;
+            }
+        }
+        Cuda(cudaMemcpy(input.cudaData, x.data(), input.GetBytes(), cudaMemcpyHostToDevice));
+        Cuda(cudaMemcpy(shared.cudaData, s.data(), shared.GetBytes(), cudaMemcpyHostToDevice));
+        Cuda(cudaMemcpy(scores.cudaData, score.data(), scores.GetBytes(), cudaMemcpyHostToDevice));
+        Cuda(cudaMemcpy(ids.cudaData, routes.data(), ids.GetBytes(), cudaMemcpyHostToDevice));
+        Require(FastllmCudaMergeMOEGGUFResidentIndexed(input, gate, scratch, ref, weights.data(),
+            int(weights.size()), static_cast<int *>(ids.cudaData), static_cast<float *>(scores.cudaData), topk),
+            "IQ unfused reference rejected");
+        Cuda(cudaMemcpy(expected.data(), ref.cudaData, ref.GetBytes(), cudaMemcpyDeviceToHost));
+        if (!pass) {
+            fused();
+            Cuda(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+            fused();
+            Cuda(cudaStreamEndCapture(cudaStreamPerThread, &graph));
+            Cuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        } else Cuda(cudaGraphLaunch(exec, cudaStreamPerThread));
+        Cuda(cudaMemcpy(actual.data(), output.cudaData, output.GetBytes(), cudaMemcpyDeviceToHost));
+        for (int i = 0; i < elements; ++i)
+            Require(actual[i] == expected[i] + s[i], "IQ shared decode differs from ordered reduction");
+    }
+    Cuda(cudaGraphExecDestroy(exec));
+    Cuda(cudaGraphDestroy(graph));
+    std::printf("PASS IQ shared decode %d/%d rows=%d\n", gt, dt, rows);
+}
+
 int main(int argc, char **argv) {
     try {
         const bool iqPrefill = argc == 2 && std::strcmp(argv[1], "--iq-prefill") == 0;
@@ -2452,7 +2596,29 @@ int main(int argc, char **argv) {
             RunIQ4DensePrefill();
             RunIQPrefill(GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS, true);
             for (auto pair : pairs) RunIQPrefill(pair.first, pair.second);
-            std::puts("PASS: GGUF IQ grouped prefill");
+            if (iqPrefill) {
+                std::puts("PASS: GGUF IQ grouped prefill");
+                return 0;
+            }
+            RunIQ2Routed();
+            // Pairs already using KBatch also use the fused top-8 down projection.
+            RunIQSharedDecode(GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_XXS);
+            RunIQSharedDecode(GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS);
+            RunIQSharedDecode(GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_S);
+            RunIQSharedDecode(GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_XS);
+            for (auto type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
+                              GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_XS})
+                RunIQSharedDecode(type, type, 7);
+            for (int rows = 2; rows <= 8; ++rows) {
+                RunIQSharedDecode(GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, rows);
+                for (auto type : {GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XXS})
+                    RunIQSharedDecode(type, GGML_TYPE_IQ3_S, rows);
+            }
+            for (auto pair : pairs) {
+                RunIQSharedDecode(pair.first, pair.second);
+                if (pair.second != GGML_TYPE_IQ3_S) RunIQSharedDecode(pair.first, pair.second, 8);
+            }
+            std::puts("PASS: GGUF IQ grouped prefill and shared decode");
             return 0;
         }
         if (argc == 2 && std::strcmp(argv[1], "--grouped-mmq-tiles") == 0) {

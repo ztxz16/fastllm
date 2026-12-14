@@ -3,6 +3,7 @@
 #include "devices/cuda/fastllm-cuda.cuh"
 #include "utils/utils.h"
 #include <cuda_runtime_api.h>
+#include <cuda_fp16.h>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -64,8 +65,28 @@ static void Run(int width, int intermediate, int rows, int device) {
     Init(refGate, {1, rows, 1}, 0, device);
     Init(refOutput, {1, rows, width}, 0, device);
     Data bias(FLOAT32);
-    Require(FastllmCudaMatMulFloat16(input, upWeight, bias, refUp,
-                                   rows, width, 2 * intermediate), "reference up projection");
+    const bool exact = width == 2560 && (intermediate == 320 || intermediate == 640);
+    if (exact && rows > 1 && FastllmCudaRuntimeArch() == 120) {
+        // The fused 2560 projection uses compensated sums. The ordinary
+        // batched SM120 GEMV uses a different warp reduction. Project the
+        // two halves separately so each scalar reference uses the same tree.
+        for (int part = 0; part < 2; ++part) {
+            Data w;
+            w.FakeFrom(upWeight, size_t(part) * intermediate * width * sizeof(uint16_t));
+            w.Resize({intermediate, width});
+            for (int r = 0; r < rows; ++r) {
+                Data x, y;
+                x.FakeFrom(input, size_t(r) * width * sizeof(float));
+                y.FakeFrom(refUp, size_t(2 * r + part) * intermediate * sizeof(float));
+                x.Resize({1, width});
+                y.Resize({1, intermediate});
+                Require(FastllmCudaMatMulFloat16(x, w, bias, y, 1, width, intermediate), "scalar gate/up");
+            }
+        }
+    } else {
+        Require(FastllmCudaMatMulFloat16(input, upWeight, bias, refUp,
+                                       rows, width, 2 * intermediate), "reference up projection");
+    }
     Require(FastllmCudaSwiglu(refUp, refHidden), "reference activation");
     Require(FastllmCudaMatMulFloat16(refHidden, downWeight, bias, refOutput,
                                    rows, intermediate, width), "reference down projection");
@@ -82,10 +103,15 @@ static void Run(int width, int intermediate, int rows, int device) {
         Require(FastllmCudaQwen4SharedExpert(view, upWeight, downWeight,
                     gateWeight, up, hidden, gate, output), "valid fusion rejected");
     };
-    const bool exact = width == 2560 && (intermediate == 320 || intermediate == 640);
     fused();
     Equal(output, refOutput, exact);
-    Equal(up, refUp, false);
+    if (rows == 1 && width == 2048 && intermediate == 512 && FastllmCudaRuntimeArch() == 120) {
+        Require(!up.cudaData && up.dims.empty(), "single-token SwiGLU allocated gate/up");
+        // The fused single-token projection writes the post-SwiGLU tensor directly.
+        Equal(hidden, refHidden, false);
+    } else {
+        Equal(up, refUp, exact);
+    }
 
     // Reuse the same workspaces through capture and repeated replay.
     cudaGraph_t graph;
@@ -136,6 +162,30 @@ static void CheckFallbacks(int device) {
 }
 
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+// The scalar gate uses FP32 FMA on eight half values per lane, followed by
+// a warp sum and one FP16 rounding. Reproduce it independently on the CPU.
+static void ReferencePrefillGate(const Data &input, const Data &gate, Data &result) {
+    const int rows = input.dims[0], width = input.dims[1];
+    Require(input.dataType == FLOAT16 && gate.dataType == FLOAT16 && width % 8 == 0, "FP16 gate reference shape");
+    std::vector<half> x(rows * width), w(width);
+    Require(cudaMemcpy(x.data(), input.cudaData, input.GetBytes(), cudaMemcpyDeviceToHost) == cudaSuccess &&
+            cudaMemcpy(w.data(), gate.cudaData, gate.GetBytes(), cudaMemcpyDeviceToHost) == cudaSuccess, "gate inputs");
+    std::vector<float> projected(rows);
+    for (int r = 0; r < rows; ++r) {
+        float sums[32]{};
+        for (int i = 0; i < width; i += 2) {
+            float &v = sums[(i / 8) % 32];
+            v = std::fma(float(x[r * width + i]), float(w[i]),
+                         std::fma(float(x[r * width + i + 1]), float(w[i + 1]), v));
+        }
+        for (int d = 16; d; d /= 2)
+            for (int i = 0; i < d; ++i) sums[i] += sums[i + d];
+        projected[r] = __half2float(__float2half_rn(sums[0]));
+    }
+    Require(cudaMemcpy(result.cudaData, projected.data(), result.GetBytes(), cudaMemcpyHostToDevice) == cudaSuccess,
+            "write reference gate");
+}
+
 static void CheckSharedPrefill(int device, int rows, int width, int intermediate, int experts) {
     Data input(FLOAT32), router(FLOAT16), up(FLOAT16), down(FLOAT16), gate(FLOAT16);
     Init(input, {rows, width}, 1, device);
@@ -154,18 +204,18 @@ static void CheckSharedPrefill(int device, int rows, int width, int intermediate
     workspace(gateRef, 1);
     workspace(sharedRef, width);
     workspace(logitsRef, experts);
+    Data halfInput, referenceHalf;
+    ToDataType(input, referenceHalf, FLOAT16);
+    ReferencePrefillGate(referenceHalf, gate, gateRef);
     Require(FastllmCudaMatMulFloat16(input, router, bias, logitsRef, rows, width, experts) &&
             FastllmCudaMatMulFloat16(input, up, bias, upRef, rows, width, 2 * intermediate) &&
             FastllmCudaSwiglu(upRef, hiddenRef) &&
             FastllmCudaMatMulFloat16(hiddenRef, down, bias, sharedRef, rows, intermediate, width) &&
-            FastllmCudaMatMulFloat16(input, gate, bias, gateRef, rows, width, 1) &&
             FastllmCudaSigmoidMulTo(sharedRef, gateRef), "shared prefill reference failed");
     Require(qwen4::TryRouterSharedPrefill(input, router, up, down, gate, logits, shared),
             "shared prefill rejected contiguous projections");
     Equal(logits, logitsRef, true);
     Equal(shared, sharedRef, true);
-    Data halfInput, referenceHalf;
-    ToDataType(input, referenceHalf, FLOAT16);
     Require(qwen4::TryRouterSharedPrefill(input, router, up, down, gate, logits, shared, &halfInput) &&
             halfInput.dims == input.dims && halfInput.dataType == FLOAT16, "shared prefill FP16 input reuse");
     Equal(logits, logitsRef, true);
@@ -261,6 +311,7 @@ int main() {
         if (devices == 0) return 77;
         for (int device = 0; device < devices; ++device) {
             FastllmCudaSetDevice(device);
+            if (FastllmCudaRuntimeArch() == 120) Run(2048, 512, 1, device);
             for (int rows = 1; rows <= 7; ++rows) {
                 for (auto shape : std::vector<std::pair<int, int>>{
                         {64, 64}, {320, 320}, {640, 640}, {2560, 320},

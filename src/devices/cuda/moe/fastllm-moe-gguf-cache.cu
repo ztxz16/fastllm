@@ -1795,9 +1795,136 @@ static bool RunSoaResidentChunks(const fastllm::Data &input, fastllm::Data &outp
 }
 #endif
 
-static bool TryResidentKBatch(const fastllm::Data &input, fastllm::Data &output, fastllm::Data &workspace,
-                              ResidentLayer &layer, const int32_t *indices, const float *scores,
-                              int topk, int device, const float *shared = nullptr, int region = -1) {
+// One CTA owns a full Q8_1 block of SwiGLU outputs. Preserve the virtual
+// 32-lane reduction tree used by the separate resident projections.
+template<ggml_type Type>
+static __global__ void ResidentIQGateQuant(const block_q8_1 *input, block_q8_1 *gate,
+                                          ResidentView view, size_t rowBytes) {
+    __shared__ uint64_t grid[gguf_cache_q8::Format<Type>::gridSize];
+    __shared__ float values[32];
+    const int route = blockIdx.y, local = threadIdx.x / 16;
+    const int row = blockIdx.x * 32 + local;
+    const uint8_t *record = ExpertWeight<true>(view, route);
+    gguf_cache_q8::StageGrid<Type>(grid);
+    __syncthreads();
+    float value = 0.0f;
+    if (record) {
+        const auto *x = input + (route / 8) * (view.hidden / 32);
+        const float g = ProjectionDot<Type, 16, true>(record, row, rowBytes, -1, x, view.hidden, grid);
+        const float u = ProjectionDot<Type, 16, true>(record, row + view.inter, rowBytes, -1, x, view.hidden, grid);
+        value = ExpertSwiglu(g, u, view);
+    }
+    if (threadIdx.x % 16 == 0) values[local] = value;
+    __syncthreads();
+    if (threadIdx.x < 32)
+        QuantizeQ8Tile(values, gate + size_t(route) * (view.inter / 32) + blockIdx.x, 32, 0, threadIdx.x);
+}
+
+// One CTA handles a 32-channel tile for one or two routes to the same IQ2
+// expert. Two adjacent 8-lane groups compute gate and up in parallel.
+template<ggml_type Type>
+static __global__ void ResidentIQ2GateQuant(const block_q8_1 *input, block_q8_1 *gate,
+                                           ResidentView view, size_t rowBytes, fastllm::moe_routes::Plan plan) {
+    const int group = blockIdx.y;
+    if (group >= *plan.groups) return;
+    const int first = plan.starts[group], last = plan.starts[group + 1];
+    const auto *weight = reinterpret_cast<const uint8_t *>(plan.records[group]);
+    __shared__ uint64_t grid[gguf_cache_q8::Format<Type>::gridSize];
+    __shared__ float values[2][32];
+    gguf_cache_q8::StageGrid<Type>(grid);
+    const int r0 = plan.entries[first], r1 = plan.entries[last - 1];
+    const int local = threadIdx.x / 16, up = (threadIdx.x / 8) & 1;
+    const int row = blockIdx.x * 32 + local + up * 512;
+    const uint8_t *w = weight + row * rowBytes;
+    const int lane = threadIdx.x & 7;
+    __syncthreads();
+    auto compute = [&](auto count) {
+        constexpr int n = decltype(count)::value;
+        // Four virtual lanes per physical lane. Blocks b and b+4 accumulate
+        // together, then fold lanes 16 and 8 before the physical shuffles.
+        // Unroll all four slots so the accumulator stays in registers.
+        float acc[n][4]{};
+#pragma unroll 4
+        for (int b = 0; b < 8; ++b) {
+#pragma unroll
+            for (int i = 0; i < n; ++i) {
+                const auto *x = input + (i ? r1 : r0) / 8 * 64 + b * 8;
+                acc[i][b % 4] += gguf_cache_q8::DotIQ2<Type>(w, x, b, lane * 2, grid);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < n; ++i) {
+            float v = __fadd_rn(acc[i][0], acc[i][2]) + __fadd_rn(acc[i][1], acc[i][3]);
+#pragma unroll
+            for (int d = 4; d; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d, 8);
+            const float partner = __shfl_xor_sync(0xffffffffu, v, 8, 16);
+            if (threadIdx.x % 16 == 0) values[i][local] = ExpertSwiglu(v, partner, view);
+        }
+    };
+    if (last - first == 1) compute(std::integral_constant<int, 1>{});
+    else compute(std::integral_constant<int, 2>{});
+    __syncthreads();
+    const int warp = threadIdx.x / 32;
+    if (warp < last - first)
+        QuantizeQ8Tile(values[warp], gate + (warp ? r1 : r0) * 16 + blockIdx.x, 32, 0, threadIdx.x % 32);
+}
+
+template<class F>
+static bool DispatchResidentIQ(int type, F fn) {
+    switch (type) {
+#define RESIDENT_IQ(T) case GGML_TYPE_##T: fn(std::integral_constant<ggml_type, GGML_TYPE_##T>{}); return true;
+        RESIDENT_IQ(IQ1_M) RESIDENT_IQ(IQ2_XXS) RESIDENT_IQ(IQ2_XS) RESIDENT_IQ(IQ2_S)
+        RESIDENT_IQ(IQ3_XXS) RESIDENT_IQ(IQ3_S)
+#undef RESIDENT_IQ
+        default: return false;
+    }
+}
+
+static bool IsResidentIQ(int type) {
+    return DispatchResidentIQ(type, [](auto) {});
+}
+
+// Both callers guard the SM120 top-8 shape. A packed eight-row launch also
+// computes the shared down projection while building the compact IQ2 plan.
+static bool RunResidentIQ(const fastllm::Data &input, fastllm::Data &output, const ResidentView &view,
+                          const float *scores, bool paired, const float *shared, int region,
+                          kbatch_moe::SharedDown branch = {}) {
+    constexpr int topk = 8;
+    const int rows = input.dims[0], routes = rows * topk;
+    auto *qInput = static_cast<block_q8_1 *>(view.workspace);
+    auto *qGate = reinterpret_cast<block_q8_1 *>(static_cast<uint8_t *>(view.workspace) + Q8Bytes(rows, view.hidden));
+    const auto *x = static_cast<const float *>(input.cudaData);
+    const dim3 grid(view.inter / 32, routes);
+    const uint64_t *down = nullptr;
+    if (paired) {
+        using fastllm::moe_routes::Plan;
+        const size_t offset = kbatch_moe::KBatchPlanOffset(rows, view.hidden, view.inter, topk, true);
+        Plan plan(static_cast<uint8_t *>(view.workspace) + offset, routes, Plan::TemporaryBytes(routes));
+        kbatch_moe::PrepareCompact(x, qInput, view, nullptr, plan, rows, routes, 1, branch);
+        DispatchResidentIQ(view.gateType, [&](auto type) {
+            if constexpr (gguf_cache_q8::IsIQ2(decltype(type)::value))
+                ResidentIQ2GateQuant<decltype(type)::value><<<grid, 512, 0, cudaStreamPerThread>>>(
+                    qInput, qGate, view, ggml_row_size(type, view.hidden), plan);
+        });
+        down = plan.keys;
+    } else {
+        QuantizeQ8<<<dim3(view.hidden / 256, rows), 256, 0, cudaStreamPerThread>>>(x, qInput, view.hidden);
+        DispatchResidentIQ(view.gateType, [&](auto type) {
+            ResidentIQGateQuant<decltype(type)::value><<<grid, 512, 0, cudaStreamPerThread>>>(
+                qInput, qGate, view, ggml_row_size(type, view.hidden));
+        });
+    }
+    if (!branch.output) FastllmCudaGraphMarkParallelJoin(region);
+    DispatchResidentIQ(view.downType, [&](auto type) {
+        kbatch_moe::KBatchDownTop8<decltype(type)::value, true><<<dim3(view.hidden / 4, rows), 256, 0, cudaStreamPerThread>>>(
+            qGate, view, scores, shared, static_cast<float *>(output.cudaData), ggml_row_size(type, view.inter), down);
+    });
+    return cudaGetLastError() == cudaSuccess;
+}
+
+static bool TryResidentBatch(const fastllm::Data &input, fastllm::Data &output, fastllm::Data &workspace,
+                             ResidentLayer &layer, const int32_t *indices, const float *scores,
+                             int topk, int device, const float *shared = nullptr, int region = -1) {
     using fastllm_gguf_moe::AllocateTensor;
     const int rows = input.dims[0];
 #if !defined(USE_ROCM)
@@ -1808,17 +1935,28 @@ static bool TryResidentKBatch(const fastllm::Data &input, fastllm::Data &output,
 #endif
     const bool lowIQ = input.dataType == fastllm::FLOAT32 && rows >= 2 && rows <= 8 && topk == 8 &&
                        layer.experts == 256 && FastllmCudaRuntimeArch() == 75;
-    if (!kbatch_moe::IsKBatchSupported(layer.gateType, layer.downType, layer.hidden, layer.inter, lowIQ)) return false;
-    const size_t bytes = kbatch_moe::KBatchWorkspaceBytes(rows, layer.hidden, layer.inter, topk);
+    const bool kBatch = kbatch_moe::IsKBatchSupported(layer.gateType, layer.downType, layer.hidden, layer.inter, lowIQ);
+    const bool fuse = input.dataType == fastllm::FLOAT32 &&
+        kbatch_moe::CanFuseSharedTop8(rows, layer.hidden, layer.inter, topk, shared);
+    if (!kBatch && !(fuse && IsResidentIQ(layer.gateType) && IsResidentIQ(layer.downType))) return false;
+    const bool compact = rows > 1 && layer.experts <= fastllm::moe_routes::GroupThreads;
+    const bool paired = !kBatch && compact && gguf_cache_q8::IsIQ2(layer.gateType);
+    // Non-compact KBatch needs partials for invalid routes. Unpaired IQ
+    // projections read route IDs directly and need no group plan.
+    const bool direct = fuse && (rows == 1 || compact);
+    const size_t bytes = kBatch || paired
+        ? kbatch_moe::KBatchWorkspaceBytes(rows, layer.hidden, layer.inter, topk, direct)
+        : Q8Bytes(rows, layer.hidden) + Q8Bytes(rows * topk, layer.inter);
     if (!bytes || bytes > size_t(INT32_MAX)) return false;
     AllocateTensor(output, input.dataType, {rows, layer.hidden}, device);
     AllocateTensor(workspace, fastllm::INT8, {int(bytes)}, device);
     const ResidentView view{static_cast<const uint8_t *const *>(layer.table), indices,
         layer.experts, layer.gateType, layer.downType, layer.hidden, layer.inter, workspace.cudaData, bytes};
+    if (!kBatch) return RunResidentIQ(input, output, view, scores, paired, shared, region);
     switch (input.dataType) {
-        case fastllm::FLOAT32: return kbatch_moe::TryRunKBatch<float>(input, output, view, scores, rows, topk, shared, region);
-        case fastllm::FLOAT16: return kbatch_moe::TryRunKBatch<half>(input, output, view, scores, rows, topk);
-        case fastllm::BFLOAT16: return kbatch_moe::TryRunKBatch<__nv_bfloat16>(input, output, view, scores, rows, topk);
+        case fastllm::FLOAT32: return kbatch_moe::TryRunKBatch<float>(input, output, view, scores, rows, topk, direct, shared, region);
+        case fastllm::FLOAT16: return kbatch_moe::TryRunKBatch<half>(input, output, view, scores, rows, topk, false);
+        case fastllm::BFLOAT16: return kbatch_moe::TryRunKBatch<__nv_bfloat16>(input, output, view, scores, rows, topk, false);
         default: return false;
     }
 }
@@ -1901,8 +2039,10 @@ bool fastllm::TryGgufRoutedMoe(const Data &input, const Data &router, const Data
     }
 #endif
     if (rows == 1) return false;
-    if (!kbatch_moe::IsKBatchSupported(layer->gateType, layer->downType, 2048, layer->inter,
-                                       FastllmCudaRuntimeArch() == 75)) return false;
+    const bool paired = gguf_cache_q8::IsIQ2(layer->gateType) && FastllmCudaRuntimeArch() == 120 &&
+                        IsResidentIQ(layer->downType);
+    if (!paired && !kbatch_moe::IsKBatchSupported(layer->gateType, layer->downType, 2048, layer->inter,
+                                                  FastllmCudaRuntimeArch() == 75)) return false;
     if (FastllmCudaRuntimeArch() == 75 &&
         !Qwen4HasKernelImage<kbatch_moe::KBatchPrepare<float, true>, 75>()) return false;
     const size_t bytes = kbatch_moe::KBatchWorkspaceBytes(rows, 2048, layer->inter, 8, true);
@@ -1921,8 +2061,10 @@ bool fastllm::TryGgufRoutedMoe(const Data &input, const Data &router, const Data
         layer->experts, layer->gateType, layer->downType, 2048, layer->inter, workspace.cudaData, bytes};
     const kbatch_moe::SharedDown branch{static_cast<const half *>(hidden.cudaData), static_cast<const half *>(w2),
         static_cast<float *>(shared.cudaData), static_cast<const float *>(gates.cudaData), down.dims[1]};
+    if (paired)
+        return RunResidentIQ(input, output, view, static_cast<const float *>(scores.cudaData), paired, branch.output, -1, branch);
     return kbatch_moe::TryRunKBatch<float>(input, output, view, static_cast<const float *>(scores.cudaData),
-                                            rows, 8, nullptr, -1, branch);
+                                            rows, 8, true, nullptr, -1, branch);
 }
 
 bool fastllm::TryGgufExpertsWithShared(const Data &input, const Data &index, const Data &score,
@@ -1942,7 +2084,7 @@ bool fastllm::TryGgufExpertsWithShared(const Data &input, const Data &index, con
     if (!local(input, FLOAT32) || !local(shared, FLOAT32) || !local(index, INT32) ||
         !local(score, FLOAT32) || !local(*weights[2], DATA_GGUF_FORMAT)) return false;
     auto layer = GetResidentLayer(weights, count, device);
-    return layer && TryResidentKBatch(input, output, workspace, *layer, static_cast<const int32_t *>(index.cudaData),
+    return layer && TryResidentBatch(input, output, workspace, *layer, static_cast<const int32_t *>(index.cudaData),
         static_cast<const float *>(score.cudaData), index.dims[1], device, static_cast<const float *>(shared.cudaData), region);
 }
 
@@ -2026,7 +2168,7 @@ bool FastllmCudaMergeMOEGGUFResidentIndexed(
         }
         return true;
     }
-    if (TryResidentKBatch(input, output, workspace, *layer, indices, scores, topk, device)) return true;
+    if (TryResidentBatch(input, output, workspace, *layer, indices, scores, topk, device)) return true;
     const int routes = rows * topk;
     AllocateTensor(gate, input.dataType, {routes, layer->inter}, device);
     AllocateTensor(output, input.dataType, {rows, layer->hidden}, device);

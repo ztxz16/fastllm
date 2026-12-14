@@ -394,12 +394,12 @@ __global__ void KBatchPrepare(const T *input, block_q8_1 *qInput, ResidentView v
 
     using Scan = cub::BlockScan<int, Threads>;
     __shared__ typename Scan::TempStorage scan;
-    __shared__ int offsets[Threads], ids[Threads];
+    __shared__ int offsets[Threads];
     offsets[i] = 0;
     const int id = i < routes && ExpertWeight<true>(view, i) ? view.indices[i] : -1;
-    ids[i] = id;
     __syncthreads();
-    if (id >= 0) atomicAdd(offsets + id, 1);
+    // Only the destination route index determines the final sum order.
+    const int rank = id >= 0 ? atomicAdd(offsets + id, 1) : 0;
     __syncthreads();
     // Assign one CTA per token tile instead of serializing all tiles of a
     // hot expert. Dispatch repeated experts before the cheaper singletons.
@@ -417,20 +417,39 @@ __global__ void KBatchPrepare(const T *input, block_q8_1 *qInput, ResidentView v
     const int offset = count == 1 ? groupedRows + priorSingles : (prefix & mask);
     const int tile = count == 1 ? groupedTiles + priorSingles : ((prefix >> bits) & mask);
     offsets[i] = offset;
-    for (int j = 0; j < count; j += tileSize) plan.starts[tile + (j >> tileLog2)] = offset + j;
+    for (int j = 0; j < count; j += tileSize) {
+        plan.starts[tile + (j >> tileLog2)] = offset + j;
+        plan.records[tile + (j >> tileLog2)] = reinterpret_cast<uintptr_t>(view.weights[2 * i]);
+    }
     if (!i) {
         const int singles = total >> (2 * bits);
         *plan.groups = groupedTiles + singles;
         plan.starts[groupedTiles + singles] = groupedRows + singles;
     }
     __syncthreads();
+    // Compact plans skip the key sort. Reuse its storage for the fused
+    // down kernel, indexed by original route even when an expert is absent.
+    if (!partial && i < routes) plan.keys[i] = reinterpret_cast<uintptr_t>(ExpertWeight<false>(view, i));
     if (id >= 0) {
-        int pos = offsets[id];
-        for (int j = 0; j < i; ++j) pos += ids[j] == id;
-        plan.entries[pos] = i;
+        plan.entries[offsets[id] + rank] = i;
     } else if (partial && i < routes) {
         for (int c = 0; c < view.hidden; ++c) partial[size_t(i) * view.hidden + c] = 0.0f;
     }
+}
+
+template<typename T>
+static void PrepareCompact(const T *input, block_q8_1 *qInput, ResidentView view, float *partial,
+                           fastllm::moe_routes::Plan plan, int rows, int routes, int tileLog2, SharedDown branch) {
+    constexpr int threads = fastllm::moe_routes::GroupThreads;
+    const int blocks = 1 + rows * ((view.hidden + threads - 1) / threads);
+    if constexpr (std::is_same_v<T, float>) {
+        if (branch.output) {
+            KBatchPrepare<T, true><<<blocks + view.hidden / 16, threads, 0, cudaStreamPerThread>>>(
+                input, qInput, view, partial, plan, routes, tileLog2, branch);
+            return;
+        }
+    }
+    KBatchPrepare<T><<<blocks, threads, 0, cudaStreamPerThread>>>(input, qInput, view, partial, plan, routes, tileLog2);
 }
 
 template<typename View>
@@ -475,7 +494,7 @@ __global__ void KBatchGroupedGateQuant(
     const int row = blockIdx.x * 32 + localRow;
     const int start = plan.starts[group];
     const int end = plan.starts[group + 1];
-    const uint8_t *record = ExpertWeight<true>(view, plan.entries[start]);
+    const uint8_t *record = reinterpret_cast<const uint8_t *>(plan.records[group]);
     const uint8_t *wPtr = record + size_t(row + isUp * view.inter) * rowBytes;
     const int kBlocks = view.hidden >> 8;
     const int interBlocks = view.inter >> 5;
@@ -631,9 +650,10 @@ __global__ void KBatchGroupedDown(
 // One warp per expert and four output columns. Each lane group keeps
 // the grouped down dot order; lane 0 of each group publishes the partial.
 // Avoid a global partial matrix and preserve the exact top-8 sum order.
-template<ggml_type Type>
+template<ggml_type Type, bool ExactWarp = false>
 __global__ void KBatchDownTop8(const block_q8_1 *__restrict__ input, ResidentView view,
-                               const float *scores, const float *shared, float *output, size_t rowBytes) {
+                               const float *scores, const float *shared, float *output, size_t rowBytes,
+                               const uint64_t *down = nullptr) {
     const int route = threadIdx.x >> 5;
     const int lane = threadIdx.x & 7;
     const int col = (threadIdx.x & 31) >> 3;
@@ -644,7 +664,7 @@ __global__ void KBatchDownTop8(const block_q8_1 *__restrict__ input, ResidentVie
     const uint32_t *grid = nullptr;
 #if __CUDA_ARCH__ == 750
     constexpr int gridSize = gguf_cache_q8::Format<Type>::gridSize;
-    if constexpr (gridSize != 0) {
+    if constexpr (!ExactWarp && gridSize != 0) {
         __shared__ uint64_t table[gridSize];
         gguf_cache_q8::StageGrid<Type>(table);
         __syncthreads();
@@ -652,9 +672,18 @@ __global__ void KBatchDownTop8(const block_q8_1 *__restrict__ input, ResidentVie
     }
 #endif
     const int id = 8 * token + route;
-    const auto *weight = ExpertWeight<false>(view, id);
+    const auto *weight = down ? reinterpret_cast<const uint8_t *>(down[id]) : ExpertWeight<false>(view, id);
     float dot = 0;
-    if (weight) {
+    if constexpr (ExactWarp) {
+        // Mixed IQ layers use the resident projection's 32-lane sum order.
+        // A warp computes four columns without materializing route partials.
+        __shared__ uint64_t exactGrid[gguf_cache_q8::Format<Type>::gridSize];
+        gguf_cache_q8::StageGrid<Type>(exactGrid);
+        __syncthreads();
+        if (weight)
+            dot = ProjectionDot<Type, 8, true>(weight, strip * 4 + col, rowBytes,
+                                               -1, input + id * 16, 512, exactGrid);
+    } else if (weight) {
         const auto *w = weight + size_t(strip * 4 + col) * rowBytes;
         const auto *x = input + id * 16;
 #pragma unroll
@@ -683,6 +712,9 @@ __global__ void KBatchSingleGateQuant(
         const block_q8_1 *__restrict__ input,
         block_q8_1 *__restrict__ qGate,
         View view, size_t rowBytes) {
+    // Start the dependent expert lookup while the CTA stages the IQ codebook.
+    const int route = blockIdx.y;
+    const uint8_t *record = ExpertWeight<true>(view, route);
     constexpr int kGridElems = (Type == GGML_TYPE_IQ3_S) ? 512 : ((Type == GGML_TYPE_IQ3_XXS) ? 256 : 1);
     __shared__ uint32_t sGrid[kGridElems];
     if constexpr (Type == GGML_TYPE_IQ3_S) {
@@ -695,17 +727,20 @@ __global__ void KBatchSingleGateQuant(
     const uint32_t *gridPtr = (Type == GGML_TYPE_IQ3_S || Type == GGML_TYPE_IQ3_XXS) ? sGrid : nullptr;
 
     __shared__ float actTile[32];
-    const int route = blockIdx.y;
     const int localRow = threadIdx.x >> 4;
     const int isUp = (threadIdx.x >> 3) & 1;
     const int lane = threadIdx.x & 7;
     const int row = blockIdx.x * 32 + localRow;
-    const uint8_t *record = ExpertWeight<true>(view, route);
     const int interBlocks = view.inter >> 5;
     float acc = 0.0f;
     if (record) {
         const uint8_t *wPtr = record + size_t(row + isUp * view.inter) * rowBytes;
         const int kBlocks = view.hidden >> 8;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+        // Overlap independent IQ3 loads without changing the accumulation order.
+        constexpr int kUnroll = kGridElems > 1 ? 4 : 1;
+#pragma unroll kUnroll
+#endif
         for (int b = 0; b < kBlocks; ++b) {
             KBlockLane<Type> dw(wPtr, b, lane, gridPtr);
             acc += dw.Dot(input + (b << 3));
@@ -810,6 +845,11 @@ static bool IsKBatchSupported(int gateType, int downType, int hidden, int inter,
            hidden > 0 && inter > 0 && (hidden % 256) == 0 && (inter % 256) == 0;
 }
 
+static bool CanFuseSharedTop8(int rows, int hidden, int inter, int topk, const float *shared) {
+    return shared && rows >= 1 && rows <= 8 && topk == 8 && hidden == 2048 && inter == 512 &&
+           FastllmCudaRuntimeArch() == 120;
+}
+
 // The fused down projection reduces all routes in the CTA. Only the
 // general path needs one FP32 partial per route and hidden channel.
 static size_t KBatchPlanOffset(int rows, int hidden, int inter, int topk, bool direct) {
@@ -818,7 +858,7 @@ static size_t KBatchPlanOffset(int rows, int hidden, int inter, int topk, bool d
     return (bytes + 255) & ~size_t(255);
 }
 
-static size_t KBatchWorkspaceBytes(int rows, int hidden, int inter, int topk, bool direct = false) {
+static size_t KBatchWorkspaceBytes(int rows, int hidden, int inter, int topk, bool direct) {
     const size_t base = KBatchPlanOffset(rows, hidden, inter, topk, direct);
     if (rows <= 1) return base;
     const size_t plan = fastllm::moe_routes::Plan::WorkspaceBytes(rows * topk);
@@ -827,14 +867,13 @@ static size_t KBatchWorkspaceBytes(int rows, int hidden, int inter, int topk, bo
 
 template<typename T, typename View>
 bool TryRunKBatch(const fastllm::Data &input, fastllm::Data &output,
-                  const View &view, const float *scores, int rows, int topk,
+                  const View &view, const float *scores, int rows, int topk, bool direct,
                   const float *shared = nullptr, int region = -1, SharedDown branch = {}) {
     const bool lowIQ = std::is_same_v<View, ResidentView> && std::is_same_v<T, float> &&
                        rows >= 2 && rows <= 8 && topk == 8 && view.experts == 256 && FastllmCudaRuntimeArch() == 75;
     if (!IsKBatchSupported(view.gateType, view.downType, view.hidden, view.inter, lowIQ) || !view.workspace)
         return false;
     const int routes = rows * topk;
-    const bool direct = branch.output != nullptr;
     const size_t needed = KBatchWorkspaceBytes(rows, view.hidden, view.inter, topk, direct);
     if (!needed || needed > view.workspaceBytes) return false;
 
@@ -845,7 +884,8 @@ bool TryRunKBatch(const fastllm::Data &input, fastllm::Data &output,
 
     constexpr int threads = fastllm::moe_routes::GroupThreads;
     const bool compact = rows > 1 && routes <= threads && view.experts <= threads;
-    if (direct && (!compact || topk != 8 || view.inter != 512 || !std::is_same_v<T, float>)) return false;
+    if (direct && ((!compact && rows != 1) || topk != 8 || view.inter != 512 ||
+                   !std::is_same_v<T, float> || !(shared || branch.output))) return false;
     if (!compact) {
         QuantizeQ8<<<dim3((view.hidden + 255) / 256, rows), 256, 0, stream>>>(
             static_cast<const T *>(input.cudaData), qInput, view.hidden);
@@ -860,12 +900,23 @@ bool TryRunKBatch(const fastllm::Data &input, fastllm::Data &output,
     const size_t gateRowBytes = ggml_row_size(static_cast<ggml_type>(view.gateType), view.hidden);
     const size_t downRowBytes = ggml_row_size(static_cast<ggml_type>(view.downType), view.inter);
 
+    auto finishTop8 = [&](const uint64_t *down) {
+        if (shared) FastllmCudaGraphMarkParallelJoin(region);
+        auto launch = [&](auto type) {
+            KBatchDownTop8<decltype(type)::value><<<dim3(view.hidden / 4, rows), 256, 0, stream>>>(
+                qGate, view, scores, shared ? shared : branch.output, static_cast<float *>(output.cudaData), downRowBytes, down);
+        };
+        if (!DispatchKBatchType(view.downType, launch) && !DispatchLowIQ(view.downType, launch)) return false;
+        return cudaGetLastError() == cudaSuccess;
+    };
+
     if (rows == 1) {
         const dim3 gGrid(view.inter / 32, routes);
         const dim3 dGrid(view.hidden / 32, routes);
         DispatchKBatchType(view.gateType, [&](auto type) {
             KBatchSingleGateQuant<decltype(type)::value, T><<<gGrid, 512, 0, stream>>>(qInput, qGate, view, gateRowBytes);
         });
+        if (direct) return finishTop8(nullptr);
         DispatchKBatchType(view.downType, [&](auto type) {
             KBatchSingleDown<decltype(type)::value, T><<<dGrid, 256, 0, stream>>>(qGate, partial, view, downRowBytes);
         });
@@ -885,17 +936,8 @@ bool TryRunKBatch(const fastllm::Data &input, fastllm::Data &output,
     const bool downT4 = gateT4 || isIQ(view.downType);
     const int tileLog2 = lowIQ && IsLowIQ(view.gateType) ? 1 : (gateT4 ? 2 : 3);
     if (compact) {
-        const int blocks = 1 + rows * ((view.hidden + threads - 1) / threads);
-        if constexpr (std::is_same_v<T, float>) {
-            if (direct) {
-                KBatchPrepare<T, true><<<blocks + view.hidden / 16, threads, 0, stream>>>(
-                    static_cast<const T *>(input.cudaData), qInput, view, partial, plan, routes, tileLog2, branch);
-            }
-        }
-        if (!direct) {
-            KBatchPrepare<T><<<blocks, threads, 0, stream>>>(
-                static_cast<const T *>(input.cudaData), qInput, view, partial, plan, routes, tileLog2);
-        }
+        PrepareCompact(static_cast<const T *>(input.cudaData), qInput, view, partial, plan,
+                       rows, routes, tileLog2, branch);
     } else {
         for (int first = 0; first < routes; first += 65535)
             BindKBatchGroups<<<std::min(routes - first, 65535), 128, 0, stream>>>(
@@ -924,17 +966,7 @@ bool TryRunKBatch(const fastllm::Data &input, fastllm::Data &output,
             <<<dim3(view.inter / 32, count), 512, 0, stream>>>(qInput, qGate, view, topk, plan, gateRowBytes, first);
     })) return false;
 
-    if constexpr (std::is_same_v<T, float>) {
-        if (direct) {
-            const dim3 grid(view.hidden / 4, rows);
-            auto launch = [&](auto type) {
-                KBatchDownTop8<decltype(type)::value><<<grid, 256, 0, stream>>>(
-                    qGate, view, scores, branch.output, static_cast<float *>(output.cudaData), downRowBytes);
-            };
-            if (!DispatchKBatchType(view.downType, launch) && !DispatchLowIQ(view.downType, launch)) return false;
-            return cudaGetLastError() == cudaSuccess;
-        }
-    }
+    if (direct) return finishTop8(plan.keys);
     return grouped(view.downType, downT4, [&](auto type, auto tile, int first, int count) {
         KBatchGroupedDown<decltype(type)::value, T, View, decltype(tile)::value>
             <<<dim3(view.hidden / 32, count), 256, 0, stream>>>(qGate, partial, view, plan, downRowBytes, first);
