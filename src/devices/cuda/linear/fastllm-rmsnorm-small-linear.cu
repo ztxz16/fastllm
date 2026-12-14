@@ -149,7 +149,11 @@ bool FastllmCudaRMSNormSmallLinearCanRun(const Data &x, const Data &g, const Dat
     if (batchedRows)
         return (!y.cudaData || (reinterpret_cast<uintptr_t>(y.cudaData) % 16 == 0)) &&
             HasImage<rmssmall::BatchedRows<5120>, 256>();
-    return mixed ? HasImage<rmssmall::Mixed5120<false>, 512>() : (x.dataType == FLOAT16 ? Available<half>(D) : Available<__nv_bfloat16>(D));
+    if (mixed) {
+        const bool bf16Dot = rows == 8 && FastllmCudaGetLinearExactBatchThreshold() <= 8;
+        return bf16Dot ? HasImage<rmssmall::Mixed5120<true>, 512>() : HasImage<rmssmall::Mixed5120<false>, 512>();
+    }
+    return x.dataType == FLOAT16 ? Available<half>(D) : Available<__nv_bfloat16>(D);
 }
 void FastllmCudaRMSNormSmallLinear(const Data &x, const Data &g, const Data &w, const Data &b, Data &y,
                                    Data &o, float eps) {
@@ -175,6 +179,20 @@ void FastllmCudaRMSNormSmallLinear(const Data &x, const Data &g, const Data &w, 
         Launch<half>(x, g, w, b, y, o, eps);
     else
         Launch<__nv_bfloat16>(x, g, w, b, y, o, eps);
-    AssertInFastLLM(cudaGetLastError() == cudaSuccess, "RMSNormSmallLinear launch failed.\n");
+    cudaError_t launchErr = cudaGetLastError();
+    if (launchErr != cudaSuccess) {
+        fprintf(stderr, "[RMSNormSmallLinear] launch failed: err=%d (%s) rows=%llu N=%d D=%d x_dt=%d w_dt=%d x=%p g=%p w=%p y=%p o=%p\n",
+                (int)launchErr, cudaGetErrorString(launchErr),
+                (unsigned long long)(w.dims[1] > 0 ? x.Count(0) / w.dims[1] : 0),
+                w.dims[0], w.dims[1], (int)x.dataType, (int)w.dataType,
+                x.cudaData, g.cudaData, w.cudaData, y.cudaData, o.cudaData);
+        fflush(stderr);
+        if (launchErr == cudaErrorStreamCaptureInvalidated ||
+            launchErr == cudaErrorStreamCaptureUnsupported) {
+            FastllmCudaSetThreadError();
+            return;
+        }
+    }
+    AssertInFastLLM(launchErr == cudaSuccess, "RMSNormSmallLinear launch failed.\n");
 }
 } // namespace fastllm

@@ -5328,6 +5328,11 @@ static bool FastllmCudaBufferReadyForReuseLocked(
         buffer.reusePending = false;
         return true;
     }
+    // Never call cudaEventQuery / cudaEventSynchronize while this thread's
+    // stream is in any active or invalidated capture state (CUDA error 900).
+    if (FastllmCudaGraphIsCapturingFast()) {
+        return false;
+    }
     // A bounded backing pool cannot rely on a driver allocation's implicit
     // synchronization. On pressure, wait only for already-retired storage;
     // ordinary allocation scans remain nonblocking.
