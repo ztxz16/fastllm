@@ -789,7 +789,7 @@ def _configure_qwen35_auto_fast_paths(args, is_qwen35_model: bool, mtp: int):
     """Select tested Qwen3.5 CUDA fast paths without deployment env vars.
 
     Environment variables remain authoritative debugging overrides, except
-    --low_gpu_mem always disables CUDA embedding and GPU token handoff. The
+    --low_gpu_mem keeps the embedding on the host and disables GPU token handoff. The
     automatic path is limited to ordinary single-GPU CUDA or CUDA thread TP,
     no MTP or external DFlash, and no --low mode. DFlash keeps the
     embedding table on the host by default; its target and draft paths share
@@ -812,8 +812,8 @@ def _configure_qwen35_auto_fast_paths(args, is_qwen35_model: bool, mtp: int):
         args.cuda_embedding = False
         os.environ[handoff_env] = "0"
         print(
-            "[Fastllm] --low_gpu_mem: CUDA embedding and GPU token handoff "
-            "disabled; CUDA graph selection is unchanged.",
+            "[Fastllm] --low_gpu_mem: embedding weights stay on the host. "
+            "GPU token handoff disabled. CUDA graph selection is unchanged.",
             flush=True,
         )
     low_memory_gguf = eligible and _qwen35_gguf_needs_low_memory_fast_paths(
@@ -1097,7 +1097,7 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     parser.add_argument('-l', '--low', action = 'store_true', help = '是否使用低内存模式')
     gpu_memory_mode = parser.add_mutually_exclusive_group()
     gpu_memory_mode.add_argument('--low_gpu_mem', action = 'store_true', default=False,
-                        help = '降低显存占用：强制关闭CUDA embedding和GPU token handoff，保留原有CUDA Graph策略；优先于--cuda_embedding及handoff环境变量')
+                        help = '降低显存占用，词表权重留在主机，支持映射时可由 GPU 直接查表。关闭 GPU token handoff，保留原有 CUDA Graph 策略。优先于 --cuda_embedding 和 handoff 环境变量')
     gpu_memory_mode.add_argument('--no-low-gpu-mem', '--no_low_gpu_mem',
                         dest='low_gpu_mem', action='store_false', default=False,
                         help='禁止自动选择低显存模式；保留正常CUDA embedding和GPU token handoff策略，并按实际显存需求规划')

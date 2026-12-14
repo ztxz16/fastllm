@@ -1246,6 +1246,7 @@ namespace fastllm {
         this->forceGGUFFp32Dequant = ori.forceGGUFFp32Dequant;
         this->UpdateUnitSize();
         this->isFake = true;
+        this->mappedHostEmbedding = ori.IsMappedCudaEmbedding();
         this->dataDevice = ori.dataDevice;
         this->dataDeviceIds = ori.dataDeviceIds;
         this->ClearTensorParallelLayout();
@@ -1254,6 +1255,12 @@ namespace fastllm {
         } else if (this->dataDevice == DataDevice::CUDA) {
 #ifdef USE_CUDA
             this->cudaData = (void*)((uint8_t*)ori.cudaData + offset);
+            if (mappedHostEmbedding) {
+                // The draft may use CPU lookup while the target reads the
+                // same registered rows on CUDA. Preserve both addresses.
+                this->cpuData = ori.cpuData + offset;
+                this->cudaDataBorrowed = true;
+            }
 #else
             ErrorInFastLLM("Error: cuda is not supported.\n");
 #endif
@@ -2526,6 +2533,7 @@ namespace fastllm {
             }
             this->cudaData = nullptr;
             this->cudaDataBorrowed = false;
+            this->mappedHostEmbedding = false;
         }
 #endif
     }
@@ -3079,6 +3087,9 @@ namespace fastllm {
         // TODO: 这里先直接跳过了
         return;
 #endif
+        // Host-registered embedding views have both CPU and device addresses.
+        // They are immutable: never migrate or free the backing table on lookup.
+        if (IsMappedCudaEmbedding() && (device == CPU || device == CUDA)) return;
         bool alreadyOnTarget = this->dataDevice == device &&
             (this->dataDevice == DataDevice::CPU || deviceIds.size() == 0 || this->dataDeviceIds == deviceIds);
 #ifdef USE_CUDA

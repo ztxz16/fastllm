@@ -28,7 +28,7 @@ struct Qwen4ExpModel::BatchGraph::DecodeEmbedding {
             std::all_of(frames.begin(), frames.end(), [](auto *frame) { return frame->work->verificationCapture != nullptr; }));
         if (frames.empty() || (!localHybrid && model.executionMode != ExecutionMode::Gpu) ||
             model.threadTpState || model.kvMemConfig.enabled || GetKVCacheInCPU() ||
-            !GetFastllmEnv().cudaGraph || !GetCudaEmbedding() || GetLowMemMode() ||
+            !GetFastllmEnv().cudaGraph || !model.HasDeviceEmbedding() ||
             Qwen4TensorDumpDirectory()) return false;
         const bool verify = model.dflash || (model.threadTpOwner && model.threadTpOwner->hasDFlash) ||
             model.UsesNativeMtpServingGraphs();

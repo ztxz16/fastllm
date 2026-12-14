@@ -3094,6 +3094,56 @@ namespace fastllm {
             requested ? requested : "auto", ExecutionModeName(executionMode));
     }
 
+    void Qwen4ExpModel::PrepareMappedEmbedding(const std::vector<int> &devices) {
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (devices.empty() || embeddingRegistration || GetCudaEmbedding() || GetLowMemMode() ||
+            !GetFastllmEnv().cudaGraph || FastllmCudaGraphIsCapturingFast()) return;
+        const auto name = languagePrefix + "embed_tokens.weight";
+        auto found = weight.weight.find(name);
+        if (found == weight.weight.end()) return;
+        Data &source = found->second;
+        if (source.dataDevice != CPU || !source.cpuData || source.multiDeviceData ||
+            source.cudaData || source.isFake || source.dims.size() != 2 || source.dims[1] != embed_dim ||
+            source.dims[0] <= 0 || source.IsRepacked || source.isDiskWeight) return;
+        const bool packed = source.dataType == DATA_GGUF_FORMAT &&
+            GGUFSupportsCudaEmbedding((ggml_type)source.ggmlType) &&
+            source.dims[1] % ggml_blck_size((ggml_type)source.ggmlType) == 0;
+        if (!packed && source.dataType != BFLOAT16 && source.dataType != FLOAT16 &&
+            source.dataType != FLOAT32) return;
+
+        CudaDeviceScope restore;
+        FastllmCudaSetDevice(devices.front());
+        // Direct GGUF imports can have packed bytes and no dense strides.
+        const size_t bytes = packed ? source.expansionBytes : source.GetBytes();
+        if (!bytes || !FastllmCudaHostRegister(source.cpuData, bytes)) return;
+        std::shared_ptr<void> owner(source.cpuData, FastllmCudaHostUnregister);
+        // Validate every alias before publishing any. A failed mapping must
+        // leave all ranks on CPU lookup, including on non-UVA systems.
+        std::vector<void *> aliases;
+        for (int device : devices) {
+            FastllmCudaSetDevice(device);
+            void *alias = FastllmCudaHostDevicePointer(source.cpuData);
+            if (!alias || (!threadTpState && !aliases.empty() && alias != aliases.front())) return;
+            aliases.push_back(alias);
+        }
+        for (size_t i = 0; i < (threadTpState ? devices.size() : 1); ++i) {
+            auto &rank = threadTpState ? *threadTpState->ranks[i] : *this;
+            auto &table = rank.weight[name];
+            table.weightType = WeightType::EMBEDDING;
+            table.lockInCPU = false;
+            table.cudaDataBorrowed = true;
+            table.mappedHostEmbedding = true;
+            table.cudaData = aliases[i];
+            table.dataDevice = CUDA;
+            table.dataDeviceIds = {devices[i]};
+            rank.embeddingRegistration = owner;
+        }
+        embeddingRegistration = std::move(owner);
+        std::printf("[Fastllm] Qwen4: CUDA lookup of %.2f MiB host embedding on %zu device(s).\n",
+                    bytes / 1048576.0, devices.size());
+#endif
+    }
+
     void Qwen4ExpModel::PrepareWeights() {
         if (this->preparedWeights.load(std::memory_order_acquire)) {
             return;
@@ -3206,6 +3256,19 @@ namespace fastllm {
         this->mtpWeightsStatus.store(hasMtpWeights ? 1 : 0, std::memory_order_release);
         PrepareMoEExecutionPlans();
         PrepareHybridExperts(hasMtpWeights);
+#ifdef USE_CUDA
+        if (!threadTpState && threadTpRank < 0 && !GetCudaEmbedding() && !deviceMap.empty() &&
+            Qwen4CudaOnlyDeviceMap(deviceMap)) {
+            std::vector<int> devices;
+            for (const auto &entry : deviceMap) {
+                if (entry.second <= 0) continue;
+                std::map<int, int> ratios;
+                auto ids = ParseDeviceIds(entry.first, "cuda", ratios);
+                devices.insert(devices.end(), ids.begin(), ids.end());
+            }
+            PrepareMappedEmbedding(devices);
+        }
+#endif
         this->preparedWeights.store(true, std::memory_order_release);
     }
 
@@ -10651,7 +10714,7 @@ namespace fastllm {
         if (dflash && mtp.dflashSession) {
             asyncProposalView = dflash->PendingProposal(*mtp.dflashSession);
             if (asyncProposalView.pending) {
-                const bool okAsync = GetCudaEmbedding() && !GetLowMemMode() && !generationConfig.IsSimpleGreedy() &&
+                const bool okAsync = HasDeviceEmbedding() && !generationConfig.IsSimpleGreedy() &&
                     pinnedPleCtx != nullptr && Qwen4HasDraftEmbedding(weight, languagePrefix, embed_dim) &&
                     asyncProposalView.tokensCuda != nullptr && asyncProposalView.hostTokens != nullptr &&
                     asyncProposalView.hostIds != nullptr && asyncProposalView.hostProbs != nullptr &&
@@ -10807,7 +10870,7 @@ namespace fastllm {
             allowAsyncDraft = pinnedPleCtx != nullptr && Qwen4HasDraftEmbedding(weight, languagePrefix, embed_dim) && !generationConfig.IsSimpleGreedy() &&
                 threadTpRank < 0 && !threadTpState && executionMode == ExecutionMode::Gpu &&
                 !kvMemConfig.enabled && !GetKVCacheInCPU() && GetFastllmEnv().cudaGraph &&
-                GetCudaEmbedding() && !GetLowMemMode();
+                HasDeviceEmbedding();
 #endif
 #ifdef USE_CUDA
             if (!mtp.targetCheckpoint.transfer) {
@@ -10846,7 +10909,7 @@ namespace fastllm {
             allowAsyncDraft = pinnedPleCtx != nullptr && Qwen4HasDraftEmbedding(weight, languagePrefix, embed_dim) && !generationConfig.IsSimpleGreedy() &&
                 threadTpRank < 0 && !threadTpState && executionMode == ExecutionMode::Gpu &&
                 !kvMemConfig.enabled && !GetKVCacheInCPU() && GetFastllmEnv().cudaGraph &&
-                GetCudaEmbedding() && !GetLowMemMode();
+                HasDeviceEmbedding();
 #endif
             mtp.proposals = dflash->Advance(*this, *mtp.dflashSession, committedInputs,
                 verifiedOutputs.back(), generationConfig, allowAsyncDraft);
@@ -11555,7 +11618,7 @@ namespace fastllm {
             auto &embeddingWeight = this->weight[languagePrefix + "embed_tokens.weight"];
             if (UseFullHybridGraph() && !prefill && !precomputedEmbedding &&
                 inputIds.dims[1] == 1 && inputIds.dataType == FLOAT32 &&
-                GetCudaEmbedding() && !GetLowMemMode() && !embeddingWeight.lockInCPU &&
+                HasDeviceEmbedding() && !embeddingWeight.lockInCPU &&
                 embeddingWeight.dataDevice == CUDA && embeddingWeight.dataType == DATA_GGUF_FORMAT &&
                 !embeddingWeight.multiDeviceData && embeddingWeight.dataDeviceIds.size() == 1 &&
                 embeddingWeight.dataDeviceIds[0] == FastllmCudaGetDevice() &&
@@ -11575,7 +11638,7 @@ namespace fastllm {
             }
             if (!repeatedEmbedding && !precomputedEmbedding &&
                 (inputIds.dataType == FLOAT32 || inputIds.dataType == INT32) &&
-                GetCudaEmbedding() && !GetLowMemMode() && !embeddingWeight.lockInCPU &&
+                HasDeviceEmbedding() && !embeddingWeight.lockInCPU &&
                 embeddingWeight.dataDevice == CUDA &&
                 (embeddingWeight.dataType == BFLOAT16 || embeddingWeight.dataType == FLOAT16 ||
                  embeddingWeight.dataType == FLOAT32) &&
@@ -13504,7 +13567,7 @@ namespace fastllm {
         });
         const bool reserveVerify = servingDraft && wholeRank && lookahead > 0 && lookahead < 8 && pagedIndex &&
             executionMode == ExecutionMode::Gpu && dataType == FLOAT16 && !kvMemConfig.enabled &&
-            GetFastllmEnv().cudaGraph && GetCudaEmbedding() && Qwen4CudaOnlyDeviceMap(deviceMap);
+            GetFastllmEnv().cudaGraph && HasDeviceEmbedding() && Qwen4CudaOnlyDeviceMap(deviceMap);
         const auto prefillRows = std::max(int64_t(lookahead) + 1, int64_t(chunkRows) + (hasMtp ? 1 : 0));
         // Graphs and request-local caches must die before measuring capacity.
         // Retain the warmed allocator workspaces, as paged AutoWarmup does.
@@ -13792,7 +13855,7 @@ namespace fastllm {
         const bool stagedTpMtp = threadTpState && threadTpState->peerMtp && threadTpState->devices.size() == 2;
         if (residentTopology && hasMtp && !dflash && !(threadTpState && threadTpState->hasDFlash) &&
             executionMode == ExecutionMode::Gpu && dataType == FLOAT16 && !kvMemConfig.enabled &&
-            GetFastllmEnv().cudaGraph && ((GetCudaEmbedding() && !GetLowMemMode()) || stagedTpMtp)) {
+            GetFastllmEnv().cudaGraph && (HasDeviceEmbedding() || stagedTpMtp)) {
             for (auto &target : targets) {
                 target.first->servingCache->nativeMtpVerifiers.resize(linearSlots);
             }

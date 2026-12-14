@@ -345,7 +345,8 @@ namespace fastllm {
         Data &owner = target.weight.weight.at(name);
         // Host TP ranks borrow the same table. Moving a rank's view to
         // CUDA can release the CPU storage still used by its peers.
-        const bool hostLookup = owner.lockInCPU || GetLowMemMode() || !GetCudaEmbedding();
+        const bool hostLookup = owner.lockInCPU || GetLowMemMode() ||
+            (!GetCudaEmbedding() && !owner.IsMappedCudaEmbedding());
         const bool peerCuda = !hostLookup && owner.dataDevice == CUDA && owner.cudaData != nullptr &&
             !owner.dataDeviceIds.empty() && owner.dataDeviceIds[0] != device;
         if (!peerCuda) {

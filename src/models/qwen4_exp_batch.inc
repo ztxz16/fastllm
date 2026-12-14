@@ -733,8 +733,8 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
 #endif
     // Keep one contiguous CUDA residual from token lookup through graph staging.
     // Individual frames still own KV reservation, PLE history and prefix state.
-    if (!packedEmbedding && frames.size() > 1 && executionMode == ExecutionMode::Gpu && GetCudaEmbedding() &&
-        !Qwen4TensorDumpDirectory() && !GetLowMemMode() && Qwen4CudaOnlyDeviceMap(deviceMap) &&
+    if (!packedEmbedding && frames.size() > 1 && executionMode == ExecutionMode::Gpu && HasDeviceEmbedding() &&
+        !Qwen4TensorDumpDirectory() && Qwen4CudaOnlyDeviceMap(deviceMap) &&
         std::all_of(frames.begin(), frames.end(), [](auto *frame) {
             const auto &f = *frame->work;
             return !f.prefill && !f.precomputedEmbedding && !f.verificationCapture &&
@@ -3301,7 +3301,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             if (dflash && mtp.dflashSession) {
                 auto pv = dflash->PendingProposal(*mtp.dflashSession);
                 if (pv.pending) {
-                    const bool okAsync = GetCudaEmbedding() && !GetLowMemMode() && !r->config->IsSimpleGreedy() &&
+                    const bool okAsync = HasDeviceEmbedding() && !r->config->IsSimpleGreedy() &&
                         pinnedPleCtx != nullptr && Qwen4HasDraftEmbedding(weight, languagePrefix, embed_dim) && pv.tokensCuda != nullptr &&
                         pv.hostTokens != nullptr && pv.hostIds != nullptr && pv.hostProbs != nullptr &&
                         pv.slots >= int(mtp.proposals.size());
@@ -3624,7 +3624,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
                     Qwen4HasDraftEmbedding(weight, languagePrefix, embed_dim) &&
                     executionMode == ExecutionMode::Gpu &&
                     !kvMemConfig.enabled && !GetKVCacheInCPU() &&
-                    GetFastllmEnv().cudaGraph && GetCudaEmbedding() && !GetLowMemMode() &&
+                    GetFastllmEnv().cudaGraph && HasDeviceEmbedding() &&
                     verifyReqs.size() == requests.size() &&
                     std::all_of(verifyReqs.begin(), verifyReqs.end(), [](const BatchedRequest *br) {
                         return br->config && !br->config->IsSimpleGreedy();
@@ -3787,8 +3787,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
                 asyncDraft.resultsCuda != nullptr && asyncDraft.slots > 0 &&
                 pinnedPleCtx != nullptr && Qwen4HasDraftEmbedding(weight, languagePrefix, embed_dim) && threadTpRank < 0 && !threadTpState &&
                 (executionMode == ExecutionMode::Gpu || BatchGraph::LocalHybridTarget(*this)) && !kvMemConfig.enabled &&
-                !GetKVCacheInCPU() && GetFastllmEnv().cudaGraph && GetCudaEmbedding() &&
-                !GetLowMemMode() && verifyReqs.size() == requests.size() &&
+                !GetKVCacheInCPU() && GetFastllmEnv().cudaGraph && HasDeviceEmbedding() && verifyReqs.size() == requests.size() &&
                 std::all_of(verifyReqs.begin(), verifyReqs.end(), [](const BatchedRequest *br) {
                     return br->config && !br->config->IsSimpleGreedy();
                 });
@@ -3875,7 +3874,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
                 pinnedPleCtx != nullptr && Qwen4HasDraftEmbedding(weight, languagePrefix, embed_dim) && !r.config->IsSimpleGreedy() &&
                 threadTpRank < 0 && !threadTpState && executionMode == ExecutionMode::Gpu &&
                 !kvMemConfig.enabled && !GetKVCacheInCPU() && GetFastllmEnv().cudaGraph &&
-                GetCudaEmbedding() && !GetLowMemMode();
+                HasDeviceEmbedding();
 #endif
             // Record verify completion BEFORE Draft so target linear updates & full-accept
             // copies run immediately on the side stream overlapped with Draft!
@@ -4053,7 +4052,7 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
 #if defined(USE_CUDA) && !defined(USE_ROCM)
     const bool fusedDraft = graph && threadTpOwner && threadTpOwner->fusedMtp && requests.size() == 1;
     const bool peerDraft = fusedDraft && threadTpOwner->peerMtp;
-    const auto *table = fusedDraft && !deviceIds && GetCudaEmbedding() && !GetLowMemMode()
+    const auto *table = fusedDraft && !deviceIds && HasDeviceEmbedding()
         ? &weight[languagePrefix + "embed_tokens.weight"] : nullptr;
     const bool captureEmbedding = table && !table->lockInCPU && !table->multiDeviceData &&
         table->dataDevice == CUDA && table->cudaData && table->dataType == BFLOAT16 &&
@@ -4525,7 +4524,7 @@ void Qwen4ExpModel::GenerateMtpProposalBatch(const std::vector<BatchedRequest*> 
     const auto draftDevice = SelectDeviceFromMap(deviceMap, block_cnt, block_cnt);
     if (!threadTpOwner && !threadTpState && threadTpRank < 0 &&
         (draftDevice == "cuda:" + std::to_string(device) || (draftDevice == "cuda" && device == 0)) &&
-        GetCudaEmbedding() && !GetLowMemMode() &&
+        HasDeviceEmbedding() &&
         !embedding.lockInCPU && !embedding.multiDeviceData && embedding.dataDevice == CUDA && embedding.cudaData &&
         (embedding.dataType == BFLOAT16 || embedding.dataType == FLOAT16 || embedding.dataType == FLOAT32) &&
         embedding.dataDeviceIds.size() == 1 && embedding.dataDeviceIds.front() == device &&

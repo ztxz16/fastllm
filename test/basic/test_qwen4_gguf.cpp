@@ -554,6 +554,27 @@ void TestEmbeddingImport(const Fixture &fixture) {
 }
 namespace fastllm {
 struct Qwen4GGUFTestAccess {
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+    static Data *MapEmbedding(Qwen4ExpModel &model, ReadGGUFTask &task, int width) {
+        model.embed_dim = width;
+        auto &table = model.weight[model.languagePrefix + "embed_tokens.weight"];
+        WeightImportGGUFTensor(&table, &task.tensor, task.fileName, task.offset, task.replaceType);
+        const auto *original = table.cpuData;
+        SetCudaEmbedding(false);
+        const bool graph = GetFastllmEnv().cudaGraph;
+        SetCudaGraph(true);
+        model.PrepareMappedEmbedding({0});
+        SetCudaGraph(graph);
+        SetCudaEmbedding(true);
+        if (!model.embeddingRegistration) {
+            Check(table.cpuData == original && !table.cudaData, "failed mapping changed host embedding");
+            return nullptr;
+        }
+        Check(table.IsMappedCudaEmbedding() && table.cpuData == original,
+              "mapped embedding did not preserve the original storage");
+        return &table;
+    }
+#endif
     static void CheckVisionCpuActivationType() {
         ApplyDeviceMap({{"cpu", 1}}, 1, 1);
         setenv("FASTLLM_QWEN4_VISION_DEVICE", "cpu", 1);
@@ -1806,6 +1827,11 @@ static void TestCudaPackedEmbedding() {
             WeightImportGGUFTensor(&weight, &task.tensor, task.fileName, task.offset, task.replaceType);
             WeightImportGGUFTensor(&reference, &task.tensor, task.fileName, task.offset,
                                   GGUFWeightReplaceRule::GGUFWeightReplaceForceFP32);
+            Data *mapped = nullptr;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            Qwen4ExpModel model;
+            mapped = Qwen4GGUFTestAccess::MapEmbedding(model, task, width);
+#endif
             unlink(path.c_str());
             Check(weight.GetBytes() == table.bytes.size(), "GPU embedding expanded at import");
             weight.ToDevice(DataDevice::CUDA, std::vector<int>{0});
@@ -1835,8 +1861,10 @@ static void TestCudaPackedEmbedding() {
                 // Replay with a changed token buffer catches accidental host IDs
                 // or captured pointers to a temporary row-dequantization buffer.
                 void *graph = nullptr, *exec = nullptr;
+                // Exercise host lookup when available and keep dense device replay coverage.
+                auto &capturedTable = mapped && rows == 4 ? *mapped : weight;
                 Check(FastllmCudaGraphBeginCapture(), "embedding begin capture");
-                Check(FastllmCudaEmbedding(input, weight, actual), "embedding captured dispatch");
+                Check(FastllmCudaEmbedding(input, capturedTable, actual), "embedding captured dispatch");
                 Check(FastllmCudaGraphEndCapture(&graph) && FastllmCudaGraphInstantiate(graph, &exec), "embedding instantiate");
                 for (float &id : ids) id = int(id + 9) % vocab;
                 FastllmCudaCopyFromHostToDevice(input.cudaData, ids.data(), ids.size()*sizeof(float));

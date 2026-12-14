@@ -929,6 +929,7 @@ namespace fastllm {
                     local.isFake = true;
                     local.lockInCPU = true;
                 }
+                if (hostEmbedding) PrepareMappedEmbedding(devices);
                 continue;
             }
             const std::vector<int> originalDims = source.dims;

@@ -6475,7 +6475,7 @@ namespace fastllm {
 
     bool CudaEmbedding::CanRun(const std::string &opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams) {
         const Data &weight = *datas.at("weight");
-        if (GetLowMemMode() || !GetCudaEmbedding() || weight.lockInCPU ||
+        if (GetLowMemMode() || (!GetCudaEmbedding() && !weight.IsMappedCudaEmbedding()) || weight.lockInCPU ||
             (weight.dataType == DataType::DATA_GGUF_FORMAT &&
              (weight.IsRepacked || weight.dims.size() != 2 ||
               !GGUFSupportsCudaEmbedding((ggml_type)weight.ggmlType) ||

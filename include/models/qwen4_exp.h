@@ -1221,6 +1221,13 @@ namespace fastllm {
             const std::shared_ptr<PrefixSnapshot> &snapshot);
 
         void DumpTensorIfRequested(const std::string &name, const Data &data) const;
+
+        // Shared by all TP ranks. Outlives the captured lookups, not the host weight.
+        std::shared_ptr<void> embeddingRegistration;
+        bool HasDeviceEmbedding() const {
+            return !GetLowMemMode() && (GetCudaEmbedding() || embeddingRegistration);
+        }
+        void PrepareMappedEmbedding(const std::vector<int> &devices);
     };
 }
 

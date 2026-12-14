@@ -33073,7 +33073,7 @@ namespace fastllm {
             }
         }
         bool useCudaEmbedding =
-            GetCudaEmbedding() && !GetLowMemMode() &&
+            (GetCudaEmbedding() || draftEmbedWeight->IsMappedCudaEmbedding()) && !GetLowMemMode() &&
             draftEmbedWeight->dataDevice == DataDevice::CUDA &&
             draftEmbedWeight->cudaData != nullptr &&
             !draftEmbedWeight->dataDeviceIds.empty() &&
@@ -34481,7 +34481,7 @@ namespace fastllm {
             }
         }
         const bool useCudaEmbedding =
-            GetCudaEmbedding() && !GetLowMemMode() &&
+            (GetCudaEmbedding() || draftEmbedWeight->IsMappedCudaEmbedding()) && !GetLowMemMode() &&
             draftEmbedWeight->dataDevice == DataDevice::CUDA &&
             draftEmbedWeight->cudaData != nullptr &&
             !draftEmbedWeight->dataDeviceIds.empty() &&

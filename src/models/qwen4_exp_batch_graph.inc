@@ -35,7 +35,7 @@ struct Qwen4ExpModel::BatchGraph {
 #ifndef USE_ROCM
         return LocalHybridGraphEnabled(m) && !m.dflash && m.attentionDpRank < 0 &&
             m.linearConvKernel == 4 && m.head_k_dim == 128 && m.head_v_dim == 128 &&
-            GetCudaEmbedding() && !GetLowMemMode() &&
+            m.HasDeviceEmbedding() &&
             m.stagedNVFP4Layers.size() == size_t(m.block_cnt) && Qwen4HasExchangeExperts(m.weights) &&
             std::all_of(m.stagedNVFP4Layers.begin(), m.stagedNVFP4Layers.end(), [](bool v) { return v; });
 #else

@@ -578,6 +578,7 @@ namespace fastllm {
         // CUDA head metadata and view lifetime. A live dense view prevents
         // in-place packing of the owner's FP16 allocation.
         mutable std::shared_ptr<qwen4::CudaHeadStorage> cudaHeadStorage;
+        bool mappedHostEmbedding = false; // Validated immutable host table, CUDA address is an alias.
         std::vector <void*> extraCudaData;
         std::vector <void*> extraCudaHalfData;
 
@@ -749,6 +750,11 @@ namespace fastllm {
 
         // 当前权重作为linear的weight时，输入应该是什么类型
         DataType GetLinearActDataType(int batchSize);
+
+        bool IsMappedCudaEmbedding() const {
+            return mappedHostEmbedding && dataDevice == CUDA &&
+                   cudaDataBorrowed && cpuData && cudaData;
+        }
 
         // GGUF lookup keeps the activation dtype used before native table import.
         DataType GetEmbeddingOutputType(DataType inputType) const {
