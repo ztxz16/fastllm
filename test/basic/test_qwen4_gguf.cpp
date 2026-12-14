@@ -95,13 +95,14 @@ void Write(const std::string &path, const Json::object &metadata, const std::vec
 struct Fixture {
     std::string directory;
     std::vector<std::string> files;
+    Json::object meta;
     Fixture(bool tpExperts = false, int expertCount = 2, bool patternedExperts = false,
             ggml_type gateType = GGML_TYPE_IQ2_XS, int vocab = 32) {
         const int expertWidth = tpExperts ? 64 : 32;
         char name[] = "/tmp/fastllm-qwen4-gguf-XXXXXX";
         Check(mkdtemp(name) != nullptr, "fixture directory failed"); directory = name;
         for (int i = 1; i <= 3; ++i) files.push_back(directory + "/tiny-0000" + std::to_string(i) + "-of-00003.gguf");
-        Json::object meta = {{"general.architecture", "qwen4exp"}, {"general.name", "Qwen4 GGUF regression"},
+        meta = {{"general.architecture", "qwen4exp"}, {"general.name", "Qwen4 GGUF regression"},
             {"tokenizer.ggml.eos_token_id", 8}, {"tokenizer.ggml.bos_token_id", 6}};
         Json::array tokens;
         for (int i = 0; i < vocab; ++i) tokens.emplace_back("token" + std::to_string(i));
@@ -1313,6 +1314,60 @@ static std::string WriteMtpFixture(Fixture &fixture, int expertWidth = 32) {
     fixture.files.push_back(path);
     return path;
 }
+static void TestEmbeddedMtpImport() {
+    Fixture fixture;
+    fixture.meta["qwen4exp.block_count"] = 3;
+    fixture.meta["qwen4exp.nextn_predict_layers"] = 1;
+    fixture.meta["qwen4exp.attention.compress_ratios"] = Json::array{0, 2, 2};
+    std::vector<Tensor> tensors;
+    auto add = [&](const std::string &name, std::vector<int> dims, ggml_type type = GGML_TYPE_F16) {
+        size_t n = 1;
+        for (int d : dims) n *= d;
+        tensors.push_back(FloatTensor("blk.2." + name + ".weight", dims, type, std::vector<float>(n, .5f)));
+    };
+    add("nextn.eh_proj", {256, 512});
+    add("nextn.enorm", {256}, GGML_TYPE_F32);
+    add("nextn.hnorm", {512}, GGML_TYPE_F32);
+    add("nextn.hc_head_norm", {512}, GGML_TYPE_F32);
+    add("nextn.hc_head_down", {4, 512});
+    add("nextn.hc_head_up", {512, 4});
+    for (const std::string &prefix : {"hc_attn", "hc_ffn"}) {
+        add(prefix + "_norm", {512}, GGML_TYPE_F32);
+        add(prefix + "_down_inject", {6, 512});
+        add(prefix + "_up", {512, 4});
+    }
+    for (const std::string &kind : {"q", "k"}) {
+        add("attn_" + kind, {kind == "q" ? 16 : 4, 256});
+        add("attn_" + kind + "_norm", {4}, GGML_TYPE_F32);
+        add("indexer." + kind + "_proj", {kind == "q" ? 8 : 4, 256});
+        add("indexer." + kind + "_norm", {4}, GGML_TYPE_F32);
+    }
+    add("attn_v", {4, 256});
+    add("attn_output", {256, 8});
+    add("ffn_gate_inp", {2, 256});
+    add("ffn_gate_inp_shexp", {256});
+    for (const std::string &kind : {"gate", "up", "down"}) {
+        const int rows = kind == "down" ? 256 : 32, cols = kind == "down" ? 32 : 256;
+        add("ffn_" + kind + "_shexp", {rows, cols});
+        add("ffn_" + kind + "_exps", {2, rows, cols}, GGML_TYPE_Q8_0);
+    }
+    Write(fixture.files[0], fixture.meta, tensors);
+    setenv("FASTLLM_QWEN4_ENABLE_MTP", "0", 1);
+    auto plain = CreateLLMModelFromGGUFFile(fixture.files[0], "");
+    Check(plain->block_cnt == 2 && !plain->weight.weight.count("mtp.fc_hidden.weight"),
+          "disabled embedded MTP changed the target");
+    setenv("FASTLLM_QWEN4_ENABLE_MTP", "3", 1);
+    auto loaded = CreateLLMModelFromGGUFFile(fixture.files[0], "");
+    auto *model = dynamic_cast<Qwen4ExpModel *>(loaded.get());
+    Check(model && model->block_cnt == 2 && Qwen4GGUFTestAccess::HasMtp(*model), "embedded GGUF MTP was dropped");
+    Check(At(model->weight["mtp.fc_hidden.weight"], 0) == .5f, "embedded MTP projection missing");
+    Qwen4GGUFTestAccess::Prepare(*model);
+    Check(At(model->weight["mtp.pre_fc_norm_hidden.weight"], 0) == .5f, "embedded GGUF norm offset changed");
+    auto overridden = CreateLLMModelFromGGUFFile(fixture.files[0], "", WriteMtpFixture(fixture));
+    Check(At(overridden->weight["mtp.fc_hidden.weight"], 0) == 0.f, "explicit MTP must override embedded weights");
+    setenv("FASTLLM_QWEN4_ENABLE_MTP", "0", 1);
+    std::cout << "PASS: embedded Qwen4 GGUF MTP, opt-out and external override\n";
+}
 static void TestMtpImport(Fixture &fixture) {
     const std::string path = WriteMtpFixture(fixture);
     const std::string mlp = "mtp.layers.0.mlp.";
@@ -1851,6 +1906,7 @@ int main(int argc, char **argv) {
         TestFloatImport(fixture.directory);
         TestEmbeddingImport(fixture);
         TestMtpImport(fixture);
+        TestEmbeddedMtpImport();
         for (bool disk : {true, false}) {
             SetNgramDevice(disk ? "disk" : "cpu");
             auto base = CreateLLMModelFromGGUFFile(fixture.files[0], "");
