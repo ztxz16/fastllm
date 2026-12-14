@@ -7476,19 +7476,21 @@ bool TryFusedDecodeHyperMix(
             const int groups = (rows + 31) / 32;
             auto *pool = VerifyTiles<HcBatch>(deviceId, groups);
             if (!pool) return false;
-            auto launch = [&](auto tile, const auto &scaleTable) {
+            auto launch = [&](auto tile, const auto &scaleTable, auto adaEight) {
                 using ScaleTable = std::decay_t<decltype(scaleTable)>;
                 constexpr bool pdl = std::is_same_v<ScaleTable, HcVerifyScales>;
                 return LaunchVerifyKernel<pdl>(
-                    Qwen4VerifyHyperMix<decltype(tile)::value, true, ScaleTable>,
+                    Qwen4VerifyHyperMix<decltype(tile)::value, true, ScaleTable, decltype(adaEight)::value>,
                     dim3(64, groups), dim3(512), stream,
                     hIn, bIn, opP, pInj, nW, wdP, wuP, iW, rOut, mixedOut.cudaData,
                     iOut, pool, rows, outProjK, eps, mixedType == FLOAT16, floatBlock,
                     sharedBlock ? static_cast<const float *>(sharedBlock->cudaData) : nullptr, scaleTable);
             };
+            if (!fp8 && rows == 8 && FastllmCudaRuntimeArch() == 89)
+                return launch(std::integral_constant<int, 16>{}, NoBlockScales{}, std::true_type{});
             auto dispatch = [&](auto tile) {
-                if (fp8) return launch(tile, scales);
-                return launch(tile, NoBlockScales{});
+                if (fp8) return launch(tile, scales, std::false_type{});
+                return launch(tile, NoBlockScales{}, std::false_type{});
             };
             if (rows <= 16) return dispatch(std::integral_constant<int, 16>{});
             return dispatch(std::integral_constant<int, 32>{});
@@ -7599,7 +7601,7 @@ struct Qwen4ProjectionWeights {
     const half *w[4];
 };
 
-template <bool Conv>
+template <bool Conv, bool EightRows>
 __global__ __launch_bounds__(128, 8)
 void Qwen4VerifyMultiLinear4(
         const half * __restrict__ input,
@@ -7610,10 +7612,12 @@ void Qwen4VerifyMultiLinear4(
         int rows, const Sm70BatchConv1DItem *items = nullptr, const float *conv = nullptr,
         float *convolved = nullptr, int width = 0, Qwen4ProjectionWeights original = {}) {
 #if QWEN4_VERIFY_MMA
-    constexpr int rowsPerTile = 16;
-    const int rowStart = int(blockIdx.x) * rowsPerTile;
+    // The full eight-row Ada tile needs only the low half of the MMA.
+    // Specialize it so the upper activation loads and partial stores disappear.
+    constexpr int rowsPerTile = EightRows ? 8 : 16;
+    const int rowStart = EightRows ? 0 : int(blockIdx.x) * rowsPerTile;
     input += size_t(rowStart) * 2048;
-    rows = min(rows - rowStart, rowsPerTile);
+    rows = EightRows ? 8 : min(rows - rowStart, rowsPerTile);
     const int tid = threadIdx.x; // 0..127
     const int warp = tid >> 5;   // 0..3 (each warp owns 512 K in 16 steps of 32)
     const int lane = tid & 31;
@@ -7626,7 +7630,7 @@ void Qwen4VerifyMultiLinear4(
                     col >= c1 ? original.w[1] : original.w[0];
     const int offset = col >= c3 ? c3 : col >= c2 ? c2 : col >= c1 ? c1 : 0;
     const uint4 *wPtr = reinterpret_cast<const uint4 *>(w) + size_t(col - offset) * 256 + warp * 64 + qp;
-    __shared__ float smem[4][128];
+    __shared__ float smem[4][rowsPerTile * 8];
     float frag[4] = {};
     // Transpose the MMA: the M=16 operand carries two octets of rows.
     const uint4 *src = reinterpret_cast<const uint4 *>(input + rLane * 2048 + warp * 512) + qp;
@@ -7639,7 +7643,8 @@ void Qwen4VerifyMultiLinear4(
         mma16816::mma(frag, a.z, b.z, a.w, b.w, fragment.z, fragment.w);
     }
     *reinterpret_cast<float2 *>(&smem[warp][lane*2]) = make_float2(frag[0], frag[1]);
-    *reinterpret_cast<float2 *>(&smem[warp][64+lane*2]) = make_float2(frag[2], frag[3]);
+    if constexpr (!EightRows)
+        *reinterpret_cast<float2 *>(&smem[warp][64+lane*2]) = make_float2(frag[2], frag[3]);
     __syncthreads();
 
     if constexpr (Conv) {
@@ -9005,16 +9010,20 @@ bool TryFusedDecodeProjections(
     }
     if ((arch == 89 || arch == 120) && K == 2048 && (colOffset % 16) == 0 && device >= 0 && device < 8) {
         const Qwen4ProjectionWeights direct{{wPtrs[0], wPtrs[1], wPtrs[2], wPtrs[3]}};
-        auto launch = [&](auto conv) {
-            Qwen4VerifyMultiLinear4<decltype(conv)::value>
+        auto launch = [&](auto conv, auto eightRows) {
+            Qwen4VerifyMultiLinear4<decltype(conv)::value, decltype(eightRows)::value>
                 <<<dim3((rows + 15) / 16, totalTiles8), 128, 0, cudaStreamPerThread>>>(
                     static_cast<const half *>(input.cudaData), oPtrs[0], oPtrs[1], oPtrs[2], oPtrs[3],
                     colOffsets[1], colOffsets[2], colOffsets[3], widths[0], widths[1], widths[2], widths[3], rows,
                     static_cast<const Sm70BatchConv1DItem *>(convSpec), convWeight,
                     convSpec ? static_cast<float *>(outputs[0]->cudaData) : nullptr, width, direct);
         };
-        if (convSpec) launch(std::true_type{});
-        else launch(std::false_type{});
+        auto dispatch = [&](auto eightRows) {
+            if (convSpec) launch(std::true_type{}, eightRows);
+            else launch(std::false_type{}, eightRows);
+        };
+        if (arch == 89 && rows == 8) dispatch(std::true_type{});
+        else dispatch(std::false_type{});
         return cudaGetLastError() == cudaSuccess;
     }
     if (rows > 8) return false;
@@ -12799,6 +12808,34 @@ void Qwen4BoundedHeadStage1Kernel(
 #pragma unroll 4
             for (int ks = 0; ks < 32; ++ks) {
                 const float inv = invScales[(size_t(tile) * 32 + ks) * 8 + rLane];
+                const uint16_t scCur = LoadGlobalCsU16(reinterpret_cast<const uint16_t *>(scTile + ks * 8));
+                const half2 sc2 = __half2half2(*reinterpret_cast<const half *>(&scCur));
+                const uint4 a0 = *reinterpret_cast<const uint4 *>(sXRow + ks * 64);
+                const uint4 a1 = *reinterpret_cast<const uint4 *>(sXRow + ks * 64 + 8);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+                const auto *src = reinterpret_cast<const uint4 *>(w + ks * 64);
+                const uint4 v0 = LoadGlobalCsU4(src);
+                const uint4 v1 = LoadGlobalCsU4(src + 1);
+                // maxAbs/127 bounds each finite scaled weight to within rounding
+                // of [-127,127]. At 1.5 * 2^23 the FP32 ulp is 1. Keep the
+                // multiply separate so ties match the bound computation.
+                // Low 16 bits then encode half(1152 + roundToEven(w * inv)).
+                auto quant = [&](unsigned raw) {
+                    const float2 v = __half22float2(*reinterpret_cast<const half2 *>(&raw));
+                    const float bias = __uint_as_float(0x4b406480u);
+                    const unsigned lo = __float_as_uint(__fadd_rn(__fmul_rn(v.x, inv), bias));
+                    const unsigned hi = __float_as_uint(__fadd_rn(__fmul_rn(v.y, inv), bias));
+                    const unsigned packed = __byte_perm(lo, hi, 0x5410);
+                    const half2 q = __hsub2(*reinterpret_cast<const half2 *>(&packed),
+                                            *reinterpret_cast<const half2 *>(&halfSubVal));
+                    const half2 z = __hmul2(q, sc2);
+                    return *reinterpret_cast<const unsigned *>(&z);
+                };
+                mma16816::mma(acc, quant(v0.x), 0, quant(v0.y), 0, a0.x, a0.y);
+                mma16816::mma(acc, quant(v0.z), 0, quant(v0.w), 0, a0.z, a0.w);
+                mma16816::mma(acc, quant(v1.x), 0, quant(v1.y), 0, a1.x, a1.y);
+                mma16816::mma(acc, quant(v1.z), 0, quant(v1.w), 0, a1.z, a1.w);
+#else
                 unsigned words[4] = {};
 #pragma unroll
                 for (int j = 0; j < 16; ++j) {
@@ -12806,10 +12843,6 @@ void Qwen4BoundedHeadStage1Kernel(
                     words[j / 4] |= unsigned(max(-127, min(127, q)) + 128) << (8 * (j & 3));
                 }
                 const uint4 qCur = make_uint4(words[0], words[1], words[2], words[3]);
-                const uint16_t scCur = LoadGlobalCsU16(reinterpret_cast<const uint16_t *>(scTile + ks * 8));
-                const half2 sc2 = __half2half2(*reinterpret_cast<const half *>(&scCur));
-                const uint4 a0 = *reinterpret_cast<const uint4 *>(sXRow + ks * 64);
-                const uint4 a1 = *reinterpret_cast<const uint4 *>(sXRow + ks * 64 + 8);
                 auto mma4 = [&](uint32_t u4, uint32_t ax0, uint32_t ax1) {
                     uint32_t b0 = __byte_perm(u4, 0x64646464u, 0x5140u);
                     uint32_t b1 = __byte_perm(u4, 0x64646464u, 0x5342u);
@@ -12825,6 +12858,7 @@ void Qwen4BoundedHeadStage1Kernel(
                 mma4(qCur.y, a0.z, a0.w);
                 mma4(qCur.z, a1.x, a1.y);
                 mma4(qCur.w, a1.z, a1.w);
+#endif
             }
 #if QWEN4_VERIFY_MMA
             const int col = colBase + rLane;

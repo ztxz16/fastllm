@@ -52,7 +52,7 @@ __device__ __forceinline__ uint4 LoadFp8Fragment(const void *base, int offset) {
 }
 #endif
 
-template<int Rows, bool RowMajor, class Scales>
+template<int Rows, bool RowMajor, class Scales, bool AdaEight = false>
 __global__ __launch_bounds__(512, 1)
 void Qwen4VerifyHyperMix(const float *__restrict__ hyper, const half *__restrict__ block,
         const uint4 *__restrict__ op, const float *__restrict__ inject, const float *__restrict__ norm,
@@ -76,7 +76,8 @@ void Qwen4VerifyHyperMix(const float *__restrict__ hyper, const half *__restrict
     const int bid = ticket & 63, group = ticket >> 6;
     HcBatch &ws = pool[group];
     const int first = group * Rows;
-    const int rows = min(Rows, count - first);
+    static_assert(!AdaEight || (Rows == 16 && RowMajor && !Fp8));
+    const int rows = AdaEight ? 8 : min(Rows, count - first);
     const int seq = LoadGlobalCgS32(&ws.generation) + 1;
     const int cur = seq & 1, next = cur ^ 1;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -254,10 +255,27 @@ void Qwen4VerifyHyperMix(const float *__restrict__ hyper, const half *__restrict
         } else {
             const uint4 *base=RowMajor ? wd+(warp*16+r)*1024+g*256+bid*4+j
                                        : wd+bid*4096+((warp>>1)*4+g)*128+(warp&1)*64+lane;
-            weights[g][0]=__ldg(base);
-            weights[g][1]=__ldg(base+(RowMajor ? 8192 : 32));
+            const auto *high = base + (RowMajor ? 8192 : 32);
+            weights[g][0] = AdaEight ? LoadGlobalCsU4(base) : __ldg(base);
+            weights[g][1] = AdaEight ? LoadGlobalCsU4(high) : __ldg(high);
         }
     }
+    // Overlap the up weights with the grid reduction on Ada. Larger tiles
+    // keep the shorter register lifetime of the ordinary schedule.
+    const int g = warp & 3, tile = warp >> 2;
+    uint4 packed[8];
+    auto loadUp = [&]() {
+        if constexpr (Fp8) {
+#pragma unroll
+            for (int h = 0; h < 8; ++h)
+                packed[h] = LoadFp8Fragment(wu, (g*2048+c+tile*8+r)*256 + h*32 + j*8);
+        } else {
+            const uint4 *up = RowMajor ? wu+(g*2048+c+tile*8+r)*32+j : wu+bid*4096+tile*1024+g*32+lane;
+#pragma unroll
+            for (int h = 0; h < 8; ++h) packed[h] = __ldg(up+h*(RowMajor ? 4 : 128));
+        }
+    };
+    if constexpr (AdaEight) loadUp();
     HcAwait(&ws.rmsReady[cur],64);
     if (tid<Rows*4) {
         const int row=tid>>2, g=tid&3;
@@ -339,7 +357,7 @@ void Qwen4VerifyHyperMix(const float *__restrict__ hyper, const half *__restrict
         }
     }
     HcSignal(&ws.downReady[cur]);
-    if constexpr (!Fp8) {
+    if constexpr (!Fp8 && !AdaEight) {
         if (bid<rows) {
             HcAwait(&ws.downReady[cur],64);
             if (tid<256) {
@@ -354,24 +372,15 @@ void Qwen4VerifyHyperMix(const float *__restrict__ hyper, const half *__restrict
             HcSignal(&ws.projected[cur]);
         }
     }
-    const int g=warp&3, tile=warp>>2;
-    uint4 packed[8];
-    if constexpr (Fp8) {
-#pragma unroll
-        for (int h=0;h<8;++h)
-            packed[h]=LoadFp8Fragment(wu,(g*2048+c+tile*8+r)*256 + h*32 + j*8);
-    } else {
-        const uint4 *up=RowMajor ? wu+(g*2048+c+tile*8+r)*32+j : wu+bid*4096+tile*1024+g*32+lane;
-#pragma unroll
-        for (int h=0;h<8;++h) packed[h]=__ldg(up+h*(RowMajor ? 4 : 128));
-    }
+    if constexpr (!AdaEight) loadUp();
     auto *low = reinterpret_cast<uint4 *>(part);
-    if constexpr (Fp8) {
+    // Reconstruct eight rows locally, avoiding the projected grid barrier.
+    if constexpr (Fp8 || AdaEight) {
         HcAwait(&ws.downReady[cur],64);
 #if __CUDA_ARCH__ >= 900
         // The next projection can prefetch weights while each CTA builds
         // its own activation tile, avoiding another grid-wide rendezvous.
-        cudaTriggerProgrammaticLaunchCompletion();
+        if constexpr (Fp8) cudaTriggerProgrammaticLaunchCompletion();
 #endif
         if (wi && bid<rows && tid<4) {
             const float v=LoadGlobalCgF32Early(&ws.injection[cur][bid][tid]);
