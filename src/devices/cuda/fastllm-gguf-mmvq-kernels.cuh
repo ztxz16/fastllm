@@ -183,6 +183,42 @@ static void mul_mat_vec_q_cuda_T(
     const dim3 block_nums(nblocks, ne2, 1);
     const dim3 block_dims(WARP_SIZE, nwarps, 1);
 
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12000
+    if constexpr (nwarps == 4 && StoreMode == 0 && type == GGML_TYPE_Q6_K && std::is_same_v<OType, float>) {
+        // Consecutive draft steps stream the same vocabulary matrix. Hint only
+        // this launch, leaving the stream policy and the device L2 limit intact.
+        if (ncols_y == 1 && ne2 == 1 && !ids_data && nrows_dst >= nrows_x &&
+            ncols_x == 2048 && nrows_y == 2048 && nrows_x >= 32768 && FastllmCudaRuntimeArch() == 120) {
+            cudaLaunchAttribute attr{};
+            attr.id = cudaLaunchAttributeAccessPolicyWindow;
+            auto &window = attr.val.accessPolicyWindow;
+            window.base_ptr = const_cast<void *>(vx);
+            // Bound the hint even when the vocabulary is much larger than L2.
+            window.num_bytes = 16 * 1024 * 1024;
+            window.hitRatio = 1.f;
+            window.hitProp = cudaAccessPropertyPersisting;
+            window.missProp = cudaAccessPropertyNormal;
+            cudaLaunchConfig_t config{};
+            config.gridDim = block_nums;
+            config.blockDim = block_dims;
+            config.stream = stream;
+            config.attrs = &attr;
+            config.numAttrs = 1;
+            using Kernel = void (*)(const void *, const void *, OType *, const char *,
+                                    int, int, int, int, uint64_t, uint64_t, uint64_t, int64_t);
+            Kernel kernel = mul_mat_vec_q<type, 1, nwarps, OType, StoreMode>;
+            const auto status = cudaLaunchKernelEx(&config, kernel, vx, vy, dst, ids_data, ncols_x,
+                                                   nrows_x, nrows_y, nrows_dst, nb02, nb12, nb2, ids_nb0);
+            if (status == cudaSuccess) return;
+            if (status != cudaErrorNotSupported && status != cudaErrorInvalidValue) {
+                checkCudaErrors("launch Q6_K vocabulary projection", status);
+                return;
+            }
+            // Unsupported cache hints fall through to the ordinary launch.
+            cudaGetLastError();
+        }
+    }
+#endif
     switch (ncols_y) {
         case 1:
             mul_mat_vec_q<type, 1, nwarps, OType, StoreMode><<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, ids_data, ncols_x, nrows_x, nrows_y, nrows_dst, nb02, nb12, nb2, ids_nb0);
@@ -226,7 +262,7 @@ static void mul_mat_vec_q_cuda_T(
 // Pack independent outputs into one CTA while retaining the legacy dot-product
 // order. Exact batches use four virtual warp groups; ordinary B5-B8 uses one.
 template <ggml_type type, typename Output, int Inputs = 1, int StoreMode = 0,
-          int ReductionWarps = 4>
+          int ReductionWarps = 4, int FixedK = 0>
 static __device__ __forceinline__ void FastllmGgufMmvqWarpTile(
         const void * __restrict__ weights, const block_q8_1 * __restrict__ input,
         Output * __restrict__ output, int columns, int rows, int inputStride, int outputStride, int blockOffset) {
@@ -236,7 +272,8 @@ static __device__ __forceinline__ void FastllmGgufMmvqWarpTile(
     static_assert(ReductionWarps == 1 || ReductionWarps == 4, "invalid reduction width");
     constexpr int blocksPerIter = vdr * ReductionWarps * WARP_SIZE / qi;
     constexpr vec_dot_q_cuda_t dot = get_vec_dot_q_cuda(type);
-    const int blocksPerRow = columns / qk;
+    static_assert(FixedK % qk == 0, "fixed width must contain whole quantization blocks");
+    const int blocksPerRow = (FixedK ? FixedK : columns) / qk;
     const int row = blockOffset * 4 + threadIdx.x / WARP_SIZE;
     const int lane = threadIdx.x % WARP_SIZE;
     if (row >= rows) return;
@@ -277,11 +314,11 @@ static __device__ __forceinline__ void FastllmGgufMmvqWarpTile(
 }
 
 template <ggml_type type, typename Output, int Inputs = 1, int StoreMode = 0,
-          int ReductionWarps = 4>
+          int ReductionWarps = 4, int FixedK = 0>
 static __global__ void FastllmGgufMmvqWarpRows(
         const void * __restrict__ weights, const block_q8_1 * __restrict__ input,
         Output * __restrict__ output, int columns, int rows, int inputStride, int outputStride) {
-    FastllmGgufMmvqWarpTile<type, Output, Inputs, StoreMode, ReductionWarps>(
+    FastllmGgufMmvqWarpTile<type, Output, Inputs, StoreMode, ReductionWarps, FixedK>(
         weights, input, output, columns, rows, inputStride, outputStride, blockIdx.x);
 }
 
@@ -318,6 +355,25 @@ void mul_mat_vec_q_cuda(
             return;
         }
     }
+    // For K=2048 the eight blocks fit in a fixed loop. One warp per output
+    // reuses the unpacked weights across tokens in the original four-way sum order.
+    if constexpr (StoreMode == 0 && ((type == GGML_TYPE_Q5_K && std::is_same_v<OType, half>) ||
+                                     (type == GGML_TYPE_Q6_K && std::is_same_v<OType, float>))) {
+        const bool shortBatch = type == GGML_TYPE_Q5_K ? ncols_y == 4 && nrows_x >= 4096
+                                                       : (ncols_y == 2 || ncols_y == 3) && nrows_x >= 32768;
+        if (shortBatch && ne2 == 1 && !ids_data && nrows_dst >= nrows_x &&
+            ncols_x == 2048 && nrows_y == 2048 && FastllmCudaRuntimeArch() == 120) {
+            auto launch = [&](auto batch) {
+                FastllmGgufMmvqWarpRows<type, OType, decltype(batch)::value, 0, 4, 2048>
+                    <<<(nrows_x + 3) / 4, 128, 0, stream>>>(
+                        vx, static_cast<const block_q8_1 *>(vy), dst, 2048, nrows_x, 2048, nrows_dst);
+            };
+            if constexpr (type == GGML_TYPE_Q5_K) launch(std::integral_constant<int, 4>{});
+            else if (ncols_y == 2) launch(std::integral_constant<int, 2>{});
+            else launch(std::integral_constant<int, 3>{});
+            return;
+        }
+    }
     if constexpr (StoreMode == 0 && type == GGML_TYPE_Q5_K) {
         // Pack four output channels per CTA. Preserve the original one-warp
         // reduction for ordinary B5-B8, and four-warp reduction for B2-B4 or
@@ -350,11 +406,7 @@ void mul_mat_vec_q_cuda(
         if ((ncols_y == 1 || (type == GGML_TYPE_Q6_K && ncols_y >= 2 && ncols_y <= 4)) &&
             ne2 == 1 && !ids_data && nrows_dst >= nrows_x &&
             ncols_x == 2560 && nrows_x >= (type == GGML_TYPE_Q5_K ? 2048 : 32768)) {
-            int major = 0, minor = 0;
-            const int device = FastllmCudaGetDevice();
-            if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
-                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess &&
-                major == 7 && minor == 5) {
+            if (FastllmCudaRuntimeArch() == 75) {
                 if (ncols_y == 1) {
                     FastllmGgufMmvqWarpRows<type, OType, 1><<<(nrows_x + 3) / 4, 128, 0, stream>>>(
                         vx, static_cast<const block_q8_1 *>(vy), dst, ncols_x, nrows_x, nrows_y, nrows_dst);

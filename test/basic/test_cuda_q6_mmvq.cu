@@ -70,14 +70,19 @@ int main() {
                     Test<float>(t, k, n, format);
                     Test<half>(t, k, n, format); cases += 2;
                 }
-        for (auto format : {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
-            const int n = format == GGML_TYPE_Q5_K ? 2049 : 32769;
-            for (int t : {1, 2, 3, 4}) {
-                Test<float>(t, 2560, n, format);
-                Test<half>(t, 2560, n, format);
-                cases += 2;
+        // Short verification batches, including partial output tiles.
+        for (int t : {1, 2, 3, 4}) {
+            for (int k : {2048, 2560}) {
+                const int n = k == 2048 ? 8193 : 2049;
+                Test<float>(t, k, 32769, GGML_TYPE_Q6_K);
+                Test<half>(t, k, n, GGML_TYPE_Q5_K);
+                Test<half>(t, k, 32769, GGML_TYPE_Q6_K);
+                Test<float>(t, k, n, GGML_TYPE_Q5_K);
+                cases += 4;
             }
         }
+        Test<half>(4, 2048, 4097, GGML_TYPE_Q5_K);
+        ++cases;
         std::cout << "PASS Q6/Q5 multi-row cases=" << cases << " with changed-input graph replays\n";
     } catch (const std::exception &e) { std::cerr << e.what() << '\n'; return 1; }
 }
