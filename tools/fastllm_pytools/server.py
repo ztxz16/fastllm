@@ -129,12 +129,52 @@ class FastLLMUvicornServer(uvicorn.Server):
         super().__init__(config)
         self.startup_progress = startup_progress
 
+    async def shutdown(self, sockets=None):
+        # SSD 持久前缀缓存：关停前等待后台提交完成（默认 300 秒，可配置）。
+        await super().shutdown(sockets)
+        completion = globals().get("fastllm_completion")
+        model = getattr(completion, "model", None)
+        # §13 第 2 条：关闭准入必须在排空之前（第 1 条已由 super().shutdown() 完成）。
+        if model is not None and hasattr(model, "close_persistent_prefix_admission"):
+            model.close_persistent_prefix_admission()
+        if model is not None and hasattr(model, "wait_persistent_prefix_cache"):
+            # Large, valid workloads can have hundreds of accepted v4 writes
+            # still in the store pipeline when the API receives SIGTERM.  A
+            # fixed 30-second budget turns that normal backlog into a false
+            # loss report and exits before the accepted tickets are durable.
+            # Keep the timeout bounded and configurable for deployment; the
+            # default covers the production-sized drain while preserving the
+            # fail-closed exit on a genuinely stuck pipeline.
+            try:
+                drain_timeout_s = max(
+                    1.0, float(os.environ.get("FASTLLM_PREFIX_CACHE_DRAIN_TIMEOUT_S", "300")))
+            except ValueError:
+                drain_timeout_s = 300.0
+            logging.info("SSD prefix cache drain started (timeout=%ss)", drain_timeout_s)
+            finished = await asyncio.to_thread(model.wait_persistent_prefix_cache,
+                                                drain_timeout_s)
+            if not finished:
+                # S1-3 修复（2026-10-02，对标审计 P0-C）：关停排空超时**不得静默成功**。
+                # 旧代码只打 warning，且进程照常以 0 退出 ⇒ 编排层看不出"缓存里还有已受理未落盘的数据"。
+                # 现在：打 ERROR 日志 + 注册退出码 3（atexit 里 os._exit，避免与 uvicorn 的退出流程打架），
+                # 让容器/编排层能识别"这次关停不完整"。
+                logging.error("SSD prefix cache drain timed out; only committed checkpoints survive restart "
+                              "(process will exit with code 3)")
+                import atexit
+                import os as _os
+                atexit.register(lambda: _os._exit(3))
+            else:
+                logging.info("SSD prefix cache drain complete")
+
     async def startup(self, sockets = None):
         _setup_api_executor()
         await super().startup(sockets)
         if self.started and not self.should_exit:
             from .llm import disable_cuda_malloc
             disable_cuda_malloc()
+            controller = globals().get("pstate_controller")
+            if controller is not None:
+                controller.mark_ready()
             if self.startup_progress is not None:
                 self.startup_progress.ready()
 

@@ -112,7 +112,7 @@ struct PrefixPageGenerations {
     bool current() const {
         if (last < 0 || GetPagedCacheManager(slot) != pool) return false;
         std::lock_guard<std::mutex> lock(pool->pageIndexLocker);
-        auto *node = last < pool->maxPages ? pool->pageToTrieNode[last] : nullptr;
+        auto *node = last < pool->maxPages ? pool->FindTrieNodeLocked(last) : nullptr;
         for (auto it = generations.rbegin(); it != generations.rend(); ++it) {
             if (!node || node->pageId < 0 || node->timestamp != *it ||
                 pool->pageTimestamp[node->pageId] != *it) return false;
