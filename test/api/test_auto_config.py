@@ -1584,6 +1584,35 @@ class AutoConfigTest(unittest.TestCase):
         self.assertEqual(mode, 'off')
         self.assertNotIn('freeze_kernels_after_warmup', result['automatic'])
 
+    def test_single_gpu_mtp_prefers_residency_without_forcing_a_smaller_explicit_pool(self):
+        # 4 GiB of experts plus 4 GiB of KV at 128K exceeds the 8 GiB card.
+        self.g.context = 1048576
+        self.g.kv = [8192] * self.g.layers
+        def choose(*extra):
+            a = self.args('--device', 'cuda:0', '--mtp', '7', *extra)
+            return self.resolve(a)
+
+        p = choose()
+        self.assertEqual((p['resident_layers'], p['moe_cuda_cache'], p['kv_cache_dtype']), (4, 0, 'float16'))
+        self.assertEqual((p['planning_tokens'], p['tokens'], p['max_context_length']), (65536, -1, self.g.context))
+        self.assertEqual(p['gpu_mem_ratio'], .95)
+        self.assertFalse(p['automatic']['low_gpu_mem'])
+        for ratio in (.9, .98):
+            self.assertEqual(choose('--gpu_mem_ratio', str(ratio))['gpu_mem_ratio'], ratio)
+        self.assertEqual(choose('--max_batch', '2')['max_batch'], 2)
+        for extra in (('--tokens', '131072'), ('--max_context_length', '131072'),
+                      ('--moe_device_layers', '-1')):
+            p = choose(*extra)
+            self.assertNotIn('planning_tokens', p)
+            self.assertLess(p['resident_layers'], self.g.layers)
+            self.assertEqual(p['tokens'], 131072)
+        self.g.kv = [1024] * self.g.layers
+        self.assertEqual(choose()['planning_tokens'], 131072)
+        self.costs = ([3 * GiB] * 4, *self.costs[1:])
+        hybrid = choose()
+        self.assertLess(hybrid['resident_layers'], self.g.layers)
+        self.assertEqual(hybrid['gpu_mem_ratio'], .9)
+
     def test_native_mtp_uses_resident_tp_verifier_when_it_fits(self):
         self.costs = ([2 * GiB] * 4, *self.costs[1:])
         args = self.args('--mtp', '3')

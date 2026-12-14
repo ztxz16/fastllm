@@ -464,19 +464,39 @@ class HybridAutoTest(unittest.TestCase):
         for d in gpu:
             self.assertEqual(p['gpu_estimated_bytes'][d] - q['gpu_estimated_bytes'][d], GiB)
 
+    def test_qwen_gguf_counts_embedded_mtp_once(self):
+        meta = {"general.architecture": "qwen4exp", "qwen4exp.block_count": 41,
+                "qwen4exp.nextn_predict_layers": 1, "qwen4exp.embedding_length": 2048,
+                "qwen4exp.context_length": 1048576, "qwen4exp.expert_count": 256,
+                "qwen4exp.expert_used_count": 8, "qwen4exp.expert_feed_forward_length": 512,
+                "qwen4exp.attention.head_count_kv": 4, "qwen4exp.attention.key_length": 128}
+        tensors = [auto.Tensor("blk.%d.ffn_up_exps.weight" % i, (256, 512, 2048), MiB, "gguf:12")
+                   for i in (0, 40)]
+        for suffix in ([], [4]):
+            meta["qwen4exp.attention.compress_ratios"] = [0, 0, 0, 4] * 10 + suffix
+            for mtp in (0, 7):
+                g = auto.geometry(meta, "float16", mtp)
+                self.assertEqual((g.layers, len(g.kv), sum(g.kv)),
+                                 (40, 40 + bool(mtp), (10 + bool(mtp)) * 2176))
+                experts = auto.weight_costs(tensors, g, args(mtp=mtp))[0]
+                self.assertEqual(sum(experts), (1 + bool(mtp)) * MiB)
+                self.assertEqual(40 in g.gguf_expert_bytes, bool(mtp))
+
     def test_qwen_gguf_embedding_budget_matches_packed_cuda_import(self):
         g, _, _, _ = fixture()
-        g.family = "qwen4"
-        for kind in (11, 18, 20, 23, 21, 8):
-            tensors = [auto.Tensor("blk.0.ffn_up_exps.weight", (8, 64, 128), MiB, "gguf:11"),
-                       auto.Tensor("token_embd.weight", (1024, 256), 1024 * 136, "gguf:" + str(kind))]
-            for cpu in (False, True):
-                a = args(cuda_embedding=True, low_gpu_mem=cpu)
-                costs = auto.weight_costs(tensors, g, a)
-                expected = 1024 * 136 if kind in (11, 18, 20, 21, 23) else 1024 * 256 * 4
-                self.assertEqual(costs[2:4], (0 if cpu else expected, expected))
-        g.family = "qwen3"
-        self.assertEqual(auto.weight_costs(tensors, g, args())[3], 1024 * 256 * 4)
+        row_bytes = {0: 1024, 1: 512, 30: 512, 2: 144, 3: 160, 6: 176, 8: 272,
+                     10: 84, 11: 110, 12: 144, 13: 176, 14: 210, 18: 98, 20: 144, 21: 110, 23: 136}
+        for family in ("qwen4", "qwen3"):
+            g.family = family
+            for kind, size in row_bytes.items():
+                tensors = [auto.Tensor("blk.0.ffn_up_exps.weight", (8, 64, 128), MiB, "gguf:11"),
+                           auto.Tensor("token_embd.weight", (1024, 256), 1024 * size, "gguf:" + str(kind))]
+                expected = 1024 * (size if family == "qwen4" or kind in (0, 1, 30) else 256 * 4)
+                for cpu in (False, True):
+                    costs = auto.weight_costs(tensors, g, args(cuda_embedding=True, low_gpu_mem=cpu))
+                    self.assertEqual(costs[3], expected, (family, kind, cpu))
+                    if family == "qwen4":
+                        self.assertEqual(costs[2], 0 if cpu else expected)
 
     def test_cpu_and_gpu_paths_reject_auto_before_hardware_query(self):
         for main, moe, mode in [("cpu", "numa", "auto"), ("cuda:0", "cuda:0", "auto"),

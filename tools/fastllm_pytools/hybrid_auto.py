@@ -409,7 +409,9 @@ def geometry(metadata, kv_dtype, mtp, dspark=0):
             raise ValueError("Hybrid auto: missing model dimension " + (gg if arch else hf))
         return value
     layers = int(get("num_hidden_layers", "block_count"))
-    if family == "glm5" and arch:
+    if arch and family in ("glm5", "qwen4"):
+        # GGUF block_count includes NextN. The native loader exposes only
+        # target blocks as layers and loads the draft separately when enabled.
         layers -= int(get("num_nextn_predict_layers", "nextn_predict_layers", 0))
     hidden = int(get("hidden_size", "embedding_length"))
     context = int(get("max_position_embeddings", "context_length"))
@@ -492,6 +494,8 @@ def geometry(metadata, kv_dtype, mtp, dspark=0):
         kv_pair_bytes = heads * 2 * (dim // 16 * 9 if kv_dtype == "fp4" else dim * unit)
         interval = int(get("full_attention_interval", "full_attention_interval", 4))
         ratios = get("compress_ratios", "attention.compress_ratios", [0 if (i + 1) % interval else 4 for i in range(layers)])
+        if arch and len(ratios) == get("", "block_count"):
+            ratios = ratios[:layers]
         if not arch and "layer_types" in config:
             ratios = [0 if kind == "linear_attention" else int(config.get("indexer_compress_ratio", 4))
                       for kind in config["layer_types"]]
@@ -951,8 +955,8 @@ def weight_costs(tensors, model, args):
         if (is_expert and tensor.kind.startswith("gguf:") and layer is not None and
                 not (is_draft and tensor.kind == "gguf:39")):
             gguf_storage_layers.add(layer)
-        if is_expert and tensor.kind.startswith("gguf:") and layer is not None and not is_draft:
-            gguf_layers[layer] = gguf_layers.get(layer, 0) + tensor.bytes
+            if not is_draft or model.family == "qwen4":
+                gguf_layers[layer] = gguf_layers.get(layer, 0) + tensor.bytes
         if is_draft and is_expert and tensor.kind == "gguf:39":
             model.eager_expert_layers.add(layer)
         # Small-row SM75 MMQ keeps two scratch buffers per captured dense
@@ -1018,13 +1022,15 @@ def weight_costs(tensors, model, args):
             if args.ngram_device != "disk":
                 host += size
         elif is_embedding:
-            # Match the GGUF import policy: supported Qwen4 CUDA lookups
-            # retain packed rows; CPU lookups already support packed tables.
+            # Match ResolveGGUFImportRule: native F32/F16/BF16 and supported
+            # Qwen4 packed rows stay in their source format on both devices.
             if model.family in ("qwen4", "qwen3") and tensor.kind.startswith("gguf:"):
-                packed_cuda = (model.family == "qwen4" and
-                               tensor.kind in ("gguf:11", "gguf:18", "gguf:20", "gguf:21", "gguf:23"))
-                if not packed_cuda:
-                    # Retain a conservative FP32 bound for unsupported layouts.
+                native = tensor.kind in ("gguf:0", "gguf:1", "gguf:30")
+                packed = model.family == "qwen4" and tensor.kind in (
+                    "gguf:2", "gguf:3", "gguf:6", "gguf:8", "gguf:10", "gguf:11",
+                    "gguf:12", "gguf:13", "gguf:14", "gguf:18", "gguf:20", "gguf:21", "gguf:23")
+                if not native and not packed:
+                    # Conservative bound for layouts without a CUDA row decoder.
                     size = math.prod(tensor.shape) * 4
             host += size
             if model.family == "qwen3":
@@ -2079,6 +2085,9 @@ def model_inputs(args):
     kv_dtype = args.atype if args.kv_cache_dtype == "auto" and args.atype != "auto" else args.kv_cache_dtype
     model = geometry(metadata, kv_dtype, args.mtp, args.dspark)
     if draft:
+        if metadata.get("general.architecture") == "qwen4exp" and metadata.get("qwen4exp.nextn_predict_layers"):
+            # An external draft replaces the embedded NextN block.
+            tensors = [t for t in tensors if not t.name.startswith("blk.%d." % model.layers)]
         draft_meta, draft_tensors = inventory(draft)
         if getattr(args, "speculative_algorithm", "") == "dflash":
             if model.family != "qwen4" or "DFlash2DraftModel" not in draft_meta.get("architectures", []):

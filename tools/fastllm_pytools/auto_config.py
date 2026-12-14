@@ -5,6 +5,7 @@ not advertised throughput: routing locality and the real workload are unknown.
 """
 import copy
 import ctypes
+import itertools
 import json
 import math
 import os
@@ -929,14 +930,20 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
                             low.low_gpu_mem, low.cuda_embedding = True, False
                             variants.append(low)
                         planned = []
-                        # Try a small planning window with every expert on the GPU.
+                        # Try a resident expert plan before falling back to hybrid inference.
                         # Native MTP can also replay a batch of requests on two TP ranks.
                         resident = None
                         mtp_tp = native_mtp and mode == "tp" and len(mapping) == 2
-                        if ((mtp_tp or (resident_window and not model.dflash and not base.mtp)) and
+                        # A single GPU also measures its MTP pool after warmup.
+                        # Keep the full-context hybrid plan as a fallback.
+                        mtp_single = native_mtp and resident_window > 0 and len(mapping) == 1
+                        if ((mtp_tp or mtp_single or (resident_window and not model.dflash and not base.mtp)) and
                                 not kv_resident and prepared.moe_device_layers in ("auto", 0)):
                             resident = copy.copy(prepared)
                             resident.moe_device_layers = 0
+                            if mtp_single and "gpu_mem_ratio" not in explicit:
+                                # Only the resident plan sizes KV from free VRAM after MTP warmup.
+                                resident.gpu_mem_ratio = .95
                             if mtp_tp and "cuda_slab" not in explicit:
                                 # Bound allocation-page overhead for the small draft expert shards.
                                 resident.cuda_slab = 16
@@ -948,13 +955,22 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
                                                per_device_cache=model.family == "qwen4",
                                                implicit_embedding_bytes=0 if candidate.low_gpu_mem else implicit_embedding_bytes,
                                                hybrid_cpu_embedding=cpu_embedding)
-                        for variant in variants:
-                            native_candidate = variant is resident
-                            batches = [variant.max_batch]
+                        for template in variants:
+                            native_candidate = template is resident
+                            batches = [template.max_batch]
                             if (model.dflash or (native_candidate and mtp_tp)) and args.max_batch <= 0:
                                 batches = [4, 2, 1]
-                            for batch in batches:
-                                variant = copy.copy(variant)
+                            windows = [base.max_context_length]
+                            if native_candidate and dynamic_pool:
+                                if mtp_single:
+                                    # Start with the normal KV budget. Jumping straight to 4K
+                                    # can spend most of the eventual KV pool on a larger chunk.
+                                    while windows[-1] > 4096:
+                                        windows.append(max(4096, windows[-1] // 2))
+                                else:
+                                    windows = [min(4096, base.max_context_length)]
+                            for batch, window in itertools.product(batches, windows):
+                                variant = copy.copy(template)
                                 variant.max_batch = batch
                                 if model.dflash and args.tokens <= 0:
                                     variant.tokens = base.tokens // base.max_batch * batch
@@ -964,7 +980,6 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
                                     # selecting a viable chunk and expert placement.
                                     variant.tokens = max(variant.max_context_length, batch * requested_pool)
                                 if native_candidate and args.tokens <= 0:
-                                    window = min(4096, base.max_context_length) if dynamic_pool else base.max_context_length
                                     variant.tokens = window * batch
                                 try:
                                     p = solve(variant)
