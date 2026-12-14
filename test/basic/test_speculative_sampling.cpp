@@ -1,6 +1,8 @@
 #include "models/speculative_sampling.h"
+#include "utils/adaptive_draft.h"
 #include <array>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <stdexcept>
 
@@ -100,8 +102,194 @@ static void CheckFullVocabularySampling() {
     std::cout << "Full-vocabulary exact probability checks: " << checked << "\n";
 }
 
+static void CheckAdaptiveDraftWindow() {
+    using Action = AdaptiveDraftWindow::Action;
+    AdaptiveDraftWindow policy;
+    const auto observe = [&](int width, double ms) {
+        for (int i = 0; i < 3; ++i) policy.ObserveTime(width, ms);
+    };
+    auto high = [](int, int) { return .98; };
+    auto low = [](int, int) { return .01; };
+    Require(policy.BlockWidth(1, 4, high) == 0, "Do not invent a proposal before configuration");
+    policy.Reset(2);
+    Require(policy.BlockWidth(1, 0, high) == 0, "Respect an empty proposal block");
+    // Width 2 has its fastest observation before width 1 establishes the baseline.
+    policy.ObserveTime(2, 5.02);
+    observe(1, 5);
+    policy.ObserveTime(2, 7);
+    policy.ObserveTime(2, 7);
+    Require(policy.BlockWidth(1, 2, [](int, int) { return .45; }) == 2,
+            "Interleaved warmup must compare absolute elapsed times");
+    policy.Reset(4);
+    Require(policy.BlockWidth(1, 4, high) == 4, "High-confidence block should fill the window");
+    Require(policy.BlockWidth(1, 4, low) == 1, "Always keep the verifier's first proposal");
+    Require(policy.BlockWidth(2, 4, [](int lane, int) { return lane ? .99 : .01; }) == 4,
+            "A single uncertain lane must not veto a profitable batch");
+    observe(1, 5);
+    observe(2, 5.5);
+    observe(3, 8);
+    observe(4, 7);
+    Require(policy.BlockWidth(2, 4, high) == 4, "Search past an expensive intermediate shape");
+    Require(policy.BlockWidth(2, 3, high) == 2, "Respect available proposals and the measured cost curve");
+    for (int i = 0; i < 100; ++i) policy.ObservePrefix({.98f, .98f, .98f, .98f}, 4, 1);
+    Require(policy.BlockWidth(1, 4, high) == 1, "Calibrate overconfident proposals against actual rejections");
+    for (int i = 0; i < 25; ++i) policy.ObservePrefix({.98f, .98f}, 2, 2);
+    Require(policy.BlockWidth(1, 4, high) == 4, "Never mark untested suffix positions as rejections");
+
+    policy.Reset(3);
+    observe(1, 5);
+    observe(2, 6);
+    const float peaks[] = {.99f, .99f}, weak[] = {.01f, .01f};
+    policy.BeginSequence(2, 0);
+    Require(policy.Step(0, peaks, 1) == Action::Continue, "A cheap sequential draft should continue");
+    Require(policy.Step(1, weak, 2) == Action::Discard, "Discard an unprofitable last row only");
+    policy.BeginSequence(2, 10);
+    Require(policy.Step(0, weak, 11) == Action::Finish, "Commit the first proposal even on a weak sequence");
+    policy.Reset(7);
+    observe(1, 5);
+    policy.BeginSequence(2, 0);
+    Require(policy.Step(0, peaks, 20) == Action::Finish, "Do not ignore the cost of another draft");
+
+    // An intermediate verification shape is slower than both neighbors.
+    // Never have to retract a previous draw to reach the cheaper shape.
+    policy.Reset(3);
+    observe(1, 5);
+    observe(2, 10);
+    policy.ObserveTime(3, 70);
+    policy.ObserveTime(3, 40);
+    policy.ObserveTime(3, 5.2);
+    Require(policy.BlockWidth(1, 3, high) == 3, "Ignore initial graph captures in the cost model");
+    policy.BeginSequence(1, 0);
+    Require(policy.Step(0, peaks, 1) == Action::Continue, "Look past a costly next verification width");
+    Require(policy.Step(1, peaks, 2) == Action::Continue, "Do not discard the bridge to a cheaper shape");
+    Require(policy.Step(2, peaks, 3) == Action::Finish, "Respect the configured draft cap");
+
+    // Repeated rejections on prose should not poison deterministic tool syntax.
+    // No observations for the second position are available on one-token turns.
+    policy.Reset(2);
+    observe(2, 5);
+    for (int i = 0; i < 120; ++i) {
+        policy.ObservePrefix({.94f, .94f}, 2, 1);
+        policy.ObserveTime(1, 5);
+    }
+    const float certain[] = {1.f};
+    policy.BeginSequence(1, 0);
+    Require(policy.Step(0, certain, 1) == Action::Continue, "Recover on the first sharp tool token");
+    for (int i = 0; i < 100; ++i) policy.ObservePrefix({1.f}, 1, 1);
+    policy.BeginSequence(1, 1);
+    Require(policy.Step(0, certain, 2) == Action::Continue, "Do not learn from an untested next token");
+    for (int i = 0; i < 100; ++i) policy.ObservePrefix({1.f, 1.f}, 2, 1);
+    policy.BeginSequence(1, 2);
+    Require(policy.Step(0, certain, 3) == Action::Finish, "Learn when a sharp token leads to a rejection");
+
+    // Causal non-leakage in BlockWidth: deciding whether to keep position k must
+    // never read or depend on conditioned distributions at positions > k.
+    policy.Reset(4);
+    observe(1, 5);
+    observe(2, 5.5);
+    observe(3, 6.0);
+    observe(4, 6.5);
+    int maxInspected = -1;
+    const float baseBlock[] = {.99f, .10f, .99f, .99f};
+    const int causalW = policy.BlockWidth(1, 4, [&](int, int pos) {
+        maxInspected = std::max(maxInspected, pos);
+        return baseBlock[pos];
+    });
+    Require(causalW == 1, "Stop causally when position 1 is unprofitable without peeking ahead");
+    Require(maxInspected == 1, "Never inspect suffix distributions past the causal stopping point");
+    const float lowTail[] = {.99f, .99f, .01f, .01f};
+    const float highTail[] = {.99f, .99f, .99f, .99f};
+    const int wLow = policy.BlockWidth(1, 4, [&](int, int pos) { return lowTail[pos]; });
+    const int wHigh = policy.BlockWidth(1, 4, [&](int, int pos) { return highTail[pos]; });
+    Require(wLow >= 2 && wHigh >= 2, "Mutating suffix > 1 cannot discard already-kept position 1");
+
+    // Shared-baseline cost tracking: a long low-acceptance stretch should not
+    // expire width 7 or leave it frozen at an outdated latency baseline.
+    policy.Reset(7);
+    for (int w = 1; w <= 7; ++w) observe(w, 5.0 + 0.25 * (w - 1));
+    for (int i = 0; i < 650; ++i) {
+        policy.ObserveTime(1, 4.4);
+        policy.ObservePrefix({.40f}, 1, 0);
+    }
+    policy.BeginSequence(1, 0);
+    for (int step = 0; step < 6; ++step) {
+        Require(policy.Step(step, certain, (step + 1) * 0.7) == Action::Continue,
+                "Preserve learned long-window costs across long low-acceptance stretches");
+    }
+    Require(policy.Step(6, certain, 7 * 0.7) == Action::Finish, "Finish at draft cap after recovery");
+
+    // A secondary graph capture after a width is already learned must not spike
+    // its relative cost and price it out of future use.
+    policy.Reset(4);
+    for (int w = 1; w <= 4; ++w) observe(w, 5.0 + 0.3 * (w - 1));
+    policy.ObserveTime(1, 80.0);
+    policy.ObserveTime(1, 60.0);
+    Require(policy.BlockWidth(1, 4, low) == 1, "Ignore secondary graph capture spikes on already-learned widths");
+
+    // A noisy initial residual on an intermediate width must decay back toward
+    // the learned linear trend instead of permanently locking out that width.
+    policy.Reset(4);
+    observe(1, 5.0);
+    observe(3, 5.5);
+    observe(4, 5.75);
+    observe(2, 6.2);
+    for (int i = 0; i < 400; ++i) {
+        policy.ObserveTime(1, 5.0);
+        policy.ObserveTime(3, 5.5);
+    }
+    const float twoGood[] = {.99f, .99f, .01f, .01f};
+    Require(policy.BlockWidth(1, 4, [&](int, int pos) { return twoGood[pos]; }) == 2,
+            "Decay stale noisy residuals so no width is permanently locked out");
+
+    // Prose rejections on sharp tokens must not permanently deadlock sequential
+    // MTP at width 1 once sharp tokens start succeeding again.
+    policy.Reset(2);
+    observe(1, 5.0);
+    observe(2, 5.3);
+    for (int i = 0; i < 60; ++i) {
+        policy.ObservePrefix({1.f, 1.f}, 2, 1);
+        policy.ObserveTime(2, 5.3);
+    }
+    policy.BeginSequence(1, 0);
+    Require(policy.Step(0, certain, 0.7) == Action::Finish, "Stop at width 1 while sharp continuations actively reject");
+    for (int i = 0; i < 60; ++i) {
+        policy.ObservePrefix({1.f}, 1, 1);
+        policy.ObserveTime(1, 5.0);
+    }
+    policy.BeginSequence(1, 10);
+    Require(policy.Step(0, certain, 10.7) == Action::Continue, "Recover from width-1 deadlock when sharp tokens accept again");
+
+    // Non-finite / out-of-range inputs and degenerate shapes must degrade safely.
+    policy.Reset(3);
+    observe(1, 5.0);
+    observe(2, 5.5);
+    observe(3, 6.0);
+    policy.ObserveTime(0, 5.0);
+    policy.ObserveTime(4, 5.0);
+    policy.ObserveTime(1, 0.0);
+    policy.ObserveTime(1, -3.0);
+    policy.ObserveTime(1, std::numeric_limits<double>::quiet_NaN());
+    policy.ObserveTime(1, std::numeric_limits<double>::infinity());
+    policy.ObservePrefix({std::numeric_limits<float>::quiet_NaN(), -0.5f, 1.5f}, 3, 1);
+    Require(policy.BlockWidth(1, 3, [](int, int pos) {
+                return pos == 1 ? std::numeric_limits<double>::quiet_NaN() : 0.99;
+            }) == 3, "Invalid peak must fall back to full block limit");
+    Require(policy.BlockWidth(1, 1, low) == 1, "Limit-1 block always verifies its single proposal");
+    policy.BeginSequence(1, 0);
+    Require(policy.Step(0, nullptr, 1.0) == Action::Finish, "Null peaks finish safely");
+    Require(policy.Step(-1, certain, 1.0) == Action::Discard, "Negative step index is discarded");
+    Require(policy.Step(3, certain, 1.0) == Action::Discard, "Out-of-range step index is discarded");
+
+    // Reset with the same limit preserves learned state; a new limit resets cleanly.
+    policy.Reset(3);
+    Require(policy.BlockWidth(1, 3, low) == 1, "Same-limit Reset keeps learned cost model");
+    policy.Reset(4);
+    Require(policy.Limit() == 4, "New-limit Reset updates configured cap");
+}
+
 int main() {
     try {
+        CheckAdaptiveDraftWindow();
         CheckFullVocabularySampling();
         std::mt19937_64 random(42);
         auto uniform = [&]() { return std::generate_canonical<double, 53>(random); };
