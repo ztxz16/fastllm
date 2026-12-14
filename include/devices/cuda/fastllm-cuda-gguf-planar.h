@@ -16,6 +16,9 @@ bool FastllmGgufProjectPlanar(int type, int mode, const void *weight, const void
                               const void *workspace, void *output, int tokens, int columns, int outputRows,
                               int outputStride, void *stream);
 
+bool FastllmGgufPlanarPair(int type, const void *w0, const void *w1, const void *workspace,
+                            void *y0, void *y1, int tokens, int n0, int n1, void *stream);
+
 // Fused gate/up with independently selected GGUF formats. All supported
 // pairs preserve the same FP16 intermediate rounding as separate projections.
 bool FastllmGgufGateUpPlanar(int gateType, int upType, const void *gate, const void *up,

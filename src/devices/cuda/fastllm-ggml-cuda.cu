@@ -29,6 +29,10 @@
 #include "fastllm-gguf-dequant.cuh"
 #if !defined(USE_ROCM)
 #include "fastllm-gguf-iq3-gemv.cuh"
+#include "fastllm-gguf-soa-sm75.cuh"
+#include "sm75-weight-layout.cuh"
+#include "sm75-weight-transfer.cuh"
+#include "models/qwen4-kernel-image.cuh"
 #include "moe/fastllm-moe-gguf-q8.cuh"
 #endif
 
@@ -300,10 +304,9 @@ struct GgufPrefillArenaLease {
     }
 };
 
-static std::unique_ptr<GgufPrefillArenaLease> AcquireGgufPrefillArena(size_t bytes) {
-    const char *enabled = std::getenv("FASTLLM_QWEN38_PREFILL_ARENA");
-    if (!enabled || std::strcmp(enabled, "1") || bytes != size_t(64) * 1024 * 1024)
-        return nullptr;
+constexpr size_t kGgufPrefillArenaBytes = size_t(64) * 1024 * 1024;
+
+static std::unique_ptr<GgufPrefillArenaLease> AcquireGgufPrefillArena() {
     cudaStreamCaptureStatus capture;
     if (cudaStreamIsCapturing(cudaStreamPerThread, &capture) != cudaSuccess ||
         capture != cudaStreamCaptureStatusNone) return nullptr;
@@ -320,7 +323,7 @@ static std::unique_ptr<GgufPrefillArenaLease> AcquireGgufPrefillArena(size_t byt
     }
     auto lease = std::make_unique<GgufPrefillArenaLease>(*arena);
     if (!arena->data) {
-        const auto status = cudaMalloc(&arena->data, bytes);
+        const auto status = cudaMalloc(&arena->data, kGgufPrefillArenaBytes);
         if (status == cudaErrorMemoryAllocation) {
             cudaGetLastError();
             return nullptr;  // The existing pool may still have reusable space.
@@ -348,16 +351,22 @@ struct FastllmGGUFDequantWorkspace {
     FastllmGGUFDequantWorkspace(const fastllm::Data &weight,
             const char *context, int m, int k,
             size_t elementBytes, size_t extraElementBytes = 0,
-            size_t limitBytes = 0) {
-        prefillLease = AcquireGgufPrefillArena(limitBytes);
+            size_t limitBytes = 0, bool soaPrefill = false) {
+        if (!soaPrefill && limitBytes == kGgufPrefillArenaBytes) {
+            const char *enabled = std::getenv("FASTLLM_QWEN38_PREFILL_ARENA");
+            if (enabled && !std::strcmp(enabled, "1")) prefillLease = AcquireGgufPrefillArena();
+        }
+        if (!prefillLease) {
+            data = FastllmCudaTryGetFlashInferFloatWorkspace(&bytes);
+            if (!data && std::getenv("FT_FLOAT_WORKSPACE_SIZE") != nullptr)
+                data = FastllmCudaGetFlashInferFloatWorkspace(&bytes);
+            // SoA prefill dequantizes successive projections on the same stream.
+            // Reuse one bounded buffer when attention has no workspace to lend.
+            if (!data && soaPrefill) prefillLease = AcquireGgufPrefillArena();
+        }
         if (prefillLease) {
             data = prefillLease->arena.data;
-            bytes = limitBytes;
-        } else {
-            data = FastllmCudaTryGetFlashInferFloatWorkspace(&bytes);
-        }
-        if (data == nullptr && std::getenv("FT_FLOAT_WORKSPACE_SIZE") != nullptr) {
-            data = FastllmCudaGetFlashInferFloatWorkspace(&bytes);
+            bytes = kGgufPrefillArenaBytes;
         }
         if (data == nullptr) {
             const int rows = FastllmGGUFCalcChunkRows(
@@ -386,6 +395,132 @@ struct FastllmGGUFDequantWorkspace {
     FastllmGGUFDequantWorkspace(const FastllmGGUFDequantWorkspace &) = delete;
     FastllmGGUFDequantWorkspace &operator=(const FastllmGGUFDequantWorkspace &) = delete;
 };
+
+// Gate/up fusion reads GGUF rows directly. After a standard Linear has
+// repacked either input, leave the pair to the layout-aware Linear path.
+static bool HasDenseSoaLayout(const fastllm::Data &weight) {
+#if !defined(USE_ROCM)
+    return weight.IsRepacked && weight.dataType == fastllm::DATA_GGUF_FORMAT &&
+           fastllm::sm75::WeightLayout(weight.cudaData) == fastllm::sm75::Layout::Dense;
+#else
+    return false;
+#endif
+}
+
+#if !defined(USE_ROCM)
+namespace {
+static bool IsDenseSoa32Weight(const fastllm::Data &weight, int m, int k) {
+    return weight.dims.size() == 2 && weight.dims[0] == k && weight.dims[1] == m &&
+           HasDenseSoaLayout(weight);
+}
+
+static bool TryEnsureDenseSoa32Weight(fastllm::Data &weight, int n, int m, int k, cudaStream_t stream) {
+    if (FastllmCudaRuntimeArch() != 75) return false;
+    if (IsDenseSoa32Weight(weight, m, k)) return true;
+    if (!weight.isModelWeight || weight.isFake || weight.cudaDataBorrowed ||
+        weight.IsRepacked || weight.disableGGUFRepack ||
+        weight.dataType != fastllm::DataType::DATA_GGUF_FORMAT ||
+        weight.dataDevice != fastllm::DataDevice::CUDA ||
+        !weight.cudaData || weight.multiDeviceData ||
+        (reinterpret_cast<uintptr_t>(weight.cudaData) & 15) != 0 ||
+        !fastllm_gguf_soa_sm75::IsSupportedShape(weight.ggmlType, m, k) ||
+        weight.dims.size() != 2 || weight.dims[0] != k || weight.dims[1] != m) {
+        return false;
+    }
+    if (weight.name.find("embed_tokens") != std::string::npos) return false;
+    // Single-row target warmup precedes the MTP vocabulary gather. Let the
+    // first verification batch repack this head, independently for each model.
+    if (n == 1 && weight.name == "lm_head.weight") {
+        const char *vocab = std::getenv("FASTLLM_MTP_DRAFT_VOCAB");
+        if (vocab && *vocab) return false;
+    }
+    if (!Qwen4HasKernelImage<fastllm_gguf_soa_sm75::RepackQ6KToSoa32Kernel, 75>()) return false;
+    const size_t expectedBytes = size_t(k) * ggml_row_size(static_cast<ggml_type>(weight.ggmlType), m);
+    if (weight.GetBytes() != expectedBytes) return false;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+        return false;
+    }
+    auto &registry = fastllm::sm75::Layouts();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    auto it = registry.packed.find(weight.cudaData);
+    if (it == registry.packed.end()) {
+        if (!fastllm_gguf_soa_sm75::RepackInplace(weight.ggmlType, weight.cudaData, m, k, stream))
+            return false;
+        registry.packed.emplace(weight.cudaData, fastllm::sm75::Layout::Dense);
+    } else if (it->second != fastllm::sm75::Layout::Dense) {
+        return false;
+    }
+    weight.IsRepacked = true;
+    return true;
+}
+
+template <typename T>
+static void DenseSoa32DequantGemm(
+    const T *input, const fastllm::Data &weight, T *output,
+    int n, int m, int k, cudaStream_t stream, bool prefillFp32Accum = false) {
+    const ggml_type type = static_cast<ggml_type>(weight.ggmlType);
+    const size_t srcRowBytes = ggml_row_size(type, m);
+    auto dequant = fastllm_gguf_soa_sm75::GetDequantFn<T>(weight.ggmlType);
+    const size_t limitBytes = (std::is_same<T, half>::value && prefillFp32Accum) ? kGgufPrefillArenaBytes : 0;
+    const char *ctx = std::is_same<T, float>::value ? "SoA32 FP32 SGEMM" :
+                      (std::is_same<T, half>::value ? "SoA32 FP16 GEMM" : "SoA32 BF16 GEMM");
+    FastllmGGUFDequantWorkspace scratch(weight, ctx, m, k, sizeof(T), 0, limitBytes, n > 32);
+    const int chunkRows = FastllmGGUFCalcChunkRows(scratch.bytes, m, k, sizeof(T), 0, 32, weight, ctx);
+    T *dequantized = static_cast<T *>(scratch.data);
+    cublasHandle_t handle = (std::is_same<T, half>::value && prefillFp32Accum)
+                                ? getFastllmCublasFp32ReductionHandle()
+                                : getFastllmCublasHandle();
+    for (int offset = 0; offset < k; offset += chunkRows) {
+        const int rows = std::min(chunkRows, k - offset);
+        dequant(static_cast<const char *>(weight.cudaData) + size_t(offset) * srcRowBytes,
+                dequantized, rows, m, stream);
+        cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
+        if constexpr (std::is_same<T, float>::value) {
+            const float alpha = 1.0f, beta = 0.0f;
+            status = cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, n, m,
+                                 &alpha, dequantized, m, input, m, &beta, output + offset, k);
+        } else {
+            constexpr bool fp16 = std::is_same<T, half>::value;
+            using Scalar = typename std::conditional<fp16, half, float>::type;
+            const Scalar alpha = static_cast<Scalar>(1.0f);
+            const Scalar beta = static_cast<Scalar>(0.0f);
+            const float alpha32 = 1.0f, beta32 = 0.0f;
+            constexpr cudaDataType_t dataType = fp16 ? CUDA_R_16F : CUDA_R_16BF;
+            const cudaDataType_t computeType = (fp16 && !prefillFp32Accum) ? CUDA_R_16F : CUDA_R_32F;
+            status = cublasGemmEx(
+                handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, n, m,
+                (fp16 && prefillFp32Accum) ? static_cast<const void *>(&alpha32) : &alpha,
+                dequantized, dataType, m, input, dataType, m,
+                (fp16 && prefillFp32Accum) ? static_cast<const void *>(&beta32) : &beta,
+                output + offset, dataType, k, computeType, CUBLAS_GEMM_DEFAULT);
+        }
+        if (status != CUBLAS_STATUS_SUCCESS) {
+            throw std::runtime_error(std::string("Fastllm GGUF CUDA ") + ctx + " failed");
+        }
+    }
+}
+
+template <typename InT, typename OutT, int StoreMode = 0, bool Permuted = false>
+static bool TryDenseSoa32Project(
+    const InT *input, fastllm::Data &weight, OutT *output,
+    int n, int m, int k, cudaStream_t stream,
+    int keyHeads = 0, int groups = 0, int headDim = 0) {
+    if (n < 1 || n > MMVQ_MAX_BATCH_SIZE) return false;
+    if (!TryEnsureDenseSoa32Weight(weight, n, m, k, stream)) return false;
+    void *qBuf = nullptr;
+    if (FastllmCudaTryMalloc(&qBuf, fastllm_gguf_soa_sm75::SoaQ8Bytes(n, m)) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS) {
+        return false;
+    }
+    auto *soaQ8 = static_cast<fastllm_gguf_soa_sm75::SoaQ8Block *>(qBuf);
+    fastllm_gguf_soa_sm75::QuantizeToSoaQ8<InT, Permuted>(input, soaQ8, m, n, stream, keyHeads, groups, headDim);
+    const bool ok = fastllm_gguf_soa_sm75::LaunchSingleQ8<OutT, StoreMode>(
+        weight.ggmlType, weight.cudaData, soaQ8, output, m, k, n, stream);
+    FastllmCudaFree(qBuf);
+    return ok;
+}
+} // namespace
+#endif
 
 bool FastllmCudaGGUFPrefillSupported(fastllm::DataType inputType, int weightType) {
     const auto type = static_cast<ggml_type>(weightType);
@@ -502,6 +637,27 @@ bool FastllmCudaMatMulFloatGGUF(const fastllm::Data &input, fastllm::Data &weigh
     ggml_backend_cuda_context ctx;
 
     ggml_type ggufType = (ggml_type)weight.ggmlType;
+    cudaStream_t stream = cudaStreamPerThread;
+#if !defined(USE_ROCM)
+    if (n >= 1 && n <= MMVQ_MAX_BATCH_SIZE &&
+        TryDenseSoa32Project<float, float, 0, false>(cudaInput, weight, cudaOutput, n, m, k, stream)) {
+        if (bias.dims.size() > 0) {
+            FastllmCudaBiasKernel <<< n, 256, 0, stream >>> (cudaOutput, cudaBiasData, k);
+        }
+        FastllmCudaFinishInput(input, cudaInput);
+        FastllmCudaFinishOutput(output, cudaOutput);
+        return true;
+    }
+    if (IsDenseSoa32Weight(weight, m, k)) {
+        DenseSoa32DequantGemm<float>(cudaInput, weight, cudaOutput, n, m, k, stream, false);
+        if (bias.dims.size() > 0) {
+            FastllmCudaBiasKernel <<< n, 256, 0, stream >>> (cudaOutput, cudaBiasData, k);
+        }
+        FastllmCudaFinishInput(input, cudaInput);
+        FastllmCudaFinishOutput(output, cudaOutput);
+        return true;
+    }
+#endif
     const bool allowSmallMmvq = weight.forceGGUFFp32Dequant &&
         FastllmGGUFSmallMmvqShape(ggufType, n, m, k);
     const bool forceFp32Dequant = n != 1 && weight.forceGGUFFp32Dequant &&
@@ -509,7 +665,6 @@ bool FastllmCudaMatMulFloatGGUF(const fastllm::Data &input, fastllm::Data &weigh
     auto dequantFp32 = weight.forceGGUFFp32Dequant ? ggml_get_to_fp32_cuda(ggufType) : nullptr;
     auto dequantFp16 = ggml_get_to_fp16_cuda(ggufType);
     auto has_vec_dot = get_has_vec_dot_q_cuda((ggml_type)weight.ggmlType);
-    cudaStream_t stream = cudaStreamPerThread;
     const bool usedMmq = !forceFp32Dequant && !allowSmallMmvq &&
         FastllmCudaFloatMatMulGGUFMMQ(
             cudaInput, weight.cudaData, cudaOutput, weight.ggmlType,
@@ -770,13 +925,25 @@ static bool FastllmGGUFLinearAddImpl(const fastllm::Data &input, fastllm::Data &
     if (permuted && (keyHeads < 1 || valueHeads < keyHeads || valueHeads % keyHeads ||
         headDim < 32 || headDim % 32 || int64_t(valueHeads) * headDim != m)) return false;
     const ggml_type type = static_cast<ggml_type>(weight.ggmlType);
+    cudaStream_t stream = cudaStreamPerThread;
+#if !defined(USE_ROCM)
+    if (permuted) {
+        if (TryDenseSoa32Project<half, half, 1, true>(
+                static_cast<const half *>(input.cudaData), weight, static_cast<half *>(output.cudaData),
+                n, m, k, stream, keyHeads, valueHeads / keyHeads, headDim)) return true;
+    } else {
+        if (TryDenseSoa32Project<half, half, 1, false>(
+                static_cast<const half *>(input.cudaData), weight, static_cast<half *>(output.cudaData),
+                n, m, k, stream)) return true;
+    }
+    if (IsDenseSoa32Weight(weight, m, k)) return false;
+#endif
     switch (type) {
         case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_Q4_K: case GGML_TYPE_Q2_K:
         case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ2_XS: break;
         default: return false;
     }
-    cudaStream_t stream = cudaStreamPerThread;
     if (GgufTryPlanarProjection(input.cudaData, weight.cudaData, output.cudaData,
             type, n, m, k, 1, keyHeads, permuted ? valueHeads/keyHeads : 0, headDim)) return true;
     if (!permuted && (type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ2_XS)) {
@@ -880,13 +1047,33 @@ bool FastllmCudaHalfMatMulGGUF(const fastllm::Data &input, fastllm::Data &weight
 
     const ggml_type ggufType = (ggml_type)weight.ggmlType;
     const bool prefillDequant = FastllmGGUFPrefillDequant(n) && ggml_get_to_fp16_cuda(ggufType);
+    cudaStream_t stream = cudaStreamPerThread;
+#if !defined(USE_ROCM)
+    if (n >= 1 && n <= MMVQ_MAX_BATCH_SIZE &&
+        TryDenseSoa32Project<half, half, 0, false>(cudaInput, weight, cudaOutput, n, m, k, stream)) {
+        if (bias.dims.size() > 0) {
+            FastllmCudaBiasKernel <<< n, 256, 0, stream >>> (cudaOutput, cudaBiasData, k);
+        }
+        FastllmCudaFinishInput(input, cudaInput);
+        FastllmCudaFinishOutput(output, cudaOutput);
+        return true;
+    }
+    if (IsDenseSoa32Weight(weight, m, k)) {
+        DenseSoa32DequantGemm<half>(cudaInput, weight, cudaOutput, n, m, k, stream, prefillDequant);
+        if (bias.dims.size() > 0) {
+            FastllmCudaBiasKernel <<< n, 256, 0, stream >>> (cudaOutput, cudaBiasData, k);
+        }
+        FastllmCudaFinishInput(input, cudaInput);
+        FastllmCudaFinishOutput(output, cudaOutput);
+        return true;
+    }
+#endif
     const bool allowSmallMmvq = weight.forceGGUFFp32Dequant &&
         FastllmGGUFSmallMmvqShape(ggufType, n, m, k);
     const bool forceDequant = n != 1 && (weight.forceGGUFFp32Dequant || prefillDequant) &&
         !(allowSmallMmvq && get_has_vec_dot_q_cuda(ggufType));
     auto dequant = ggml_get_to_fp16_cuda(ggufType);
     auto has_vec_dot = get_has_vec_dot_q_cuda(ggufType);
-    cudaStream_t stream = cudaStreamPerThread;
     bool usedMmq = false;
     if (!forceDequant && !allowSmallMmvq) {
         usedMmq = FastllmCudaHalfMatMulGGUFMMQ(
@@ -1248,6 +1435,96 @@ static bool FastllmGgufQ8DirectSharedEligible(const fastllm::Data &input, int ro
     return true;
 }
 
+// QKV and Z can share a grid without changing their storage. Only announce
+// readiness to dependent graph branches once both projections have launched.
+static bool GgufTryProjectionPair(const fastllm::Data &input,
+        fastllm::Data *const *weights, fastllm::Data *const *outputs, int count,
+        int rows, int columns, const void *planes, const void *packed, cudaStream_t stream) {
+#if !defined(USE_ROCM)
+    if (count != 2 || rows < 2 || rows > 8 || columns != 2048 || input.dataType != fastllm::FLOAT16 ||
+        weights[0]->ggmlType != weights[1]->ggmlType || FastllmCudaRuntimeArch() != 75) return false;
+    const int type = weights[0]->ggmlType;
+    const int n0 = weights[0]->dims[0], n1 = weights[1]->dims[0];
+    if (n0 < 2048 || n1 < 2048) return false;
+    const void *w0 = weights[0]->cudaData, *w1 = weights[1]->cudaData;
+    void *y0 = outputs[0]->cudaData, *y1 = outputs[1]->cudaData;
+    if (planes && !packed)
+        return FastllmGgufPlanarPair(type, w0, w1, planes, y0, y1, rows, n0, n1, stream);
+    if (packed && !planes && type == GGML_TYPE_Q5_K)
+        return FastllmGgufQ5KPair(w0, w1, packed, y0, y1, rows, n0, n1, stream);
+#endif
+    return false;
+}
+
+#if !defined(USE_ROCM)
+template<typename T>
+static void ProjectDenseSoaGroup(const fastllm::Data &input,
+        fastllm::Data *const *weights, fastllm::Data *const *outputs, int count,
+        int rows, int columns, fastllm_gguf_soa_sm75::SoaQ8Block *q8,
+        const FastllmCudaGGUFProjectionHooks &hooks) {
+    using namespace fastllm_gguf_soa_sm75;
+    const auto stream = cudaStreamPerThread;
+    if (hooks.preparing) hooks.preparing();
+    QuantizeToSoaQ8<T, false>(static_cast<const T *>(input.cudaData), q8, columns, rows, stream);
+    if (hooks.prepared) hooks.prepared();
+    if (count == 2 && weights[0]->ggmlType == weights[1]->ggmlType &&
+        LaunchPairQ8<T>(weights[0]->ggmlType, weights[0]->cudaData, weights[1]->cudaData, q8,
+                        static_cast<T *>(outputs[0]->cudaData), static_cast<T *>(outputs[1]->cudaData),
+                        columns, weights[0]->dims[0], weights[1]->dims[0], rows, stream)) {
+        if (hooks.projected) { hooks.projected(0); hooks.projected(1); }
+        return;
+    }
+    for (int i = 0; i < count; ++i) {
+        if (!LaunchSingleQ8<T>(weights[i]->ggmlType, weights[i]->cudaData, q8,
+                               static_cast<T *>(outputs[i]->cudaData), columns, weights[i]->dims[0], rows, stream))
+            throw std::runtime_error("Unsupported packed GGUF projection shape");
+        if (hooks.projected) hooks.projected(i);
+    }
+}
+
+static bool TryDenseSoaGroup(const fastllm::Data &input, fastllm::Data *const *weights,
+        fastllm::Data *const *outputs, int count, int rows, int columns,
+        const FastllmCudaGGUFProjectionHooks &hooks = {}) {
+    if (FastllmCudaRuntimeArch() != 75) return false;
+    const bool decode = rows <= MMVQ_MAX_BATCH_SIZE;
+    bool anyPacked = false, allPacked = true;
+    for (int i = 0; i < count; ++i) {
+        auto &w = *weights[i];
+        const bool packed = decode ? TryEnsureDenseSoa32Weight(w, rows, columns, w.dims[0], cudaStreamPerThread)
+                                   : IsDenseSoa32Weight(w, columns, w.dims[0]);
+        anyPacked |= packed;
+        allPacked &= packed;
+    }
+    if (!anyPacked) return false;
+    if (decode && allPacked) {
+        void *buffer = nullptr;
+        if (FastllmCudaTryMalloc(&buffer, fastllm_gguf_soa_sm75::SoaQ8Bytes(rows, columns)) ==
+                FASTLLM_CUDA_TRY_MALLOC_SUCCESS) {
+            std::unique_ptr<void, decltype(&FastllmCudaFree)> scratch(buffer, &FastllmCudaFree);
+            auto *q8 = static_cast<fastllm_gguf_soa_sm75::SoaQ8Block *>(buffer);
+            if (input.dataType == fastllm::BFLOAT16)
+                ProjectDenseSoaGroup<__nv_bfloat16>(input, weights, outputs, count, rows, columns, q8, hooks);
+            else
+                ProjectDenseSoaGroup<half>(input, weights, outputs, count, rows, columns, q8, hooks);
+            return true;
+        }
+    }
+    // A partially packed group cannot fall through to a canonical MMQ reader.
+    // The ordinary linear dispatcher knows each matrix's current layout.
+    fastllm::Data emptyBias;
+    if (hooks.preparing) hooks.preparing();
+    if (hooks.prepared) hooks.prepared();
+    const auto project = input.dataType == fastllm::BFLOAT16
+        ? FastllmCudaBFloat16MatMulGGUF : FastllmCudaHalfMatMulGGUF;
+    for (int i = 0; i < count; ++i) {
+        if (!project(input, *weights[i], emptyBias, *outputs[i], rows, columns, weights[i]->dims[0]))
+            throw std::runtime_error("Failed to project packed GGUF group");
+        if (hooks.projected) hooks.projected(i);
+    }
+    return true;
+}
+#endif
+
 bool FastllmCudaGGUFLinearShared(const fastllm::Data &input,
         fastllm::Data *const *weights, fastllm::Data *const *outputs, int count) {
     if (!GgufSharedInputsValid(input, weights, outputs, count)) return false;
@@ -1255,6 +1532,9 @@ bool FastllmCudaGGUFLinearShared(const fastllm::Data &input,
     if (fastllm::TryBasaltI8Prefill(input, weights, outputs, count)) return true;
 #endif
     const int columns = input.dims.back(), rows = input.Count(0)/columns;
+#if !defined(USE_ROCM)
+    if (TryDenseSoaGroup(input, weights, outputs, count, rows, columns)) return true;
+#endif
     if (rows > MMVQ_MAX_BATCH_SIZE ||
         FastllmGgufQ6KDirectSharedEligible(rows, columns, weights, count) ||
         FastllmGgufQ8DirectSharedEligible(input, rows, columns, weights, count))
@@ -1269,9 +1549,11 @@ bool FastllmCudaGGUFLinearShared(const fastllm::Data &input,
                 FASTLLM_CUDA_TRY_MALLOC_SUCCESS) {
             const auto stream = cudaStreamPerThread;
             FastllmGgufQuantizePlanar(input.cudaData, 1, workspace, rows, columns, stream);
-            for (int i = 0; i < count; ++i)
-                FastllmGgufProjectPlanar(weights[i]->ggmlType, 0, weights[i]->cudaData, nullptr,
-                    workspace, outputs[i]->cudaData, rows, columns, weights[i]->dims[0], weights[i]->dims[0], stream);
+            if (!GgufTryProjectionPair(input, weights, outputs, count, rows, columns, workspace, nullptr, stream)) {
+                for (int i = 0; i < count; ++i)
+                    FastllmGgufProjectPlanar(weights[i]->ggmlType, 0, weights[i]->cudaData, nullptr,
+                        workspace, outputs[i]->cudaData, rows, columns, weights[i]->dims[0], weights[i]->dims[0], stream);
+            }
             FastllmCudaFree(workspace);
             return true;
         }
@@ -1288,7 +1570,8 @@ bool FastllmCudaGGUFLinearShared(const fastllm::Data &input,
     } else {
         quantize_row_q8_1_cuda(static_cast<const half *>(input.cudaData), q8,
             columns, rows, 1, columns, GGML_TYPE_Q8_1, stream);
-        GgufProjectSharedQ8<half>(q8, weights, outputs, count, rows, columns, stream);
+        if (!GgufTryProjectionPair(input, weights, outputs, count, rows, columns, nullptr, q8, stream))
+            GgufProjectSharedQ8<half>(q8, weights, outputs, count, rows, columns, stream);
     }
     FastllmCudaFree(q8);
     return true;
@@ -1307,6 +1590,9 @@ bool FastllmCudaGGUFLinearShared(const fastllm::Data &input,
     }
 #endif
     const int columns = input.dims.back(), rows = input.Count(0) / columns;
+#if !defined(USE_ROCM)
+    if (TryDenseSoaGroup(input, weights, outputs, count, rows, columns, hooks)) return true;
+#endif
     if (FastllmGgufQ6KDirectSharedEligible(rows, columns, weights, count)) {
         if (FastllmCudaGGUFMMQShared(input, weights, outputs, count, hooks)) return true;
         if (rows <= MMVQ_MAX_BATCH_SIZE && (hooks.prepared || hooks.projected)) return false;
@@ -1353,8 +1639,12 @@ bool FastllmCudaGGUFLinearShared(const fastllm::Data &input,
             columns, rows, 1, columns, GGML_TYPE_Q8_1, stream);
     }
     if (hooks.prepared) hooks.prepared();
+    const bool paired = GgufTryProjectionPair(input, weights, outputs, count, rows, columns, planes, packed, stream);
+    if (paired && hooks.projected) {
+        for (int i = 0; i < count; ++i) hooks.projected(i);
+    }
     ggml_backend_cuda_context ctx;
-    for (int i = 0; i < count; ++i) {
+    for (int i = 0; !paired && i < count; ++i) {
         if (planar[i]) {
             FastllmGgufProjectPlanar(weights[i]->ggmlType, 0, weights[i]->cudaData, nullptr,
                 planes, outputs[i]->cudaData, rows, columns, weights[i]->dims[0], weights[i]->dims[0], stream);
@@ -1397,6 +1687,7 @@ static bool GgufTryPlanarGateUp(const void *input, const void *gate, const void 
 
 bool FastllmCudaGGUFMixedGateUp(const fastllm::Data &input,
         fastllm::Data &gate, fastllm::Data &up, fastllm::Data &output) {
+    if (HasDenseSoaLayout(gate) || HasDenseSoaLayout(up)) return false;
     if (gate.dims != up.dims ||
         !GgufSharedProjectionCanRun(input, gate, output) ||
         !GgufSharedProjectionCanRun(input, up, output)) return false;
@@ -1423,6 +1714,7 @@ bool FastllmCudaHalfGgufGateUpSiluMul(
         fastllm::Data &upWeight,
         fastllm::Data &output,
         int n, int m, int k) {
+    if (HasDenseSoaLayout(gateWeight) || HasDenseSoaLayout(upWeight)) return false;
     if (n <= 0 || n > MMVQ_MAX_BATCH_SIZE || m <= 0 || k <= 0 ||
         m % QK8_1 != 0 || input.dataType != fastllm::DataType::FLOAT16 ||
         gateWeight.dataType != fastllm::DataType::DATA_GGUF_FORMAT ||
@@ -1551,6 +1843,7 @@ bool FastllmCudaHalfGgufMergedGateUpSiluMul(
         fastllm::Data &weight,
         fastllm::Data &output,
         int n, int m, int k) {
+    if (HasDenseSoaLayout(weight)) return false;
     const ggml_type type = (ggml_type)weight.ggmlType;
     if (GgufPlanarProjectionShape(type, n, m, k) &&
         input.dataType == fastllm::FLOAT16 && output.dataType == fastllm::FLOAT16 &&
@@ -1658,13 +1951,33 @@ bool FastllmCudaBFloat16MatMulGGUF(const fastllm::Data &input, fastllm::Data &we
     ggml_backend_cuda_context ctx;
 
     const ggml_type ggufType = (ggml_type)weight.ggmlType;
+    cudaStream_t stream = cudaStreamPerThread;
+#if !defined(USE_ROCM)
+    if (n >= 1 && n <= MMVQ_MAX_BATCH_SIZE &&
+        TryDenseSoa32Project<__nv_bfloat16, __nv_bfloat16, 0, false>(cudaInput, weight, cudaOutput, n, m, k, stream)) {
+        if (bias.dims.size() > 0) {
+            FastllmCudaBiasKernel <<<n, 256, 0, stream>>>(cudaOutput, cudaBiasData, k);
+        }
+        FastllmCudaFinishInput(input, cudaInput);
+        FastllmCudaFinishOutput(output, cudaOutput);
+        return true;
+    }
+    if (IsDenseSoa32Weight(weight, m, k)) {
+        DenseSoa32DequantGemm<__nv_bfloat16>(cudaInput, weight, cudaOutput, n, m, k, stream, false);
+        if (bias.dims.size() > 0) {
+            FastllmCudaBiasKernel <<<n, 256, 0, stream>>>(cudaOutput, cudaBiasData, k);
+        }
+        FastllmCudaFinishInput(input, cudaInput);
+        FastllmCudaFinishOutput(output, cudaOutput);
+        return true;
+    }
+#endif
     const bool allowSmallMmvq = weight.forceGGUFFp32Dequant &&
         FastllmGGUFSmallMmvqShape(ggufType, n, m, k);
     const bool forceDequant = n != 1 && weight.forceGGUFFp32Dequant &&
         !(allowSmallMmvq && get_has_vec_dot_q_cuda(ggufType));
     auto dequant = ggml_get_to_bf16_cuda(ggufType);
     auto has_vec_dot = get_has_vec_dot_q_cuda(ggufType);
-    cudaStream_t stream = cudaStreamPerThread;
     const bool usedMmq = !forceDequant && !allowSmallMmvq &&
         FastllmCudaBFloat16MatMulGGUFMMQ(
             cudaInput, weight.cudaData, cudaOutput, weight.ggmlType,

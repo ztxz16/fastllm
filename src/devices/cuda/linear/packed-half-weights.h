@@ -1,6 +1,9 @@
 #pragma once
 
 namespace fastllm { class Data; }
+// Return false for canonical weights. A null destination restores the owner
+// in place before a move. Copies leave the source and its graph bindings intact.
+bool FastllmCudaUnpackWeight(const fastllm::Data &weight, void *destination);
 void FastllmCudaReleasePackedHalfWeights(const fastllm::Data *weight);
 
 // Load-time only. All component weights must have exclusive device storage.

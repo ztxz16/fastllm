@@ -4,6 +4,9 @@
 //
 
 #include "fastllm-cuda.cuh"
+#ifndef USE_ROCM
+#include "../sm75-weight-layout.cuh"
+#endif
 #include "../models/qwen4-kernel-image.cuh"
 #include "packed-half-weights.h"
 #include "devices/cuda/cudaworkspace.h"
@@ -4077,6 +4080,9 @@ bool FastllmCudaCoalesceHalfWeights(fastllm::Data *const *weights, int count) {
 #include "basalt-i8.h"
 #endif
 void FastllmCudaReleasePackedHalfWeights(const fastllm::Data *weight) {
+#ifndef USE_ROCM
+    fastllm::sm75::ReleaseWeight(weight->cudaData);
+#endif
 #ifdef FASTLLM_ENABLE_BASALT_I8_SM120
     if (weight->isBasaltWeight) fastllm::ReleaseBasaltI8DeviceCopies(*weight);
 #endif

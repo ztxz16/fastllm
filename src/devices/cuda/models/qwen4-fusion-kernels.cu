@@ -17,6 +17,9 @@
 #include "devices/cuda/fastllm-mma16816.cuh"
 #include "devices/cuda/fastllm-dflash-graph.h"
 #include "qwen4-sm120-fp8-moe.cuh"
+#include "qwen4-kernel-image.cuh"
+#include "qwen4-hc-repack-sm75.cuh"
+#include "../sm75-weight-layout.cuh"
 #include "../linear/fastllm-fp8-float-tile.cuh"
 
 #include <cuda_bf16.h>
@@ -6356,8 +6359,32 @@ __device__ __forceinline__ unsigned VerifyCohort(unsigned *counter) {
 }
 #include "qwen4-hc-verify.cuh"
 #undef Q4_GRID_CONSTANT
+// On Turing, adjacent lanes each need 64 bytes from different weight rows.
+// Read complete 32-byte sectors in pairs and exchange the other half in registers.
+template<int Stride>
+__device__ __forceinline__ void FetchHyperPair(uint4 (&w)[4], const uint4 *base, int lane) {
+#if __CUDA_ARCH__ == 750
+    const int odd = lane & 1;
+    const uint4 *p = base - odd * Stride + odd;
+#pragma unroll
+    for (int j = 0; j < 4; j += 2) {
+        const uint4 a = __ldg(p + j), b = __ldg(p + j + Stride);
+        uint4 v = odd ? a : b;
+        v.x = __shfl_xor_sync(0xffffffff, v.x, 1);
+        v.y = __shfl_xor_sync(0xffffffff, v.y, 1);
+        v.z = __shfl_xor_sync(0xffffffff, v.z, 1);
+        v.w = __shfl_xor_sync(0xffffffff, v.w, 1);
+        w[j] = odd ? v : a;
+        w[j+1] = odd ? b : v;
+    }
+#else
+#pragma unroll
+    for (int j = 0; j < 4; ++j) w[j] = __ldg(base + j);
+#endif
+}
+
 template <bool HasBlock, bool HasOutProj, bool HasInject, typename MixedOutT, bool Ordered,
-          typename BlockT>
+          typename BlockT, bool Packed = false>
 __global__ __launch_bounds__(512, 1)
 void Qwen4Sm70FusedHyperMixLocalKernel(
         const float * __restrict__ hyperInput,
@@ -6465,6 +6492,17 @@ void Qwen4Sm70FusedHyperMixLocalKernel(
 #endif
     }
 
+#if __CUDA_ARCH__ == 750
+    constexpr bool prefetch = true;
+#else
+    constexpr bool prefetch = false;
+#endif
+    uint4 wdP0[4];
+    if constexpr (Packed)
+        FetchHyperPacked(wdP0, wdWeight, bid, 0, warp, lane);
+    else if constexpr (prefetch)
+        FetchHyperPair<1024>(wdP0, HyperDownRow(wdWeight, 0, bid, warp, lane), lane);
+
     // Phase 1: Local HyperCombine + GroupedRMSNorm stats + sXNorm
     if (warp >= 3 && warp < 7) {
         const int g = warp - 3;
@@ -6527,11 +6565,10 @@ void Qwen4Sm70FusedHyperMixLocalKernel(
         const int stream = warp & 3;
         uint4 wdArr[4];
         if (pass == 0) {
-            const uint4 * __restrict__ wdBase = HyperDownRow(wdWeight, 0, bid, warp, lane);
-            wdArr[0] = __ldg(wdBase + 0);
-            wdArr[1] = __ldg(wdBase + 1);
-            wdArr[2] = __ldg(wdBase + 2);
-            wdArr[3] = __ldg(wdBase + 3);
+            if constexpr (!prefetch && !Packed)
+                FetchHyperPair<1024>(wdP0, HyperDownRow(wdWeight, 0, bid, warp, lane), lane);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) wdArr[i] = wdP0[i];
         } else {
             wdArr[0] = wdP1[0]; wdArr[1] = wdP1[1]; wdArr[2] = wdP1[2]; wdArr[3] = wdP1[3];
         }
@@ -6550,11 +6587,8 @@ void Qwen4Sm70FusedHyperMixLocalKernel(
             smem.p2.downPart[stream][rr][tileD * 32 + cc] = acc[i];
         }
         if (pass == 0) {
-            const uint4 * __restrict__ wdBase1 = HyperDownRow(wdWeight, 128, bid, warp, lane);
-            wdP1[0] = __ldg(wdBase1 + 0);
-            wdP1[1] = __ldg(wdBase1 + 1);
-            wdP1[2] = __ldg(wdBase1 + 2);
-            wdP1[3] = __ldg(wdBase1 + 3);
+            if constexpr (Packed) FetchHyperPacked(wdP1, wdWeight, bid, 1, warp, lane);
+            else FetchHyperPair<1024>(wdP1, HyperDownRow(wdWeight, 128, bid, warp, lane), lane);
         }
         __syncthreads();
         for (int i = tid; i < rows * 128; i += 512) {
@@ -6575,6 +6609,13 @@ void Qwen4Sm70FusedHyperMixLocalKernel(
         __syncthreads();
     }
 
+    // Overlap the first up tile with the injection projection and the
+    // second with the cross-CTA wait. Keep the Volta load schedule intact.
+    uint4 wuP0[4], wuP1[4];
+    const uint4 *wuBase0 = Packed ? nullptr : HyperUpRow(wuWeight, (warp >> 3) * 8, bid, warp, lane);
+    const uint4 *wuBase1 = Packed ? nullptr : HyperUpRow(wuWeight, 16 + (warp >> 3) * 8, bid, warp, lane);
+    if constexpr (Packed) FetchHyperPacked(wuP0, wuWeight, bid, 0, warp, lane);
+    else if constexpr (prefetch) FetchHyperPair<32>(wuP0, wuBase0, lane);
     if constexpr (HasInject) {
         if (warp >= 8 && (warp - 8) < rows) {
             const int rr = warp - 8;
@@ -6686,13 +6727,9 @@ void Qwen4Sm70FusedHyperMixLocalKernel(
         }
     }
 
-    // Overlap Phase 3 pass-0 wu HBM prefetch (warps 0..15) with barLoraLocal wait!
-    uint4 wuP0[4];
-    const uint4 * __restrict__ wuBase0 = HyperUpRow(wuWeight, (warp >> 3) * 8, bid, warp, lane);
-    wuP0[0] = __ldg(wuBase0 + 0);
-    wuP0[1] = __ldg(wuBase0 + 1);
-    wuP0[2] = __ldg(wuBase0 + 2);
-    wuP0[3] = __ldg(wuBase0 + 3);
+    if constexpr (Packed) FetchHyperPacked(wuP1, wuWeight, bid, 1, warp, lane);
+    else if constexpr (prefetch) FetchHyperPair<32>(wuP1, wuBase1, lane);
+    else FetchHyperPair<32>(wuP0, wuBase0, lane);
     if (tid == 0) {
         const int expected = Ordered ? rows * 8 : rows;
         while (LoadGlobalCgS32(&ws->barLoraLocal[slot]) < expected) {}
@@ -6711,7 +6748,6 @@ void Qwen4Sm70FusedHyperMixLocalKernel(
     __syncthreads();
 
     // Phase 3: All 32 local cols in 2 passes of 16 cols (16 warps/pass), pass-1 wu overlapped with pass-0 epilogue!
-    uint4 wuP1[4];
 #pragma unroll
     for (int pass = 0; pass < 2; ++pass) {
         const int ht = warp >> 3;
@@ -6737,12 +6773,8 @@ void Qwen4Sm70FusedHyperMixLocalKernel(
         *reinterpret_cast<float2 *>(&smem.p3.upPart[kGroup][rwOd][cLo])     = make_float2(uAcc[2], uAcc[3]);
         *reinterpret_cast<float2 *>(&smem.p3.upPart[kGroup][rwEv][cLo + 4]) = make_float2(uAcc[4], uAcc[5]);
         *reinterpret_cast<float2 *>(&smem.p3.upPart[kGroup][rwOd][cLo + 4]) = make_float2(uAcc[6], uAcc[7]);
-        if (pass == 0) {
-            const uint4 * __restrict__ wuBase1 = HyperUpRow(wuWeight, 16 + (warp >> 3) * 8, bid, warp, lane);
-            wuP1[0] = __ldg(wuBase1 + 0);
-            wuP1[1] = __ldg(wuBase1 + 1);
-            wuP1[2] = __ldg(wuBase1 + 2);
-            wuP1[3] = __ldg(wuBase1 + 3);
+        if constexpr (!prefetch && !Packed) {
+            if (pass == 0) FetchHyperPair<32>(wuP1, wuBase1, lane);
         }
         __syncthreads();
 
@@ -7050,6 +7082,146 @@ static bool CanDeferSm7xOutputProjection(const Data &w, int deviceId, int rows, 
     bool marlin = false;
     return needsPeer && rows == 8 && FastllmCudaRuntimeArch() == 75 &&
            fp8_fused::ValidBlock128Fp8Weight(w, deviceId, 2048, 2048, marlin) && marlin;
+}
+
+__global__ void RepackSm75HcDownKernel(const uint4 * __restrict__ src, uint4 * __restrict__ dst) {
+    const int bid = int(blockIdx.x);
+    const int pass = int(blockIdx.y);
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const uint4 *base = HyperDownRow(src, pass * 128, bid, warp, lane);
+    uint4 *out = dst + ((((bid * 2 + pass) * 16 + warp) * 4) * 32) + lane;
+#pragma unroll
+    for (int st = 0; st < 4; ++st) out[st * 32] = base[st];
+}
+
+__global__ void UnpackSm75HcDownKernel(const uint4 * __restrict__ src, uint4 * __restrict__ dst) {
+    const int bid = int(blockIdx.x);
+    const int pass = int(blockIdx.y);
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    uint4 *base = const_cast<uint4 *>(HyperDownRow(dst, pass * 128, bid, warp, lane));
+    const uint4 *in = src + ((((bid * 2 + pass) * 16 + warp) * 4) * 32) + lane;
+#pragma unroll
+    for (int st = 0; st < 4; ++st) base[st] = in[st * 32];
+}
+
+__global__ void RepackSm75HcUpKernel(const uint4 * __restrict__ src, uint4 * __restrict__ dst) {
+    const int bid = int(blockIdx.x);
+    const int pass = int(blockIdx.y);
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const uint4 *base = HyperUpRow(src, pass * 16 + (warp >> 3) * 8, bid, warp, lane);
+    uint4 *out = dst + ((((bid * 2 + pass) * 16 + warp) * 4) * 32) + lane;
+#pragma unroll
+    for (int st = 0; st < 4; ++st) out[st * 32] = base[st];
+}
+
+__global__ void UnpackSm75HcUpKernel(const uint4 * __restrict__ src, uint4 * __restrict__ dst) {
+    const int bid = int(blockIdx.x);
+    const int pass = int(blockIdx.y);
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    uint4 *base = const_cast<uint4 *>(HyperUpRow(dst, pass * 16 + (warp >> 3) * 8, bid, warp, lane));
+    const uint4 *in = src + ((((bid * 2 + pass) * 16 + warp) * 4) * 32) + lane;
+#pragma unroll
+    for (int st = 0; st < 4; ++st) base[st] = in[st * 32];
+}
+
+Sm75HcFp16Kind GetSm75HcFp16Kind(const void *ptr, int device) {
+    if (device < 0) return Sm75HcFp16Kind::None;
+    switch (sm75::WeightLayout(ptr)) {
+        case sm75::Layout::HcDown: return Sm75HcFp16Kind::Down256x8192;
+        case sm75::Layout::HcUp: return Sm75HcFp16Kind::Up8192x256;
+        default: return Sm75HcFp16Kind::None;
+    }
+}
+
+bool TryEnsureSm75HcFp16Repacked(const Data &down, const Data &up, int device, cudaStream_t stream) {
+    if (FastllmCudaRuntimeArch() != 75) return false;
+    // Peer and local graphs can share these matrices. Peer kernels consume
+    // canonical rows and cannot replay against a later in-place conversion.
+    if (!down.isGGUFData || !up.isGGUFData ||
+        !down.isModelWeight || !up.isModelWeight || down.cudaDataBorrowed || up.cudaDataBorrowed ||
+        down.isFake || up.isFake || down.dataDevice != CUDA || up.dataDevice != CUDA ||
+        down.dataType != FLOAT16 || up.dataType != FLOAT16 ||
+        !down.cudaData || !up.cudaData || down.multiDeviceData || up.multiDeviceData ||
+        down.dataDeviceIds != std::vector<int>{device} || up.dataDeviceIds != std::vector<int>{device} ||
+        down.dims != std::vector<int>{256, 8192} || up.dims != std::vector<int>{8192, 256} ||
+        (reinterpret_cast<uintptr_t>(down.cudaData) & 15) != 0 ||
+        (reinterpret_cast<uintptr_t>(up.cudaData) & 15) != 0) {
+        return false;
+    }
+    const bool downDone = GetSm75HcFp16Kind(down.cudaData, device) == Sm75HcFp16Kind::Down256x8192;
+    const bool upDone = GetSm75HcFp16Kind(up.cudaData, device) == Sm75HcFp16Kind::Up8192x256;
+    if (downDone && upDone) return true;
+    if (down.name.empty() || up.name.empty()) return false;
+    FastllmVoltaTaggedPeerTransport peer{};
+    if (FastllmGetVoltaTaggedPeerTransport(device, peer)) return false;
+    if (!Qwen4HasKernelImage<Qwen4Sm70FusedHyperMixLocalKernel<true, false, true, half, false, half, true>, 75>() ||
+        !Qwen4HasKernelImage<RepackSm75HcDownKernel, 75>() ||
+        !Qwen4HasKernelImage<RepackSm75HcUpKernel, 75>()) {
+        return false;
+    }
+    int sms = 0;
+    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess || sms < 64) {
+        return false;
+    }
+    if (FastllmCudaGraphIsCapturingFast()) return false;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) return false;
+
+    auto &reg = sm75::Layouts();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    const bool hasD = reg.packed.count(down.cudaData) != 0;
+    const bool hasU = reg.packed.count(up.cudaData) != 0;
+    if (hasD && hasU) return true;
+    constexpr size_t kBytes = size_t(256) * 8192u * sizeof(half); // 4,194,304 B
+    void *scratch = nullptr;
+    if (cudaMalloc(&scratch, kBytes) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    bool ok = true;
+    if (!hasD) {
+        RepackSm75HcDownKernel<<<dim3(64, 2), 512, 0, stream>>>(
+            static_cast<const uint4 *>(down.cudaData), static_cast<uint4 *>(scratch));
+        ok = ok && (cudaMemcpyAsync(down.cudaData, scratch, kBytes, cudaMemcpyDeviceToDevice, stream) == cudaSuccess);
+    }
+    if (ok && !hasU) {
+        RepackSm75HcUpKernel<<<dim3(64, 2), 512, 0, stream>>>(
+            static_cast<const uint4 *>(up.cudaData), static_cast<uint4 *>(scratch));
+        ok = ok && (cudaMemcpyAsync(up.cudaData, scratch, kBytes, cudaMemcpyDeviceToDevice, stream) == cudaSuccess);
+    }
+    if (ok) ok = (cudaStreamSynchronize(stream) == cudaSuccess);
+    cudaFree(scratch);
+    if (!ok || cudaGetLastError() != cudaSuccess)
+        throw std::runtime_error("SM75 HyperConnection weight conversion failed");
+    reg.packed[down.cudaData] = sm75::Layout::HcDown;
+    reg.packed[up.cudaData] = sm75::Layout::HcUp;
+    return true;
+}
+
+void LaunchSm75HcUnpack(Sm75HcFp16Kind kind, const void *src, void *dst, cudaStream_t stream) {
+    if (kind == Sm75HcFp16Kind::Down256x8192) {
+        UnpackSm75HcDownKernel<<<dim3(64, 2), 512, 0, stream>>>(
+            static_cast<const uint4 *>(src), static_cast<uint4 *>(dst));
+    } else {
+        UnpackSm75HcUpKernel<<<dim3(64, 2), 512, 0, stream>>>(
+            static_cast<const uint4 *>(src), static_cast<uint4 *>(dst));
+    }
+}
+
+bool UnpackSm75HcFp16Weight(const Data &w, Data &scratch, int device, cudaStream_t stream) {
+    const Sm75HcFp16Kind kind = GetSm75HcFp16Kind(w.cudaData, device);
+    if (kind == Sm75HcFp16Kind::None) return false;
+    if (!PrepareOutput(scratch, FLOAT16, w.dims, device)) return false;
+    LaunchSm75HcUnpack(kind, w.cudaData, scratch.cudaData, stream);
+    return cudaGetLastError() == cudaSuccess;
 }
 
 bool TryFusedDecodeHyperMix(

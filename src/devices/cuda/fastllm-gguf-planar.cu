@@ -204,7 +204,49 @@ void DispatchMode(int mode, const void *w, const void *up, const void *workspace
     }
 #undef MODE
 }
+// Two independent projections share a single activation and one CTA grid.
+// Keep the per-projection reduction and the original, unmodified GGUF storage.
+template<ggml_type Type, int T>
+__global__ void ProjectPair(const void *w0, const void *w1, const int8_t *qs,
+                            half *y0, half *y1, int n0, int n1, int split) {
+    constexpr int k = 2048;
+    const auto *ds = reinterpret_cast<const half2 *>(qs + T * k);
+    const auto *sums = reinterpret_cast<const short2 *>(ds + T * (k / 32));
+    const bool second = blockIdx.x >= split;
+    const int n = second ? n1 : n0;
+    ProjectRows<Type, T, k, 0>(second ? w1 : w0, nullptr, qs, ds, sums, second ? y1 : y0,
+                               n, n, k, blockIdx.x - (second ? split : 0));
+}
+
+template<ggml_type Type, int T>
+static void LaunchPair(const void *w0, const void *w1, const void *qs, void *y0, void *y1,
+                       int n0, int n1, void *stream) {
+    constexpr int warps = BlockWarps<Type, T, 0>;
+    constexpr int tile = warps * OutputRows<Type, T, 0>;
+    const int first = (n0 + tile - 1) / tile, second = (n1 + tile - 1) / tile;
+    ProjectPair<Type, T><<<first + second, warps * 32, 0, static_cast<cudaStream_t>(stream)>>>(
+        w0, w1, static_cast<const int8_t *>(qs), static_cast<half *>(y0), static_cast<half *>(y1), n0, n1, first);
+}
+
 } // namespace fastllm_gguf_planar
+
+bool FastllmGgufPlanarPair(int type, const void *w0, const void *w1, const void *workspace,
+                            void *y0, void *y1, int tokens, int n0, int n1, void *stream) {
+    if (type != GGML_TYPE_Q4_K && type != GGML_TYPE_IQ4_XS) return false;
+    auto launch = [&](auto t) {
+        if (type == GGML_TYPE_Q4_K)
+            fastllm_gguf_planar::LaunchPair<GGML_TYPE_Q4_K, decltype(t)::value>(w0, w1, workspace, y0, y1, n0, n1, stream);
+        else
+            fastllm_gguf_planar::LaunchPair<GGML_TYPE_IQ4_XS, decltype(t)::value>(w0, w1, workspace, y0, y1, n0, n1, stream);
+    };
+#define PAIR_ROWS(N) case N: launch(std::integral_constant<int, N>{}); break
+    switch (tokens) {
+        PAIR_ROWS(2); PAIR_ROWS(3); PAIR_ROWS(4); PAIR_ROWS(5); PAIR_ROWS(6); PAIR_ROWS(7); PAIR_ROWS(8);
+        default: return false;
+    }
+#undef PAIR_ROWS
+    return true;
+}
 
 #include "fastllm-gguf-planar-tuner.cuh"
 

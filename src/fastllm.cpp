@@ -1279,6 +1279,9 @@ namespace fastllm {
             ~RestoreCopyDevice() { if (device >= 0) FastllmCudaSetDevice(device); }
         } restoreDevice;
         if (this->cudaNativeNvfp4Layout) FastllmCudaRestoreNativeNvfp4(*this);
+#if !defined(USE_ROCM)
+        if (dataType == DATA_GGUF_FORMAT && !isFake) FastllmCudaReleaseMoeGGUFResident(this);
+#endif
         if (this->dataDevice == DataDevice::CPU && ori.dataDevice == DataDevice::CPU &&
             this->cudaData == nullptr && !this->multiDeviceData) {
             this->dataDeviceIds = ori.dataDeviceIds;
@@ -1383,6 +1386,14 @@ namespace fastllm {
             else std::memcpy(this->cpuData, ori.cpuData, this->GetBytes());
         } else if (this->dataDevice == DataDevice::CUDA) {
 #ifdef USE_CUDA
+#ifndef USE_ROCM
+            if ((ori.dataType == DATA_GGUF_FORMAT || (ori.dataType == FLOAT16 && ori.isModelWeight)) &&
+                FastllmCudaUnpackWeight(ori, this->cudaData)) {
+                this->IsRepacked = false;
+                this->cudaNativeNvfp4Layout = false;
+                return;
+            }
+#endif
             FastllmCudaCopyFromDeviceToDevice(this->cudaData, ori.cudaData, this->GetBytes());
 #endif
         }
@@ -3081,6 +3092,10 @@ namespace fastllm {
             return;
         }
 #if defined(USE_CUDA) && !defined(USE_ROCM)
+        // Restore canonical bytes before retiring address-keyed backend state.
+        if (dataDevice == CUDA && cudaData && !isFake && !cudaDataBorrowed &&
+            (dataType == DATA_GGUF_FORMAT || (dataType == FLOAT16 && isModelWeight)) &&
+            FastllmCudaUnpackWeight(*this, nullptr)) IsRepacked = false;
 #ifdef FASTLLM_ENABLE_CUTLASS_MXFP8_SM120
         FastllmCudaReleaseMxfp8CutlassCache(this);
 #endif

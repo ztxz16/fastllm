@@ -93,11 +93,10 @@ __global__ __launch_bounds__(128, 1) void ProjectGateUpSingle(const void *__rest
 
 template <ggml_type Type, int T, int KS, int Mode, bool StreamingWeights = false,
           int Warps = BlockWarps<Type, T, Mode>, int Rows = OutputRows<Type, T, Mode>>
-__global__
-__launch_bounds__(32 * Warps, Warps == 8 ? 2 : 1) void Project(
+__device__ __forceinline__ void ProjectRows(
     const void *__restrict__ weights, const void *__restrict__ upWeights, const int8_t *__restrict__ qs,
     const half2 *__restrict__ ds, const short2 *__restrict__ sums, half *__restrict__ output, int n,
-    int outputStride, int runtimeK) {
+    int outputStride, int runtimeK, int block) {
     const int K = KS ? KS : runtimeK;
     static_assert(T >= 1 && T <= 8, "planar tile must have 1..8 rows");
     __shared__ __align__(16) uint32_t table[PlanarTableWords<Type>];
@@ -108,7 +107,7 @@ __launch_bounds__(32 * Warps, Warps == 8 ? 2 : 1) void Project(
     // Small tiles can gain occupancy by keeping one output channel per warp.
     constexpr int step = Mode == 3 ? 1 : Rows;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    for (int row = (blockIdx.x * Warps + warp) * step; row < n; row += gridDim.x * Warps * step) {
+    for (int row = (block * Warps + warp) * step; row < n; row += gridDim.x * Warps * step) {
         float sum[Rows][T] = {};
 #pragma unroll 1
         for (int it = 0; it < (K + 1023) / 1024; ++it) {
@@ -210,6 +209,17 @@ __launch_bounds__(32 * Warps, Warps == 8 ? 2 : 1) void Project(
                 FastllmGgufStore<Mode>(output + (lane % T) * outputStride + row + lane / T, value);
         }
     }
+}
+
+template <ggml_type Type, int T, int KS, int Mode, bool StreamingWeights = false,
+          int Warps = BlockWarps<Type, T, Mode>, int Rows = OutputRows<Type, T, Mode>>
+__global__
+__launch_bounds__(32 * Warps, Warps == 8 ? 2 : 1) void Project(
+    const void *__restrict__ weights, const void *__restrict__ upWeights, const int8_t *__restrict__ qs,
+    const half2 *__restrict__ ds, const short2 *__restrict__ sums, half *__restrict__ output, int n,
+    int outputStride, int runtimeK) {
+    ProjectRows<Type, T, KS, Mode, StreamingWeights, Warps, Rows>(
+        weights, upWeights, qs, ds, sums, output, n, outputStride, runtimeK, blockIdx.x);
 }
 
 } // namespace fastllm_gguf_planar

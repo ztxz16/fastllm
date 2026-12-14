@@ -220,15 +220,16 @@ static void mul_mat_vec_q_cuda_T(
 #include "fastllm-gguf-q3-k-gemv.cuh"
 #include "fastllm-gguf-q4-k-gemv.cuh"
 #include "fastllm-gguf-small-mmvq.cuh"
+#include "fastllm-gguf-mmvq-sm75.cuh"
 #endif
 
 // Pack independent outputs into one CTA while retaining the legacy dot-product
 // order. Exact batches use four virtual warp groups; ordinary B5-B8 uses one.
 template <ggml_type type, typename Output, int Inputs = 1, int StoreMode = 0,
           int ReductionWarps = 4>
-static __global__ void FastllmGgufMmvqWarpRows(
+static __device__ __forceinline__ void FastllmGgufMmvqWarpTile(
         const void * __restrict__ weights, const block_q8_1 * __restrict__ input,
-        Output * __restrict__ output, int columns, int rows, int inputStride, int outputStride) {
+        Output * __restrict__ output, int columns, int rows, int inputStride, int outputStride, int blockOffset) {
     constexpr int qk = ggml_cuda_type_traits<type>::qk;
     constexpr int qi = ggml_cuda_type_traits<type>::qi;
     constexpr int vdr = get_vdr_mmvq(type);
@@ -236,7 +237,7 @@ static __global__ void FastllmGgufMmvqWarpRows(
     constexpr int blocksPerIter = vdr * ReductionWarps * WARP_SIZE / qi;
     constexpr vec_dot_q_cuda_t dot = get_vec_dot_q_cuda(type);
     const int blocksPerRow = columns / qk;
-    const int row = blockIdx.x * 4 + threadIdx.x / WARP_SIZE;
+    const int row = blockOffset * 4 + threadIdx.x / WARP_SIZE;
     const int lane = threadIdx.x % WARP_SIZE;
     if (row >= rows) return;
     float partial[Inputs][ReductionWarps] = {};
@@ -275,6 +276,15 @@ static __global__ void FastllmGgufMmvqWarpRows(
     }
 }
 
+template <ggml_type type, typename Output, int Inputs = 1, int StoreMode = 0,
+          int ReductionWarps = 4>
+static __global__ void FastllmGgufMmvqWarpRows(
+        const void * __restrict__ weights, const block_q8_1 * __restrict__ input,
+        Output * __restrict__ output, int columns, int rows, int inputStride, int outputStride) {
+    FastllmGgufMmvqWarpTile<type, Output, Inputs, StoreMode, ReductionWarps>(
+        weights, input, output, columns, rows, inputStride, outputStride, blockIdx.x);
+}
+
 template <ggml_type type, typename OType, int StoreMode>
 void mul_mat_vec_q_cuda(
     const void * vx, const void * vy, OType * dst, const char * ids_data,
@@ -282,6 +292,24 @@ void mul_mat_vec_q_cuda(
     const int ne2, const uint64_t nb02, const uint64_t nb12, const uint64_t nb2, const int64_t ids_nb0,
     cudaStream_t stream) {
 #if !defined(USE_ROCM)
+    if constexpr (StoreMode == 0 && (type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) &&
+                  (std::is_same_v<OType, half> || std::is_same_v<OType, float>)) {
+        // Four tiles amortize activation reads on large Q6_K vocabulary heads.
+        // Narrow projection matrices need more independent CTAs.
+        const bool head = type == GGML_TYPE_Q6_K && ncols_x == 2048 && nrows_y == 2048 &&
+                          nrows_x >= 32768 && nrows_x % 128 == 0;
+        if (ncols_y >= (head ? 4 : 5) && ncols_y <= 8 && ne2 == 1 && !ids_data && nrows_dst >= nrows_x &&
+            nrows_x >= 2048 && nrows_x % 32 == 0 && (ncols_x == 2048 || ncols_x == 4096) &&
+            ncols_y >= fastllm::FastllmCudaGetLinearExactBatchThreshold() && FastllmCudaRuntimeArch() == 75) {
+            using namespace fastllm_gguf_sm75;
+            if constexpr (type == GGML_TYPE_Q6_K) {
+                if (head && Launch<type, OType, 4>(vx, vy, dst, ncols_x, nrows_x, nrows_y, nrows_dst, ncols_y, stream)) return;
+            }
+            const bool wide = nrows_x >= 8192 && nrows_x % 64 == 0;
+            if (wide ? Launch<type, OType, 2>(vx, vy, dst, ncols_x, nrows_x, nrows_y, nrows_dst, ncols_y, stream)
+                     : Launch<type, OType, 1>(vx, vy, dst, ncols_x, nrows_x, nrows_y, nrows_dst, ncols_y, stream)) return;
+        }
+    }
     if constexpr (StoreMode == 0 && type == GGML_TYPE_Q4_K) {
         if (ncols_y == 1 && ne2 == 1 && ids_data == nullptr && nrows_dst >= nrows_x &&
             fastllm_gguf_q4_k::Supports(vx, vy, ncols_x, nrows_x)) {

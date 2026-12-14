@@ -62,6 +62,45 @@ void FastllmGgufQ5KGroupedGemv(const void *weights, const void *input,
 #undef GROUPED
 }
 
+#if !defined(USE_ROCM)
+// Use the same reduction as the corresponding single projection. The two
+// matrices may have different heights and need not be adjacent in memory.
+template<int T>
+static __global__ void Q5KPair(const void *w0, const void *w1, const block_q8_1 *input,
+                               half *y0, half *y1, int tokens, int n0, int n1) {
+    constexpr int tile = T <= 4 ? 4 : 64;
+    const bool second = blockIdx.x >= n0 / tile;
+    const int block = blockIdx.x - (second ? n0 / tile : 0);
+    const int n = second ? n1 : n0;
+    const void *w = second ? w1 : w0;
+    half *y = second ? y1 : y0;
+    if constexpr (T <= 4)
+        FastllmGgufMmvqWarpTile<GGML_TYPE_Q5_K, half, T>(w, input, y, 2048, n, 2048, n, block);
+    else
+        fastllm_gguf_sm75::KQuantTile<GGML_TYPE_Q5_K, half, 2>(w, input, y, 8, 64, n, tokens, block);
+}
+
+bool FastllmGgufQ5KPair(const void *w0, const void *w1, const void *input, void *y0, void *y1,
+                         int tokens, int n0, int n1, cudaStream_t stream) {
+    if (n0 % 64 || n1 % 64 || tokens < 2 || tokens > 8) return false;
+    if (tokens > 4 && (tokens < fastllm::FastllmCudaGetLinearExactBatchThreshold() ||
+                       !Qwen4HasKernelImage<Q5KPair<8>, 75>())) return false;
+    auto launch = [&](auto t) {
+        constexpr int rows = decltype(t)::value;
+        Q5KPair<rows><<<(n0 + n1) / (rows <= 4 ? 4 : 64), 128, 0, stream>>>(
+            w0, w1, static_cast<const block_q8_1 *>(input), static_cast<half *>(y0),
+            static_cast<half *>(y1), tokens, n0, n1);
+    };
+    switch (tokens) {
+        case 2: launch(std::integral_constant<int, 2>{}); break;
+        case 3: launch(std::integral_constant<int, 3>{}); break;
+        case 4: launch(std::integral_constant<int, 4>{}); break;
+        default: launch(std::integral_constant<int, 8>{}); break;
+    }
+    return true;
+}
+#endif
+
 // Shared-input projections reuse this translation unit's GGUF primitives.
 FASTLLM_INSTANTIATE_SHARED_MMVQ(GGML_TYPE_Q5_K)
 FASTLLM_INSTANTIATE_SHARED_MMVQ(GGML_TYPE_Q6_K)
