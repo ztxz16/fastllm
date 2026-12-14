@@ -874,6 +874,8 @@ namespace fastllm {
             int GetUnusedPageIndex(bool pick);
             void ExtendPageIndices(std::vector<int> &pages, int total);
             bool TryExtendFreePages(std::vector<int> &pages, int total, int spare);
+            // Reserve contiguous, unreferenced pages without evicting trie entries.
+            bool TryTakeFreePageRun(std::vector<int> &pages, int count, int spare);
             bool MatchesPinnedPrefix(const std::vector<int> &pages, int count, long long generation);
             void EvictTrieSubtree(CacheTrieNode *node);
             void ReleasePageIndex(int pageIndex);
@@ -928,6 +930,7 @@ namespace fastllm {
             void RemoveTriePage(int pageIndex);
             void ReleasePageIndexLocked(int pageIndex);
             void PrepareFreePages(int count);
+            void ClaimFreePageLocked(int pageIndex);
             int TakeFreePageLocked();
             uint64_t pressureEvictedPages = 0;
     };

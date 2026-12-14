@@ -66,7 +66,10 @@ namespace fastllm {
                 return false;
         }
 
-        const int sequence = inputIds.dims[1];
+        const bool savePrompt = generationConfig.causalServingCache && PrefixCacheEnabled() &&
+            !autoWarmupRunning.load() && !kvMemConfig.enabled &&
+            inputIds.dims[1] == generationConfig.input_token_length;
+        const int sequence = inputIds.dims[1] - int(savePrompt);
         const int chunks = 1 + (sequence - 1) / chunkSize;
         Qwen4CudaDeviceGuard restoreDevice;
         for (const auto &stage : stages) {
@@ -174,13 +177,13 @@ namespace fastllm {
                                               std::vector<float>(positions + start, positions + end));
                                      auto &context = contexts[rank];
                                      context.hidden = &hidden;
-                                     context.sampleOutput =
-                                         rank + 1 == int(stages.size()) && chunk + 1 == chunks;
+                                     const bool finalStage = rank + 1 == int(stages.size()) && chunk + 1 == chunks;
+                                     context.sampleOutput = finalStage && !savePrompt;
                                      // Receiving the final chunk means every earlier
                                      // stage has published its last state and activation.
                                      // Join before the last MTP call so its snapshot and
                                      // proposal generation reuse the ordinary semantics.
-                                     if (mtp && context.sampleOutput) joinStates();
+                                     if (mtp && finalStage) joinStates();
                                      const auto result = mtp && rank + 1 == int(stages.size())
                                          ? ForwardBatchInternal(1, ids, Data(), pos, cache,
                                              generationConfig, lastTokens, &batchLogits, &context)
@@ -193,6 +196,15 @@ namespace fastllm {
 
             if (!mtp) joinStates();
             *request = std::move(states.back());
+            if (savePrompt) {
+                // The checkpoint must include every stage and the shifted draft.
+                // Sample only the final token, after the pipeline has drained.
+                MaybeRecordPrefixSnapshot(cache, *request, generationConfig.input_token_length);
+                Data ids(FLOAT32, {1, 1}, std::vector<float>{tokens[sequence]});
+                Data pos(FLOAT32, {1, 1}, std::vector<float>{positions[sequence]});
+                outputToken = ForwardBatchInternal(1, ids, Data(), pos, cache, generationConfig,
+                                                   lastTokens, &batchLogits, nullptr).front();
+            }
             return true;
         });
 #else

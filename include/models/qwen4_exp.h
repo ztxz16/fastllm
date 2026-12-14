@@ -329,6 +329,7 @@ namespace fastllm {
             bool UsesMediaPositions() const { return hasMultimodalInput && !scalarMediaDecode; }
             std::vector<ResponseContext::PrefixImage> prefixImages;
             int mediaEnd = 0;
+            int prefixPromptLength = 0; // Prompt whose last logit token was left out of the snapshot.
             std::vector<int> processedTokens;
             std::string prefixSessionKey;
             int prefixRequestId = 0;
@@ -413,9 +414,13 @@ namespace fastllm {
             // K/V page tables and the unfinished QSA group, indexed by the
             // request's fixed recurrent slot. No new device storage on append.
             std::vector<std::shared_ptr<Data>> pageMetadata;
-            // Partial compressed group at a saved prefix. Its lifetime follows
-            // the physical K page pinned by that prefix (including fork COW).
-            std::vector<std::shared_ptr<Data>> prefixTails;
+            // If nonzero, only this many recurrent checkpoints have their own
+            // storage. Additional checkpoints may use idle paged KV space.
+            int fixedPrefixRecords = 0;
+#ifdef USE_CUDA
+            std::vector<std::shared_ptr<void>> BorrowPrefixStorage(
+                const std::vector<std::pair<Data, Data>> &cache, int chunkRows) const;
+#endif
             // Single-request KVMem can retain the backing store after warmup.
             std::map<int, std::shared_ptr<KvMemCache>> kvMemStorage;
             // One layer per device. V can reuse the sparse prefill float arena.
@@ -602,6 +607,7 @@ namespace fastllm {
             std::vector<int> tokens;
             // Destroy page references before releasing their pool owner.
             RequestState state;
+            std::vector<std::shared_ptr<void>> linearStorage;
             std::vector<PrefixLayerSnapshot> layers;
             // A TP hit pins the same token boundary on every rank. These
             // references survive rank-local eviction until restore completes.

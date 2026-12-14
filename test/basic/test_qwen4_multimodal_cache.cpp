@@ -22,6 +22,25 @@ struct Qwen4PrefixCacheTestAccess {
         model.OnResponseContextRemoved(&a);
         return model.TryAdmitResponseContext(&queued) && !model.TryAdmitResponseContext(&a);
     }
+    static bool TestPageLoans() {
+        PagedCacheManager pool;
+        pool.SetMaxPages(8);
+        std::vector<int> first, second, active;
+        if (!pool.TryTakeFreePageRun(first, 3, 5) || first != std::vector<int>({0, 1, 2}) ||
+            pool.TryTakeFreePageRun(second, 3, 3) || !second.empty()) return false;
+        pool.ExtendPageIndices(active, 3);
+        for (int id : active) if (id < 3) return false;
+        pool.ReleasePageIndex(first[0]);
+        pool.ReleasePageIndex(first[2]);
+        // Four free pages, but no run of four. A failed loan must be atomic.
+        if (pool.TryTakeFreePageRun(second, 4, 0) || pool.FreePageCount() != 4) return false;
+        pool.ReleasePageIndex(first[1]);
+        if (!pool.TryTakeFreePageRun(second, 5, 0) || pool.FreePageCount()) return false;
+        pool.ReleasePageIndices(second);
+        pool.ReleasePageIndices(active);
+        return pool.FreePageCount() == 8 &&
+            std::all_of(pool.pageRefCount.begin(), pool.pageRefCount.end(), [](int n) { return !n; });
+    }
     static bool TestPageAdmission() {
         Qwen4ExpModel model;
         model.max_positions = model.tokensLimit = 1024;
@@ -120,6 +139,24 @@ struct Qwen4PrefixCacheTestAccess {
         return model.RestorePrefixSnapshot(&context, model.prefixSnapshots.at(0));
     }
 
+    static bool TestExactPromptBoundary() {
+        Qwen4ExpModel model;
+        Configure(model);
+        ResponseContext context;
+        context.Init(1, FLOAT32, FLOAT32);
+        const int n = 17;
+        Fill(model, context, n - 1, 11);
+        auto &state = model.requestStates[&context.pastKeyValues[0].first];
+        model.MaybeRecordPrefixSnapshot(context.pastKeyValues, state, n);
+        Fill(model, context, n, 11);
+        model.MaybeRecordPrefixSnapshot(context.pastKeyValues, state, n);
+        auto tokens = context.allTokens;
+        int cached = 0;
+        return model.prefixSnapshots.size() == 1 &&
+               model.prefixSnapshots[0]->priority == Qwen4ExpModel::PrefixSnapshot::Priority::LatestPrompt &&
+               model.TryRestoreHistoryCache(tokens, cached) && cached == n - 1 &&
+               tokens == std::vector<int>{context.allTokens.back()};
+    }
     static bool TestPagedSnapshotBudget() {
         PagedCacheManager pool;
         const int length = 256, dim = 2048;
@@ -526,6 +563,8 @@ int main() {
           "image digest, positions or boundary not enforced");
     check(Qwen4PrefixCacheTestAccess::TestServingSlotAdmission(),
           "GDN slot admission exceeded capacity or failed to reuse a released slot");
+    check(Qwen4PrefixCacheTestAccess::TestPageLoans(), "KV page run leaked, overlapped or lost its reserve");
+    check(Qwen4PrefixCacheTestAccess::TestExactPromptBoundary(), "exact prompt did not leave one logits token");
     check(Qwen4PrefixCacheTestAccess::TestPageAdmission(),
           "physical KV growth credits did not queue or release the waiting request");
     check(Qwen4PrefixCacheTestAccess::TestRankSnapshots(length),

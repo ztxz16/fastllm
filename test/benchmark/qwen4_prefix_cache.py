@@ -152,8 +152,7 @@ def worker(args):
     warmup = _encode_prompt(model, model.get_prompt("Write a Python list of squares."))
     if args.tp > 1:
         # The second lookup can overlap the first Forward's TP initialization.
-        # This short prompt does not record a snapshot, but caching must be
-        # enabled so lookup enters the TP path instead of returning early.
+        # Enable caching so lookup enters the TP path during startup.
         os.environ["FASTLLM_PREFIX_CACHE"] = "1"
         model.set_chunked_prefill_size(4096)
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
@@ -180,20 +179,19 @@ def worker(args):
         families.append((name, base, chunk, suffixes, expected))
 
     for name, base, chunk, suffixes, expected in families:
-        # These families end either at a full chunk or shortly after one;
-        # the final short chunk is below the configured snapshot interval.
-        snapshot_length = len(base) if len(base) <= chunk else (len(base) // chunk) * chunk
+        # The last token is replayed for logits, even on an exact match.
+        # Extending by one token then saves the complete original prompt.
+        snapshot_length = len(base) - 1
         request(name + "_seed", base, chunk, True, expected["base"])
         for repeat in range(2):
-            request(name + f"_repeat{repeat}", base, chunk, True, expected["base"],
-                    snapshot_length if snapshot_length < len(base) else 0)
+            request(name + f"_repeat{repeat}", base, chunk, True, expected["base"], snapshot_length)
         for tag, suffix in suffixes.items():
             request(name + "_" + tag, base + suffix, chunk, True,
-                    expected[tag], snapshot_length)
+                    expected[tag], snapshot_length if tag == "one" else len(base))
         # Revisit an earlier branch after other continuations have modified
         # their request state, to detect accidental writes into shared snapshots.
         request(name + "_one_again", base + suffixes["one"], chunk, True,
-                expected["one"], snapshot_length)
+                expected["one"], len(base))
 
     if args.tp > 1:
         # Restore into fresh graph storage, then revisit after a branch has
@@ -202,7 +200,7 @@ def worker(args):
         name, base, chunk, suffixes, _ = families[-1]
         extended = base + suffixes["branch"]
         reference = request("graph_reference", extended, chunk, False)
-        restore = len(base) if len(base) <= chunk else (len(base) // chunk) * chunk
+        restore = len(extended) - 1
         request("graph_cached", extended, chunk, True, reference, restore)
         request("graph_cached_again", extended, chunk, True, reference, restore)
         assert llm.set_cuda_graph(args.graph == "on")
@@ -227,7 +225,7 @@ def worker(args):
             # The first hit lacks draft state, so the whole TP request must
             # fall back to recomputation and replace it with a complete hit.
             request("switch_recompute", extended, 512, True, expected)
-            request("switch_restored", extended, 512, True, expected, length - 1)
+            request("switch_restored", extended, 512, True, expected, length)
 
     model.release_memory()
     out = Path(args.output_dir) / f"mtp{args.worker}.json"

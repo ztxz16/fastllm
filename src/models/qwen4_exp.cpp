@@ -8678,6 +8678,12 @@ namespace fastllm {
         return nullptr;
     }
 
+    // A prompt must leave one token to compute fresh logits under the next
+    // request's sampling policy. Keep this boundary instead of two snapshots.
+    static bool Qwen4PromptEndpoint(int length, int promptLength) {
+        return promptLength > 0 && (length == promptLength - 1 || length == promptLength);
+    }
+
     bool Qwen4ExpModel::ShouldRecordPrefixSnapshot(
             const std::vector<std::pair<Data, Data>> &pastKeyValues,
             const RequestState &state, int &cachedLen, int promptLength) const {
@@ -8701,11 +8707,13 @@ namespace fastllm {
             }
             cachedLen = key.dims[1];
         }
+        if (cachedLen == promptLength && state.prefixPromptLength == promptLength &&
+            state.lastPrefixSnapshotLen == cachedLen - 1) return false;
         const int interval = RecurrentPrefixInterval(GetPageLen());
         return cachedLen > 0 && cachedLen >= state.mediaEnd &&
             cachedLen == (int)state.processedTokens.size() &&
             (cachedLen - state.lastPrefixSnapshotLen >= interval ||
-             (cachedLen == promptLength && cachedLen > state.lastPrefixSnapshotLen) ||
+             (Qwen4PromptEndpoint(cachedLen, promptLength) && cachedLen > state.lastPrefixSnapshotLen) ||
              (state.hasMultimodalInput && !state.lastPrefixSnapshotLen));
     }
 
@@ -8741,13 +8749,20 @@ namespace fastllm {
         const int maxPerRequest = RecurrentPrefixMaxPerRequest();
         const uint64_t byteLimit = Qwen4PrefixSnapshotByteLimit(threadTpOwner ? threadTpOwner->devices.size() : 1);
         size_t count = prefixSnapshots.size() + 1;
+        const int fixedLimit = servingCache ? servingCache->fixedPrefixRecords : 0;
+        int fixed = next.linearStorage.empty();
         int owned = 1;
         uint64_t bytes = next.tensorBytes + next.stateBytes;
         for (const auto &item : prefixSnapshots) {
             bytes += item->tensorBytes + item->stateBytes;
             owned += item->requestId == next.requestId;
+            fixed += item->linearStorage.empty();
         }
-        if (count <= maxRecords && owned <= maxPerRequest && bytes <= byteLimit) return true;
+        auto fits = [&] {
+            return count <= maxRecords && owned <= maxPerRequest && bytes <= byteLimit &&
+                   (!fixedLimit || fixed <= fixedLimit);
+        };
+        if (fits()) return true;
 
         struct Victim { size_t index; Priority priority; bool unrelated; long long timestamp; };
         std::vector<Victim> victims;
@@ -8772,6 +8787,7 @@ namespace fastllm {
             removed[i] = true;
             bytes -= prefixSnapshots[i]->tensorBytes + prefixSnapshots[i]->stateBytes;
             --count;
+            fixed -= prefixSnapshots[i]->linearStorage.empty();
             owned -= prefixSnapshots[i]->requestId == next.requestId;
             update.victims.push_back(i);
         };
@@ -8780,10 +8796,14 @@ namespace fastllm {
             if (prefixSnapshots[v.index]->requestId == next.requestId) retire(v.index);
         }
         for (const auto &v : victims) {
+            if (!fixedLimit || fixed <= fixedLimit) break;
+            if (!removed[v.index] && prefixSnapshots[v.index]->linearStorage.empty()) retire(v.index);
+        }
+        for (const auto &v : victims) {
             if (count <= maxRecords && bytes <= byteLimit) break;
             if (!removed[v.index]) retire(v.index);
         }
-        return owned <= maxPerRequest && count <= maxRecords && bytes <= byteLimit;
+        return fits();
     }
 
     void Qwen4ExpModel::ApplyPrefixUpdateLocked(const PrefixUpdate &update) {
@@ -8843,6 +8863,49 @@ namespace fastllm {
         for (size_t r = 0; r < models.size(); ++r) models[r]->ApplyPrefixUpdateLocked(updates[r]);
     }
 
+#ifdef USE_CUDA
+    std::vector<std::shared_ptr<void>> Qwen4ExpModel::ServingCache::BorrowPrefixStorage(
+            const std::vector<std::pair<Data, Data>> &cache, int chunkRows) const {
+        // Use only pages on the tensor's own device. Reserve all runs before
+        // copying anything, so fragmentation falls back as a single record.
+        std::vector<std::shared_ptr<PagedCacheManager>> pools;
+        for (const auto &pair : layers) {
+            if (!pair.first || pair.first->isLinearAttention) continue;
+            pools.push_back(pair.first);
+            pools.push_back(pair.second);
+        }
+        std::vector<std::shared_ptr<void>> storage;
+        size_t cursor = 0;
+        auto reserve = [&](const Data &src) {
+            if (src.dataDevice != CUDA || !src.cudaData || !src.isLinearAttention) return false;
+            for (size_t i = 0; i < pools.size(); ++i) {
+                const auto &pool = pools[cursor++ % pools.size()];
+                if (!pool || !pool->cudaData || pool->maxPages <= 0 ||
+                    pool->dataDeviceIds != src.dataDeviceIds) continue;
+                const size_t pageBytes = pool->GetBytes() / pool->maxPages;
+                if (!pageBytes || src.GetBytes() > pool->GetBytes()) continue;
+                const int pages = int((src.GetBytes() + pageBytes - 1) / pageBytes);
+                const int spare = fixedPrefixRecords +
+                    (chunkRows + pool->pageLen - 1) / pool->pageLen;
+                std::vector<int> ids;
+                if (!pool->TryTakeFreePageRun(ids, pages, spare)) continue;
+                void *ptr = static_cast<uint8_t *>(pool->cudaData) + ids.front() * pageBytes;
+                storage.emplace_back(ptr, [pool, ids = std::move(ids)](void *) {
+                    pool->ReleasePageIndices(ids);
+                });
+                return true;
+            }
+            return false;
+        };
+        storage.reserve(2 * layers.size());
+        for (size_t layer = 0; layer < layers.size(); ++layer) {
+            if (!layers[layer].first || !layers[layer].first->isLinearAttention) continue;
+            if (!reserve(cache[layer].first) || !reserve(cache[layer].second)) return {};
+        }
+        return storage;
+    }
+#endif
+
     void Qwen4ExpModel::MaybeRecordPrefixSnapshot(
             const std::vector<std::pair<Data, Data>> &pastKeyValues,
             RequestState &state, int promptLength) {
@@ -8862,8 +8925,9 @@ namespace fastllm {
             auto existing = FindPrefixSnapshotLocked(
                 state.processedTokens, cachedLen, cachedLen, state.prefixImages);
             if (existing != nullptr) {
-                OfferPrefixSnapshotLocked({existing, state.prefixSessionKey, cachedLen == promptLength, true, {}});
+                OfferPrefixSnapshotLocked({existing, state.prefixSessionKey, Qwen4PromptEndpoint(cachedLen, promptLength), true, {}});
                 state.lastPrefixSnapshotLen = cachedLen;
+                state.prefixPromptLength = cachedLen + 1 == promptLength ? promptLength : 0;
                 return;
             }
         }
@@ -8889,11 +8953,11 @@ namespace fastllm {
         const int blockCount = cachedLen / indexerCompressRatio;
         const int positionDims = state.UsesMediaPositions() ? 3 : 1;
         struct QsaSnapshotSource {
-            const Data *tailKeys, *tailPositions, *blocks, *reservedTail;
+            const Data *tailKeys, *tailPositions, *blocks;
             bool valid, pagedIndex;
         };
         // Use the same views for budget checks and copying. Paged blocks
-        // share the K pages, and a reserved tail already belongs to the pool.
+        // share the K pages. Only a saved partial group needs a private tail.
         auto qsaSource = [&](int layer) {
             auto lookup = [layer](const auto &map) -> const Data * {
                 auto it = map.find(layer);
@@ -8907,16 +8971,12 @@ namespace fastllm {
             };
             QsaSnapshotSource src{lookup(state.indexerTailKeyTensors),
                                   lookup(state.indexerTailPositionTensors),
-                                  lookup(state.indexerBlockKeyTensors), nullptr, false, false};
+                                  lookup(state.indexerBlockKeyTensors), false, false};
             src.valid = (!tailCount || (valid(src.tailKeys, {tailCount, indexerHeadDim}) &&
                 (state.UsesMediaPositions() ? valid(src.tailPositions, {tailCount, 3})
                                           : valid(src.tailPositions, {tailCount})))) &&
                 (!blockCount || valid(src.blocks, {blockCount, indexerHeadDim}));
             src.pagedIndex = src.blocks && Qwen4IsPagedIndex(*src.blocks);
-#ifdef USE_CUDA
-            if (tailCount && src.pagedIndex && state.servingCache)
-                src.reservedTail = state.servingCache->prefixTails[layer].get();
-#endif
             return src;
         };
 
@@ -8938,8 +8998,7 @@ namespace fastllm {
             }
             const auto qsa = qsaSource(layer);
             if (qsa.valid) {
-                if (!qsa.reservedTail)
-                    tensorBytes += (uint64_t)tailCount * (indexerHeadDim + positionDims) * sizeof(float);
+                tensorBytes += (uint64_t)tailCount * (indexerHeadDim + positionDims) * sizeof(float);
                 if (!qsa.pagedIndex)
                     tensorBytes += (uint64_t)blockCount * indexerHeadDim * sizeof(float);
                 continue;
@@ -9046,7 +9105,26 @@ namespace fastllm {
         snapshot->state.indexerBlockKeyTensors.clear();
         snapshot->state.geometricCacheGrowthReadyLayers.clear();
         snapshot->state.lastPrefixSnapshotLen = cachedLen;
+        snapshot->state.prefixPromptLength = cachedLen + 1 == promptLength ? promptLength : 0;
         snapshot->layers.resize(this->block_cnt);
+
+#ifdef USE_CUDA
+        if (servingCache && servingCache->fixedPrefixRecords && state.causalServingCache)
+            snapshot->linearStorage = servingCache->BorrowPrefixStorage(pastKeyValues, GetChunkedPrefillSize());
+        size_t storageIndex = 0;
+#endif
+        auto copyTensor = [&](const Data &src, Data &dst) {
+#ifdef USE_CUDA
+            if (src.isLinearAttention && !snapshot->linearStorage.empty()) {
+                Qwen4CudaDeviceGuard guard(src.dataDeviceIds);
+                if (!Qwen4BorrowCudaTensor(src, dst, true, false)) return false;
+                dst.cudaData = snapshot->linearStorage.at(storageIndex++).get();
+                FastllmCudaCopyFromDeviceToDevice(dst.cudaData, src.cudaData, src.GetBytes());
+                return true;
+            }
+#endif
+            return Qwen4CopyCompactCacheTensor(src, dst, false, state.causalServingCache);
+        };
 
         for (int layer = 0; layer < this->block_cnt; layer++) {
             PrefixLayerSnapshot &layerSnapshot = snapshot->layers[layer];
@@ -9059,12 +9137,8 @@ namespace fastllm {
                 pastKeyValues[layer].second.dataDevice;
             layerSnapshot.secondDeviceIds =
                 pastKeyValues[layer].second.dataDeviceIds;
-            if (!Qwen4CopyCompactCacheTensor(
-                    pastKeyValues[layer].first,
-                    layerSnapshot.first, false, state.causalServingCache) ||
-                !Qwen4CopyCompactCacheTensor(
-                    pastKeyValues[layer].second,
-                    layerSnapshot.second, false, state.causalServingCache)) {
+            if (!copyTensor(pastKeyValues[layer].first, layerSnapshot.first) ||
+                !copyTensor(pastKeyValues[layer].second, layerSnapshot.second)) {
                 return;
             }
             if (layerSnapshot.linear) {
@@ -9075,30 +9149,6 @@ namespace fastllm {
             if (!qsa.valid) continue;
             layerSnapshot.qsaDeviceCache = true;
             layerSnapshot.pagedIndex = qsa.pagedIndex;
-#ifdef USE_CUDA
-            if (qsa.reservedTail) {
-                // A shared partial K page is copied before the next append.
-                // The saved tail therefore stays immutable for all its readers.
-                const auto &storage = *qsa.reservedTail;
-                Qwen4CudaDeviceGuard deviceGuard(storage.dataDeviceIds);
-                const int lastPage = layerSnapshot.first.pageIndex.back();
-                auto *dst = static_cast<float*>(storage.cudaData) + lastPage * storage.strides[0];
-                auto saveTail = [&](const Data &source, Data &target, float *ptr) {
-                    target.isFake = target.cudaDataBorrowed = true;
-                    target.dataDevice = CUDA;
-                    target.dataDeviceIds = storage.dataDeviceIds;
-                    target.dataType = FLOAT32;
-                    target.UpdateUnitSize();
-                    target.Resize(source.dims);
-                    target.cudaData = ptr;
-                    FastllmCudaCopyFromDeviceToDevice(ptr, source.cudaData, target.GetBytes());
-                };
-                saveTail(*qsa.tailKeys, layerSnapshot.qsaTailKeys, dst);
-                saveTail(*qsa.tailPositions, layerSnapshot.qsaTailPositions,
-                         dst + (indexerCompressRatio - 1) * indexerHeadDim);
-                continue;
-            }
-#endif
             if ((tailCount > 0 &&
                  (!Qwen4CopyCompactQsaTensor(
                       *qsa.tailKeys,
@@ -9119,10 +9169,11 @@ namespace fastllm {
             auto existing = FindPrefixSnapshotLocked(
                 snapshot->tokens, cachedLen, cachedLen, snapshot->state.prefixImages);
             OfferPrefixSnapshotLocked({existing ? existing : snapshot, state.prefixSessionKey,
-                                       cachedLen == promptLength, bool(existing), {}});
+                                       Qwen4PromptEndpoint(cachedLen, promptLength), bool(existing), {}});
         }
 
         state.lastPrefixSnapshotLen = cachedLen;
+        state.prefixPromptLength = snapshot->state.prefixPromptLength;
     }
 
     bool Qwen4ExpModel::TryRestoreHistoryCache(
@@ -9522,6 +9573,12 @@ namespace fastllm {
 #endif
     }
 
+    static void Qwen4SplitCpu(const Data &input, int axis, int start, int end, Data &output) {
+        ((Executor*)GetExecutor())->RunOnDevice("cpu", "Split",
+            {{"input", const_cast<Data*>(&input)}, {"output", &output}},
+            {}, {{"axis", axis}, {"start", start}, {"end", end}});
+    }
+
     std::vector<int> Qwen4ExpModel::ForwardMultimodal(
             const Data &inputIds, const Data &attentionMask,
             const Data &positionIds,
@@ -9564,10 +9621,6 @@ namespace fastllm {
                 generationConfig, lastTokens, retLogits, nullptr);
         }
         PrepareWeights();
-        auto splitCpu = [](const Data &input, int axis, int start, int end, Data &output) {
-            ((Executor*)GetExecutor())->RunOnDevice("cpu", "Split", {{"input", (Data*)&input}, {"output", &output}},
-                {}, {{"axis", axis}, {"start", start}, {"end", end}});
-        };
 
         auto &mutableInputs = const_cast<
             std::map<std::string, std::vector<Data *>> &>(multimodalInput);
@@ -9623,7 +9676,7 @@ namespace fastllm {
             auto publish = [&](const char *name, Data &value, bool slice) {
                 auto &slot = mutableInputs[name];
                 if (slot.empty()) slot.push_back(new Data());
-                if (slice && restored) splitCpu(value, 1, restored, value.dims[1], *slot[0]);
+                if (slice && restored) Qwen4SplitCpu(value, 1, restored, value.dims[1], *slot[0]);
                 else slot[0]->CopyFrom(value);
             };
             publish("mm_token_type_ids", computedTypes, true);
@@ -9673,23 +9726,20 @@ namespace fastllm {
         Data &weight = embeddingOwner.weight[languagePrefix + "embed_tokens.weight"];
         for (int start = 0; start < length;) {
             int end = std::min(start + chunk, length);
-            // Leave a logits suffix for identical prompts and only publish after complete images.
-            const int page = std::max(1, GetPageLen());
-            int boundary = (length + restored - 1) / page * page - restored;
-            if (boundary + restored < requestState->mediaEnd) boundary = length - 1;
-            if (!requestState->prefixImages.empty() && boundary > start && boundary < end &&
-                boundary + restored >= requestState->mediaEnd) end = boundary;
+            // Never split an image to create the last-token boundary.
+            if (PrefixCacheEnabled() && !requestState->prefixImages.empty() && end == length &&
+                end - start > 1 && restored + end - 1 >= requestState->mediaEnd) --end;
             Data ids, pos, tokenTypes, embedding, images, videos, mask;
-            splitCpu(inputIds, 1, start, end, ids);
-            splitCpu(positions, 1, start, end, pos);
-            splitCpu(types, 1, start, end, tokenTypes);
+            Qwen4SplitCpu(inputIds, 1, start, end, ids);
+            Qwen4SplitCpu(positions, 1, start, end, pos);
+            Qwen4SplitCpu(types, 1, start, end, tokenTypes);
             auto take = [&](const Data *values, int type, int &row, Data &part) -> const Data* {
                 const int count = std::count(tags + start, tags + end, (float)type);
                 if (!count) return nullptr;
                 AssertInFastLLM(values && values->dims.size() >= 2, "Qwen4 media features missing.");
                 const int axis = values->dims.size() - 2;
                 AssertInFastLLM(row + count <= values->dims[axis], "Qwen4 media features too short.");
-                splitCpu(*values, axis, row, row + count, part);
+                Qwen4SplitCpu(*values, axis, row, row + count, part);
                 row += count;
                 return &part;
             };
@@ -10365,6 +10415,46 @@ namespace fastllm {
                         "Qwen4-Exp currently runs one request per Forward call.");
         AssertInFastLLM((int)pastKeyValues.size() >= this->block_cnt,
                         "Qwen4-Exp received too few cache slots.");
+        // Split only the last text chunk, before TP fans out. Run the prefix
+        // through the usual intermediate path so GDN, QSA, PLE and the shifted
+        // draft state all refer to the same position. No virtual KV rollback.
+        const int rows = inputIds.dims[1];
+        const int prompt = generationConfig.input_token_length;
+        if (rows > 1 && prompt >= rows && threadTpRank < 0 && !prefill && !precomputedEmbedding &&
+            !kvMemConfig.enabled && !autoWarmupRunning.load() && PrefixCacheEnabled() &&
+            generationConfig.causalServingCache && inputIds.dataDevice == CPU && inputIds.cpuData &&
+            positionIds.dataDevice == CPU &&
+            positionIds.dataType == FLOAT32 && positionIds.cpuData && positionIds.Count(0) == rows &&
+            positionIds.dims.size() == 2 && positionIds.dims[1] == rows &&
+            ((const float *)positionIds.cpuData)[rows - 1] == prompt - 1 &&
+            (attentionMask.dims.empty() || (attentionMask.dataDevice == CPU && attentionMask.cpuData &&
+             attentionMask.dims.size() >= 2 && attentionMask.dims[attentionMask.dims.size() - 2] == rows &&
+             attentionMask.dims.back() == prompt))) {
+            auto run = [&](int start, int end, bool last) {
+                Data ids, pos, mask;
+                Qwen4SplitCpu(inputIds, 1, start, end, ids);
+                Qwen4SplitCpu(positionIds, 1, start, end, pos);
+                if (!attentionMask.dims.empty()) {
+                    Data part;
+                    Qwen4SplitCpu(attentionMask, -2, start, end, part);
+                    const int keys = prompt - rows + end;
+                    // A single visible query needs no explicit mask. Keep the same
+                    // paged attention path as a chunk ending in a single token.
+                    const bool unmasked = end == start + 1 && part.dims.size() == 2 &&
+                        part.cpuData && (part.dataType == FLOAT16 || part.dataType == BFLOAT16 ||
+                                         part.dataType == FLOAT32) &&
+                        std::all_of(part.cpuData, part.cpuData + size_t(keys) * part.unitSize,
+                                    [](uint8_t byte) { return byte == 0; });
+                    if (!unmasked) Qwen4SplitCpu(part, -1, 0, keys, mask);
+                }
+                GenerationConfig step = generationConfig;
+                if (!last) step.output_logits = false;
+                return ForwardBatchInternal(1, ids, mask, pos, pastKeyValues, step, lastTokens,
+                                            last ? retLogits : nullptr, nullptr, nullptr);
+            };
+            run(0, rows - 1, false);
+            return run(rows - 1, rows, true);
+        }
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         qwen4::PrefillL2Scope prefillL2;
         if (inputIds.dims[1] > 1 && !prefill && threadTpRank < 0) {
@@ -13492,8 +13582,7 @@ namespace fastllm {
                     if (pagedIndex) {
                         const int page = fullPageLen;
                         const int slots = std::max(1, maxBatch);
-                        const int tailWords = layer < block_cnt && PrefixCacheEnabled() ? (ratio - 1) * (indexerHeadDim + 3) : 0;
-                        budget.additional += ((2LL * slots + tailWords) * sizeof(float) + page - 1) / page;
+                        budget.additional += (2LL * slots * sizeof(float) + page - 1) / page;
                         budget.fixed += 2LL * ratio * (indexerHeadDim + 3) * sizeof(float);
                     }
                 }
@@ -13519,19 +13608,24 @@ namespace fastllm {
         // max_positions limits each request. The physical pool is shared by
         // all admitted requests and must honor their aggregate token budget.
         const long long speculativeSlots = (long long)lookahead * linearSlots;
+        const bool tieredKv = kvMemConfig.enabled;
+        const bool autoCapacity = GetMaxTokens() <= 0 && !tieredKv;
+        const bool reservePrefixTail = autoCapacity && PrefixCacheEnabled() && fullPageLen > 1;
         const auto poolPages = [&](long long tokens) {
             // Requests do not share their writable tail pages. Bound the sum
             // of their individually rounded page counts for any split of tokens.
             const long long slots = std::min<long long>(tokens, linearSlots);
             const long long rounding = (long long)lookahead + fullPageLen - 1;
-            return std::min(slots * ((max_positions + rounding) / fullPageLen),
-                            (tokens + slots * rounding) / fullPageLen);
+            // A pinned, partially filled prompt page needs a private copy
+            // when decode appends to it. Count that copy in the solver too.
+            const long long tails = reservePrefixTail && tokens > slots * fullPageLen ? slots : 0;
+            return tails + std::min(slots * ((max_positions + rounding) / fullPageLen),
+                                    (tokens + slots * rounding) / fullPageLen);
         };
         long long capacity = std::min((long long)max_positions * linearSlots,
             (long long)std::numeric_limits<int>::max() - speculativeSlots);
         if (GetMaxTokens() > 0) capacity = std::min<long long>(capacity, GetMaxTokens());
         if (tokensLimit > 0) capacity = std::min<long long>(capacity, tokensLimit);
-        const bool tieredKv = kvMemConfig.enabled;
         if (tieredKv) capacity = tokensLimit;
         const long long fixedStateBytes = totalFixedBytes - speculativeSlots * totalBytesPerToken;
         const long long pageLimit = kvCacheLimit > 0 && !tieredKv
@@ -13539,13 +13633,18 @@ namespace fastllm {
             : std::numeric_limits<long long>::max();
         if (pageLimit != std::numeric_limits<long long>::max())
             capacity = std::min(capacity, pageLimit * fullPageLen);
-        const bool autoCapacity = GetMaxTokens() <= 0 && !tieredKv;
         const int chunkRows = GetChunkedPrefillSize();
+        int fixedPrefixRecords = 0;
         if (executionMode == ExecutionMode::Gpu && !GetKVCacheInCPU() && PrefixCacheEnabled() &&
             chunkRows > 0 && std::min<long long>(capacity, max_positions) > chunkRows) {
             // The first warm chunk has no retained prefix checkpoints. Later
             // chunks coexist with recurrent snapshots and the next draft's inputs.
-            const long long records = RecurrentPrefixMaxRecords(linearSlots);
+            // Guarantee a prompt per lane plus the incoming copy. When KV
+            // grows, CommitServingPages can reclaim any spare checkpoints.
+            const int maxRecords = RecurrentPrefixMaxRecords(linearSlots);
+            const bool elastic = autoCapacity && pagedIndex && maxRecords > linearSlots;
+            if (elastic) fixedPrefixRecords = linearSlots;
+            const long long records = elastic ? linearSlots : maxRecords;
             const long long limit = Qwen4PrefixSnapshotByteLimit(targets.size());
             for (auto &entry : budgets) {
                 const auto &budget = entry.second;
@@ -13773,7 +13872,7 @@ namespace fastllm {
             reserved->graphBatchStride = graphStride;
             reserved->layers.resize(block_cnt);
             reserved->pageMetadata.resize(shapes[rank].size());
-            reserved->prefixTails.resize(shapes[rank].size());
+            reserved->fixedPrefixRecords = fixedPrefixRecords;
             for (int layer = 0; layer < (int)shapes[rank].size(); ++layer) {
                 const bool linear = layer < block_cnt && IsLinearAttentionLayer(layer);
                 auto &source = shapes[rank][layer];
@@ -13826,16 +13925,6 @@ namespace fastllm {
                         meta->Resize({linearSlots, 2 * pages + 2 * ratio * (indexerHeadDim + 3)});
                         meta->Allocate();
                         allocatedBytes += meta->GetBytes();
-                        if (layer < block_cnt && PrefixCacheEnabled()) {
-                            auto &tails = reserved->prefixTails[layer];
-                            tails = std::make_shared<Data>(FLOAT32);
-                            tails->dataDevice = CUDA;
-                            tails->dataDeviceIds = {shape.device};
-                            tails->directMemory = true;
-                            tails->Resize({pages, (ratio - 1) * (indexerHeadDim + 3)});
-                            tails->Allocate();
-                            allocatedBytes += tails->GetBytes();
-                        }
                     }
                     allocatedBytes += tensor.GetBytes();
                 }

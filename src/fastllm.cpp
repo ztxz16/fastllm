@@ -6470,11 +6470,15 @@ namespace fastllm {
     int PagedCacheManager::TakeFreePageLocked() {
         const int pageIndex = freePages.back();
         freePages.pop_back();
+        ClaimFreePageLocked(pageIndex);
+        return pageIndex;
+    }
+
+    void PagedCacheManager::ClaimFreePageLocked(int pageIndex) {
         freePageFlags[pageIndex] = 0;
         pageRefCount[pageIndex] = 1;
         prefixCheckpoints.erase(pageIndex);
         pageTimestamp[pageIndex] = ++currentTimestamp;
-        return pageIndex;
     }
 
     void PagedCacheManager::ExtendPageIndices(std::vector<int> &pages, int total) {
@@ -6500,6 +6504,28 @@ namespace fastllm {
         if (size_t(total) - pages.size() + size_t(std::max(0, spare)) > freePages.size()) return false;
         while (int(pages.size()) < total) pages.push_back(TakeFreePageLocked());
         return true;
+    }
+
+    bool PagedCacheManager::TryTakeFreePageRun(std::vector<int> &pages, int count, int spare) {
+        if (!pages.empty() || count <= 0) return false;
+        std::lock_guard<std::mutex> guard(pageIndexLocker);
+        if (size_t(count) + size_t(std::max(0, spare)) > freePages.size()) return false;
+        // Ordinary appends pop from the back. Prefer low page IDs for long-lived runs.
+        int run = 0;
+        for (int end = 0; end < maxPages; ++end) {
+            run = freePageFlags[end] ? run + 1 : 0;
+            if (run != count) continue;
+            const int start = end + 1 - count;
+            pages.reserve(count);
+            freePages.erase(std::remove_if(freePages.begin(), freePages.end(),
+                [=](int id) { return id >= start && id <= end; }), freePages.end());
+            for (int id = start; id <= end; ++id) {
+                ClaimFreePageLocked(id);
+                pages.push_back(id);
+            }
+            return true;
+        }
+        return false;
     }
 
     bool PagedCacheManager::MatchesPinnedPrefix(const std::vector<int> &pages, int count, long long generation) {
