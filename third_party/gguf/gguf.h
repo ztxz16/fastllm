@@ -2149,7 +2149,11 @@ namespace fastllm {
     // predicate shared by import and dispatch so unsupported tables stay dense.
     inline bool GGUFSupportsCudaEmbedding(ggml_type type) {
         return type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL ||
-               type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_Q3_K;
+               type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S ||
+               type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_1 ||
+               type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q8_0 ||
+               type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K ||
+               type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
     }
 
     const std::string GGUF_KEY_GENERAL_ALIGNMENT = "general.alignment";

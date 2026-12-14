@@ -2114,15 +2114,19 @@ static bool FastllmLaunchFloatEmbeddingVector(
     return true;
 }
 
-template <int THREAD_PER_BLOCK>
-__global__ void FastllmCudaBFloat16EmbeddingToFloatKernel(
-        const float *input, const __nv_bfloat16 *weight, float *output,
+template <int THREAD_PER_BLOCK, typename T>
+__global__ void FastllmCudaEmbeddingToFloatKernel(
+        const float *input, const T *weight, float *output,
         int embSize) {
     int token = (int)(input[blockIdx.x] + 1e-5f);
     weight += (int64_t)token * embSize;
     output += (int64_t)blockIdx.x * embSize;
     for (int i = threadIdx.x; i < embSize; i += THREAD_PER_BLOCK) {
-        output[i] = __bfloat162float(weight[i]);
+        if constexpr (std::is_same_v<T, half>) {
+            output[i] = __half2float(weight[i]);
+        } else {
+            output[i] = __bfloat162float(weight[i]);
+        }
     }
 }
 
@@ -15922,6 +15926,9 @@ bool FastllmCudaEmbedding(const fastllm::Data &input, const fastllm::Data &weigh
             FastllmCudaFloatEmbeddingKernel<128><<<inputLen, 128>>>(
                 inputData, weightData, outputData, embSize);
         }
+    } else if (weight.dataType == fastllm::DataType::FLOAT16 && output.dataType == fastllm::FLOAT32) {
+        FastllmCudaEmbeddingToFloatKernel<128><<<inputLen, 128>>>(
+            inputData, (const half *)weight.cudaData, dstOutputData, embSize);
     } else if (weight.dataType == fastllm::DataType::FLOAT16) {
         half *outputData = (half *) dstOutputData;
         half *weightData = (half *) weight.cudaData;
@@ -15933,7 +15940,7 @@ bool FastllmCudaEmbedding(const fastllm::Data &input, const fastllm::Data &weigh
     } else if (weight.dataType == fastllm::DataType::BFLOAT16) {
         float *outputData = (float *) dstOutputData;
         __nv_bfloat16 *weightData = (__nv_bfloat16 *) weight.cudaData;
-        FastllmCudaBFloat16EmbeddingToFloatKernel<128><<<inputLen, 128>>>(
+        FastllmCudaEmbeddingToFloatKernel<128><<<inputLen, 128>>>(
             inputData, weightData, outputData, embSize);
     } else {
         

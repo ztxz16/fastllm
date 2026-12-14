@@ -5867,10 +5867,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         std::vector <int> dims = input.dims;
         dims.push_back(embSize);
 
-        output.dataType = input.dataType;
-        if (weight.dataType == DataType::FLOAT16) {
-            output.dataType = DataType::FLOAT16;
-        }
+        output.dataType = weight.GetEmbeddingOutputType(input.dataType);
         output.Resize(dims);
     }
 

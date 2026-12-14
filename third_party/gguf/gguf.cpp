@@ -1001,7 +1001,9 @@ namespace fastllm {
         if (tensor->type == ggml_type::GGML_TYPE_F32) {
             weight->dataType = DataType::FLOAT32;    
         } else if (tensor->type == ggml_type::GGML_TYPE_F16) {
-            weight->dataType = DataType::FLOAT16;    
+            weight->dataType = DataType::FLOAT16;
+        } else if (tensor->type == GGML_TYPE_BF16 && tensor->name == "token_embd.weight") {
+            weight->dataType = DataType::BFLOAT16;
         } else {
             weight->dataType = DataType::DATA_GGUF_FORMAT;
         }
@@ -1296,6 +1298,25 @@ namespace fastllm {
         AppendGGUFTensorTasks(arch, fileName, tensors, tasks);
     }
 
+    // Keep the table in its source representation. Embedding converts only the
+    // rows requested by the caller, independently of the activation precision.
+    static GGUFWeightReplaceRule::GGUFWeightReplaceType ResolveGGUFImportRule(
+            const std::string &arch, const ggml_tensor &tensor,
+            GGUFWeightReplaceRule::GGUFWeightReplaceType rule) {
+        using Rule = GGUFWeightReplaceRule;
+        if (tensor.name != "token_embd.weight" || tensor.dims.size() != 2) return rule;
+        if (tensor.type == GGML_TYPE_F16 || tensor.type == GGML_TYPE_BF16 || tensor.type == GGML_TYPE_F32) {
+            return rule == Rule::GGUFWeightReplaceForceFP32 ? Rule::GGUFWeightReplaceDirect : rule;
+        }
+        const bool packedHost = arch == "qwen4_exp" || arch == "glm5_next" || arch == "deepseek_v41";
+        const bool packedCuda = arch == "qwen4_exp" && GGUFSupportsCudaEmbedding(tensor.type);
+        if (packedHost && (GetLowMemMode() || !GetCudaEmbedding() || packedCuda) &&
+            GGUFSupportsHostEmbedding(tensor.type, tensor.dims[1])) {
+            return Rule::GGUFWeightReplaceDirect;
+        }
+        return rule;
+    }
+
     void AppendGGUFTensorTasks(const std::string &arch, const std::string &fileName,
                                const std::vector<std::pair<ggml_tensor, uint64_t>> &tensors,
                                std::vector<ReadGGUFTask> &tasks) {
@@ -1321,14 +1342,6 @@ namespace fastllm {
                     } else if (it.type == GGUFWeightReplaceRule::GGUFWeightReplaceForceFP32 ||
                                 it.type == GGUFWeightReplaceRule::GGUFWeightReplaceForceFP16 ||
                                 it.type == GGUFWeightReplaceRule::GGUFWeightReplaceForceBF16) {
-                        // CPU and supported CUDA embeddings decode only selected
-                        // rows. Preserve floating-point and unsupported GPU imports.
-                        const bool packedCudaEmbedding = arch == "qwen4_exp" &&
-                            GGUFSupportsCudaEmbedding(tensor.type);
-                        const bool packedEmbedding = (arch == "qwen4_exp" || arch == "glm5_next" || arch == "deepseek_v41") &&
-                            name == "token_embd.weight" &&
-                            (GetLowMemMode() || !GetCudaEmbedding() || packedCudaEmbedding) &&
-                            ggml_is_quantized(tensor.type);
                         name = std::regex_replace(name, it.pattern, it.names[0]);
                         if (name == "ignore") {
                             break;
@@ -1336,7 +1349,7 @@ namespace fastllm {
                         tasks.push_back (
                             ReadGGUFTask (
                                 name, nullptr, tensor, fileName, offset,
-                                packedEmbedding ? GGUFWeightReplaceRule::GGUFWeightReplaceDirect : it.type
+                                ResolveGGUFImportRule(arch, tensor, it.type)
                             )
                         );
                     } else if (it.type == GGUFWeightReplaceRule::GGUFWeightReplacePacked) {
@@ -1496,7 +1509,7 @@ namespace fastllm {
                             tasks.push_back (
                                 ReadGGUFTask (
                                     name, &model->weight.weight[name], tensors[i].first, ggufBuffer.fileName, baseOffset + tensors[i].second, 
-                                    it.type
+                                    ResolveGGUFImportRule(model->model_type, tensors[i].first, it.type)
                                 )
                             );
                             // printf("replace %s\n", name.c_str());

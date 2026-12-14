@@ -750,6 +750,11 @@ namespace fastllm {
         // 当前权重作为linear的weight时，输入应该是什么类型
         DataType GetLinearActDataType(int batchSize);
 
+        // GGUF lookup keeps the activation dtype used before native table import.
+        DataType GetEmbeddingOutputType(DataType inputType) const {
+            return dataType == FLOAT16 && !isGGUFData ? FLOAT16 : inputType;
+        }
+
         bool IsTensorParallel() const;
         bool IsTensorParallelReplicated() const;
         bool IsTensorParallelSharded() const;

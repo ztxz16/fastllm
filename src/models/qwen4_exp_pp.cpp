@@ -133,7 +133,7 @@ namespace fastllm {
             if (!prefillPipeline)
                 prefillPipeline.reset(new CudaChunkedPrefillPipeline());
             const DataType type =
-                weight[languagePrefix + "embed_tokens.weight"].dataType == FLOAT16 ? FLOAT16 : FLOAT32;
+                weight[languagePrefix + "embed_tokens.weight"].GetEmbeddingOutputType(FLOAT32);
             const float *tokens = reinterpret_cast<const float *>(inputIds.cpuData);
             const float *positions = reinterpret_cast<const float *>(positionIds.cpuData);
             std::vector<std::vector<float> *> batchLogits{logits};

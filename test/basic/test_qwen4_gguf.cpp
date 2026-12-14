@@ -481,47 +481,73 @@ void TestFloatImport(const std::string &directory) {
     unlink(path.c_str());
 }
 
+static Tensor MakeEmbeddingTable(ggml_type type, int vocab, int width) {
+    Tensor table{"token_embd.weight", {vocab, width}, type, Bytes(vocab * ggml_row_size(type, width))};
+    for (size_t i = 0; i < table.bytes.size(); ++i) table.bytes[i] = (i*73 + i/7 + 19) % 256;
+    const size_t blockBytes = ggml_type_size(type);
+    for (size_t b = 0; b < table.bytes.size()/blockBytes; ++b) {
+        auto *block = table.bytes.data() + b * blockBytes;
+        const uint16_t scale = float_to_half(float(int(b % 29) - 14) / 4096);
+        if (type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q6_K) block += blockBytes - 2;
+        if (type == GGML_TYPE_Q2_K) block += blockBytes - 4;
+        std::memcpy(block, &scale, sizeof(scale));
+        if (type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
+            type == GGML_TYPE_Q4_1) {
+            const uint16_t minimum = float_to_half(float(b % 13) / 8192);
+            std::memcpy(block + 2, &minimum, sizeof(minimum));
+        }
+    }
+    return table;
+}
+
 void TestEmbeddingImport(const Fixture &fixture) {
     Qwen38ForwardScope qwenDispatch;
     const std::string name = "model.language_model.embed_tokens.weight";
     // Compare against the previous full-table FP32 import, including repeated
     // indices, the last vocabulary row, and FP16 token IDs/output conversion.
-    for (bool cudaEmbedding : {true, false, true, false}) {
-        SetCudaEmbedding(cudaEmbedding);
-        std::vector<ReadGGUFTask> tasks;
-        AppendGGUFTasks("qwen4_exp", fixture.files[1], tasks);
-        auto task = std::find_if(tasks.begin(), tasks.end(), [&](const ReadGGUFTask &t) {
-            return t.name == name;
-        });
-        Check(task != tasks.end(), "missing embedding import task");
-        Check(task->replaceType == GGUFWeightReplaceRule::GGUFWeightReplaceDirect,
-              "embedding placement policy");
-        // Match the loader's AddEmptyWeight placeholder before direct import.
-        Data weight(FLOAT32, {1}), reference(FLOAT32, {1});
-        WeightImportGGUFTensor(&weight, &task->tensor, task->fileName, task->offset, task->replaceType);
-        WeightImportGGUFTensor(&reference, &task->tensor, task->fileName, task->offset,
-                              GGUFWeightReplaceRule::GGUFWeightReplaceForceFP32);
-        auto *storage = weight.cpuData;
-        const size_t bytes = weight.GetBytes();
-        for (DataType type : {FLOAT32, FLOAT16}) {
-            for (const std::vector<float> &ids : {std::vector<float>{31}, {31, 0, 15, 31, 1}}) {
-                Data input(type, {1, (int)ids.size()}, ids), actual, expected;
-                auto &executor = *static_cast<Executor *>(GetExecutor());
-                DataDict packed{{"input", &input}, {"weight", &weight}, {"output", &actual}};
-                DataDict dense{{"input", &input}, {"weight", &reference}, {"output", &expected}};
-                executor.RunOnDevice("cpu", "Embedding", packed, {}, {});
-                executor.RunOnDevice("cpu", "Embedding", dense, {}, {});
-                Check(actual.dims == expected.dims && actual.dataType == expected.dataType &&
-                      actual.GetBytes() == expected.GetBytes() &&
-                      std::memcmp(actual.cpuData, expected.cpuData, actual.GetBytes()) == 0,
-                      "packed embedding changed decoded values or output dtype");
+    for (auto source : {GGML_TYPE_IQ4_XS, GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        const std::string path = fixture.directory + "/embedding.gguf";
+        const auto table = MakeEmbeddingTable(source, 32, 256);
+        Write(path, {{"general.architecture", "qwen4exp"}}, {table});
+        for (bool cudaEmbedding : {true, false}) {
+            SetCudaEmbedding(cudaEmbedding);
+            std::vector<ReadGGUFTask> tasks;
+            AppendGGUFTasks("qwen4_exp", path, tasks);
+            auto task = std::find_if(tasks.begin(), tasks.end(), [&](const ReadGGUFTask &t) {
+                return t.name == name;
+            });
+            Check(task != tasks.end(), "missing embedding import task");
+            Check(task->replaceType == GGUFWeightReplaceRule::GGUFWeightReplaceDirect,
+                  "embedding placement policy");
+            // Match the loader's AddEmptyWeight placeholder before direct import.
+            Data weight(FLOAT32, {1}), reference(FLOAT32, {1});
+            WeightImportGGUFTensor(&weight, &task->tensor, task->fileName, task->offset, task->replaceType);
+            WeightImportGGUFTensor(&reference, &task->tensor, task->fileName, task->offset,
+                                  GGUFWeightReplaceRule::GGUFWeightReplaceForceFP32);
+            auto *storage = weight.cpuData;
+            const size_t bytes = weight.GetBytes();
+            for (DataType type : {FLOAT32, FLOAT16}) {
+                for (const std::vector<float> &ids : {std::vector<float>{31}, {31, 0, 15, 31, 1}}) {
+                    Data input(type, {1, (int)ids.size()}, ids), actual, expected;
+                    auto &executor = *static_cast<Executor *>(GetExecutor());
+                    DataDict packed{{"input", &input}, {"weight", &weight}, {"output", &actual}};
+                    DataDict dense{{"input", &input}, {"weight", &reference}, {"output", &expected}};
+                    executor.RunOnDevice("cpu", "Embedding", packed, {}, {});
+                    executor.RunOnDevice("cpu", "Embedding", dense, {}, {});
+                    Check(actual.dims == expected.dims && actual.dataType == expected.dataType &&
+                          actual.GetBytes() == expected.GetBytes() &&
+                          std::memcmp(actual.cpuData, expected.cpuData, actual.GetBytes()) == 0,
+                          "packed embedding changed decoded values or output dtype");
+                }
             }
+            Check(weight.cpuData == storage && weight.GetBytes() == bytes,
+                  "embedding lookup reallocated the weight");
+            Check(weight.dataType == (source == GGML_TYPE_BF16 ? BFLOAT16 :
+                                      source == GGML_TYPE_F16 ? FLOAT16 : DATA_GGUF_FORMAT) &&
+                  bytes == table.bytes.size() && std::memcmp(storage, table.bytes.data(), bytes) == 0,
+                  "embedding import changed table storage");
         }
-        Check(weight.cpuData == storage && weight.GetBytes() == bytes,
-              "embedding lookup reallocated the weight");
-        if (!cudaEmbedding) Check(weight.dataType == DATA_GGUF_FORMAT &&
-            weight.ggmlType == GGML_TYPE_IQ4_XS && bytes == 32 * ggml_row_size(GGML_TYPE_IQ4_XS, 256),
-            "CPU embedding expanded the quantized table");
+        unlink(path.c_str());
     }
     std::cout << "PASS: packed Qwen4 embedding matches FP32 import and respects CUDA policy\n";
 }
@@ -1761,18 +1787,14 @@ static void TestCudaPackedEmbedding() {
     SetCudaEmbedding(true);
     auto &executor = *static_cast<Executor *>(GetExecutor());
     size_t checked = 0;
-    for (auto type : {GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_Q3_K}) {
-        for (int width : {256, 768, 2560}) {
+    for (auto type : {GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL,
+                      GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1,
+                      GGML_TYPE_Q5_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K,
+                      GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        for (int width : {256, 800, 2560}) {
+            if (width % ggml_blck_size(type)) continue;
             const int vocab = 37;
-            const size_t rowBytes = ggml_row_size(type, width), blockBytes = ggml_type_size(type);
-            Tensor table{"token_embd.weight", {vocab, width}, type, Bytes(vocab * rowBytes)};
-            for (size_t i = 0; i < table.bytes.size(); ++i) table.bytes[i] = (i*73 + i/7 + 19) % 256;
-            for (size_t b = 0; b < table.bytes.size()/blockBytes; ++b) {
-                auto *block = table.bytes.data() + b * blockBytes;
-                const uint16_t scale = float_to_half(float(int(b % 29) - 14) / 4096);
-                if (type == GGML_TYPE_Q3_K) reinterpret_cast<block_q3_K *>(block)->d = scale;
-                else std::memcpy(block, &scale, sizeof(scale));
-            }
+            const auto table = MakeEmbeddingTable(type, vocab, width);
             const std::string path = "/tmp/fastllm-embedding-" + std::to_string(getpid()) + ".gguf";
             Write(path, {{"general.architecture", "qwen4exp"}}, {table});
             std::vector<ReadGGUFTask> tasks;
@@ -1796,7 +1818,7 @@ static void TestCudaPackedEmbedding() {
                 input.ToDevice(DataDevice::CUDA, std::vector<int>{0});
                 actual.dataType = FLOAT32; actual.Resize({1, rows, width});
                 actual.ToDevice(DataDevice::CUDA, std::vector<int>{0}); actual.Allocate();
-                Check(FastllmCudaGGUFEmbedding(input, weight, actual), "packed CUDA embedding dispatch");
+                Check(FastllmCudaEmbedding(input, weight, actual), "CUDA embedding dispatch");
                 ForceDeviceSync();
                 Data host(actual); host.ToDevice(DataDevice::CPU);
                 if (std::memcmp(host.cpuData, expected.cpuData, expected.GetBytes()) != 0) {
@@ -1814,7 +1836,7 @@ static void TestCudaPackedEmbedding() {
                 // or captured pointers to a temporary row-dequantization buffer.
                 void *graph = nullptr, *exec = nullptr;
                 Check(FastllmCudaGraphBeginCapture(), "embedding begin capture");
-                Check(FastllmCudaGGUFEmbedding(input, weight, actual), "embedding captured dispatch");
+                Check(FastllmCudaEmbedding(input, weight, actual), "embedding captured dispatch");
                 Check(FastllmCudaGraphEndCapture(&graph) && FastllmCudaGraphInstantiate(graph, &exec), "embedding instantiate");
                 for (float &id : ids) id = int(id + 9) % vocab;
                 FastllmCudaCopyFromHostToDevice(input.cudaData, ids.data(), ids.size()*sizeof(float));
@@ -1855,6 +1877,8 @@ int main(int argc, char **argv) {
             Qwen4GGUFTestAccess::CheckVisionCpuActivationType(); return 0;
         }
         if (argc == 2 && std::string(argv[1]) == "--packed-embedding") {
+            Fixture fixture;
+            TestEmbeddingImport(fixture);
             TestCudaPackedEmbedding(); return 0;
         }
         if (argc == 2 && std::string(argv[1]) == "--attention-graph") {

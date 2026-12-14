@@ -79,14 +79,13 @@ static __device__ __forceinline__ void dequantize_block_q4_0_impl(const void * _
     const block_q4_0 *x = (const block_q4_0 *)vx + block;
     auto y = yy + 256 * group + 32 * ir + 4 * il;
     const float d = __half2float(x->d);
-    const float minimum = -8.0f * d;
     const uint8_t *q = x->qs + 4 * il;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         y[j] = DequantizeCast<dst_t>::cast(
-            d * (q[j] & 0x0f) + minimum);
+            d * ((q[j] & 0x0f) - 8));
         y[j + 16] = DequantizeCast<dst_t>::cast(
-            d * (q[j] >> 4) + minimum);
+            d * ((q[j] >> 4) - 8));
     }
 }
 template<typename dst_t, typename Output>
@@ -524,9 +523,10 @@ struct FastllmGgufGemvDotOutput {
     }
 };
 
-template<ggml_type type, typename T>
-static __device__ __forceinline__ void FastllmGgufGemvBlock(
-        const void *weight, FastllmGgufGemvDotOutput<T> output,
+// Decode one warp's group into either an embedding row or a GEMV accumulator.
+template<ggml_type type, typename T, typename Output>
+static __device__ __forceinline__ void FastllmGgufDecodeBlock(
+        const void *weight, Output output,
         int block, int lane, int columns) {
     if constexpr (type == GGML_TYPE_Q2_0) {
         dequantize_block_q2_0_impl<T>(weight, output, columns / QK2_0, block, lane);
@@ -614,6 +614,13 @@ static __device__ __forceinline__ void FastllmGgufGemvBlock(
             }
         }
     }
+}
+
+template<ggml_type type, typename T>
+static __device__ __forceinline__ void FastllmGgufGemvBlock(
+        const void *weight, FastllmGgufGemvDotOutput<T> output,
+        int block, int lane, int columns) {
+    FastllmGgufDecodeBlock<type, T>(weight, output, block, lane, columns);
 }
 
 template<ggml_type type, typename T, int warps = 4>

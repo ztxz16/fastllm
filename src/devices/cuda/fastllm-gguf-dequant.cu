@@ -1322,18 +1322,7 @@ __global__ void FastllmGGUFEmbeddingKernel(const float *ids, const uint8_t *weig
         return;
     }
     const void *source = weight + size_t(token) * rowBytes;
-    if constexpr (Type == GGML_TYPE_IQ4_XS)
-        dequantize_block_iq4_xs_impl<float>(source, row, width, group, lane);
-    else if constexpr (Type == GGML_TYPE_IQ4_NL)
-        dequantize_block_iq4_nl_impl<float>(source, row, width, group, lane);
-    else if constexpr (Type == GGML_TYPE_IQ3_XXS)
-        dequantize_block_iq3_xxs_impl<float>(source, row, group, lane);
-    else if constexpr (Type == GGML_TYPE_IQ3_S)
-        dequantize_block_iq3_s_impl<float>(source, row, group, lane);
-    else if constexpr (Type == GGML_TYPE_Q3_K) {
-        dequantize_block_q3_K_impl<float>(source, row, group, lane);
-        dequantize_block_q3_K_impl<float>(source, row, group, lane+32);
-    }
+    FastllmGgufDecodeBlock<Type, float>(source, row, group, lane, width);
 }
 
 template<bool Repeat>
@@ -1364,7 +1353,15 @@ static bool LaunchGGUFEmbedding(const fastllm::Data &input, const fastllm::Data 
         EMBEDDING_CASE(IQ4_NL)
         EMBEDDING_CASE(IQ3_XXS)
         EMBEDDING_CASE(IQ3_S)
+        EMBEDDING_CASE(Q4_0)
+        EMBEDDING_CASE(Q4_1)
+        EMBEDDING_CASE(Q5_0)
+        EMBEDDING_CASE(Q8_0)
+        EMBEDDING_CASE(Q2_K)
         EMBEDDING_CASE(Q3_K)
+        EMBEDDING_CASE(Q4_K)
+        EMBEDDING_CASE(Q5_K)
+        EMBEDDING_CASE(Q6_K)
 #undef EMBEDDING_CASE
         default: return false;
     }
