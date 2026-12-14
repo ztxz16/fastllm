@@ -39,7 +39,7 @@
 #include "hy_v3.h"
 #include "hy4_flash.h"
 #include "qwen3_next.h"
-#include "qwen4_exp.h"
+#include "models/qwen4_exp_execution.h"
 #include <filesystem>
 #include "kimi_k3.h"
 #include "qwen3_5.h"
@@ -3561,6 +3561,10 @@ namespace fastllm {
             LoadDeepSeekV41UpstreamGGUFConfig(model, params);
         }
 
+        const int blockCount = GetGGUFArchParam(params, arch, "block_count").int_value();
+        const int nextnLayers = GetGGUFArchParam(params, arch, "nextn_predict_layers").int_value();
+        const int mainLayerCount = nextnLayers > 0 && nextnLayers < blockCount
+            ? blockCount - nextnLayers : blockCount;
         if (model->model_struct == "qwen4_exp") {
             for (const auto &alias : std::vector<std::pair<std::string, std::string>>{
                      {"hc_count", "hyper_connection.count"}, {"hc_lowrank", "hyper_connection.low_rank"},
@@ -3583,12 +3587,14 @@ namespace fastllm {
             AddGGUFDictIfMissing(model, "ple_embed_dim", std::to_string(heads *
                 GetGGUFArchParam(params, arch, "embedding_length_per_layer_input").int_value()));
             const auto ratios = GetGGUFArchParam(params, arch, "attention.compress_ratios").array_items();
-            AssertInFastLLM(ratios.size() == (size_t)GetGGUFArchParam(params, arch, "block_count").int_value(),
+            AssertInFastLLM(mainLayerCount > 0 && (ratios.size() == size_t(blockCount) ||
+                            ratios.size() == size_t(mainLayerCount)),
                             "Qwen4 GGUF attention layout is incomplete.");
             std::vector<json11::Json> types;
             int ratio = 0;
-            for (const auto &item : ratios) {
-                const int current = item.int_value();
+            // Only the target layers participate in the decoder attention layout.
+            for (int layer = 0; layer < mainLayerCount; ++layer) {
+                const int current = ratios[layer].int_value();
                 AssertInFastLLM(current >= 0 && (current == 0 || ratio == 0 || current == ratio),
                                 "Qwen4 GGUF has incompatible QSA compression ratios.");
                 if (current > 0) ratio = current;
@@ -3598,13 +3604,6 @@ namespace fastllm {
             if (ratio > 0) AddGGUFDictIfMissing(model, "indexer_compress_ratio", std::to_string(ratio));
         }
 
-        int blockCount = GetGGUFArchParam(params, arch, "block_count").int_value();
-        int nextnLayers = GetGGUFArchParam(
-            params, arch, "nextn_predict_layers").int_value();
-        int mainLayerCount = blockCount;
-        if (nextnLayers > 0 && nextnLayers < mainLayerCount) {
-            mainLayerCount -= nextnLayers;
-        }
         if (mainLayerCount > 0) {
             AddGGUFDictIfMissing(model, "num_hidden_layers",
                                  std::to_string(mainLayerCount));
@@ -3942,6 +3941,13 @@ namespace fastllm {
             }
         }
         return false;
+    }
+
+    static bool RemapQwen4GGUFMtpTask(ReadGGUFTask &task, const std::string &layerPrefix) {
+        if (!StartWith(task.name, layerPrefix)) return false;
+        const auto suffix = task.name.substr(layerPrefix.size());
+        task.name = StartWith(suffix, "nextn.") ? "mtp." + suffix.substr(6) : "mtp.layers.0." + suffix;
+        return true;
     }
 
     static bool RemapQwen35GGUFMtpTask(ReadGGUFTask &task,
@@ -4377,7 +4383,7 @@ namespace fastllm {
             rawQwenMtpNorms = draftArch == "qwen4exp-mtp";
             AssertInFastLLM(rawQwenMtpNorms || draftArch == "qwen4exp",
                             "External Qwen4 MTP GGUF has an incompatible architecture.");
-            const int layer = params["qwen4exp.block_count"].int_value();
+            const int layer = GetGGUFMainLayerCount(params, "qwen4_exp", model);
             if (!rawQwenMtpNorms) {
                 AssertInFastLLM(layer > 0 && draft["qwen4exp.block_count"].int_value() == layer + 1 &&
                                 draft["qwen4exp.nextn_predict_layers"].int_value() == 1,
@@ -4400,9 +4406,8 @@ namespace fastllm {
                 } else {
                     // Upstream also exports a copy of the target embedding and vocabulary head.
                     if (task.tensor.name == "token_embd.weight" || task.tensor.name == "output.weight") continue;
-                    AssertInFastLLM(StartWith(task.name, layerPrefix), "Unexpected Qwen4 draft layer: " + task.tensor.name);
-                    const auto suffix = task.name.substr(layerPrefix.size());
-                    task.name = StartWith(suffix, "nextn.") ? "mtp." + suffix.substr(6) : "mtp.layers.0." + suffix;
+                    AssertInFastLLM(RemapQwen4GGUFMtpTask(task, layerPrefix),
+                                    "Unexpected Qwen4 draft layer: " + task.tensor.name);
                 }
                 hasInput |= task.name == "mtp.eh_proj.weight" || task.name == "mtp.fc_embedding.weight";
                 readGGUFTasks.push_back(std::move(task));
@@ -4548,7 +4553,21 @@ namespace fastllm {
         if (!isBasalt) {
             for (const auto &s : ggufFileNames) AppendGGUFTasks(arch, s, readGGUFTasks);
         }
-        if (arch == "qwen4_exp") PrepareQwen4GGUFTasks(params, readGGUFTasks);
+        if (arch == "qwen4_exp") {
+            if (ggufMtpLayerCount > 0 && externalMtpPath.empty() && dflashPath.empty() &&
+                Qwen4MtpDraftsPerStep() > 0) {
+                AssertInFastLLM(ggufMtpLayerCount == 1 && ggufMainLayerCount > 0,
+                                "Qwen4 GGUF requires one embedded MTP layer.");
+                const std::string prefix = "model.language_model.layers." + std::to_string(ggufMainLayerCount) + ".";
+                bool hasInput = false;
+                for (auto &task : readGGUFTasks) {
+                    if (RemapQwen4GGUFMtpTask(task, prefix))
+                        hasInput |= task.name == "mtp.eh_proj.weight";
+                }
+                AssertInFastLLM(hasInput, "Embedded Qwen4 MTP GGUF is missing its input projection.");
+            }
+            PrepareQwen4GGUFTasks(params, readGGUFTasks);
+        }
         if (inkling) {
             inkling->PrepareGGUF(readGGUFTasks);
             if (!inklingDraftTasks.empty()) inkling->LoadDraftGGUF(inklingDraftTasks);

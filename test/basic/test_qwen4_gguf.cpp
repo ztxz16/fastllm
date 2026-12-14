@@ -96,7 +96,7 @@ struct Fixture {
     std::string directory;
     std::vector<std::string> files;
     Fixture(bool tpExperts = false, int expertCount = 2, bool patternedExperts = false,
-            ggml_type gateType = GGML_TYPE_IQ2_XS, int vocab = 32) {
+            ggml_type gateType = GGML_TYPE_IQ2_XS, int vocab = 32, bool embeddedMtp = false) {
         const int expertWidth = tpExperts ? 64 : 32;
         char name[] = "/tmp/fastllm-qwen4-gguf-XXXXXX";
         Check(mkdtemp(name) != nullptr, "fixture directory failed"); directory = name;
@@ -120,6 +120,11 @@ struct Fixture {
             {"ple.layer_multipliers", Json::array{23703573157769.0, 20109073645365.0, 8052911324071.0}},
             {"ple.head_offsets", Json::array{0, 5}}, {"ple.head_vocab_sizes", Json::array{5, 7}}};
         for (const auto &item : config) meta["qwen4exp." + item.first] = item.second;
+        if (embeddedMtp) {
+            meta["qwen4exp.block_count"] = 3;
+            meta["qwen4exp.nextn_predict_layers"] = 1;
+            meta["qwen4exp.attention.compress_ratios"] = Json::array{0, 2, 2};
+        }
         Write(files[0], meta, {}); // Real distribution has a metadata-only first shard.
         std::vector<Tensor> tensors;
         Tensor embedding{"token_embd.weight", {vocab, 256}, GGML_TYPE_IQ4_XS,
@@ -189,6 +194,37 @@ struct Fixture {
             tensors.push_back({"blk." + std::to_string(layer) + ".ffn_" + std::string(kind) + "_exps.weight", dims, type, payload});
         }
         tensors.push_back(FloatTensor("blk.1.ple_conv1d.weight", {512, 4}, GGML_TYPE_F32, std::vector<float>(512 * 4, .25f)));
+        if (embeddedMtp) {
+            auto add = [&](const std::string &name, std::vector<int> dims, ggml_type type = GGML_TYPE_F16) {
+                size_t count = 1;
+                for (int d : dims) count *= d;
+                tensors.push_back(FloatTensor("blk.2." + name + ".weight", dims, type, std::vector<float>(count, .5f)));
+            };
+            add("nextn.eh_proj", {256, 512});
+            add("nextn.enorm", {256}, GGML_TYPE_F32);
+            add("nextn.hnorm", {512}, GGML_TYPE_F32);
+            for (const std::string &hc : {"nextn.hc_head", "hc_attn", "hc_ffn"}) {
+                add(hc + "_norm", {512}, GGML_TYPE_F32);
+                if (hc == "nextn.hc_head") add(hc + "_down", {4, 512});
+                else add(hc + "_down_inject", {6, 512});
+                add(hc + "_up", {512, 4});
+            }
+            for (const std::string &kind : {"q", "k"}) {
+                add("attn_" + kind, {kind == "q" ? 16 : 4, 256});
+                add("attn_" + kind + "_norm", {4}, GGML_TYPE_F32);
+                add("indexer." + kind + "_proj", {4, 256});
+                add("indexer." + kind + "_norm", {4}, GGML_TYPE_F32);
+            }
+            add("attn_v", {4, 256});
+            add("attn_output", {256, 8});
+            add("ffn_gate_inp", {expertCount, 256});
+            add("ffn_gate_inp_shexp", {256});
+            for (const std::string &kind : {"gate", "up", "down"}) {
+                const int rows = kind == "down" ? 256 : expertWidth, cols = kind == "down" ? expertWidth : 256;
+                add("ffn_" + kind + "_shexp", {rows, cols});
+                add("ffn_" + kind + "_exps", {expertCount, rows, cols}, GGML_TYPE_Q8_0);
+            }
+        }
         Write(files[1], {}, tensors);
         Tensor ple{"per_layer_token_embd.weight", {12, 32}, GGML_TYPE_IQ4_NL, {}};
         for (int row = 0; row < 12; ++row) {
@@ -1313,6 +1349,20 @@ static std::string WriteMtpFixture(Fixture &fixture, int expertWidth = 32) {
     fixture.files.push_back(path);
     return path;
 }
+static void TestEmbeddedMtpImport() {
+    Fixture fixture(false, 2, false, GGML_TYPE_IQ2_XS, 32, true);
+    for (bool enabled : {true, false}) {
+        setenv("FASTLLM_QWEN4_ENABLE_MTP", enabled ? "3" : "0", 1);
+        auto base = CreateLLMModelFromGGUFFile(fixture.files[0], "");
+        auto *model = dynamic_cast<Qwen4ExpModel *>(base.get());
+        Check(model && model->block_cnt == 2, "embedded MTP changed target depth");
+        Check(model->weight.weight.count("mtp.fc_hidden.weight") == size_t(enabled), "MTP opt-in ignored");
+        if (!enabled) continue;
+        Qwen4GGUFTestAccess::Prepare(*model);
+        Check(Qwen4GGUFTestAccess::HasMtp(*model), "embedded MTP GGUF was silently disabled");
+        Check(At(model->weight["mtp.pre_fc_norm_hidden.weight"], 0) == .5f, "embedded MTP norm offset applied twice");
+    }
+}
 static void TestMtpImport(Fixture &fixture) {
     const std::string path = WriteMtpFixture(fixture);
     const std::string mlp = "mtp.layers.0.mlp.";
@@ -1851,6 +1901,7 @@ int main(int argc, char **argv) {
         TestFloatImport(fixture.directory);
         TestEmbeddingImport(fixture);
         TestMtpImport(fixture);
+        TestEmbeddedMtpImport();
         for (bool disk : {true, false}) {
             SetNgramDevice(disk ? "disk" : "cpu");
             auto base = CreateLLMModelFromGGUFFile(fixture.files[0], "");
