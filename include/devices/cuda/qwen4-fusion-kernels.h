@@ -6,7 +6,6 @@ namespace fastllm::qwen4 {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
 bool Sm70StrictReduction();
 
-void ReleaseSm70PackedWeights(Data &owner);
 void RetireSm70ScaleTables(uint8_t **gate, uint8_t **down);
 
 // 2-kernel SM70 DFlash PrecomputeAllKv: fuses BatchCopy + fc + Half2BF16 + RMSNorm + BF162Half

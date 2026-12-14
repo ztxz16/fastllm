@@ -33,6 +33,7 @@ namespace fastllm {
     struct RopeConfig;
     class Data;
     class CudaWorkspace;
+    namespace qwen4 { struct CudaHeadStorage; }
 
     class FastllmEnv {
     public:
@@ -574,7 +575,9 @@ namespace fastllm {
         // route-table registry, so ordinary temporary tensors can skip the
         // registry mutex in their destructor.
         bool hasDeepSeekV4RouteTableCache = false;
-        mutable bool hasSm70PackedWeights = false;
+        // CUDA head metadata and view lifetime. A live dense view prevents
+        // in-place packing of the owner's FP16 allocation.
+        mutable std::shared_ptr<qwen4::CudaHeadStorage> cudaHeadStorage;
         std::vector <void*> extraCudaData;
         std::vector <void*> extraCudaHalfData;
 

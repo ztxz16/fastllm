@@ -21,6 +21,7 @@
 #include "devices/cuda/fastllm-mxfp8-projection.h"
 #include "fastllm.h"
 #include "devices/cuda/fastllm-cuda-fp8.h"
+#include "devices/cuda/qwen4-compact-head.h"
 #include "devices/cuda/fastllm-awq-sm70.cuh"
 
 #include <cmath>
@@ -124,6 +125,13 @@ __global__ void FastllmQuantizeLinearWeightFP8E4M3Block128Kernel(
 
 bool FastllmCudaQuantizeLinearWeightFP8E4M3Block128(
         const fastllm::Data &input, fastllm::Data &output) {
+#ifndef USE_ROCM
+    if (input.cudaHeadStorage && fastllm::qwen4::IsCompactHead(input)) {
+        if (&input == &output || FastllmCudaGraphIsCapturingFast()) return false;
+        fastllm::Data dense(input);
+        return FastllmCudaQuantizeLinearWeightFP8E4M3Block128(dense, output);
+    }
+#endif
     if (input.dataDevice != fastllm::DataDevice::CUDA ||
         input.cudaData == nullptr || input.dims.size() != 2 ||
         input.dims[0] <= 0 || input.dims[1] <= 0 ||
@@ -453,6 +461,13 @@ static cudaError_t FastllmQuantizeGgufDraftHead(const fastllm::Data &input,
 bool FastllmCudaQuantizeLinearWeightNVFP4Block16Rows(
         const fastllm::Data &input, fastllm::Data &output,
         const std::vector<int> &selectedRows) {
+#ifndef USE_ROCM
+    if (input.cudaHeadStorage && fastllm::qwen4::IsCompactHead(input)) {
+        if (&input == &output || FastllmCudaGraphIsCapturingFast()) return false;
+        fastllm::Data dense(input);
+        return FastllmCudaQuantizeLinearWeightNVFP4Block16Rows(dense, output, selectedRows);
+    }
+#endif
     const bool int4Input = input.dataType == fastllm::DataType::INT4 ||
         input.dataType == fastllm::DataType::INT4_NOZERO ||
         input.dataType == fastllm::DataType::INT4_GROUP;

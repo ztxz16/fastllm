@@ -17,6 +17,7 @@
 #include "utils.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "devices/cuda/qwen4-fusion-kernels.h"
+#include "devices/cuda/qwen4-compact-head.h"
 #include "devices/cuda/fastllm-cuda-device-scope.h"
 #include "devices/cuda/fastllm-fp8-fused.h"
 #ifdef FASTLLM_ENABLE_QWEN4_W8A16_SM120
@@ -7402,6 +7403,8 @@ bool fastllm::qwen4::TryVerifyHead(const Data &input, Data &weight, Data &output
     // A wider verifier can have cuBLAS write the FP32 logits directly.
     if (rows < 8 || rows > 256 || (rows > 32 && FastllmCudaRuntimeArch() != 120) || elements > INT_MAX)
         return false;
+    if ((weight.cudaHeadStorage || FastllmCudaGraphIsCapturingFast()) && UseCompactHeadForProjection(weight))
+        return TryCompactVerifyHead(input, weight, output, adaptiveWidth);
     auto *x = static_cast<float *>(input.cudaData);
     auto *w = static_cast<half *>(weight.cudaData);
     if (width % 4 == 0 && ((uintptr_t(x) & 15) || (uintptr_t(w) & 7))) return false;

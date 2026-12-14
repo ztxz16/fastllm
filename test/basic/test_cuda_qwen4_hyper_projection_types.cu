@@ -1,5 +1,8 @@
 #include "cuda_gguf_data_test.cuh"
 #include "devices/cuda/qwen4-decode-fusion.h"
+#include "devices/cuda/qwen4-compact-head.h"
+#include "devices/cuda/qwen4-fusion-backend.h"
+#include <cstdlib>
 #include <random>
 
 static void Fill(Data &data, int seed, float scale = 1.f) {
@@ -113,8 +116,8 @@ static void HyperMixOriginalWeights() {
         };
         Data refMix, refGate, refResidual, mix, gate, residual;
         run(true, down, refMix, refGate, refResidual);
-        Check(!down.hasSm70PackedWeights && !up.hasSm70PackedWeights &&
-              !inject.hasSm70PackedWeights && !proj.hasSm70PackedWeights,
+        Check(!down.cudaHeadStorage && !up.cudaHeadStorage &&
+              !inject.cudaHeadStorage && !proj.cudaHeadStorage,
               "HC retained a second weight layout");
         run(false, view, mix, gate, residual);
         if (project) Compare(refResidual, residual, 0);
@@ -155,7 +158,7 @@ static void DecodeProjections(int rows) {
         }
         Cuda(cudaStreamSynchronize(cudaStreamPerThread));
         for (int i = 0; i < int(widths.size()); ++i) {
-            Check(!weights[i].hasSm70PackedWeights, "projection retained a second weight layout");
+            Check(!weights[i].cudaHeadStorage, "projection retained a second weight layout");
             auto matrix = Download(weights[i], weights[i].Count(0));
             auto actual = Download(outputs[i], outputs[i].Count(0));
             for (int r = 0; r < rows; ++r) {
@@ -167,6 +170,105 @@ static void DecodeProjections(int rows) {
         }
     }
 }
+
+// Exercise the production packer with BF16-grid halves, signed zero,
+// subnormals and a few exact escapes. Include a small final vocabulary tile.
+static void CompactHeadLifecycle() {
+    if (FastllmCudaRuntimeArch() != 89 || !qwen4::DecodeFusion::Current().hasLocalKernels()) return;
+    constexpr int vocab = 15360, width = 2048, rows = 8;
+    Data w(FLOAT16, {vocab, width}), x(FLOAT32, {1, rows, width});
+    w.isModelWeight = true;
+    w.name = "lm_head.weight";
+    Allocate(w);
+    Allocate(x);
+    Fill(x, 97);
+    std::vector<uint16_t> bits(w.Count(0));
+    for (size_t i = 0; i < bits.size(); ++i) {
+        const unsigned sign = ((i * 37 + i / width) & 8) ? 0x8000 : 0;
+        bits[i] = sign | (i % 29 == 0 ? (i & 1023) : 0x3000 + ((i * 73) & 0x3f8));
+    }
+    Upload(w, bits);
+    auto equal = [&](const Data &dense) {
+        auto values = Download(dense, bits.size());
+        return std::memcmp(values.data(), bits.data(), w.GetBytes()) == 0;
+    };
+    auto warm = [&] { qwen4::PrewarmBoundedHead(w, 0); };
+    {
+        Data view;
+        view.FakeFrom(w, 0);
+        view.Resize(w.dims);
+        warm();
+        Check(!qwen4::IsCompactHead(w) && equal(view), "live view must pin the dense head");
+    }
+    w.Reshape({vocab / 2, width * 2});
+    w.Reshape({vocab, width});
+    warm();
+    Check(qwen4::IsCompactHead(w), "eligible head was not packed");
+    {
+        Data view;
+        view.FakeFrom(w, 0);
+        view.Resize(w.dims);
+        Check(!qwen4::IsCompactHead(w) && equal(view), "late dense view was not restored");
+    }
+    warm();
+    Check(qwen4::IsCompactHead(w), "head did not repack after releasing the view");
+    Data dense(w);
+    Check(!qwen4::IsCompactHead(dense) && equal(dense), "head copy lost original weight bits");
+    auto checkDraft = [&](auto quantize) {
+        Data a, b;
+        Check(quantize(dense, a) && quantize(w, b), "draft head quantization failed");
+        Check(a.GetBytes() == b.GetBytes() && a.scales == b.scales, "draft metadata mismatch");
+        std::vector<uint8_t> raw(a.GetBytes()), packed(b.GetBytes());
+        Cuda(cudaMemcpy(raw.data(), a.cudaData, raw.size(), cudaMemcpyDeviceToHost));
+        Cuda(cudaMemcpy(packed.data(), b.cudaData, packed.size(), cudaMemcpyDeviceToHost));
+        Check(raw == packed, "draft quantizer read compact bytes as FP16");
+    };
+    checkDraft(FastllmCudaQuantizeLinearWeightFP8E4M3Block128);
+    checkDraft(FastllmCudaQuantizeLinearWeightNVFP4Block16);
+    Data actual, reference;
+    for (bool adaptive : {false, true}) {
+        Check(qwen4::TryVerifyHead(x, dense, reference, adaptive) &&
+              qwen4::TryVerifyHead(x, w, actual, adaptive), "head projection");
+        Compare(reference, actual, 1e-5);
+    }
+
+    Data candidates(FLOAT32, {rows, 64, 2});
+    Allocate(candidates);
+    auto project = [&](Data &weight) {
+        return qwen4::TryBoundedExactHeadTopK(x, weight, candidates.cudaData, rows, vocab, 32, 0);
+    };
+    Check(project(dense), "dense candidate projection");
+    const auto expected = ReadFloats(candidates);
+    Check(project(w), "compact candidate projection");
+    void *graph = nullptr, *exec = nullptr;
+    Check(FastllmCudaGraphPrepareCaptureDevice() && FastllmCudaGraphBeginCapture(), "head capture");
+    const bool ok = project(w);
+    Check(FastllmCudaGraphEndCapture(&graph) && ok, "capturing packed head");
+    Check(FastllmCudaGraphInstantiate(graph, &exec), "instantiating packed head graph");
+    bool refused = false;
+    try {
+        Data unsafe;
+        unsafe.FakeFrom(w, 0);
+    } catch (const std::runtime_error &) {
+        refused = true;
+    }
+    Check(refused, "late view invalidated the graph");
+    Cuda(cudaMemsetAsync(candidates.cudaData, 0, candidates.GetBytes(), cudaStreamPerThread));
+    Check(FastllmCudaGraphLaunch(exec), "packed head replay");
+    Cuda(cudaStreamSynchronize(cudaStreamPerThread));
+    auto replay = ReadFloats(candidates);
+    Check(std::memcmp(expected.data(), replay.data(), candidates.GetBytes()) == 0, "screening mismatch");
+    FastllmCudaGraphExecDestroy(exec);
+    FastllmCudaGraphDestroy(graph);
+
+    w.ToDevice(CPU);
+    Check(!w.cudaHeadStorage && std::memcmp(w.cpuData, bits.data(), w.GetBytes()) == 0, "CPU transfer");
+    w.ToDevice(CUDA, {0}, true);
+    std::fill(bits.begin(), bits.end(), uint16_t(0x3001));
+    Upload(w, bits);
+    warm();
+    Check(!qwen4::IsCompactHead(w) && equal(w), "escape overflow must leave the original intact");
+}
 #endif
 
 int main() {
@@ -174,6 +276,14 @@ int main() {
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
     try {
         Cuda(cudaSetDevice(0));
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+#ifdef _WIN32
+        _putenv_s("FASTLLM_QWEN4_BOUNDED_HEAD", "1");
+#else
+        setenv("FASTLLM_QWEN4_BOUNDED_HEAD", "1", 1);
+#endif
+        CompactHeadLifecycle();
+#endif
         HalfHyperProjectionOutput();
         HalfHyperMixInput();
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)

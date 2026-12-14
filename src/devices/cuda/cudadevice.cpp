@@ -8,6 +8,7 @@
 #include "exl3.h"
 #include "devices/cuda/fastllm-cuda-v41-gguf.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
+#include "devices/cuda/qwen4-compact-head.h"
 #include "devices/cuda/fastllm-cuda-gguf-projections.h"
 #include "devices/cuda/fastllm-cuda-linear-shared.h"
 #include "devices/cuda/fastllm-cuda-gguf-linear-add.h"
@@ -6655,7 +6656,75 @@ namespace fastllm {
         return false;
     }
 
+#ifndef USE_ROCM
+    namespace qwen4 {
+        // Reuse the existing dense kernels and their reduction order. Keep every
+        // vocabulary slice above the 4096-output subwarp GEMV threshold, including
+        // the tail. This bounds temporary weight storage independently of vocabulary.
+        template<class Project>
+        static bool ProjectHeadTiles(const Data &input, const Data &weight, Data &output, Project project) {
+            const int vocab = weight.dims[0], rows = int(input.Count(0) / weight.dims[1]);
+            constexpr int tile = 7168;
+            const int tail = vocab % tile;
+            const int firstTile = tile + (tail <= 4096 ? tail : 0);
+            const auto &devices = weight.dataDeviceIds;
+            Data decoded(FLOAT16), partial(output.dataType);
+            decoded.ToDevice(CUDA, devices, false);
+            partial.ToDevice(CUDA, devices, false);
+            auto shape = input.dims;
+            const size_t element = output.unitSize;
+            for (int first = 0; first < vocab;) {
+                const int count = first == 0 ? firstTile : std::min(tile, vocab - first);
+                decoded.Resize({count, weight.dims[1]});
+                decoded.Allocate(false);
+                UnpackHeadRows(weight, first, count, decoded.cudaData);
+                shape.back() = count;
+                partial.Resize(shape);
+                if (!project(decoded, partial)) return false;
+                auto *dst = static_cast<uint8_t *>(output.cudaData) + element * first;
+                AssertInFastLLM(FastllmCudaMemcpy2DDeviceToDeviceAsyncCurrentThread(
+                    dst, element * vocab, partial.cudaData, element * count, element * count, rows),
+                    "Failed to assemble Qwen4 output logits.");
+                first += count;
+            }
+            return true;
+        }
+
+        static bool TryCompactHeadLinear(Data &input, Data &weight, const Data &bias, Data &output) {
+            if (!UseCompactHeadForProjection(weight)) return false;
+            if (!bias.dims.empty() || input.dataDevice != CUDA || output.dataDevice != CUDA ||
+                input.dataDeviceIds != weight.dataDeviceIds || output.dataDeviceIds != weight.dataDeviceIds) {
+                Data dense(weight);
+                DoCudaLinear(input, dense, bias, output);
+                return true;
+            }
+            output.Allocate(false);
+            return ProjectHeadTiles(input, weight, output, [&](Data &w, Data &y) {
+                DoCudaLinear(input, w, bias, y);
+                return true;
+            });
+        }
+
+        bool TryCompactVerifyHead(const Data &input, Data &weight, Data &output, bool adaptiveWidth) {
+            auto shape = input.dims;
+            shape.back() = weight.dims[0];
+            output.dataType = FLOAT32;
+            output.UpdateUnitSize();
+            output.ToDevice(CUDA, weight.dataDeviceIds, false);
+            output.Resize(shape);
+            output.Allocate(false);
+            return ProjectHeadTiles(input, weight, output, [&](Data &w, Data &y) {
+                return TryVerifyHead(input, w, y, adaptiveWidth);
+            });
+        }
+    } // namespace qwen4
+#endif
+
     void DoCudaLinear(Data &input, Data &weight, const Data &bias, Data &output) {
+#ifndef USE_ROCM
+        if (weight.dataType == FLOAT16 && (weight.cudaHeadStorage || FastllmCudaGraphIsCapturingFast()) &&
+            qwen4::TryCompactHeadLinear(input, weight, bias, output)) return;
+#endif
         if (weight.cudaNativeNvfp4Layout && input.dataType != DataType::FLOAT16) FastllmCudaRestoreNativeNvfp4(weight);
         output.Allocate(false);
         if (weight.dataType == DataType::EXL3) {
