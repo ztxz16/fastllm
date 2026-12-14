@@ -28,20 +28,11 @@ struct WeightTable {
 };
 __device__ const WeightTable weightTable{};
 
-// When Compact is false, K==512 quantizes W13 FP16 output in place (1024 B/row).
-// When Compact is true, K==512 writes out-of-place at 544 B/row (35.6 MiB at 65536 routes)
-// so both mid and N-sliced W2 outputs stay L2-resident on SM89.
-template<int K, bool Compact = false>
-constexpr int PackedStride = ((K == 512 && !Compact) ? 2 * K : K + 32) / sizeof(uint2);
+// Both the input and the intermediate use a separate E4M3 row with a trailing scale.
+template<int K>
+constexpr int PackedStride = (K + 32) / sizeof(uint2);
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && CUDART_VERSION >= 12000
-__device__ __forceinline__ uint4 LdCsU4(const uint4 *src) {
-    uint4 v;
-    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(src));
-    return v;
-}
-
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
 __device__ __forceinline__ unsigned LdCsU32(const unsigned *src) {
     unsigned v;
     asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(src));
@@ -65,16 +56,14 @@ __device__ __forceinline__ void StEvictLastU2(uint2 *dst, uint2 v) {
 }
 #endif
 
-template<int K, bool Compact = false>
+template<int K>
 __global__ void Quantize(const half *input, uint2 *packed, const int *ids = nullptr, const int *offsets = nullptr,
                          int *positions = nullptr, int *order = nullptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && CUDART_VERSION >= 12000
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
     constexpr int Threads = K / 8;
-    constexpr int Stride = PackedStride<K, Compact>;
+    constexpr int Stride = PackedStride<K>;
     const int tid = threadIdx.x;
-    const uint4 v = (K == 2048 || Compact)
-        ? LdCsU4(reinterpret_cast<const uint4 *>(input) + size_t(blockIdx.x) * Threads + tid)
-        : reinterpret_cast<const uint4 *>(input)[size_t(blockIdx.x) * Threads + tid];
+    const uint4 v = S884LdCsU4(reinterpret_cast<const uint4 *>(input) + size_t(blockIdx.x) * Threads + tid);
     if constexpr (K == 2048) {
         // The CTA owns exactly one token and its eight top-k routes.
         if (tid < 8) {
@@ -112,12 +101,11 @@ __global__ void Quantize(const half *input, uint2 *packed, const int *ids = null
     }
     uint2 out;
     memcpy(&out, p, sizeof(out));
-    if constexpr (K == 2048 || Compact) StEvictLastU2(row + tid, out);
-    else row[tid] = out;
+    StEvictLastU2(row + tid, out);
 #endif
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && CUDART_VERSION >= 12000
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
 __device__ __forceinline__ uint2 expand(unsigned v, unsigned s) {
     const uint2 t = __ldg(weightTable.values + s);
     const unsigned a = __byte_perm(t.x, t.y, v);
@@ -141,9 +129,9 @@ __device__ __forceinline__ void dot(float *d, uint2 x, uint2 y, uint2 w) {
 __global__ __launch_bounds__(128)
 void ProjectGate2Pair(const uint2 *__restrict__ input, half *__restrict__ output, uint8_t *const *table,
                       const S884RouteTile *tiles, const int *order) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && CUDART_VERSION >= 12000
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
     constexpr int K = 2048, N = 1024, Out = 512;
-    constexpr int Stride = PackedStride<K, false>;
+    constexpr int Stride = PackedStride<K>;
     constexpr int M = Rows / 16;
     const S884RouteTile job = tiles[blockIdx.y];
     if (!job.count) return;
@@ -165,7 +153,7 @@ void ProjectGate2Pair(const uint2 *__restrict__ input, half *__restrict__ output
     float acc[M][4][4] = {};
 #pragma unroll 4
     for (int pg = 0; pg < K / 32; ++pg) {
-        const uint4 v = LdCsU4(w + 32 * pg);
+        const uint4 v = S884LdCsU4(w + 32 * pg);
         const unsigned sf = LdCsU32(s + 16 * pg);
         uint2 x[M * 2];
 #pragma unroll
@@ -216,16 +204,14 @@ void ProjectGate2Pair(const uint2 *__restrict__ input, half *__restrict__ output
 #endif
 }
 
-// N-sliced L2-resident W2 projection (SliceCols = 256 -> 33.5 MiB at 65536 routes).
-// 4 warps/CTA (128 channels) stream one-shot weights with ld.global.cs, retain
-// compact mid (35.6 MiB) in L2 with evict_last, and write coalesced 16B vectors.
+// Four warps cover 128 output channels. Stream weights and retain the compact input in L2.
 template<int SliceCols>
 __global__ __launch_bounds__(128)
 void ProjectDownSlice(const uint2 *__restrict__ input, half *__restrict__ pSlice,
                       uint8_t *const *table, const S884RouteTile *tiles, int colTileStart) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && CUDART_VERSION >= 12000
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
     constexpr int K = 512, N = 2048;
-    constexpr int Stride = PackedStride<K, true>;
+    constexpr int Stride = PackedStride<K>;
     constexpr int M = Rows / 16;
     const S884RouteTile job = tiles[blockIdx.y];
     if (!job.count) return;
@@ -246,7 +232,7 @@ void ProjectDownSlice(const uint2 *__restrict__ input, half *__restrict__ pSlice
     float acc[M][4][4] = {};
 #pragma unroll 2
     for (int pg = 0; pg < K / 32; ++pg) {
-        const uint4 v = LdCsU4(w + 32 * pg);
+        const uint4 v = S884LdCsU4(w + 32 * pg);
         const unsigned sf = LdCsU32(s + 16 * pg);
         uint2 x[M * 2];
 #pragma unroll
@@ -271,92 +257,12 @@ void ProjectDownSlice(const uint2 *__restrict__ input, half *__restrict__ pSlice
             sOut[warp][r8][n * 4 + c4] = __floats2half2_rn(a[0] * scale, a[1] * scale);
         }
         __syncwarp();
-        const int wr = lane >> 2, wc = lane & 3;
-        const int dst = 8 * r + wr;
+        const int dst = 8 * r + r8;
         if (dst < job.count) {
-            const uint4 vec = reinterpret_cast<const uint4 *>(sOut[warp][wr])[wc];
-            reinterpret_cast<uint4 *>(pSlice)[size_t(job.start + dst) * (SliceCols / 8) + localColTile * 4 + wc] = vec;
+            const uint4 vec = reinterpret_cast<const uint4 *>(sOut[warp][r8])[c4];
+            reinterpret_cast<uint4 *>(pSlice)[size_t(job.start + dst) * (SliceCols / 8) + localColTile * 4 + c4] = vec;
         }
         __syncwarp();
-    }
-#endif
-}
-
-// Generic single-pass fallback (e.g. BF16 output or graph parallel-join path).
-template<bool Gate>
-__global__ void Project(const uint2 *input, half *output, uint8_t *const *table,
-                        const S884RouteTile *tiles, const int *order) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && CUDART_VERSION >= 12000
-    constexpr int K = Gate ? 2048 : 512;
-    constexpr int N = Gate ? 1024 : 2048;
-    constexpr int Out = Gate ? 512 : 2048;
-    constexpr int Stride = PackedStride<K, false>;
-    constexpr int M = Rows / 16;
-    const S884RouteTile job = tiles[blockIdx.y];
-    if (!job.count) return;
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const int side = Gate ? warp : 0;
-    const int col = blockIdx.x;
-    const int tile = col + side * (Out / 32);
-    const uint8_t *base = table[job.expert];
-    const auto *w = reinterpret_cast<const uint4 *>(base) + tile * K + lane;
-    const auto *s = reinterpret_cast<const unsigned *>(base + K * N / 2) + tile * (K / 2) + (lane >> 1);
-    const auto *g = reinterpret_cast<const float *>(base + K * N / 2 + K * N / 16);
-    const float multiplier = 8.f * g[tile];
-    int row[M * 2];
-#pragma unroll
-    for (int r = 0; r < M * 2; ++r) {
-        const int pos = job.start + min(8 * r + (lane >> 2), int(job.count) - 1);
-        row[r] = (Gate ? order[pos] : pos) * Stride;
-    }
-    float acc[M][4][4] = {};
-    constexpr int unrollK = Gate ? 2 : 1;
-#pragma unroll unrollK
-    for (int pg = 0; pg < K / 32; ++pg) {
-        const uint4 v = __ldg(w + 32 * pg);
-        const unsigned sf = __ldg(s + 16 * pg);
-        uint2 x[M * 2];
-#pragma unroll
-        for (int r = 0; r < M * 2; ++r)
-            x[r] = __ldg(input + row[r] + 4 * pg + (lane & 3));
-#pragma unroll
-        for (int n = 0; n < 4; ++n) {
-            unsigned word = n == 0 ? v.x : n == 1 ? v.y : n == 2 ? v.z : v.w;
-            uint2 b = expand(word, (sf >> (8 * n)) & 255);
-#pragma unroll
-            for (int r = 0; r < M; ++r) dot(acc[r][n], x[2 * r], x[2 * r + 1], b);
-        }
-    }
-    __shared__ float2 up[Gate ? Rows / 8 : 1][4][32];
-#pragma unroll
-    for (int r = 0; r < M * 2; ++r) {
-        const float scale = multiplier * *reinterpret_cast<const float *>(input + row[r] + K / 8);
-#pragma unroll
-        for (int n = 0; n < 4; ++n) {
-            float *a = acc[r / 2][n] + (r & 1) * 2;
-            a[0] *= scale;
-            a[1] *= scale;
-            if (side) up[r][n][lane] = make_float2(a[0], a[1]);
-        }
-    }
-    if constexpr (Gate) __syncthreads();
-    if (side) return;
-#pragma unroll
-    for (int r = 0; r < M * 2; ++r) {
-        int dst = 8 * r + (lane >> 2);
-#pragma unroll
-        for (int n = 0; n < 4; ++n) {
-            float *a = acc[r / 2][n] + (r & 1) * 2;
-            if constexpr (Gate) {
-                float2 u = up[r][n][lane];
-                a[0] = (a[0] / (1.f + __expf(-a[0]))) * u.x;
-                a[1] = (a[1] / (1.f + __expf(-a[1]))) * u.y;
-            }
-            if (dst < job.count)
-                reinterpret_cast<half2 *>(output)[size_t(job.start + dst) * (Out / 2) +
-                                                  col * 16 + n * 4 + (lane & 3)] =
-                    __floats2half2_rn(a[0], a[1]);
-        }
     }
 #endif
 }

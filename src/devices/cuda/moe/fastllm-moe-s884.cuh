@@ -254,56 +254,40 @@ __device__ __forceinline__ void S884StCsU4(uint4 *dst, uint4 v) {
 #endif
 }
 
-__device__ __forceinline__ void S884StCsF4(float4 *dst, float4 v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};"
-                 :: "l"(dst), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
-#else
-    *dst = v;
-#endif
-}
-
-// Consumes one N-sliced L2-resident W2 output [routes, SliceCols] in exact
-// fixed top-k order (100% bitwise identical to ReduceS884RoutesVec8).
-template<typename T, S884SharedAdd SharedMode, int SliceCols = 256, int RowsPerCta = 2>
-__global__ __launch_bounds__(RowsPerCta * (SliceCols / 8))
+// A warp reduces the eight routed experts for one 256-column slice in top-k order.
+constexpr int kS884SliceCols = 256;
+template<S884SharedAdd SharedMode>
+__global__ __launch_bounds__(64)
 void ReduceS884SliceVec8(const half * __restrict__ pSlice, const float * __restrict__ scores,
-                         const int * __restrict__ positions, T * __restrict__ output,
-                         int rows, int top, int hidden, int colStart,
+                         const int * __restrict__ positions, half * __restrict__ output,
+                         int rows, int hidden, int colStart,
                          const half * __restrict__ sharedDown = nullptr,
                          const half * __restrict__ sharedGate = nullptr,
                          const float * __restrict__ sharedFloat = nullptr) {
-    constexpr int ThrPerRow = SliceCols / 8;
+    constexpr int ThrPerRow = kS884SliceCols / 8, RowsPerCta = 2, top = 8;
+    static_assert(ThrPerRow == 32, "Each row must fit exactly one warp.");
     const int localRow = threadIdx.x / ThrPerRow;
     const int laneC = threadIdx.x % ThrPerRow;
     const int row = blockIdx.x * RowsPerCta + localRow;
-    __shared__ int sPos[RowsPerCta][8];
-    __shared__ float sScore[RowsPerCta][8];
+    __shared__ int sPos[RowsPerCta][top];
+    __shared__ float sScore[RowsPerCta][top];
     __shared__ float sSharedProb[RowsPerCta];
-    if (row < rows) {
-        if (laneC < top) {
-            const int route = row * top + laneC;
-            sPos[localRow][laneC] = positions[route];
-            sScore[localRow][laneC] = scores[route];
-        }
-        if constexpr (SharedMode == S884SharedAdd::GatedHalf) {
-            if (laneC == 0) {
-                sSharedProb[localRow] = float(1.0 / (1.0 + double(expf(-__half2float(sharedGate[row])))));
-            }
-        }
-    }
-    if constexpr (ThrPerRow == 32) {
-        __syncwarp();
-    } else {
-        __syncthreads();
-    }
     if (row >= rows) return;
+    if (laneC < top) {
+        const int route = row * top + laneC;
+        sPos[localRow][laneC] = positions[route];
+        sScore[localRow][laneC] = scores[route];
+    }
+    if constexpr (SharedMode == S884SharedAdd::GatedHalf) {
+        if (laneC == 0)
+            sSharedProb[localRow] = float(1.0 / (1.0 + double(expf(-__half2float(sharedGate[row])))));
+    }
+    __syncwarp();
     const uint4 *prod8 = reinterpret_cast<const uint4 *>(pSlice) + laneC;
     float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
     float s4 = 0.f, s5 = 0.f, s6 = 0.f, s7 = 0.f;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        if (j >= top) break;
+    for (int j = 0; j < top; ++j) {
         const float w = sScore[localRow][j];
         const uint4 raw = __ldg(prod8 + size_t(sPos[localRow][j]) * ThrPerRow);
         const half2 *h2 = reinterpret_cast<const half2 *>(&raw);
@@ -335,25 +319,13 @@ void ReduceS884SliceVec8(const half * __restrict__ pSlice, const float * __restr
         const float4 b = S884LdCsF4(sf4 + 1);
         s0 = AddS884HalfBranches(s0, a.x); s1 = AddS884HalfBranches(s1, a.y); s2 = AddS884HalfBranches(s2, a.z); s3 = AddS884HalfBranches(s3, a.w);
         s4 = AddS884HalfBranches(s4, b.x); s5 = AddS884HalfBranches(s5, b.y); s6 = AddS884HalfBranches(s6, b.z); s7 = AddS884HalfBranches(s7, b.w);
-    } else if constexpr (SharedMode == S884SharedAdd::Float) {
-        const float4 *sf4 = reinterpret_cast<const float4 *>(sharedFloat + outOff);
-        const float4 a = S884LdCsF4(sf4 + 0);
-        const float4 b = S884LdCsF4(sf4 + 1);
-        s0 += a.x; s1 += a.y; s2 += a.z; s3 += a.w;
-        s4 += b.x; s5 += b.y; s6 += b.z; s7 += b.w;
     }
-    if constexpr (std::is_same_v<T, half>) {
-        union { half2 h2[4]; uint4 u4; } pack;
-        pack.h2[0] = __float22half2_rn(make_float2(s0, s1));
-        pack.h2[1] = __float22half2_rn(make_float2(s2, s3));
-        pack.h2[2] = __float22half2_rn(make_float2(s4, s5));
-        pack.h2[3] = __float22half2_rn(make_float2(s6, s7));
-        S884StCsU4(reinterpret_cast<uint4 *>(output + outOff), pack.u4);
-    } else if constexpr (std::is_same_v<T, float>) {
-        float4 *dst4 = reinterpret_cast<float4 *>(output + outOff);
-        S884StCsF4(dst4 + 0, make_float4(s0, s1, s2, s3));
-        S884StCsF4(dst4 + 1, make_float4(s4, s5, s6, s7));
-    }
+    union { half2 h2[4]; uint4 u4; } pack;
+    pack.h2[0] = __float22half2_rn(make_float2(s0, s1));
+    pack.h2[1] = __float22half2_rn(make_float2(s2, s3));
+    pack.h2[2] = __float22half2_rn(make_float2(s4, s5));
+    pack.h2[3] = __float22half2_rn(make_float2(s6, s7));
+    S884StCsU4(reinterpret_cast<uint4 *>(output + outOff), pack.u4);
 }
 
 template<typename T>
@@ -1052,7 +1024,10 @@ static bool TryRunCudaSm70PackedMoe(const Data &input, const Data &indices, cons
         const int maxTiles = compact ? experts + (routes - 1) / 16 : 0;
         // One partially filled tile per expert at most. grid.y is limited to 65535.
 #if CUDART_VERSION >= 12000 && !defined(CUDA_NO_TENSOR_CORE)
-        const bool w4a8 = arch == 89 && rows >= 2048 &&
+        // The sliced W4A8 reduction requires a half output and no parallel join.
+        // All other cases keep the ordinary W4A16 projection and reduction.
+        const bool w4a8 = arch == 89 && indexedGate && rows >= 2048 && outputType == FLOAT16 &&
+            parallelJoinLayer < 0 && !sharedFloatAdd &&
             cuda::nvfp4_tma_moe::GetPrefillMode() == Nvfp4PrefillMode::W4A8;
 #else
         constexpr bool w4a8 = false;
@@ -1169,49 +1144,34 @@ static bool TryRunCudaSm70PackedMoe(const Data &input, const Data &indices, cons
                     gateInput, x, ids, offsets, positions, order);
                 sm89_w4a8::ProjectGate2Pair<<<dim3(inter / 64, tileCapacity), 128, 0, stream>>>(
                     x, a, table->gateWeights, tiles, gateIdxs);
-                if (parallelJoinLayer < 0 && (output.dataType == FLOAT16 || output.dataType == FLOAT32)) {
-                    // Compact out-of-place mid (544 B/row) + N-sliced W2 (256 cols = 512 B/row)
-                    // both reside in L2 inside the existing projected buffer p (4096 B/row).
-                    constexpr int kSliceCols = 256;
-                    auto *mid = reinterpret_cast<uint2 *>(p);
-                    const size_t midBytes = (size_t(routes) * sm89_w4a8::PackedStride<512, true> * sizeof(uint2) + 255u) & ~size_t(255u);
-                    half *pSlice = reinterpret_cast<half *>(reinterpret_cast<uint8_t *>(p) + midBytes);
-                    sm89_w4a8::Quantize<512, true><<<routes, 64, 0, stream>>>(a, mid);
-                    auto runSliceReduce = [&](auto *dst, int colStart) {
-                        using OutT = std::remove_pointer_t<decltype(dst)>;
-                        const int blocks = (rows + 1) / 2;
-                        if (shared && sharedGate) {
-                            ReduceS884SliceVec8<OutT, S884SharedAdd::GatedHalf, kSliceCols, 2><<<blocks, 64, 0, stream>>>(
-                                pSlice, mix, positions, dst, rows, top, hidden, colStart,
-                                static_cast<const half *>(shared->cudaData),
-                                static_cast<const half *>(sharedGate->cudaData), nullptr);
-                        } else if (shared && sharedFloatAdd) {
-                            ReduceS884SliceVec8<OutT, S884SharedAdd::Float, kSliceCols, 2><<<blocks, 64, 0, stream>>>(
-                                pSlice, mix, positions, dst, rows, top, hidden, colStart,
-                                nullptr, nullptr, static_cast<const float *>(shared->cudaData));
-                        } else if (shared) {
-                            ReduceS884SliceVec8<OutT, S884SharedAdd::Half, kSliceCols, 2><<<blocks, 64, 0, stream>>>(
-                                pSlice, mix, positions, dst, rows, top, hidden, colStart,
-                                nullptr, nullptr, static_cast<const float *>(shared->cudaData));
-                        } else {
-                            ReduceS884SliceVec8<OutT, S884SharedAdd::None, kSliceCols, 2><<<blocks, 64, 0, stream>>>(
-                                pSlice, mix, positions, dst, rows, top, hidden, colStart);
-                        }
-                    };
-                    for (int colStart = 0; colStart < hidden; colStart += kSliceCols) {
-                        sm89_w4a8::ProjectDownSlice<kSliceCols><<<dim3(kSliceCols / 128, tileCapacity), 128, 0, stream>>>(
-                            mid, pSlice, table->downWeights, tiles, colStart / 32);
-                        if (output.dataType == FLOAT16) runSliceReduce(static_cast<half *>(output.cudaData), colStart);
-                        else runSliceReduce(static_cast<float *>(output.cudaData), colStart);
+                // Reuse the projected buffer (4096 bytes per route) for the
+                // packed intermediate (544 bytes) and one down slice (512 bytes).
+                constexpr int cols = kS884SliceCols;
+                auto *mid = reinterpret_cast<uint2 *>(p);
+                const size_t midBytes = size_t(routes) * sm89_w4a8::PackedStride<512> * sizeof(uint2);
+                half *pSlice = reinterpret_cast<half *>(reinterpret_cast<uint8_t *>(p) + midBytes);
+                sm89_w4a8::Quantize<512><<<routes, 64, 0, stream>>>(a, mid);
+                auto *dst = static_cast<half *>(output.cudaData);
+                const int blocks = (rows + 1) / 2;
+                for (int col = 0; col < hidden; col += cols) {
+                    sm89_w4a8::ProjectDownSlice<cols><<<dim3(cols / 128, tileCapacity), 128, 0, stream>>>(
+                        mid, pSlice, table->downWeights, tiles, col / 32);
+                    if (shared && sharedGate) {
+                        ReduceS884SliceVec8<S884SharedAdd::GatedHalf><<<blocks, 64, 0, stream>>>(
+                            pSlice, mix, positions, dst, rows, hidden, col,
+                            static_cast<const half *>(shared->cudaData), static_cast<const half *>(sharedGate->cudaData));
+                    } else if (shared) {
+                        ReduceS884SliceVec8<S884SharedAdd::Half><<<blocks, 64, 0, stream>>>(
+                            pSlice, mix, positions, dst, rows, hidden, col,
+                            nullptr, nullptr, static_cast<const float *>(shared->cudaData));
+                    } else {
+                        ReduceS884SliceVec8<S884SharedAdd::None><<<blocks, 64, 0, stream>>>(
+                            pSlice, mix, positions, dst, rows, hidden, col);
                     }
-                    legacy_experts::check(cudaGetLastError());
-                    return true;
                 }
-                auto *mid = reinterpret_cast<uint2 *>(a);
-                sm89_w4a8::Quantize<512, false><<<routes, 64, 0, stream>>>(a, mid);
-                sm89_w4a8::Project<false><<<dim3(hidden / 32, tileCapacity), 32, 0, stream>>>(
-                    mid, p, table->downWeights, tiles, nullptr);
-            } else
+                legacy_experts::check(cudaGetLastError());
+                return true;
+            }
 #endif
             if (arch == 89) {
                 Sm89S884Prefill<true><<<dim3(inter / 32, tileCapacity), 256, 0, stream>>>(
