@@ -21,6 +21,7 @@
 #include <mutex>
 
 #include "fastllm-cuda.cuh"
+#include "linear/fastllm-linear-bias.cuh"
 #include "fastllm.h"
 #include <cuda_bf16.h>
 
@@ -616,19 +617,8 @@ bool FastllmCudaMatMulFloatGGUF(const fastllm::Data &input, fastllm::Data &weigh
         return FastllmCudaMatMulBFloat16(
             input, weight, bias, output, n, m, k);
     }
-    if (weight.cudaData == nullptr || weight.extraCudaData.size() == 0) {
-        float *cudaBiasData;
-        auto state = cudaMalloc(&cudaBiasData, k * sizeof(float));
-        if (bias.dims.size() > 0) {
-            state = cudaMemcpy(cudaBiasData, (uint8_t*)bias.cudaData, k * sizeof(float), cudaMemcpyDeviceToDevice);
-        } else {
-            state = cudaMemset(cudaBiasData, 0, k * sizeof(float));
-        }
-        checkCudaErrors("Error: CUDA error when moving bias to device!", state);
-        weight.extraCudaData.push_back((void*)cudaBiasData);
-    }
-
-    float *cudaBiasData = (float*)weight.extraCudaData[0];
+    fastllm::CudaLinearBias linearBias;
+    auto *cudaBiasData = linearBias.Get<float>(weight, bias, k);
 
     float *cudaInput = (float*)FastllmCudaPrepareInput(input);
     float *cudaOutput = (float*)FastllmCudaPrepareOutput(output);
@@ -641,7 +631,7 @@ bool FastllmCudaMatMulFloatGGUF(const fastllm::Data &input, fastllm::Data &weigh
 #if !defined(USE_ROCM)
     if (n >= 1 && n <= MMVQ_MAX_BATCH_SIZE &&
         TryDenseSoa32Project<float, float, 0, false>(cudaInput, weight, cudaOutput, n, m, k, stream)) {
-        if (bias.dims.size() > 0) {
+        if (cudaBiasData) {
             FastllmCudaBiasKernel <<< n, 256, 0, stream >>> (cudaOutput, cudaBiasData, k);
         }
         FastllmCudaFinishInput(input, cudaInput);
@@ -650,7 +640,7 @@ bool FastllmCudaMatMulFloatGGUF(const fastllm::Data &input, fastllm::Data &weigh
     }
     if (IsDenseSoa32Weight(weight, m, k)) {
         DenseSoa32DequantGemm<float>(cudaInput, weight, cudaOutput, n, m, k, stream, false);
-        if (bias.dims.size() > 0) {
+        if (cudaBiasData) {
             FastllmCudaBiasKernel <<< n, 256, 0, stream >>> (cudaOutput, cudaBiasData, k);
         }
         FastllmCudaFinishInput(input, cudaInput);
@@ -797,7 +787,7 @@ bool FastllmCudaMatMulFloatGGUF(const fastllm::Data &input, fastllm::Data &weigh
                 0, k, n, m, stream
         );
     }
-    if (bias.dims.size() > 0) {
+    if (cudaBiasData) {
         FastllmCudaBiasKernel <<< n, 256, 0, stream >>> (cudaOutput, cudaBiasData, k);
     }
 
@@ -1018,27 +1008,9 @@ bool FastllmCudaHalfMatMulGGUF(const fastllm::Data &input, fastllm::Data &weight
         return FastllmCudaHalfMatMulBFloat16(
             input, weight, bias, output, n, m, k);
     }
-    if (weight.cudaData == nullptr ||
-        (weight.extraCudaHalfData.size() == 0 && bias.dims.size() > 0)) {
-        half *cudaBiasData;
-        cudaError_t state = cudaSuccess;
-        state = cudaMalloc(&cudaBiasData, k * sizeof(half));
-        if (bias.dims.size() > 0) {
-            float *tempBiasData;
-            state = cudaMalloc(&tempBiasData, k * sizeof(float));
-            state = cudaMemcpy(tempBiasData, (uint8_t *) bias.cudaData, k * sizeof(float), cudaMemcpyDeviceToDevice);
-            int threadPerBlock = std::min(256, k);
-            FastllmCudaFloat2HalfKernel <<< (k - 1) / threadPerBlock + 1, threadPerBlock>>>(tempBiasData, cudaBiasData, k);
-            state = cudaFree(tempBiasData);
-        } else {
-            state = cudaMemset(cudaBiasData, 0, k * sizeof(half));
-        }
-        checkCudaErrors("Error: CUDA error when moving bias to device!", state);
-        weight.extraCudaHalfData.push_back((void *) cudaBiasData);
-    }
-
-    // float *cudaBiasData = (float*)weight.extraCudaData[0];
-    half *cudaBiasData = bias.dims.size() == 0 ? nullptr : (half *) weight.extraCudaHalfData[0];
+    fastllm::CudaLinearBias linearBias;
+    auto *cudaBiasData = linearBias.Get<half>(weight, bias, k);
+    cudaStream_t stream = cudaStreamPerThread;
     half *cudaInput = (half*)FastllmCudaPrepareInput(input);
     half *cudaOutput = (half*)FastllmCudaPrepareOutput(output);
     block_q8_1 * q8Input = nullptr;
@@ -1047,11 +1019,10 @@ bool FastllmCudaHalfMatMulGGUF(const fastllm::Data &input, fastllm::Data &weight
 
     const ggml_type ggufType = (ggml_type)weight.ggmlType;
     const bool prefillDequant = FastllmGGUFPrefillDequant(n) && ggml_get_to_fp16_cuda(ggufType);
-    cudaStream_t stream = cudaStreamPerThread;
 #if !defined(USE_ROCM)
     if (n >= 1 && n <= MMVQ_MAX_BATCH_SIZE &&
         TryDenseSoa32Project<half, half, 0, false>(cudaInput, weight, cudaOutput, n, m, k, stream)) {
-        if (bias.dims.size() > 0) {
+        if (cudaBiasData) {
             FastllmCudaBiasKernel <<< n, 256, 0, stream >>> (cudaOutput, cudaBiasData, k);
         }
         FastllmCudaFinishInput(input, cudaInput);
@@ -1060,7 +1031,7 @@ bool FastllmCudaHalfMatMulGGUF(const fastllm::Data &input, fastllm::Data &weight
     }
     if (IsDenseSoa32Weight(weight, m, k)) {
         DenseSoa32DequantGemm<half>(cudaInput, weight, cudaOutput, n, m, k, stream, prefillDequant);
-        if (bias.dims.size() > 0) {
+        if (cudaBiasData) {
             FastllmCudaBiasKernel <<< n, 256, 0, stream >>> (cudaOutput, cudaBiasData, k);
         }
         FastllmCudaFinishInput(input, cudaInput);
@@ -1142,7 +1113,7 @@ bool FastllmCudaHalfMatMulGGUF(const fastllm::Data &input, fastllm::Data &weight
                 0, k, n, m, stream
         );
     }
-    if (bias.dims.size() > 0) {
+    if (cudaBiasData) {
         FastllmCudaBiasKernel <<< n, 256, 0, stream >>> (cudaOutput, cudaBiasData, k);
     }
 
@@ -1924,26 +1895,9 @@ bool FastllmCudaBFloat16MatMulGGUF(const fastllm::Data &input, fastllm::Data &we
         return FastllmCudaBFloat16MatMulBFloat16(
             input, weight, bias, output, n, m, k);
     }
-    if (weight.cudaData == nullptr ||
-        (weight.extraCudaHalfData.size() == 0 && bias.dims.size() > 0)) {
-        __nv_bfloat16 *cudaBiasData;
-        cudaError_t state = cudaSuccess;
-        state = cudaMalloc(&cudaBiasData, k * sizeof(__nv_bfloat16));
-        if (bias.dims.size() > 0) {
-            float *tempBiasData;
-            state = cudaMalloc(&tempBiasData, k * sizeof(float));
-            state = cudaMemcpy(tempBiasData, (uint8_t *)bias.cudaData, k * sizeof(float), cudaMemcpyDeviceToDevice);
-            int threadPerBlock = std::min(256, k);
-            FastllmCudaFloat2Bf16Kernel <<<(k - 1) / threadPerBlock + 1, threadPerBlock>>>(tempBiasData, cudaBiasData, k);
-            state = cudaFree(tempBiasData);
-        } else {
-            state = cudaMemset(cudaBiasData, 0, k * sizeof(__nv_bfloat16));
-        }
-        checkCudaErrors("Error: CUDA error when moving bias (bf16) to device!", state);
-        weight.extraCudaHalfData.push_back((void *)cudaBiasData);
-    }
-
-    __nv_bfloat16 *cudaBiasData = bias.dims.size() == 0 ? nullptr : (__nv_bfloat16 *)weight.extraCudaHalfData[0];
+    fastllm::CudaLinearBias linearBias;
+    auto *cudaBiasData = linearBias.Get<__nv_bfloat16>(weight, bias, k);
+    cudaStream_t stream = cudaStreamPerThread;
     __nv_bfloat16 *cudaInput = (__nv_bfloat16 *)FastllmCudaPrepareInput(input);
     __nv_bfloat16 *cudaOutput = (__nv_bfloat16 *)FastllmCudaPrepareOutput(output);
     block_q8_1 *q8Input = nullptr;
@@ -1951,11 +1905,10 @@ bool FastllmCudaBFloat16MatMulGGUF(const fastllm::Data &input, fastllm::Data &we
     ggml_backend_cuda_context ctx;
 
     const ggml_type ggufType = (ggml_type)weight.ggmlType;
-    cudaStream_t stream = cudaStreamPerThread;
 #if !defined(USE_ROCM)
     if (n >= 1 && n <= MMVQ_MAX_BATCH_SIZE &&
         TryDenseSoa32Project<__nv_bfloat16, __nv_bfloat16, 0, false>(cudaInput, weight, cudaOutput, n, m, k, stream)) {
-        if (bias.dims.size() > 0) {
+        if (cudaBiasData) {
             FastllmCudaBiasKernel <<<n, 256, 0, stream>>>(cudaOutput, cudaBiasData, k);
         }
         FastllmCudaFinishInput(input, cudaInput);
@@ -1964,7 +1917,7 @@ bool FastllmCudaBFloat16MatMulGGUF(const fastllm::Data &input, fastllm::Data &we
     }
     if (IsDenseSoa32Weight(weight, m, k)) {
         DenseSoa32DequantGemm<__nv_bfloat16>(cudaInput, weight, cudaOutput, n, m, k, stream, false);
-        if (bias.dims.size() > 0) {
+        if (cudaBiasData) {
             FastllmCudaBiasKernel <<<n, 256, 0, stream>>>(cudaOutput, cudaBiasData, k);
         }
         FastllmCudaFinishInput(input, cudaInput);
@@ -2040,7 +1993,7 @@ bool FastllmCudaBFloat16MatMulGGUF(const fastllm::Data &input, fastllm::Data &we
         );
     }
 
-    if (bias.dims.size() > 0) {
+    if (cudaBiasData) {
         FastllmCudaBiasKernel <<<n, 256, 0, stream>>>(cudaOutput, cudaBiasData, k);
     }
 

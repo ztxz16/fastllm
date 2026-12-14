@@ -5,6 +5,7 @@
 
 #include "devices/cuda/fastllm-cuda-pdl.cuh"
 #include "fastllm-cuda.cuh"
+#include "fastllm-linear-bias.cuh"
 #ifndef USE_ROCM
 #include "../sm75-weight-layout.cuh"
 #endif
@@ -1028,71 +1029,11 @@ __global__ void FastllmGemvFp32Fp32KernelForBf16(float *A, float *B, float *C, f
         }
 
         if (tid == 0) {
-            C[p] = sdata[0] + bias[p];
+            C[p] = sdata[0] + (bias ? bias[p] : 0.0f);
         }
         __syncthreads();
     }
 }
-
-static void FastllmCudaBF16EnsureBiasOnDevice(fastllm::Data &weight, const fastllm::Data &bias, int k) {
-    if (weight.cudaData == nullptr || weight.extraCudaData.size() == 0) {
-        cudaError_t state = cudaSuccess;
-        float *cudaBiasData;
-        state = cudaMalloc(&cudaBiasData, k * sizeof(float));
-        if (bias.dims.size() > 0) {
-            state = cudaMemcpy(cudaBiasData, (uint8_t *)bias.cudaData, k * sizeof(float), cudaMemcpyDeviceToDevice);
-        } else {
-            state = cudaMemset(cudaBiasData, 0, k * sizeof(float));
-        }
-        checkCudaErrors("Error: CUDA error when moving bias to device!", state);
-        weight.extraCudaData.push_back((void *)cudaBiasData);
-    }
-}
-
-static void FastllmCudaBF16EnsureBiasBf16OnDevice(fastllm::Data &weight, const fastllm::Data &bias, int k) {
-    if (weight.cudaData == nullptr || weight.extraCudaData.size() < 2) {
-        __nv_bfloat16 *cudaBiasData;
-        cudaError_t state = cudaSuccess;
-        state = cudaMalloc(&cudaBiasData, k * sizeof(__nv_bfloat16));
-        if (bias.dims.size() > 0) {
-            float *tempBiasData;
-            state = cudaMalloc(&tempBiasData, k * sizeof(float));
-            state = cudaMemcpy(tempBiasData, (uint8_t *)bias.cudaData, k * sizeof(float), cudaMemcpyDeviceToDevice);
-            int threadPerBlock = std::min(256, k);
-            FastllmCudaFloat2Bf16Kernel <<<(k - 1) / threadPerBlock + 1, threadPerBlock>>>(tempBiasData, cudaBiasData, k);
-            state = cudaFree(tempBiasData);
-        } else {
-            state = cudaMemset(cudaBiasData, 0, k * sizeof(__nv_bfloat16));
-        }
-        checkCudaErrors("Error: CUDA error when moving bias (bf16) to device!", state);
-        if (weight.extraCudaData.size() < 2)
-            weight.extraCudaData.push_back((void *)cudaBiasData);
-        else
-            weight.extraCudaData[1] = (void *)cudaBiasData;
-    }
-}
-
-// Half (FP16) bias for FP16×BF16 matmul output
-static void FastllmCudaBF16EnsureBiasHalfOnDevice(fastllm::Data &weight, const fastllm::Data &bias, int k) {
-    if (weight.cudaData == nullptr || (bias.dims.size() > 0 && weight.extraCudaHalfData.size() == 0)) {
-        half *cudaBiasData;
-        cudaError_t state = cudaSuccess;
-        state = cudaMalloc(&cudaBiasData, k * sizeof(half));
-        if (bias.dims.size() > 0) {
-            float *tempBiasData;
-            state = cudaMalloc(&tempBiasData, k * sizeof(float));
-            state = cudaMemcpy(tempBiasData, (uint8_t *)bias.cudaData, k * sizeof(float), cudaMemcpyDeviceToDevice);
-            int threadPerBlock = std::min(256, k);
-            FastllmCudaFloat2HalfKernel <<<(k - 1) / threadPerBlock + 1, threadPerBlock>>>(tempBiasData, cudaBiasData, k);
-            state = cudaFree(tempBiasData);
-        } else {
-            state = cudaMemset(cudaBiasData, 0, k * sizeof(half));
-        }
-        checkCudaErrors("Error: CUDA error when moving bias (half for FP16×BF16) to device!", state);
-        weight.extraCudaHalfData.push_back((void *)cudaBiasData);
-    }
-}
-
 
 // BF16 warp-row GEMV, multi-projection and fused HyperRead.
 
@@ -2831,14 +2772,8 @@ void LaunchFastllmGemmBf16Bf16(__nv_bfloat16 *input, __nv_bfloat16 *weight, __nv
 }
 
 bool FastllmCudaMatMulBFloat16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
-    // CPU MoE experts can be uploaded to a different GPU on the next request.
-    // A cached zero bias belongs to the previous GPU; the bias-free kernel
-    // needs no allocation and must not dereference that device's pointer.
-    float *cudaBiasData = nullptr;
-    if (!bias.dims.empty()) {
-        FastllmCudaBF16EnsureBiasOnDevice(weight, bias, k);
-        cudaBiasData = (float *)weight.extraCudaData[0];
-    }
+    fastllm::CudaLinearBias linearBias;
+    auto *cudaBiasData = linearBias.Get<float>(weight, bias, k);
     float *cudaInput = (float *)FastllmCudaPrepareInput(input);
     float *cudaOutput = (float *)FastllmCudaPrepareOutput(output);
 
@@ -2874,8 +2809,8 @@ bool FastllmCudaMatMulBFloat16(const fastllm::Data &input, fastllm::Data &weight
         }
 
         FastllmCudaFree(cudaBf16Input);
-        if (bias.dims.size() > 0) {
-            FastllmCudaBiasKernel <<<n, 256>>>(cudaOutput, (float *)weight.extraCudaData[0], k);
+        if (cudaBiasData) {
+            FastllmCudaBiasKernel <<<n, 256>>>(cudaOutput, cudaBiasData, k);
         }
     }
 
@@ -2886,16 +2821,10 @@ bool FastllmCudaMatMulBFloat16(const fastllm::Data &input, fastllm::Data &weight
 
 // FP16 input × BF16 weight -> FP16 output
 bool FastllmCudaHalfMatMulBFloat16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
-    // Temporary weight views have no persistent bias cache. Bias-free
-    // projections must not allocate zero buffers, especially during capture.
-    if (!bias.dims.empty()) {
-        FastllmCudaBF16EnsureBiasOnDevice(weight, bias, k);
-        FastllmCudaBF16EnsureBiasHalfOnDevice(weight, bias, k);
-    }
-
+    fastllm::CudaLinearBias linearBias;
+    auto *cudaBiasData = linearBias.Get<half>(weight, bias, k);
     half *cudaInput = (half *)FastllmCudaPrepareInput(input);
     half *cudaOutput = (half *)FastllmCudaPrepareOutput(output);
-    half *cudaBiasData = bias.dims.size() == 0 ? nullptr : (half *)weight.extraCudaHalfData[0];
     __nv_bfloat16 *weightPtr = (__nv_bfloat16 *)weight.cudaData;
 
     bool exactRows = n > 1 &&
@@ -2960,8 +2889,7 @@ bool FastllmCudaHalfMatMulBFloat16(const fastllm::Data &input, fastllm::Data &we
         FastllmCudaFloat2HalfKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock >>>(cudaFp32Output, cudaOutput, len);
         FastllmCudaFree(cudaFp32Output);
 #endif
-        if (bias.dims.size() > 0) {
-            half *cudaBiasData = (half*)weight.extraCudaHalfData[0];
+        if (cudaBiasData) {
             FastllmCudaBiasKernel <<< n, 256 >>> (cudaOutput, cudaBiasData, k);
         }
 
@@ -3007,8 +2935,7 @@ bool FastllmCudaHalfMatMulBFloat16(const fastllm::Data &input, fastllm::Data &we
         threadPerBlock = std::min(256, len);
         FastllmCudaBF162HalfKernel <<<(len - 1) / threadPerBlock + 1, threadPerBlock>>>(cudaBF16Output, cudaOutput, len);
 
-        if (bias.dims.size() > 0) {
-            half *cudaBiasData = (half*)weight.extraCudaHalfData[0];
+        if (cudaBiasData) {
             FastllmCudaBiasKernel <<< n, 256 >>> (cudaOutput, cudaBiasData, k);
         }
 
@@ -3222,16 +3149,10 @@ static bool TryFastllmCudaBf16SmallTC(
 #endif
 
 bool FastllmCudaBFloat16MatMulBFloat16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
-    // Temporary weight views have no persistent bias cache. Bias-free
-    // projections must not allocate zero buffers, especially during capture.
-    if (!bias.dims.empty()) {
-        FastllmCudaBF16EnsureBiasOnDevice(weight, bias, k);
-        FastllmCudaBF16EnsureBiasBf16OnDevice(weight, bias, k);
-    }
-
+    fastllm::CudaLinearBias linearBias;
+    auto *cudaBiasData = linearBias.Get<__nv_bfloat16>(weight, bias, k);
     __nv_bfloat16 *cudaInput = (__nv_bfloat16 *)FastllmCudaPrepareInput(input);
     __nv_bfloat16 *cudaOutput = (__nv_bfloat16 *)FastllmCudaPrepareOutput(output);
-    __nv_bfloat16 *cudaBiasData = bias.dims.size() == 0 ? nullptr : (__nv_bfloat16 *)weight.extraCudaData[1];
     __nv_bfloat16 *weightPtr = (__nv_bfloat16 *)weight.cudaData;
 
     if (n >= 8 && m >= 1024 && FastllmCudaNvfp4Scope::IsBatched() &&
@@ -3274,7 +3195,7 @@ bool FastllmCudaBFloat16MatMulBFloat16(const fastllm::Data &input, fastllm::Data
                              ((reinterpret_cast<uintptr_t>(cudaInput) | reinterpret_cast<uintptr_t>(weightPtr)) & 15) == 0))) {
         LaunchFastllmGemmBf16Bf16(cudaInput, weightPtr, cudaOutput, nullptr, n, m, k);
         // Match the GEMM branch: round the dot product before adding bias.
-        if (bias.dims.size() > 0) {
+        if (cudaBiasData) {
             FastllmCudaBiasKernel <<<n, 256>>>(cudaOutput, cudaBiasData, k);
         }
     } else {
@@ -3312,7 +3233,7 @@ bool FastllmCudaBFloat16MatMulBFloat16(const fastllm::Data &input, fastllm::Data
             }
         }
 
-        if (bias.dims.size() > 0) {
+        if (cudaBiasData) {
             FastllmCudaBiasKernel <<<n, 256>>>(cudaOutput, cudaBiasData, k);
         }
     }
@@ -3324,9 +3245,8 @@ bool FastllmCudaBFloat16MatMulBFloat16(const fastllm::Data &input, fastllm::Data
 
 // BF16 input × FP32 weight -> BF16 output
 bool FastllmCudaBFloat16MatMulFloat32(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
-    FastllmCudaBF16EnsureBiasOnDevice(weight, bias, k);
-
-    float *cudaBiasData = (float *)weight.extraCudaData[0];
+    fastllm::CudaLinearBias linearBias;
+    auto *cudaBiasData = linearBias.Get<float>(weight, bias, k);
     float *cudaInput = (float *)FastllmCudaMalloc(input.Count(0) * sizeof(float));
     float *cudaOutput = (float *)FastllmCudaMalloc(output.Count(0) * sizeof(float));
     int inputLen = input.Count(0);
@@ -3348,14 +3268,13 @@ bool FastllmCudaBFloat16MatMulFloat32(const fastllm::Data &input, fastllm::Data 
                               k, ComputeType, static_cast<cublasGemmAlgo_t>(CUBLAS_GEMM_DEFAULT));
         if (status != CUBLAS_STATUS_SUCCESS) {
             printf("Error: cublas error.\n");
-            throw("cublas error");
             FastllmCudaFree(cudaInput);
             FastllmCudaFree(cudaOutput);
-            exit(0);
+            throw("cublas error");
         }
 
-        if (bias.dims.size() > 0) {
-            FastllmCudaBiasKernel <<< n, 256 >>> (cudaOutput, (float *)weight.extraCudaData[0], k);
+        if (cudaBiasData) {
+            FastllmCudaBiasKernel <<< n, 256 >>> (cudaOutput, cudaBiasData, k);
         }
     } else {
         FastllmGemvFp32Fp32KernelForBf16<256, 1> <<< k, 256 >>>(cudaInput, (float *)weight.cudaData, cudaOutput, cudaBiasData, m, k);
