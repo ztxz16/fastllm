@@ -14013,8 +14013,13 @@ namespace fastllm {
             throw;
         }
         ClearWarmupCache(cache);
-        PreCaptureServingGraphs();
 #ifdef USE_CUDA
+        // Native MTP on TP shares capture scratch across shapes. Pinning even
+        // one oversized prefill block there forces long prompts to allocate
+        // again. Consolidate the idle warmup blocks before capture on each rank.
+        const bool reservePrefillFirst = threadTpState && !threadTpState->ranks.empty() &&
+            threadTpState->ranks.front()->UsesNativeMtpServingGraphs();
+        if (!reservePrefillFirst) PreCaptureServingGraphs();
         // Exchange routes vary between chunks. Reuse unpinned warmup storage
         // for the resulting expert shapes once decode graphs own their buffers.
         if ((executionMode == ExecutionMode::Gpu || BatchGraph::StagedDecode(*this)) && !GetKVCacheInCPU()) {
@@ -14040,6 +14045,7 @@ namespace fastllm {
                 retain(*this);
             }
         }
+        if (reservePrefillFirst) PreCaptureServingGraphs();
 #endif
         if (!threadTpState && threadTpRank < 0 && GetMoeCpuCacheBytes() &&
             std::any_of(weights.begin(), weights.end(), [](const auto &layer) {

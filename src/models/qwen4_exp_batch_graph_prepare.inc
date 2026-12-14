@@ -110,8 +110,13 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
     g.device = device; g.recorder.device = device;
     const int64_t plannedRows = servingCache ? int64_t(maxBatch) * (1LL + servingCache->verifyLookahead) : 0;
     const bool stagedVerify = attentionDpRank < 0 && packedVerify && (threadTpRank >= 0 || fullHybridGraph);
-    g.reuseLayerScratch = indirectVerify && (embedTokens || localHybridVerify || stagedVerify) && !draft && hasDFlash &&
-        plannedRows > 0 && plannedRows <= INT_MAX && count * hidden.front()->dims[1] <= size_t(plannedRows);
+    // Native MTP consumes the final residual before the next target batch.
+    // Its draft graph has a separate lifetime and must not borrow this storage.
+    const bool wholeVerify = packedVerify && firstLayer == 0 && endLayer == block_cnt;
+    const bool nativeVerify = wholeVerify && attentionDpRank < 0 && UsesNativeMtpServingGraphs();
+    g.reuseLayerScratch = indirectVerify && (embedTokens || localHybridVerify || stagedVerify) && !draft &&
+        (hasDFlash || nativeVerify) && plannedRows > 0 && plannedRows <= INT_MAX &&
+        count * hidden.front()->dims[1] <= size_t(plannedRows);
     g.firstLayer = firstLayer; g.endLayer = endLayer;
     std::vector<uint64_t> signature;
     signature.reserve(160);
@@ -153,8 +158,8 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
     // A split target can retain its first group's records until after the second
     // launch. Such graphs keep their records private. Whole targets can reuse
     // them once the preceding requests' asynchronous commit streams are done.
-    const bool shareRecords = g.reuseLayerScratch && servingCache->graphBatchStride == 1 &&
-        packedVerify && firstLayer == 0 && endLayer == block_cnt;
+    const bool shareRecords = g.reuseLayerScratch && wholeVerify &&
+        (nativeVerify || servingCache->graphBatchStride == 1);
     bool pleHistoryCurrent = true;
     if (g.reuseLayerScratch) {
         const int laneRows = hidden.front()->dims[1];
@@ -252,16 +257,18 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
                         Data &updTarget = deferLinear
                             ? state.deferredLinearUpdates[graph.verification.usedDeferredLinearSlot][layer]
                             : graph.verification.linearUpdates[layer];
-                        auto bindRecord = [&](Data &view, Data &slab, DataType type, int width) {
-                            const std::vector<int> dims{1, a.rows, width};
-                            if (!g.reuseLayerScratch) return prepareGraphWs(view, type, dims);
-                            return TargetWorkspace::Bind(view, slab, type, device, recordRows, int(i) * a.rows, dims);
+                        auto bindRecord = [&](Data &view, Data *slab, DataType type, const std::vector<int> &dims) {
+                            if (!g.reuseLayerScratch || !slab) return prepareGraphWs(view, type, dims);
+                            return TargetWorkspace::Bind(view, *slab, type, device, recordRows, int(i) * a.rows, dims);
                         };
                         auto &slabs = shareRecords ? g.targetWorkspace->records[layer] : g.layers[layer].records;
-                        if (!bindRecord(graph.verification.linearConvInputs[layer], slabs.conv, dataType, gdnConvChannels) ||
-                            !bindRecord(graph.verification.linearAlphas[layer], slabs.alpha, dataType, num_v_heads) ||
-                            !bindRecord(graph.verification.linearBetas[layer], slabs.beta, dataType, num_v_heads) ||
-                            !prepareGraphWs(updTarget, FLOAT32,
+                        // Deferred GDN updates must survive the next verification.
+                        Data *updates = shareRecords && !deferLinear ? &slabs.updates : nullptr;
+                        auto &v = graph.verification;
+                        if (!bindRecord(v.linearConvInputs[layer], &slabs.conv, dataType, {1, a.rows, gdnConvChannels}) ||
+                            !bindRecord(v.linearAlphas[layer], &slabs.alpha, dataType, {1, a.rows, num_v_heads}) ||
+                            !bindRecord(v.linearBetas[layer], &slabs.beta, dataType, {1, a.rows, num_v_heads}) ||
+                            !bindRecord(updTarget, updates, FLOAT32,
                                 {1, a.rows, num_v_heads, head_k_dim + head_v_dim + 1})) return false;
                     }
                 } else {

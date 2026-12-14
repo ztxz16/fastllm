@@ -44,7 +44,7 @@ struct Qwen4ExpModel::BatchGraph {
     }
     // Per-rank target batches execute serially. Verification records have
     // additional asynchronous readers; DFlash features remain graph-owned.
-    struct Records { Data conv, alpha, beta, rawKeys; };
+    struct Records { Data conv, alpha, beta, rawKeys, updates; };
     struct SamplerWorkspace {
         Data scratch, candidates;
         int reservedRows = 0;
@@ -87,8 +87,13 @@ struct Qwen4ExpModel::BatchGraph {
 
         static bool Bind(Data &view, Data &owner, DataType dtype, int device,
                          int maxRows, int start, const std::vector<int> &dims) {
-            const int width = dims.back(), rows = dims[dims.size() - 2];
-            if (width <= 0 || rows <= 0 || start < 0 || rows > maxRows - start) return false;
+            // [rows, width], [1, rows, width] or [1, rows, heads, width] for GDN.
+            if (dims.size() < 2 || dims.size() > 4 || (dims.size() > 2 && dims.front() != 1)) return false;
+            const int rows = dims[dims.size() == 2 ? 0 : 1];
+            const int64_t elements = int64_t(dims.back()) * (dims.size() == 4 ? dims[2] : 1);
+            if (elements <= 0 || elements > INT_MAX) return false;
+            const int width = int(elements);
+            if (rows <= 0 || start < 0 || rows > maxRows - start) return false;
             if (!owner.cudaData && !qwen4::PrepareOutput(owner, dtype, {maxRows, width}, device)) return false;
             // Never grow or move storage referenced by an existing graph.
             if (owner.dims[0] != maxRows || owner.dims[1] != width || owner.dataType != dtype) return false;
