@@ -4040,7 +4040,9 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
     auto &mlpInjection = localInjection; auto &mlpOutput = localOutput;
     auto &multiHidden = localMultiHidden; auto &logits = localLogits;
 #endif
-    PrepareMtpDraftLmHeadWeight();
+    if (!threadTpOwner) PrepareMtpDraftSubsetHead();
+    const bool useSubset = !threadTpOwner && !mtpDraftSubsetIds.empty();
+    if (!useSubset) PrepareMtpDraftLmHeadWeight();
     HybridMoeDecodeGroup expertStep;
 #ifdef USE_CUDA
     if (graph && graph->complete) {
@@ -4231,7 +4233,7 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
             sampleHidden, nullptr, FLOAT32, hcCount, rms_norm_eps, graph->device, false))
 #endif
         HyperRead(afterAttention, mixer, sampleHidden, nullptr, &mlpOutput, &mlpInjection, &multiHidden);
-    ProjectMtpDraftLogits(sampleHidden, false, logits);
+    ProjectMtpDraftLogits(sampleHidden, useSubset, logits);
     };
 #ifdef USE_CUDA
     if (graph) { graph->Dense(2, tail); graph->Seal("draft", rows); } else
@@ -4276,6 +4278,7 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
         TopK(row, top, 1); top.ToDevice(CPU);
         auto *values = reinterpret_cast<float*>(top.cpuData);
         result[i] = int(values[0] + 1e-3f);
+        if (useSubset) result[i] = mtpDraftSubsetIds.at(result[i]);
         if (mtp.proposalMinProbability > 0.f) probabilities[i] = Qwen4TopProbability(row, values[1]);
     }
 #ifdef USE_CUDA

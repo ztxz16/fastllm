@@ -140,6 +140,14 @@ template<int Peers> struct DraftFeedback {
     int position;
     int length;
 };
+struct DraftSubsetRow {
+    const float *logits;
+    const int *rows;
+    __device__ __forceinline__ float operator[](size_t id) const {
+        const int row = rows[id];
+        return row >= 0 ? logits[row] : -INFINITY;
+    }
+};
 template<int Peers> struct DraftShardRow {
     const float *shards[Peers];
     int start[Peers];
@@ -174,14 +182,18 @@ __global__ void DraftKernel(Source logits, float *saved, Partial *partials,
         values[i] = x;
         if (id < vocab) savedRow[id] = x;
         local.max = fmaxf(local.max, x);
-        float score = x + Gumbel(randoms[i]);
-        if (id < vocab && Better(score, id, local.best, local.token)) {
-            local.best = score; local.token = id;
+        if (id < vocab && x > -INFINITY) {
+            float score = x + Gumbel(randoms[i]);
+            if (Better(score, id, local.best, local.token)) {
+                local.best = score; local.token = id;
+            }
         }
     }
-    #pragma unroll
-    for (int i = 0; i < 4; ++i)
-        if (isfinite(local.max)) local.sum += expf(values[i] - local.max);
+    if (isfinite(local.max)) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+            if (values[i] > -INFINITY) local.sum += expf(values[i] - local.max);
+    }
     __shared__ Partial shared[Threads];
     Partial reduced = Reduce(local, shared);
     if (tid == 0) partials[(size_t)row * blocks + tile] = reduced;
@@ -643,6 +655,21 @@ void FastllmCudaMtpGraphReject(const float *p, const float *q, const int *tokens
     FinishResidualKernel<<<batch, Threads, 0, cudaStreamPerThread>>>(partials, result, drafts, batch, blocks, counter);
 }
 
+bool FastllmCudaMtpSampleDraftSubset(const float *logits, const int *rows, int vocab,
+        float temperature, const FastllmMtpDraftOutput &out) {
+    if (!logits || !rows || !out.logits || !out.logsumexp || !out.token ||
+        !(temperature > 0.f) || !std::isfinite(temperature) || vocab <= 0) return false;
+    auto &ws = GetWorkspace();
+    const int blocks = (vocab + Tile - 1) / Tile;
+    if (!ws.Prepare(blocks, 0)) return false;
+    DraftKernel<false><<<blocks, Threads, 0, cudaStreamPerThread>>>(
+        DraftSubsetRow{logits, rows}, out.logits, ws.partials, nullptr,
+        temperature, vocab, blocks, ws.seed, ws.counter);
+    FinishDraftKernel<false><<<1, Threads, 0, cudaStreamPerThread>>>(
+        ws.partials, out.logsumexp, out.token, out.floatToken, blocks, ws.counter, nullptr, out.peakProbability);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 bool FastllmCudaMtpSampleDraftLogits(const float *logits, float *saved, float *lse,
         int *output, float *floatOutput, const float *temperatures, int batch, int vocab, float *peakProbability) {
     if (!logits || !saved || !lse || !output || !temperatures || batch <= 0 || vocab <= 0) return false;
@@ -1070,6 +1097,365 @@ bool FastllmCudaMtpRejectionFromProbsBatch(const float *p,
 }
 
 namespace {
+constexpr int FastVerifyTileSize = 4096;
+constexpr int FastVerifyMaxTiles = 256;
+constexpr int FastVerifyMaxRows = 9;
+constexpr int FastVerifyCandK = 32;
+
+struct FastCand {
+    float score;
+    int token;
+};
+struct FastTileMeta {
+    float maxVal;
+    float sumExp;
+    int overflow;
+};
+struct FastVerifyParams {
+    float invT[FastVerifyMaxRows];
+    int topK[FastVerifyMaxRows];
+    float topP[FastVerifyMaxRows];
+};
+
+__device__ __forceinline__ bool FastCandBetter(const FastCand &a, const FastCand &b) {
+    return a.score > b.score || (a.score == b.score && a.token < b.token);
+}
+
+__device__ __forceinline__ float FastWarpReduceSum(float v) {
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d);
+    return v;
+}
+
+__device__ __forceinline__ float FastWarpReduceMax(float v) {
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, d));
+    return v;
+}
+
+__global__ __launch_bounds__(256)
+void MtpFastTopKMassKernel(const float * __restrict__ logits, FastVerifyParams params,
+        int vocab, int tiles, FastTileMeta * __restrict__ tileMeta, FastCand * __restrict__ tileCands) {
+    const int tile = blockIdx.x;
+    const int row = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int start = tile * FastVerifyTileSize;
+    const int end = min(start + FastVerifyTileSize, vocab);
+    const float invT = params.invT[row];
+    const float *rowLogits = logits + size_t(row) * vocab;
+    const bool aligned4 = ((reinterpret_cast<uintptr_t>(rowLogits) & 15u) == 0u);
+
+    float v[16];
+    FastCand best{-INFINITY, INT_MAX};
+    bool bad = false;
+
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const int base = start + g * 1024 + tid * 4;
+        if (aligned4 && base + 3 < end) {
+            const float4 q = *reinterpret_cast<const float4 *>(rowLogits + base);
+            const float arr[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float x = arr[j] * invT;
+                if (isnan(x) || (isinf(x) && x > 0.f)) bad = true;
+                v[g * 4 + j] = x;
+                const FastCand c{x, base + j};
+                if (FastCandBetter(c, best)) best = c;
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int idx = base + j;
+                float x = -INFINITY;
+                if (idx < end) {
+                    x = rowLogits[idx] * invT;
+                    if (isnan(x) || (isinf(x) && x > 0.f)) bad = true;
+                    const FastCand c{x, idx};
+                    if (FastCandBetter(c, best)) best = c;
+                }
+                v[g * 4 + j] = x;
+            }
+        }
+    }
+
+    __shared__ float sWarpMax[8];
+    __shared__ FastCand sWarp4[8];
+    __shared__ FastCand sCand[256];
+    __shared__ float sWarpSum[8];
+    __shared__ int sCount;
+    __shared__ int sBad;
+
+    if (tid == 0) { sCount = 0; sBad = 0; }
+    if (bad) atomicOr(&sBad, 1);
+
+    // Find top-4 thread-maxes per warp in registers (4 x 5 shuffles, 0 barriers).
+    // Across 8 warps, min_w(warp_4th) is guaranteed <= the tile's 32nd-largest element.
+    FastCand cur = best;
+    FastCand w4{-INFINITY, INT_MAX};
+#pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        FastCand m = cur;
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            const float os = __shfl_xor_sync(0xffffffffu, m.score, d);
+            const int ot = __shfl_xor_sync(0xffffffffu, m.token, d);
+            if (FastCandBetter({os, ot}, m)) m = {os, ot};
+        }
+        if (it == 0 && lane == 0) sWarpMax[warp] = m.score;
+        w4 = m;
+        if (cur.token == m.token) cur = {-INFINITY, INT_MAX};
+    }
+    if (lane == 0) sWarp4[warp] = w4;
+    __syncthreads();
+
+    if (sBad) {
+        if (tid == 0) tileMeta[row * tiles + tile] = {-INFINITY, 0.f, 1};
+        return;
+    }
+
+    float blockMax = sWarpMax[0];
+    FastCand thresh = sWarp4[0];
+#pragma unroll
+    for (int w = 1; w < 8; ++w) {
+        blockMax = fmaxf(blockMax, sWarpMax[w]);
+        if (isfinite(sWarp4[w].score) && (!isfinite(thresh.score) || FastCandBetter(thresh, sWarp4[w]))) {
+            thresh = sWarp4[w];
+        }
+    }
+
+    float tsum = 0.f;
+    const bool finiteMax = isfinite(blockMax);
+#pragma unroll
+    for (int m = 0; m < 16; ++m) {
+        const int idx = start + (m >> 2) * 1024 + tid * 4 + (m & 3);
+        if (idx < end) {
+            const float vm = v[m];
+            if (finiteMax && vm > -INFINITY) tsum += expf(vm - blockMax);
+            const FastCand c{vm, idx};
+            if (FastCandBetter(c, thresh) || (c.score == thresh.score && c.token == thresh.token)) {
+                const int pos = atomicAdd(&sCount, 1);
+                if (pos < 256) sCand[pos] = c;
+            }
+        }
+    }
+    tsum = FastWarpReduceSum(tsum);
+    if (lane == 0) sWarpSum[warp] = tsum;
+    __syncthreads();
+
+    const int count = sCount;
+    if (count > 256) {
+        if (tid == 0) tileMeta[row * tiles + tile] = {blockMax, 0.f, 1};
+        return;
+    }
+    if (tid == 0) {
+        float bs = 0.f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) bs += sWarpSum[w];
+        tileMeta[row * tiles + tile] = {blockMax, bs, 0};
+    }
+
+    FastCand *dst = tileCands + (size_t(row) * tiles + tile) * FastVerifyCandK;
+    if (tid < count) {
+        const FastCand mine = sCand[tid];
+        int rank = 0;
+        for (int j = 0; j < count; ++j) {
+            rank += FastCandBetter(sCand[j], mine);
+        }
+        if (rank < FastVerifyCandK) dst[rank] = mine;
+    } else if (tid < FastVerifyCandK) {
+        dst[tid] = {-INFINITY, INT_MAX};
+    }
+}
+
+template<bool Probability>
+__global__ __launch_bounds__(256)
+void MtpFastVerifyCandidatesKernel(
+        const FastTileMeta * __restrict__ tileMeta,
+        const FastCand * __restrict__ tileCands,
+        const FastllmMtpProposalView * __restrict__ proposals,
+        FastVerifyParams params, int drafts, int vocab, int tiles,
+        unsigned long long seed, unsigned long long * __restrict__ counter,
+        int * __restrict__ results) {
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rows = drafts + 1;
+    const FastllmMtpProposalView prop = proposals[0];
+    const unsigned long long round = *counter;
+
+    // 8 warps process up to 8 rows completely in parallel (9th row loops on warp 0).
+    __shared__ FastCand sTop[8][FastVerifyCandK];
+    __shared__ int sFallback;
+    __shared__ int sRowAccept[FastVerifyMaxRows];
+    __shared__ int sRowDraft[FastVerifyMaxRows];
+    __shared__ int sRowResidual[FastVerifyMaxRows];
+
+    if (tid == 0) sFallback = 0;
+    __syncthreads();
+
+    for (int row = warp; row < rows; row += 8) {
+        int ov = 0;
+        float rMax = -INFINITY;
+        for (int t = lane; t < tiles; t += 32) {
+            const FastTileMeta m = tileMeta[row * tiles + t];
+            ov |= m.overflow;
+            rMax = fmaxf(rMax, m.maxVal);
+        }
+        if (__any_sync(0xffffffffu, ov != 0)) {
+            if (lane == 0) atomicOr(&sFallback, 1);
+            continue;
+        }
+        const float rowMax = FastWarpReduceMax(rMax);
+        float rSum = 0.f;
+        if (isfinite(rowMax)) {
+            for (int t = lane; t < tiles; t += 32) {
+                const FastTileMeta m = tileMeta[row * tiles + t];
+                if (m.sumExp > 0.f && isfinite(m.maxVal)) rSum += m.sumExp * expf(m.maxVal - rowMax);
+            }
+        }
+        const float rowTotal = FastWarpReduceSum(rSum);
+        if (!isfinite(rowTotal) || !(rowTotal > 0.f)) {
+            if (lane == 0) atomicOr(&sFallback, 1);
+            continue;
+        }
+
+        // Exact overflow-free warp-register bitonic top-32 merge across all sorted tile top-32s.
+        const FastCand *rowCands = tileCands + size_t(row) * tiles * FastVerifyCandK;
+        FastCand top = rowCands[lane];
+        for (int t = 1; t < tiles; ++t) {
+            const FastCand cutoff = {__shfl_sync(0xffffffffu, top.score, 31),
+                                     __shfl_sync(0xffffffffu, top.token, 31)};
+            if (tileMeta[row * tiles + t].maxVal < cutoff.score) continue;
+            const FastCand cand = rowCands[t * FastVerifyCandK + lane];
+            if (!__any_sync(0xffffffffu, FastCandBetter(cand, cutoff))) continue;
+            // Reverse sorted cand -> (top, bRev) is a 64-element bitonic sequence.
+            const FastCand bRev = {__shfl_sync(0xffffffffu, cand.score, 31 - lane),
+                                   __shfl_sync(0xffffffffu, cand.token, 31 - lane)};
+            if (FastCandBetter(bRev, top)) top = bRev;
+            // 5-stage 32-element bitonic sort -> exact descending top-32.
+#pragma unroll
+            for (int d = 16; d > 0; d >>= 1) {
+                const FastCand other = {__shfl_xor_sync(0xffffffffu, top.score, d),
+                                        __shfl_xor_sync(0xffffffffu, top.token, d)};
+                const bool takeMax = ((lane & d) == 0);
+                const bool otherBetter = FastCandBetter(other, top);
+                if (takeMax ? otherBetter : !otherBetter) top = other;
+            }
+        }
+        sTop[warp][lane] = top;
+        __syncwarp();
+
+        const FastCand c = sTop[warp][lane];
+        const float maximum = sTop[warp][0].score;
+        const int topK = params.topK[row];
+        const float topP = params.topP[row];
+        const float weight = (c.token < vocab && isfinite(c.score)) ? expf(c.score - maximum) : 0.f;
+        float prefix = weight;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const float add = __shfl_up_sync(0xffffffffu, prefix, off);
+            if (lane >= off) prefix += add;
+        }
+        const unsigned mask = __ballot_sync(0xffffffffu, prefix >= topP * rowTotal);
+        const int keep = mask ? min(topK, __ffs(mask)) : topK;
+        const bool near = topP < 1.f && lane < topK - 1 && fabsf(prefix - topP * rowTotal) < 2.e-6f * rowTotal;
+        const bool tie = (keep < 32 && sTop[warp][keep - 1].score - sTop[warp][keep].score < 2.e-6f);
+        const bool badCand = (keep <= 0 || sTop[warp][keep - 1].token >= vocab);
+        if (__any_sync(0xffffffffu, near) || tie || badCand) {
+            if (lane == 0) atomicOr(&sFallback, 1);
+            continue;
+        }
+
+        const float norm = __shfl_sync(0xffffffffu, prefix, keep - 1);
+        const float pLane = (lane < keep && norm > 0.f) ? (weight / norm) : 0.f;
+        const float logp = (lane < keep && pLane > 0.f) ? logf(pLane) : -INFINITY;
+        const bool bonus = (row == drafts);
+        const int draft = bonus ? -1 : prop.tokens[row];
+        bool accept = false;
+        float resScore = logp;
+        if (!bonus) {
+            if constexpr (Probability) {
+                const float qProb = (lane < keep && c.token < vocab)
+                    ? prop.logits[size_t(row) * vocab + c.token] : 0.f;
+                if (lane < keep && c.token == draft && draft >= 0 && draft < vocab) {
+                    curandStatePhilox4_32_10_t rng;
+                    InitSmallAcceptanceRng(rng, seed, 0, drafts, round);
+                    float u = 0.f;
+                    for (int s = 0; s <= row; ++s) u = Uniform(curand(&rng));
+                    accept = pLane > 0.f && (pLane >= qProb || (pLane == 1.f && isfinite(qProb)) ||
+                                             u * qProb < pLane);
+                }
+                resScore = (lane < keep) ? logf(fmaxf(pLane - qProb, 0.f)) : -INFINITY;
+            } else {
+                const float qRaw = (lane < keep && c.token < vocab)
+                    ? prop.logits[size_t(row) * vocab + c.token] : -INFINITY;
+                const float logq = (lane < keep && isfinite(qRaw)) ? (qRaw - prop.logsumexp[row]) : -INFINITY;
+                if (lane < keep && c.token == draft && draft >= 0 && draft < vocab) {
+                    curandStatePhilox4_32_10_t rng;
+                    InitSmallAcceptanceRng(rng, seed, 0, drafts, round);
+                    float u = 0.f;
+                    for (int s = 0; s <= row; ++s) u = Uniform(curand(&rng));
+                    const float logu = logf(u);
+                    accept = pLane > 0.f && (logp >= logq || logu < logp - logq);
+                }
+                if (lane < keep && isfinite(logp)) {
+                    if (!isfinite(logq)) {
+                        resScore = logp;
+                    } else {
+                        const float delta = logq - logp;
+                        resScore = delta < 0.f ? logp + logf(-expm1f(delta)) : -INFINITY;
+                    }
+                } else {
+                    resScore = -INFINITY;
+                }
+            }
+        }
+        const bool rowAccepted = __any_sync(0xffffffffu, accept);
+        curandStatePhilox4_32_10_t rng;
+        curand_init(seed ^ 0x9e3779b97f4a7c15ULL, lane + row * 32, round * 4, &rng);
+        float gScore = isfinite(resScore) ? (resScore + Gumbel(curand(&rng))) : -INFINITY;
+        int gTok = c.token;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float os = __shfl_down_sync(0xffffffffu, gScore, off);
+            const int ot = __shfl_down_sync(0xffffffffu, gTok, off);
+            if (Better(os, ot, gScore, gTok)) {
+                gScore = os;
+                gTok = ot;
+            }
+        }
+        if (lane == 0) {
+            sRowAccept[row] = rowAccepted ? 1 : 0;
+            sRowDraft[row] = draft;
+            sRowResidual[row] = isfinite(gScore) ? gTok : -1;
+        }
+    }
+
+    __syncthreads();
+    if (tid == 0) {
+        if (sFallback) {
+            results[drafts + 1] = -2;
+            return;
+        }
+        int accepted = 0;
+        while (accepted < drafts && sRowAccept[accepted]) {
+            results[accepted] = sRowDraft[accepted];
+            ++accepted;
+        }
+        if (sRowResidual[accepted] < 0 || sRowResidual[accepted] >= vocab) {
+            results[drafts + 1] = -2;
+            return;
+        }
+        results[accepted] = sRowResidual[accepted];
+        for (int i = accepted + 1; i <= drafts; ++i) results[i] = -1;
+        results[drafts + 1] = accepted;
+        ++*counter;
+    }
+}
+
 struct VerifierShape {
     int device, batch, drafts, vocab;
     bool probabilities;
@@ -1083,6 +1469,14 @@ struct VerifierState {
     VerifierShape shape;
     Workspace ws;
     void *distribution = nullptr;
+    FastTileMeta *fastMeta = nullptr;
+    FastCand *fastCands = nullptr;
+    int fastTiles = 0;
+    bool useFastTopK = false;
+    FastVerifyParams fastParams{};
+    std::vector<float> savedTemps;
+    std::vector<int> savedTopKs;
+    std::vector<float> savedTopPs;
     cudaEvent_t done = nullptr;
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t exec = nullptr;
@@ -1102,15 +1496,45 @@ struct VerifierState {
         ResetGraph();
         if (done) cudaEventDestroy(done);
         cudaFreeHost(pinnedProposals);
+        cudaFree(fastMeta);
+        cudaFree(fastCands);
         FastllmCudaMtpDestroyTargetDistribution(distribution);
         cudaSetDevice(previous);
     }
-    bool Prepare(const FastllmMtpProposalView *views) {
-        const int blocks = (shape.vocab + Tile - 1) / Tile;
-        const size_t descriptorBytes = size_t(shape.batch) * sizeof(*views);
+    static bool CanUseFastTopK(const VerifierShape &s, const int *topKs) {
+        if (s.batch != 1 || s.drafts < 1 || s.drafts > 8 || s.vocab < 64) return false;
+        const int tiles = (s.vocab + FastVerifyTileSize - 1) / FastVerifyTileSize;
+        if (tiles < 1 || tiles > FastVerifyMaxTiles) return false;
+        const int rows = s.drafts + 1;
+        for (int r = 0; r < rows; ++r) {
+            if (topKs[r] < 1 || topKs[r] >= FastVerifyCandK || topKs[r] >= s.vocab) return false;
+        }
+        return true;
+    }
+    bool PrepareDense() {
         if (!distribution) distribution = FastllmCudaMtpCreateTargetDistribution(
             shape.batch * (shape.drafts + 1), shape.vocab);
-        if (!distribution || !ws.Prepare(size_t(shape.batch) * blocks,
+        return distribution != nullptr;
+    }
+    bool PrepareFast() {
+        const int rows = shape.drafts + 1;
+        const int tiles = (shape.vocab + FastVerifyTileSize - 1) / FastVerifyTileSize;
+        if (!fastMeta && cudaMalloc(&fastMeta, size_t(rows) * tiles * sizeof(FastTileMeta)) != cudaSuccess)
+            return false;
+        if (!fastCands && cudaMalloc(&fastCands, size_t(rows) * tiles * FastVerifyCandK * sizeof(FastCand)) != cudaSuccess)
+            return false;
+        fastTiles = tiles;
+        return true;
+    }
+    bool Prepare(const FastllmMtpProposalView *views, bool wantFast) {
+        const int blocks = (shape.vocab + Tile - 1) / Tile;
+        const size_t descriptorBytes = size_t(shape.batch) * sizeof(*views);
+        if (wantFast) {
+            if (!PrepareFast()) return false;
+        } else {
+            if (!PrepareDense()) return false;
+        }
+        if (!ws.Prepare(size_t(shape.batch) * blocks,
                 size_t(shape.batch) * (shape.drafts + 2))) return false;
         if (!done && cudaEventCreateWithFlags(&done, cudaEventDisableTiming) != cudaSuccess) return false;
         if (!pinnedProposals && cudaMallocHost(&pinnedProposals, descriptorBytes) != cudaSuccess) return false;
@@ -1132,7 +1556,25 @@ struct VerifierState {
         }
         return true;
     }
-    bool Run(float *logits) {
+    bool RunFast(float *logits) {
+        const int drafts = shape.drafts, rows = drafts + 1, vocab = shape.vocab;
+        auto *views = static_cast<const FastllmMtpProposalView *>(ws.descriptors);
+        MtpFastTopKMassKernel<<<dim3(fastTiles, rows), 256, 0, cudaStreamPerThread>>>(
+            logits, fastParams, vocab, fastTiles, fastMeta, fastCands);
+        if (shape.probabilities) {
+            MtpFastVerifyCandidatesKernel<true><<<1, 256, 0, cudaStreamPerThread>>>(
+                fastMeta, fastCands, views, fastParams, drafts, vocab, fastTiles,
+                ws.seed, ws.counter, ws.results);
+        } else {
+            MtpFastVerifyCandidatesKernel<false><<<1, 256, 0, cudaStreamPerThread>>>(
+                fastMeta, fastCands, views, fastParams, drafts, vocab, fastTiles,
+                ws.seed, ws.counter, ws.results);
+        }
+        return cudaGetLastError() == cudaSuccess && cudaMemcpyAsync(ws.hostResults,
+            ws.results, size_t(drafts + 2) * sizeof(int), cudaMemcpyDeviceToHost,
+            cudaStreamPerThread) == cudaSuccess;
+    }
+    bool RunDense(float *logits) {
         float *p = nullptr;
         if (!FastllmCudaMtpNormalizeTargetDistribution(distribution, logits, &p)) return false;
         const int batch = shape.batch, drafts = shape.drafts, vocab = shape.vocab;
@@ -1154,6 +1596,9 @@ struct VerifierState {
         return cudaGetLastError() == cudaSuccess && cudaMemcpyAsync(ws.hostResults,
             ws.results, size_t(batch) * (drafts + 2) * sizeof(int), cudaMemcpyDeviceToHost,
             cudaStreamPerThread) == cudaSuccess;
+    }
+    bool Run(float *logits) {
+        return useFastTopK ? RunFast(logits) : RunDense(logits);
     }
 };
 struct VerifierPlan {
@@ -1196,7 +1641,8 @@ static bool MtpVerifierEnqueue(void *opaque, float *logits,
     if (plan.active) return false;
     for (int b = 0; b < batch; ++b)
         if (!proposals[b].logits || (!probabilities && !proposals[b].logsumexp) || !proposals[b].tokens) return false;
-    for (int row = 0; row < batch * (drafts + 1); ++row)
+    const int totalRows = batch * (drafts + 1);
+    for (int row = 0; row < totalRows; ++row)
         if (!std::isfinite(temperatures[row]) || temperatures[row] <= 0 ||
             !std::isfinite(topPs[row]) || topPs[row] <= 0 || topPs[row] > 1) return false;
     int device; if (cudaGetDevice(&device) != cudaSuccess) return false;
@@ -1206,13 +1652,35 @@ static bool MtpVerifierEnqueue(void *opaque, float *logits,
     if (!owned) owned.reset(new VerifierState(shape));
     auto &state = *owned;
     state.lastUse = ++plan.clock;
-    bool changed = false;
+    const bool wantFast = VerifierState::CanUseFastTopK(shape, topKs);
+    bool changed = (state.useFastTopK != wantFast);
     auto fail = [&] { cudaStreamSynchronize(cudaStreamPerThread); return false; };
-    if (!state.Prepare(proposals) || !FastllmCudaMtpPrepareTargetDistribution(
-            state.distribution, temperatures, topKs, topPs, &changed)) return fail();
+    if (!state.Prepare(proposals, wantFast)) return fail();
+    state.useFastTopK = wantFast;
+    if (wantFast) {
+        if (state.savedTemps.size() != size_t(totalRows) ||
+            !std::equal(state.savedTemps.begin(), state.savedTemps.end(), temperatures) ||
+            !std::equal(state.savedTopKs.begin(), state.savedTopKs.end(), topKs) ||
+            !std::equal(state.savedTopPs.begin(), state.savedTopPs.end(), topPs)) {
+            changed = true;
+            state.savedTemps.assign(temperatures, temperatures + totalRows);
+            state.savedTopKs.assign(topKs, topKs + totalRows);
+            state.savedTopPs.assign(topPs, topPs + totalRows);
+            for (int r = 0; r < totalRows; ++r) {
+                state.fastParams.invT[r] = 1.0f / temperatures[r];
+                state.fastParams.topK[r] = topKs[r];
+                state.fastParams.topP[r] = topPs[r];
+            }
+        }
+    } else {
+        bool distChanged = false;
+        if (!FastllmCudaMtpPrepareTargetDistribution(
+                state.distribution, temperatures, topKs, topPs, &distChanged)) return fail();
+        changed |= distChanged;
+    }
     if (changed) state.ResetGraph();
     if (state.boundLogits != logits) {
-        if (state.exec && !FastllmCudaMtpRebindTargetDistribution(state.graph, state.exec, logits))
+        if (state.exec && (state.useFastTopK || !FastllmCudaMtpRebindTargetDistribution(state.graph, state.exec, logits)))
             state.ResetGraph();
         state.boundLogits = logits;
     }
@@ -1259,10 +1727,22 @@ bool FastllmCudaMtpVerifierResolve(void *opaque, int *output, int *accepted) {
     int previous; cudaGetDevice(&previous);
     cudaSetDevice(state.shape.device);
     const cudaError_t completed = cudaEventSynchronize(state.done);
-    cudaSetDevice(previous);
-    if (completed != cudaSuccess) return false;
-    state.pending = false; plan.active = nullptr;
     const int batch = state.shape.batch, drafts = state.shape.drafts;
+    if (completed == cudaSuccess && state.useFastTopK && state.ws.hostResults[drafts + 1] == -2) {
+        bool distChanged = false;
+        const bool ok = state.PrepareDense() &&
+            FastllmCudaMtpPrepareTargetDistribution(state.distribution,
+                state.savedTemps.data(), state.savedTopKs.data(), state.savedTopPs.data(), &distChanged) &&
+            state.RunDense(state.boundLogits) &&
+            cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess;
+        cudaSetDevice(previous);
+        state.pending = false; plan.active = nullptr;
+        if (!ok) return false;
+    } else {
+        cudaSetDevice(previous);
+        if (completed != cudaSuccess) return false;
+        state.pending = false; plan.active = nullptr;
+    }
     std::copy_n(state.ws.hostResults, size_t(batch) * (drafts + 1), output);
     std::copy_n(state.ws.hostResults + size_t(batch) * (drafts + 1), batch, accepted);
     for (int b = 0; b < batch; ++b) {

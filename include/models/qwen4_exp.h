@@ -725,6 +725,7 @@ namespace fastllm {
         // bandwidth-bound draft head scans in half on supported CUDA models.
         Data mtpDraftLmHeadWeight;
         Data mtpDraftSubsetHead;
+        Data mtpDraftSubsetRows;
         std::vector<int> mtpDraftSubsetIds;
         int mtpDraftSubsetOffset = 0;
         bool mtpDraftSubsetAttempted = false;

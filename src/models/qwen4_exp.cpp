@@ -3286,6 +3286,15 @@ namespace fastllm {
                 prepare(*tp.ranks[rank], range.first, range.second, {tp.devices[rank]});
             }
         } else {
+            // The proposal sampler runs in target token order, including the
+            // omitted tokens with zero mass. Do not compact the verifier.
+            mtpDraftSubsetRows.dataType = INT32;
+            mtpDraftSubsetRows.Resize({head.dims[0]});
+            mtpDraftSubsetRows.Allocate(false);
+            auto *rows = reinterpret_cast<int *>(mtpDraftSubsetRows.cpuData);
+            std::fill_n(rows, head.dims[0], -1);
+            for (int i = 0; i < int(ids.size()); ++i) rows[ids[i]] = i;
+            mtpDraftSubsetRows.ToDevice(CUDA, head.dataDeviceIds);
             prepare(*this, 0, ids.size(), head.dataDeviceIds);
         }
         mtpDraftSubsetAttempted = true;
@@ -7211,14 +7220,20 @@ namespace fastllm {
         AssertInFastLLM(!deviceSampling || sampledTokenOffset == slot,
                         "Qwen4-Exp MTP proposal slot is out of sync.");
         AssertInFastLLM(logits.dataDevice == CUDA && logits.cudaData,
-                        "Qwen4-Exp sampled MTP proposals require full CUDA logits.");
+                        "Qwen4-Exp sampled MTP proposals require CUDA logits.");
         const int device = logits.dataDeviceIds.empty() ? FastllmCudaGetDevice() : logits.dataDeviceIds.front();
         Qwen4CudaDeviceGuard guard({device});
-        const int vocab = logits.dims.back();
-        const auto out = state.PrepareDraftOutput(vocab, device, peak);
-        AssertInFastLLM(FastllmCudaMtpSampleDraftLogits(static_cast<const float*>(logits.cudaData),
-            out.logits, out.logsumexp, out.token, embeddingToken ? embeddingToken : out.floatToken,
-            &state.proposalTemperature, 1, vocab, out.peakProbability),
+        const bool subset = !threadTpOwner && mtpDraftSubsetRows.cudaData;
+        const int vocab = subset ? mtpDraftSubsetRows.dims[0] : logits.dims.back();
+        auto out = state.PrepareDraftOutput(vocab, device, peak);
+        if (embeddingToken) out.floatToken = embeddingToken;
+        const float *values = static_cast<const float *>(logits.cudaData);
+        AssertInFastLLM(subset
+            ? (logits.dims.back() == int(mtpDraftSubsetIds.size()) &&
+               FastllmCudaMtpSampleDraftSubset(values, static_cast<const int *>(mtpDraftSubsetRows.cudaData),
+                                               vocab, state.proposalTemperature, out))
+            : FastllmCudaMtpSampleDraftLogits(values, out.logits, out.logsumexp, out.token, out.floatToken,
+                                              &state.proposalTemperature, 1, vocab, out.peakProbability),
             "Qwen4-Exp MTP proposal sampling failed.");
         ++state.proposalCount;
         if (deviceSampling) return -1;
@@ -7438,7 +7453,7 @@ namespace fastllm {
                 state.attentionState.indexerTailPositionTensors[block_cnt]->cudaData, oldTail * sizeof(float)),
                 "Qwen4 draft QSA snapshot failed");
         }
-        const bool subset = !deviceSampling && !state.sampleProposal;
+        const bool subset = state.sampleProposal ? !threadTpOwner : !deviceSampling;
         if (subset) PrepareMtpDraftSubsetHead();
         const bool useSubset = subset && !mtpDraftSubsetIds.empty();
         if (!useSubset) PrepareMtpDraftLmHeadWeight();
@@ -7957,11 +7972,10 @@ namespace fastllm {
             layerPrefix + "mlp_hyper_connection.";
         const std::string finalPrefix = "mtp.hyper_connection_mixer.";
         const bool graphAfterMoe = hybridDraftGraph && draftGraphSegment != nullptr;
-        // Subset proposal probabilities are normalized over that subset. The
-        // greedy target verifier remains authoritative. Sampled speculation and
-        // device-chained proposals keep the original full-vocabulary path.
-        const bool subsetEligible = (threadTpRank < 0 || !mtpDraftSubsetIds.empty()) && sampleToken &&
-            !state.sampleProposal && !deviceSampling;
+        // The local sampler expands proposal scores back to target token ids.
+        // TP sampling and device-chained greedy top-1 still need the full head.
+        const bool subsetEligible = sampleToken && (state.sampleProposal
+            ? !threadTpOwner : (!deviceSampling && (threadTpRank < 0 || !mtpDraftSubsetIds.empty())));
         if (subsetEligible) PrepareMtpDraftSubsetHead();
         const bool useDraftSubset = subsetEligible && !mtpDraftSubsetIds.empty();
         auto mapDraftToken = [&](int token) {

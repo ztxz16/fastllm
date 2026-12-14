@@ -11,6 +11,7 @@
 #include "json11.hpp"
 #ifdef USE_CUDA
 #include "devices/cuda/fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-cuda-mtp.cuh"
 #include "devices/cuda/fastllm-cuda-graph-workspace.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
 #endif
@@ -1123,7 +1124,7 @@ struct Qwen4GGUFTestAccess {
         const size_t rowBytes = ggml_row_size(type, width);
         for (size_t row = 0; row < ids.size(); ++row)
             Check(std::memcmp(copied.data() + row * rowBytes,
-                original.data() + size_t(ids[row]) * rowBytes, rowBytes) == 0, "draft row selection corrupted Q8 bytes");
+                original.data() + size_t(ids[row]) * rowBytes, rowBytes) == 0, "draft row selection corrupted GGUF bytes");
         static_cast<Executor *>(GetExecutor())->SetFirstDevice("cuda");
         std::vector<float> x(width);
         for (int i = 0; i < width; ++i) x[i] = float(i % 23 - 11) / 31;
@@ -1137,6 +1138,41 @@ struct Qwen4GGUFTestAccess {
             Check(std::isfinite(b) && std::abs(a - b) <= 1e-5f * (1 + std::abs(a)),
                 "draft subset logits differ from corresponding target rows");
         }
+        // Non-greedy rejection sampling consumes log q indexed by target id.
+        // Use a deliberately scrambled map and an empty second sampling tile.
+        constexpr int padded = 4096;
+        Data map(INT32, {padded}), token(INT32, {1});
+        map.Allocate(); token.Allocate();
+        int *rows = reinterpret_cast<int *>(map.cpuData);
+        std::fill_n(rows, padded, -1);
+        FastllmCudaCopyFromDeviceToHost(rows, model.mtpDraftSubsetRows.cudaData, vocab * sizeof(int));
+        std::vector<float> scores(ids.size());
+        for (size_t i = 0; i < ids.size(); ++i) scores[i] = float(i) * 0.25f;
+        Data logits(FLOAT32, {int(ids.size())}, scores);
+        Data saved(FLOAT32, {padded + 2}, std::vector<float>(padded + 2));
+        for (Data *v : {&map, &logits, &token, &saved}) v->ToDevice(CUDA, std::vector<int>{0});
+        auto *q = static_cast<float *>(saved.cudaData);
+        Check(FastllmCudaMtpSampleDraftSubset(static_cast<float *>(logits.cudaData),
+                static_cast<int *>(map.cudaData), padded, 0.5f,
+                {q, q + padded, static_cast<int *>(token.cudaData), nullptr, q + padded + 1}),
+              "draft subset sampling failed");
+        saved.ToDevice(CPU); token.ToDevice(CPU);
+        q = reinterpret_cast<float *>(saved.cpuData);
+        double sum = 0;
+        for (int id = 0; id < padded; ++id) {
+            const auto it = std::find(ids.begin(), ids.end(), id);
+            if (it == ids.end()) {
+                Check(std::isinf(q[id]) && q[id] < 0, "excluded token has proposal mass");
+            } else {
+                Check(q[id] == 2 * scores[it - ids.begin()], "draft logit mapped to wrong token");
+                sum += std::exp(double(q[id]));
+            }
+        }
+        const int sampled = *reinterpret_cast<int *>(token.cpuData);
+        Check(std::find(ids.begin(), ids.end(), sampled) != ids.end(), "sampled outside draft vocabulary");
+        Check(std::abs(q[padded] - std::log(sum)) < 1e-5 &&
+              std::abs(q[padded + 1] - std::exp(2 * scores.back()) / sum) < 1e-5,
+              "wrong draft subset normalizer or peak probability");
         for (const auto &invalid : {std::vector<int32_t>{3,3}, std::vector<int32_t>{-1}, std::vector<int32_t>{64}}) {
             write(invalid); model.mtpDraftSubsetAttempted = false;
             bool rejected = false;

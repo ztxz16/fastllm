@@ -111,6 +111,11 @@ bool FastllmCudaMtpSampleDraftShards(const FastllmMtpDraftShard *shards, int cou
 // outputs stay on the current CUDA stream; the caller owns their lifetime.
 // Warm the maximum batch/vocabulary before capturing this primitive in a graph;
 // captured graphs require its per-worker scratch addresses to remain stable.
+// Compact draft head, full-vocabulary proposal for exact residual sampling.
+// rows[token] is the compact row or -1 if the draft cannot propose that token.
+bool FastllmCudaMtpSampleDraftSubset(const float *logits, const int *rows, int vocab,
+    float temperature, const FastllmMtpDraftOutput &out);
+
 bool FastllmCudaMtpSampleDraftLogits(const float *logits, float *proposalLogits,
     float *proposalLogsumexp, int *output, float *floatOutput,
     const float *temperatures, int batch, int vocab, float *peakProbability = nullptr);
