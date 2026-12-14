@@ -3342,14 +3342,18 @@ static void AppendAwqPairedDecodeScalesAndZeros(
     }
 }
 
-struct AwqMarlinRouteStorage {
+struct AwqMarlinRouteBuffers {
     int32_t *sortedTokenIds = nullptr;
     int32_t *gateExpertIds = nullptr;
     int32_t *downExpertIds = nullptr;
     int32_t *numTokensPadded = nullptr;
+};
+
+struct AwqMarlinRouteStorage : AwqMarlinRouteBuffers {
     size_t routeCapacity = 0;
     int gateBlock = 0;
     int downBlock = 0;
+    std::atomic<bool> capturedInGraph{false};
 };
 
 struct AwqMarlinLayerCache {
@@ -3379,6 +3383,7 @@ struct AwqMarlinLayerCache {
     int32_t *expertStarts = nullptr;
     AwqMarlinRouteStorage smallRoutes;
     AwqMarlinRouteStorage largeRoutes;
+    std::vector<AwqMarlinRouteBuffers> retiredRoutes;
 
     int *workspace = nullptr;
     float *temporaryOutput = nullptr;
@@ -3443,18 +3448,90 @@ static thread_local std::map<
     const fastllm::Data *, std::weak_ptr<AwqMarlinLayerCache>>
     awqLayerCacheFront;
 
+static void ReleaseAwqRouteBuffers(AwqMarlinRouteBuffers &buffers) {
+    ReleaseDirect(buffers.sortedTokenIds);
+    ReleaseDirect(buffers.gateExpertIds);
+    ReleaseDirect(buffers.downExpertIds);
+    ReleaseDirect(buffers.numTokensPadded);
+    buffers.sortedTokenIds = nullptr;
+    buffers.gateExpertIds = nullptr;
+    buffers.downExpertIds = nullptr;
+    buffers.numTokensPadded = nullptr;
+}
+
 static void ReleaseAwqRouteStorage(AwqMarlinRouteStorage &storage) {
-    ReleaseDirect(storage.sortedTokenIds);
-    ReleaseDirect(storage.gateExpertIds);
-    ReleaseDirect(storage.downExpertIds);
-    ReleaseDirect(storage.numTokensPadded);
-    storage.sortedTokenIds = nullptr;
-    storage.gateExpertIds = nullptr;
-    storage.downExpertIds = nullptr;
-    storage.numTokensPadded = nullptr;
+    ReleaseAwqRouteBuffers(storage);
     storage.routeCapacity = 0;
     storage.gateBlock = 0;
     storage.downBlock = 0;
+    storage.capturedInGraph.store(false, std::memory_order_release);
+}
+
+static bool ReplaceAwqRouteStorage(
+        AwqMarlinRouteStorage &storage,
+        std::vector<AwqMarlinRouteBuffers> &retiredRoutes,
+        int experts, size_t routeCapacity, bool smallBatch,
+        int gateBlock, int downBlock, bool padPerSmallRoute) {
+    if (cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess) {
+        return false;
+    }
+    size_t paddedCapacity =
+        routeCapacity + (size_t)experts * (gateBlock - 1);
+    if (smallBatch && padPerSmallRoute) {
+        // Deterministic small-batch metadata can assign one padded block per
+        // route. Reserve for every route admitted by this reusable storage,
+        // even when there are few experts or top-k is larger than in Naive.
+        paddedCapacity = std::max(paddedCapacity, routeCapacity * gateBlock);
+    }
+    size_t gateBlocks = (paddedCapacity + gateBlock - 1) / gateBlock;
+    size_t downBlocks = (paddedCapacity + downBlock - 1) / downBlock;
+    AwqMarlinRouteBuffers next;
+    next.sortedTokenIds = (int32_t *)AllocateDirect(
+        paddedCapacity * sizeof(int32_t));
+    next.gateExpertIds = (int32_t *)AllocateDirect(
+        gateBlocks * sizeof(int32_t));
+    next.downExpertIds = (int32_t *)AllocateDirect(
+        downBlocks * sizeof(int32_t));
+    next.numTokensPadded =
+        (int32_t *)AllocateDirect(sizeof(int32_t));
+    if (next.sortedTokenIds == nullptr ||
+        next.gateExpertIds == nullptr ||
+        next.downExpertIds == nullptr ||
+        next.numTokensPadded == nullptr) {
+        ReleaseAwqRouteBuffers(next);
+        return false;
+    }
+    if (storage.sortedTokenIds != nullptr ||
+        storage.gateExpertIds != nullptr ||
+        storage.downExpertIds != nullptr ||
+        storage.numTokensPadded != nullptr) {
+        if (smallBatch || storage.capturedInGraph.load(std::memory_order_acquire)) {
+            // Keep pointers baked into live CUDA graphs valid until cache teardown.
+            retiredRoutes.push_back(static_cast<const AwqMarlinRouteBuffers &>(storage));
+        } else {
+            ReleaseAwqRouteBuffers(storage);
+        }
+    }
+    static_cast<AwqMarlinRouteBuffers &>(storage) = next;
+    storage.routeCapacity = routeCapacity;
+    storage.gateBlock = gateBlock;
+    storage.downBlock = downBlock;
+    storage.capturedInGraph.store(false, std::memory_order_release);
+    return true;
+}
+
+static void MarkRouteStorageIfCapturing(
+        AwqMarlinRouteStorage &storage, std::mutex &runtimeMutex,
+        cudaStream_t stream) {
+    if (storage.capturedInGraph.load(std::memory_order_acquire)) {
+        return;
+    }
+    cudaStreamCaptureStatus captureStatus = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &captureStatus) == cudaSuccess &&
+        captureStatus != cudaStreamCaptureStatusNone) {
+        std::lock_guard<std::mutex> lock(runtimeMutex);
+        storage.capturedInGraph.store(true, std::memory_order_release);
+    }
 }
 
 static void ReleaseAwqCacheStorage(AwqMarlinLayerCache &cache) {
@@ -3478,6 +3555,10 @@ static void ReleaseAwqCacheStorage(AwqMarlinLayerCache &cache) {
     ReleaseDirect(cache.expertStarts);
     ReleaseAwqRouteStorage(cache.smallRoutes);
     ReleaseAwqRouteStorage(cache.largeRoutes);
+    for (auto &retired : cache.retiredRoutes) {
+        ReleaseAwqRouteBuffers(retired);
+    }
+    cache.retiredRoutes.clear();
     ReleaseDirect(cache.workspace);
     ReleaseDirect(cache.temporaryOutput);
     cache.gateWeight = nullptr;
@@ -3863,35 +3944,13 @@ static AwqMarlinRouteStorage *EnsureAwqRuntimeCapacity(
         storage.downBlock == downBlock) {
         return &storage;
     }
-    if (cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess) {
-        return nullptr;
-    }
-    ReleaseAwqRouteStorage(storage);
     // Keep the graph-captured decode/small-batch metadata stable even if a
     // later request uses a larger prefill buffer.
     size_t routeCapacity = smallBatch ? std::max<size_t>(routes, 64 * 8) : routes;
-    size_t paddedCapacity =
-        routeCapacity + (size_t)cache.experts * (gateBlock - 1);
-    size_t gateBlocks = (paddedCapacity + gateBlock - 1) / gateBlock;
-    size_t downBlocks = (paddedCapacity + downBlock - 1) / downBlock;
-    storage.sortedTokenIds = (int32_t *)AllocateDirect(
-        paddedCapacity * sizeof(int32_t));
-    storage.gateExpertIds = (int32_t *)AllocateDirect(
-        gateBlocks * sizeof(int32_t));
-    storage.downExpertIds = (int32_t *)AllocateDirect(
-        downBlocks * sizeof(int32_t));
-    storage.numTokensPadded =
-        (int32_t *)AllocateDirect(sizeof(int32_t));
-    if (storage.sortedTokenIds == nullptr ||
-        storage.gateExpertIds == nullptr ||
-        storage.downExpertIds == nullptr ||
-        storage.numTokensPadded == nullptr) {
-        ReleaseAwqRouteStorage(storage);
+    if (!ReplaceAwqRouteStorage(storage, cache.retiredRoutes, cache.experts,
+                                routeCapacity, smallBatch, gateBlock, downBlock, false)) {
         return nullptr;
     }
-    storage.routeCapacity = routeCapacity;
-    storage.gateBlock = gateBlock;
-    storage.downBlock = downBlock;
     return &storage;
 }
 
@@ -4061,6 +4120,9 @@ static bool RunAwqMarlinMoe(
             *cache, routes, smallBatch, gateBlock, downBlock);
     if (routeStorage == nullptr) {
         FailAwqMarlinAfterRepack("route-buffer allocation", cache.get());
+    }
+    if (!smallBatch) {
+        MarkRouteStorageIfCapturing(*routeStorage, cache->runtimeMutex, cudaStreamPerThread);
     }
 
     gateOutput.dataType = fastllm::DataType::FLOAT16;
@@ -4407,6 +4469,7 @@ struct Nvfp4E4M3MarlinLayerCache {
     int32_t *expertStarts = nullptr;
     AwqMarlinRouteStorage smallRoutes;
     AwqMarlinRouteStorage largeRoutes;
+    std::vector<AwqMarlinRouteBuffers> retiredRoutes;
 
     int *workspace = nullptr;
     float *temporaryOutput = nullptr;
@@ -4493,6 +4556,10 @@ static void ReleaseNvfp4E4M3CacheStorage(
     ReleaseDirect(cache.expertStarts);
     ReleaseAwqRouteStorage(cache.smallRoutes);
     ReleaseAwqRouteStorage(cache.largeRoutes);
+    for (auto &retired : cache.retiredRoutes) {
+        ReleaseAwqRouteBuffers(retired);
+    }
+    cache.retiredRoutes.clear();
     ReleaseDirect(cache.workspace);
     ReleaseDirect(cache.temporaryOutput);
     cache.tmaLayout = false;
@@ -4992,6 +5059,12 @@ static bool BuildNvfp4E4M3LayerCache(
     return true;
 }
 
+static size_t Nvfp4SmallBatchRouteLimit(const Nvfp4E4M3MarlinLayerCache &cache) {
+    const size_t totalExperts =
+        (size_t)cache.experts * (size_t)std::max(1, cache.epOwnerCount);
+    return std::max<size_t>(totalExperts * (cache.bf16 ? 4 : 16), 64 * 16);
+}
+
 static AwqMarlinRouteStorage *EnsureNvfp4E4M3RuntimeCapacity(
         Nvfp4E4M3MarlinLayerCache &cache, size_t routes,
         bool smallBatch, int gateBlock, int downBlock) {
@@ -5008,42 +5081,14 @@ static AwqMarlinRouteStorage *EnsureNvfp4E4M3RuntimeCapacity(
         storage.downBlock == downBlock) {
         return &storage;
     }
-    if (cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess) {
-        return nullptr;
-    }
-    ReleaseAwqRouteStorage(storage);
+    // Reserve the full small-batch route domain on first allocation so later
+    // small-batch prefills never reallocate buffers baked into CUDA graphs.
     size_t routeCapacity = smallBatch
-        ? std::max<size_t>(routes, 64 * 16) : routes;
-    size_t paddedCapacity =
-        routeCapacity + (size_t)cache.experts * (gateBlock - 1);
-    if (smallBatch) {
-        // Deterministic small-batch metadata can assign one padded block per
-        // route. Reserve for every route admitted by this reusable storage,
-        // even when there are few experts or top-k is larger than in Naive.
-        paddedCapacity = std::max(paddedCapacity, routeCapacity * gateBlock);
-    }
-    size_t gateBlocks =
-        (paddedCapacity + gateBlock - 1) / gateBlock;
-    size_t downBlocks =
-        (paddedCapacity + downBlock - 1) / downBlock;
-    storage.sortedTokenIds = (int32_t *)AllocateDirect(
-        paddedCapacity * sizeof(int32_t));
-    storage.gateExpertIds = (int32_t *)AllocateDirect(
-        gateBlocks * sizeof(int32_t));
-    storage.downExpertIds = (int32_t *)AllocateDirect(
-        downBlocks * sizeof(int32_t));
-    storage.numTokensPadded =
-        (int32_t *)AllocateDirect(sizeof(int32_t));
-    if (storage.sortedTokenIds == nullptr ||
-        storage.gateExpertIds == nullptr ||
-        storage.downExpertIds == nullptr ||
-        storage.numTokensPadded == nullptr) {
-        ReleaseAwqRouteStorage(storage);
+        ? std::max<size_t>(routes, Nvfp4SmallBatchRouteLimit(cache)) : routes;
+    if (!ReplaceAwqRouteStorage(storage, cache.retiredRoutes, cache.experts,
+                                routeCapacity, smallBatch, gateBlock, downBlock, true)) {
         return nullptr;
     }
-    storage.routeCapacity = routeCapacity;
-    storage.gateBlock = gateBlock;
-    storage.downBlock = downBlock;
     return &storage;
 }
 
@@ -5328,6 +5373,9 @@ static bool RunNvfp4E4M3MarlinMoe(
     if (routeStorage == nullptr) {
         FailNvfp4E4M3MarlinAfterRepack(
             "route-buffer allocation", cache.get());
+    }
+    if (!smallBatch) {
+        MarkRouteStorageIfCapturing(*routeStorage, cache->runtimeMutex, stream);
     }
 
     if (groupedRows || shared) {
@@ -7041,7 +7089,8 @@ bool PrepareCudaMergeMOE(Data **weights, int count) {
     using namespace fastllm_marlin_moe;
     auto cache = GetOrBuildNvfp4E4M3LayerCache(weights, count);
     // The captured small-route buffers must survive all subsequent prefills.
-    return cache && (cache->tmaLayout || EnsureNvfp4E4M3RuntimeCapacity(*cache, cache->experts * 16, true, 8, 8));
+    return cache && (cache->tmaLayout || EnsureNvfp4E4M3RuntimeCapacity(
+        *cache, Nvfp4SmallBatchRouteLimit(*cache), true, 8, 8));
 }
 
 void ReleaseCudaMergeMOE(Data **weights, int count) {
