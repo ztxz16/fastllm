@@ -72,6 +72,23 @@ def _probability(value: str) -> float:
         raise argparse.ArgumentTypeError("must be a probability in [0, 1]")
     return result
 
+def _draft_probability(value):
+    return "auto" if value == "auto" else _probability(value)
+
+# Native decoding reads the threshold after model loading. Undo our previous
+# CLI override on the next load, preserving any later change by the caller.
+_draft_probability_overrides = {}
+
+def _restore_draft_probability_env():
+    for name, (previous, written) in _draft_probability_overrides.items():
+        if os.environ.get(name) != written:
+            continue
+        if previous is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = previous
+    _draft_probability_overrides.clear()
+
 def _moe_cache_int(value: str) -> int:
     try:
         result = int(value)
@@ -1200,8 +1217,9 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
                         help = "CUDA模型权重slab大小（MiB）；默认按模型选择，0表示关闭")
     parser.add_argument("--mtp", type = int, default = 0, help = "支持MTP的模型每步生成的draft token数，0表示关闭（默认），当前最大8")
     parser.add_argument("--draft_min_p", "--draft-min-p", "--mtp_min_p", "--mtp-min-p",
-                        dest = "mtp_min_p", type = _probability, default = None,
-                        help = "草稿置信度阈值，默认 0 关闭。Qwen4 DFlash2 / MTP 非贪婪采样至少验证一个草稿，"
+                        dest = "mtp_min_p", type = _draft_probability, default = None,
+                        help = "草稿置信度阈值，默认 0 关闭。Qwen4 DFlash2 / MTP 非贪婪采样可设 auto 按实测耗时自适应。"
+                               "数字阈值下至少验证一个草稿，"
                                "后续位置的最高提议概率低于阈值时截短，全批使用共同宽度。也支持 Qwen4 / GLM-5.3 贪婪 MTP。")
     parser.add_argument("--mtp_fp8_draft_head", "--mtp-fp8-draft-head",
                         type = int, choices = [0, 1], default = None,
@@ -1391,6 +1409,7 @@ def make_normal_llm_model(args, startup_progress = None):
         # Explicitly disabling speculation takes precedence over saved draft settings.
         args.mtp = args.dspark = 0
         args.draft_tokens = -1
+        args.mtp_min_p = None
         args.speculative_draft_model_path = ""
         args.speculative_algorithm = ""
     mtp = _normalize_mtp_arg(getattr(args, "mtp", 0))
@@ -1530,6 +1549,7 @@ def make_normal_llm_model(args, startup_progress = None):
         raise ValueError(
             "DSpark requires either --dspark N for an embedded checkpoint or "
             "--speculative_draft_model_path")
+    _restore_draft_probability_env()
     for env_name in (
             "FASTLLM_DSPARK_MODEL_PATH",
             "FASTLLM_DSPARK_TOKENS",
@@ -2384,11 +2404,15 @@ def make_normal_llm_model(args, startup_progress = None):
         mtp if is_qwen38_flash_next_model else 0)
     mtp_min_p = getattr(args, "mtp_min_p", None)
     if mtp_min_p is not None:
-        mtp_min_p = _probability(mtp_min_p)
-        if mtp_min_p > 0 and not ((is_qwen38_flash_next_model and speculative_algorithm == "dflash") or
-                                  ((is_qwen38_flash_next_model or is_glm5_next_model) and mtp > 0)):
+        mtp_min_p = _draft_probability(mtp_min_p)
+        qwen4_draft = is_qwen38_flash_next_model and (speculative_algorithm == "dflash" or mtp > 0)
+        if mtp_min_p == "auto":
+            if not qwen4_draft:
+                raise ValueError("--draft_min_p auto requires Qwen4 DFlash2 or Qwen4 MTP")
+        elif mtp_min_p > 0 and not (qwen4_draft or (is_glm5_next_model and mtp > 0)):
             raise ValueError("--draft_min_p requires Qwen4 DFlash2, Qwen4 MTP or GLM-5.3 MTP")
         name = "FASTLLM_GLM5_NEXT_MTP_MIN_P" if is_glm5_next_model else "FASTLLM_QWEN4_MTP_MIN_P"
+        _draft_probability_overrides[name] = (os.environ.get(name), str(mtp_min_p))
         os.environ[name] = str(mtp_min_p)
     os.environ["FASTLLM_GLM5_NEXT_ENABLE_MTP"] = str(mtp)
     graph = None

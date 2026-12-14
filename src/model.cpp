@@ -39,6 +39,7 @@
 #include "hy_v3.h"
 #include "hy4_flash.h"
 #include "qwen3_next.h"
+#include "qwen4_exp.h"
 #include "models/qwen4_exp_execution.h"
 #include <filesystem>
 #include "kimi_k3.h"
@@ -3592,7 +3593,7 @@ namespace fastllm {
                             "Qwen4 GGUF attention layout is incomplete.");
             std::vector<json11::Json> types;
             int ratio = 0;
-            // Only the target layers participate in the decoder attention layout.
+            // The GGUF layout includes NextN, but layer_types describes only the target.
             for (int layer = 0; layer < mainLayerCount; ++layer) {
                 const int current = ratios[layer].int_value();
                 AssertInFastLLM(current >= 0 && (current == 0 || ratio == 0 || current == ratio),
@@ -3943,6 +3944,8 @@ namespace fastllm {
         return false;
     }
 
+    // Qwen4 uses the same final blk.N for embedded and standalone GGUF drafts.
+    // Only the NextN projections and norms live outside the draft decoder layer.
     static bool RemapQwen4GGUFMtpTask(ReadGGUFTask &task, const std::string &layerPrefix) {
         if (!StartWith(task.name, layerPrefix)) return false;
         const auto suffix = task.name.substr(layerPrefix.size());
@@ -4383,7 +4386,7 @@ namespace fastllm {
             rawQwenMtpNorms = draftArch == "qwen4exp-mtp";
             AssertInFastLLM(rawQwenMtpNorms || draftArch == "qwen4exp",
                             "External Qwen4 MTP GGUF has an incompatible architecture.");
-            const int layer = GetGGUFMainLayerCount(params, "qwen4_exp", model);
+            const int layer = GetGGUFMainLayerCount(params, model->model_struct, model);
             if (!rawQwenMtpNorms) {
                 AssertInFastLLM(layer > 0 && draft["qwen4exp.block_count"].int_value() == layer + 1 &&
                                 draft["qwen4exp.nextn_predict_layers"].int_value() == 1,
@@ -4406,8 +4409,8 @@ namespace fastllm {
                 } else {
                     // Upstream also exports a copy of the target embedding and vocabulary head.
                     if (task.tensor.name == "token_embd.weight" || task.tensor.name == "output.weight") continue;
-                    AssertInFastLLM(RemapQwen4GGUFMtpTask(task, layerPrefix),
-                                    "Unexpected Qwen4 draft layer: " + task.tensor.name);
+                    const bool mapped = RemapQwen4GGUFMtpTask(task, layerPrefix);
+                    AssertInFastLLM(mapped, "Unexpected Qwen4 draft layer: " + task.tensor.name);
                 }
                 hasInput |= task.name == "mtp.eh_proj.weight" || task.name == "mtp.fc_embedding.weight";
                 readGGUFTasks.push_back(std::move(task));
@@ -4554,15 +4557,15 @@ namespace fastllm {
             for (const auto &s : ggufFileNames) AppendGGUFTasks(arch, s, readGGUFTasks);
         }
         if (arch == "qwen4_exp") {
-            if (ggufMtpLayerCount > 0 && externalMtpPath.empty() && dflashPath.empty() &&
-                Qwen4MtpDraftsPerStep() > 0) {
-                AssertInFastLLM(ggufMtpLayerCount == 1 && ggufMainLayerCount > 0,
-                                "Qwen4 GGUF requires one embedded MTP layer.");
+            // Remap before the main-layer filter. An explicit draft always takes precedence.
+            if (!isBasalt && externalMtpPath.empty() && dflashPath.empty() &&
+                ggufMtpLayerCount > 0 && Qwen4MtpDraftsPerStep() > 0) {
+                AssertInFastLLM(ggufMainLayerCount > 0 && ggufMtpLayerCount == 1,
+                                "Qwen4 GGUF requires one embedded MTP layer after the target.");
                 const std::string prefix = "model.language_model.layers." + std::to_string(ggufMainLayerCount) + ".";
                 bool hasInput = false;
                 for (auto &task : readGGUFTasks) {
-                    if (RemapQwen4GGUFMtpTask(task, prefix))
-                        hasInput |= task.name == "mtp.eh_proj.weight";
+                    if (RemapQwen4GGUFMtpTask(task, prefix)) hasInput |= task.name == "mtp.eh_proj.weight";
                 }
                 AssertInFastLLM(hasInput, "Embedded Qwen4 MTP GGUF is missing its input projection.");
             }

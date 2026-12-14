@@ -444,6 +444,114 @@ static void CheckLocalPrefill(Fixture &fixture, int rows) {
     }
 }
 
+static void CheckRouteGraphStabilityCase(int seed, int experts, int captureRows, int growRows, int topk,
+                                         const char *label) {
+    constexpr int H = 256, I = 128;
+    Fixture f(seed, false, true, H, I, experts, true, false);
+    auto makeInputs = [&](int rows, Data &x, Data &ids, Data &scores, Data &y, Data &a, Data &b,
+                          std::vector<int> *replayIds = nullptr) {
+        x = Data(DataType::FLOAT16, {rows, H});
+        ids = Data(DataType::INT32, {rows, topk});
+        scores = Data(DataType::FLOAT32, {rows, topk});
+        x.Allocate(false); ids.Allocate(false); scores.Allocate(false);
+        auto *indices = (int *)ids.cpuData;
+        for (int i = 0; i < rows * H; ++i)
+            ((half *)x.cpuData)[i] = __float2half_rn(.15f * std::sin(i * .137f));
+        for (int i = 0; i < rows * topk; ++i) {
+            indices[i] = (Mix(i / topk + 319 + seed) % experts + (i % topk) * 31) % experts;
+            ((float *)scores.cpuData)[i] = 1.f / topk + (i % topk) * .013f;
+        }
+        if (replayIds) replayIds->assign(indices, indices + rows * topk);
+        Move(x); Move(ids); Move(scores);
+        y = Data(DataType::FLOAT16, {rows, H});
+        a = Data(DataType::FLOAT16); b = Data(DataType::FLOAT16);
+        for (Data *d : {&y, &a, &b}) {
+            d->dataDevice = DataDevice::CUDA;
+            d->dataDeviceIds = {0};
+        }
+    };
+
+    Data xCap, idsCap, scoresCap, yCap, aCap, bCap;
+    std::vector<int> ixCap;
+    makeInputs(captureRows, xCap, idsCap, scoresCap, yCap, aCap, bCap, &ixCap);
+    auto runCap = [&]() {
+        Check(FastllmCudaMergeMOENVFP4E4M3MarlinIndexed(xCap, aCap, bCap, yCap, f.weights.data(),
+                  f.weights.size(), (int32_t *)idsCap.cudaData, (float *)scoresCap.cudaData,
+                  captureRows, topk), "Marlin capture call failed");
+    };
+    runCap(); Cuda(cudaStreamSynchronize(cudaStreamPerThread));
+
+    cudaGraph_t graph = nullptr; cudaGraphExec_t exec = nullptr;
+    Cuda(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+    runCap();
+    Cuda(cudaStreamEndCapture(cudaStreamPerThread, &graph));
+    Cuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+
+    // Trigger a larger batch in the same route-storage bucket after graph capture.
+    Data xGrow, idsGrow, scoresGrow, yGrow, aGrow, bGrow;
+    makeInputs(growRows, xGrow, idsGrow, scoresGrow, yGrow, aGrow, bGrow);
+    Check(FastllmCudaMergeMOENVFP4E4M3MarlinIndexed(xGrow, aGrow, bGrow, yGrow, f.weights.data(),
+              f.weights.size(), (int32_t *)idsGrow.cudaData, (float *)scoresGrow.cudaData,
+              growRows, topk), "Marlin growth call failed");
+    Cuda(cudaStreamSynchronize(cudaStreamPerThread));
+
+    // Allocate small device canaries (matching VerifierState descriptor/partial sizes)
+    // to catch any use-after-free write if route buffers were freed out from under exec.
+    struct Canary { void *ptr; size_t bytes; std::vector<uint64_t> expected; };
+    std::vector<Canary> canaries;
+    auto addCanary = [&](size_t bytes, uint64_t tag) {
+        void *ptr = nullptr;
+        Cuda(cudaMalloc(&ptr, bytes));
+        std::vector<uint64_t> pattern(bytes / sizeof(uint64_t));
+        for (size_t k = 0; k < pattern.size(); ++k)
+            pattern[k] = 0x7feea5a500000000ULL ^ (tag << 16) ^ uint64_t(k * 0x9e37ULL);
+        Cuda(cudaMemcpy(ptr, pattern.data(), bytes, cudaMemcpyHostToDevice));
+        canaries.push_back({ptr, bytes, std::move(pattern)});
+    };
+    for (int k = 0; k < 64; ++k) addCanary(48, uint64_t(k + 1));
+    for (int k = 0; k < 8; ++k) addCanary(8192, uint64_t(k + 100));
+
+    std::vector<uint16_t> expected(captureRows * H), replay(captureRows * H);
+    for (int iter = 0; iter < 3; ++iter) {
+        for (auto &e : ixCap) e = (e + 7) % experts;
+        Cuda(cudaMemcpyAsync(idsCap.cudaData, ixCap.data(), ixCap.size() * sizeof(int),
+                             cudaMemcpyHostToDevice, cudaStreamPerThread));
+        runCap();
+        Cuda(cudaStreamSynchronize(cudaStreamPerThread));
+        Cuda(cudaMemcpy(expected.data(), yCap.cudaData, expected.size() * sizeof(uint16_t),
+                        cudaMemcpyDeviceToHost));
+
+        Cuda(cudaMemsetAsync(yCap.cudaData, 0, expected.size() * sizeof(uint16_t), cudaStreamPerThread));
+        Cuda(cudaGraphLaunch(exec, cudaStreamPerThread));
+        Cuda(cudaStreamSynchronize(cudaStreamPerThread));
+        Cuda(cudaMemcpy(replay.data(), yCap.cudaData, replay.size() * sizeof(uint16_t),
+                        cudaMemcpyDeviceToHost));
+        Check(replay == expected, "captured graph output diverged after larger batch");
+
+        for (const auto &c : canaries) {
+            std::vector<uint64_t> actual(c.expected.size());
+            Cuda(cudaMemcpy(actual.data(), c.ptr, c.bytes, cudaMemcpyDeviceToHost));
+            Check(actual == c.expected, "captured graph clobbered unrelated device allocation");
+        }
+    }
+
+    for (auto &c : canaries) Cuda(cudaFree(c.ptr));
+    Cuda(cudaGraphExecDestroy(exec));
+    Cuda(cudaGraphDestroy(graph));
+    ReleaseCudaMergeMOE(f.weights.data(), f.weights.size());
+    std::printf("route_graph_stability=%s experts=%d capture=%d grow=%d topk=%d PASS\n",
+                label, experts, captureRows, growRows, topk);
+}
+
+static void CheckRouteGraphStability() {
+    // Small-batch route storage (routes <= experts * 16): capture 16x8=128 routes,
+    // then run 512x8=4096 routes (exceeding the legacy 64*16=1024 floor).
+    CheckRouteGraphStabilityCase(71, 256, 16, 512, 8, "small_routes");
+    // Large-batch route storage (routes > experts * 16): capture 40x8=320 routes,
+    // then grow to 80x8=640 routes; retired graph-captured buffers must stay alive.
+    CheckRouteGraphStabilityCase(73, 16, 40, 80, 8, "large_routes_retire");
+}
+
 static void CheckDecodeSharedOutputWidth() {
     constexpr int hidden = 256, experts = 8, topK = 4;
     Fixture f(17, false, true, hidden, 256, experts, true, true);
@@ -763,6 +871,7 @@ int main(int argc, char **argv) { try {
     if (argc == 1) {
         CheckPlanarSubnormalScales();
         CheckDecodeSharedOutputWidth();
+        CheckRouteGraphStability();
     }
     CheckSharedPrefillSum();
     if (argc == 2 && std::strcmp(argv[1], "--block16-shard") == 0) {
@@ -857,7 +966,12 @@ int main(int argc, char **argv) { try {
     }
     if (argc == 2 && std::strcmp(argv[1], "--route-capacity") == 0) {
         Fixture legacy(9,false,true); Run(legacy,9,16);
+        CheckRouteGraphStability();
         std::puts("Route capacity boundary PASS"); return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--route-graph-stability") == 0) {
+        CheckRouteGraphStability();
+        std::puts("Route graph stability PASS"); return 0;
     }
     { Fixture invalid(0,true); Check(!FastllmCudaPrepareNVFP4E4M3Moe(invalid.weights.data(),invalid.weights.size()),"unrepresentable scales accepted");
       for(auto &w:invalid.owned) Check(w->cudaData!=nullptr,"failed preparation retired source"); }

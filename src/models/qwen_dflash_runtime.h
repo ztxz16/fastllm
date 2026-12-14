@@ -280,6 +280,9 @@ namespace fastllm {
             Data &view = weight["lm_head.weight"];
             if (deferHeadForTp2) {
                 view.dataType = parentHead.dataType;
+                // Resize derives packed row strides even for a metadata-only TP head.
+                view.ggmlType = parentHead.ggmlType;
+                view.isGGUFData = parentHead.isGGUFData;
                 view.UpdateUnitSize();
                 view.Resize(parentHead.dims);
                 view.name = "lm_head.weight";

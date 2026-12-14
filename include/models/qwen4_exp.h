@@ -35,6 +35,7 @@ namespace fastllm {
     class Qwen4PagedAppendBatch;
     class QwenDFlashRuntime;
     struct QwenDFlashSession;
+    class AdaptiveDraftWindow;
     class CudaChunkedPrefillPipeline;
     class HybridMoePeerRuntime;
     class HybridMoeBatch;
@@ -541,7 +542,7 @@ namespace fastllm {
             Data proposalLogsumexp;
             Data proposalPeakProbability;
             float proposalTemperature = 1.0f;
-            float proposalMinProbability = 0.0f;
+            bool collectDraftPeak = false;
             bool sampleProposal = false;
             int proposalCount = 0;
             std::shared_ptr<MtpDraftCudaGraphState> draftGraphState;
@@ -565,9 +566,10 @@ namespace fastllm {
             size_t plePrefetchSlot = 0;
 #ifdef USE_CUDA
             FastllmMtpDraftOutput PrepareDraftOutput(int vocab, int device, float *peak = nullptr);
-            bool LastProposalMeetsThreshold(float minProbability) const;
+            float LastProposalPeak() const;
             bool MatchesSampledPrefix(const std::vector<int> &inputTokens, int drafts, int vocab) const;
 #endif
+            std::vector<float> draftPeaks;
         };
 
         struct PrefixLayerSnapshot {
@@ -1076,11 +1078,13 @@ namespace fastllm {
             const LastTokensManager &lastTokens, std::vector<std::vector<float>*> *logits,
             int &token);
         void RunMtpEmbedding(const Data &tokenIds, Data &embeddings);
-        float DraftMinProbability() const;
-        int ConfidentDrafts(const MtpRuntimeState &mtp, int limit, float minProbability) const;
+        float DraftMinProbability(bool *adaptive = nullptr, bool ignoreWarmup = false) const;
+        AdaptiveDraftWindow *DraftWindow(int batch);
+        int ConfidentDrafts(const MtpRuntimeState &mtp, int limit, float minProbability,
+                            std::vector<float> *peaks = nullptr) const;
         void GenerateMtpProposals(MtpRuntimeState &mtp, const GenerationConfig &config, const Data &hidden,
-            const std::vector<int> &tokens, const std::vector<int> &positions);
-        void GenerateMtpProposalBatch(const std::vector<BatchedRequest*> &requests);
+            const std::vector<int> &tokens, const std::vector<int> &positions, AdaptiveDraftWindow *window = nullptr);
+        void GenerateMtpProposalBatch(const std::vector<BatchedRequest*> &requests, AdaptiveDraftWindow *window = nullptr);
         ExecutionMode executionMode = ExecutionMode::Cpu;
         void InitExecutionMode();
         void PrepareForward(ForwardWorkspace &, Qwen4PagedAppendBatch *pages = nullptr);

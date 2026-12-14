@@ -41,6 +41,8 @@ ftllm server /data/models/Qwen3.8-Flash-Next-GSQ-RCO/Q2_0/Qwen3.8-Flash-Next-GSQ
 | 固定线程或输入分块 | `--threads 32 --chunked_prefill_size 4096` |
 | 内置 MTP 草稿数 | `--mtp 3`，需要对应权重；`0` 关闭 |
 | Qwen4 非贪婪推测的草稿阈值 | DFlash2、MTP 均可加 `--draft_min_p 0.5`（原参数 `--mtp_min_p` 仍有效）。范围 0～1，默认 0 关闭。任一请求的最高提议概率低于阈值时，全批截到前一位置，至少保留一个草稿。MTP 同时停止后续草稿计算。大并发时，一条低置信度请求可能缩短整批验证，调参时应同时看吞吐和接受率。 |
+| Qwen4 自适应草稿长度 | 显式指定 `--draft_min_p auto`，适用于 CUDA 非贪婪 MTP 和 DFlash2。各批量单独统计耗时、置信度和接受情况。全批共用一个验证长度，TP 主卡决策并同步，至少保留一个可用草稿，上限为 `--mtp` 或 `--draft_tokens`。仍使用拒绝采样。省略该选项或设为 0 时默认固定长度。 |
+| 自适应策略的适用范围 | MTP 逐步读取置信度并决定是否继续，高接受率时这项开销可能抵消收益。DFlash2 生成整块后仅验证选中的前缀。新的验证行数首次使用时可能需要捕图。贪婪、纯 CPU、独立注意力 DP 和不支持合批的多请求 TP MTP 保持原窗口。支持相应 CUTLASS 内核的 SM120/121 上，足够宽的分块 FP8 词表头在短窗口也可沿用 8 行的 FP8 激活计算。其他设备和格式保留原投影分派。 |
 | 加载匹配的外置 MTP | `--draft /path/to/mtp.gguf` |
 | 关闭全部推测解码 | `--speculative_algorithm off` |
 

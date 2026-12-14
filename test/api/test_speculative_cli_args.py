@@ -54,6 +54,7 @@ class SpeculativeDraftCliAliasesTest(unittest.TestCase):
         parser = make_normal_parser("test")
         self.assertIsNone(parser.parse_args([]).mtp_min_p)
         for flag in ("--mtp_min_p", "--mtp-min-p", "--draft_min_p", "--draft-min-p"):
+            self.assertEqual(parser.parse_args([flag, "auto"]).mtp_min_p, "auto")
             for value in ("0", "0.5", "1"):
                 self.assertEqual(parser.parse_args([flag, value]).mtp_min_p, float(value))
             for value in ("-0.1", "1.1", "nan", "inf", "invalid"):
@@ -69,12 +70,51 @@ class SpeculativeDraftCliAliasesTest(unittest.TestCase):
             api.llm = MagicMock()
             parser = make_normal_parser("test")
             with patch.dict(sys.modules, {"ftllm": api}), patch.dict(os.environ, {}, clear=True), redirect_stdout(io.StringIO()):
+                make_normal_llm_model(parser.parse_args([target, "--device", "cuda", "--draft", draft]))
+                self.assertNotIn("FASTLLM_QWEN4_MTP_MIN_P", os.environ)
                 args = parser.parse_args([target, "--device", "cuda", "--draft", draft, "--draft_min_p", "0.5"])
                 make_normal_llm_model(args)
                 self.assertEqual(args.speculative_algorithm, "dflash")
                 self.assertEqual(os.environ["FASTLLM_QWEN4_MTP_MIN_P"], "0.5")
+                make_normal_llm_model(parser.parse_args([target, "--device", "cuda", "--draft", draft, "--draft_min_p", "auto"]))
+                self.assertEqual(os.environ["FASTLLM_QWEN4_MTP_MIN_P"], "auto")
+                # Omitting --draft_min_p on a later model load must not inherit stale auto/threshold state.
+                make_normal_llm_model(parser.parse_args([target, "--device", "cuda", "--draft", draft]))
+                self.assertNotIn("FASTLLM_QWEN4_MTP_MIN_P", os.environ)
+                make_normal_llm_model(parser.parse_args([target, "--device", "cuda", "--mtp", "3", "--draft_min_p", "auto"]))
+                self.assertEqual(os.environ["FASTLLM_QWEN4_MTP_MIN_P"], "auto")
+                make_normal_llm_model(parser.parse_args([target, "--device", "cuda", "--draft", draft, "--draft_min_p", "0"]))
+                self.assertEqual(float(os.environ["FASTLLM_QWEN4_MTP_MIN_P"]), 0.0)
+                make_normal_llm_model(parser.parse_args([target, "--device", "cuda", "--speculative_algorithm", "off", "--draft_min_p", "auto"]))
+                self.assertNotIn("FASTLLM_QWEN4_MTP_MIN_P", os.environ)
+                with self.assertRaisesRegex(ValueError, "--draft_min_p auto requires"):
+                    make_normal_llm_model(parser.parse_args([target, "--device", "cuda", "--draft_min_p", "auto"]))
                 with self.assertRaisesRegex(ValueError, "--draft_min_p requires"):
                     make_normal_llm_model(parser.parse_args([target, "--device", "cuda", "--draft_min_p", "0.5"]))
+
+    def test_draft_threshold_preserves_caller_environment(self):
+        with tempfile.TemporaryDirectory() as target:
+            self.write_draft_config(target, {"model_type": "qwen4_moe", "architectures": ["Qwen4MoeForConditionalGeneration"]})
+            api = types.ModuleType("ftllm")
+            api.llm = MagicMock()
+            parser = make_normal_parser("test")
+            key = "FASTLLM_QWEN4_MTP_MIN_P"
+            glm_key = "FASTLLM_GLM5_NEXT_MTP_MIN_P"
+
+            def load(*options):
+                make_normal_llm_model(parser.parse_args([target, "--device", "cuda", "--mtp", "3", *options]))
+                return os.environ.get(key)
+
+            with patch.dict(sys.modules, {"ftllm": api}), \
+                    patch.dict(os.environ, {key: "0.4", glm_key: "0.7"}, clear=True), \
+                    redirect_stdout(io.StringIO()):
+                self.assertEqual(load(), "0.4")
+                self.assertEqual(load("--draft_min_p", "auto"), "auto")
+                self.assertEqual(load(), "0.4")
+                self.assertEqual(float(load("--draft_min_p", "0")), 0.0)
+                os.environ[key] = "0.6"
+                self.assertEqual(load(), "0.6")
+                self.assertEqual(os.environ[glm_key], "0.7")
 
     def configure_without_target(self, argv):
         args = make_normal_parser("test").parse_args(argv)
@@ -129,11 +169,12 @@ class SpeculativeDraftCliAliasesTest(unittest.TestCase):
             with self.subTest(flag=flag), patch.dict(os.environ, stale_env, clear=True):
                 args = self.configure_without_target([
                     flag, "off", "--mtp", "3", "--dspark", "5",
-                    "--draft", "/missing/draft", "--draft_tokens", "7",
+                    "--draft", "/missing/draft", "--draft_tokens", "7", "--draft_min_p", "auto",
                 ])
                 self.assertEqual(args.mtp, 0)
                 self.assertEqual(args.dspark, 0)
                 self.assertEqual(args.draft_tokens, -1)
+                self.assertIsNone(args.mtp_min_p)
                 self.assertEqual(args.speculative_algorithm, "")
                 self.assertEqual(args.speculative_draft_model_path, "")
                 for name in stale_env:
@@ -358,6 +399,7 @@ class SpeculativeDraftCliAliasesTest(unittest.TestCase):
                 (["--mtp", "3"], 3),
                 (["--mtp", "3", "--mtp_min_p", "0.5"], 3),
                 (["--mtp", "3", "--mtp-min-p", "0"], 3),
+                (["--mtp", "3", "--draft_min_p", "auto"], None),
                 (["--speculative_algorithm", "mtp", "--draft_tokens", "5"], 5),
                 (["--speculative_algorithm", "off", "--mtp", "3"], 0),
             ]:
@@ -374,13 +416,21 @@ class SpeculativeDraftCliAliasesTest(unittest.TestCase):
                     with patch.dict(os.environ, {}, clear=True), \
                             patch.dict(sys.modules, {"ftllm": fake_ftllm}), \
                             redirect_stdout(io.StringIO()):
+                        if expected is None:
+                            with self.assertRaisesRegex(ValueError, "--draft_min_p auto requires"):
+                                make_normal_llm_model(args)
+                            continue
                         self.assertIs(make_normal_llm_model(args), fake_model)
+                        self.assertEqual(fake_ftllm.llm.model.call_args.kwargs["external_mtp_path"], "")
                         self.assertEqual(os.environ["FASTLLM_GLM5_NEXT_ENABLE_MTP"], str(expected))
                         self.assertEqual(args.mtp, expected)
                         if args.mtp_min_p is not None:
                             self.assertEqual(os.environ["FASTLLM_GLM5_NEXT_MTP_MIN_P"], str(args.mtp_min_p))
                             self.assertNotIn("FASTLLM_QWEN4_MTP_MIN_P", os.environ)
-                        self.assertEqual(fake_ftllm.llm.model.call_args.kwargs["external_mtp_path"], "")
+                            make_normal_llm_model(make_normal_parser("test").parse_args([
+                                model_path, "--device", "cuda", "--moe_device", "numa", "--mtp", "3",
+                            ]))
+                        self.assertNotIn("FASTLLM_GLM5_NEXT_MTP_MIN_P", os.environ)
 
     def test_glm53_mtp_rejects_external_draft(self):
         with tempfile.TemporaryDirectory() as model_path, tempfile.TemporaryDirectory() as draft_path:

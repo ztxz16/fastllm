@@ -28,6 +28,36 @@
 
 namespace {
 #ifdef USE_CUDA
+#ifndef USE_ROCM
+    // A pending DFlash block may be wider than this verification. Both local
+    // and sharded sampling must consume exactly the same prefix of tokens and q.
+    bool Qwen4ReadDraftPrefix(const DFlashDeviceProposalView &view, int count, int topK,
+                              QwenDFlashSession &session, const std::vector<int> *input, bool poll) {
+        if (!view.hostTokens || !view.hostIds || !view.hostProbs || view.slots < count ||
+            count <= 0 || topK <= 0 || view.topK != topK || !input || int(input->size()) != count + 1)
+            return false;
+        if (view.readyEvent) {
+            if (poll) {
+                for (int i = 0; !FastllmCudaEventComplete(view.readyEvent); ++i) {
+                    if (i > 2000000) { FastllmCudaEventSynchronize(view.readyEvent); break; }
+#if defined(__x86_64__) || defined(_M_X64)
+                    for (int p = 0; p < 32; ++p) __builtin_ia32_pause();
+#endif
+                }
+            } else {
+                FastllmCudaEventSynchronize(view.readyEvent);
+            }
+        }
+        auto &q = session.proposal;
+        q.proposalTokens.assign(view.hostTokens, view.hostTokens + count);
+        q.proposalCandidateIds.assign(view.hostIds, view.hostIds + size_t(count) * topK);
+        q.proposalCandidateProbs.assign(view.hostProbs, view.hostProbs + size_t(count) * topK);
+        // The batch owns the host rows. The anchor at offset zero stays intact.
+        std::copy_n(view.hostTokens, count, const_cast<std::vector<int> &>(*input).begin() + 1);
+        return true;
+    }
+#endif
+
     bool Qwen4HasExchangeExperts(const std::vector<std::vector<Data *>> &weights) {
         return !weights.empty() && weights.front().size() > 2 && IsMoeExchangeWeight(weights.front()[2]);
     }
@@ -52,6 +82,7 @@ namespace {
 
 #include "qwen4_exp_batch_graph.inc"
 struct Qwen4ExpModel::RequestBatchState {
+    std::map<int, AdaptiveDraftWindow> draftWindows;
 #ifdef USE_CUDA
     Data draftEmbeddingIds;
     Data draftPeaks;
@@ -2570,27 +2601,11 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                                 auto &q = f.requestState->mtpState->dflashSession->proposal;
 #if !defined(USE_ROCM)
                                 if (dflash) {
-                                    const auto pv = dflash->PendingProposal(*f.requestState->mtpState->dflashSession);
+                                    auto &session = *f.requestState->mtpState->dflashSession;
+                                    const auto pv = dflash->PendingProposal(session);
                                     if (pv.pending) {
-                                        if (pv.hostTokens && pv.hostIds && pv.hostProbs &&
-                                            pv.slots == draftTokens && pv.topK == selectorTopK) {
-                                            if (pv.readyEvent) {
-                                                for (int sp = 0; !FastllmCudaEventComplete(pv.readyEvent); ++sp) {
-                                                    if (sp > 2000000) { FastllmCudaEventSynchronize(pv.readyEvent); break; }
-#if defined(__x86_64__) || defined(_M_X64)
-                                                    for (int p = 0; p < 32; ++p) __builtin_ia32_pause();
-#endif
-                                                }
-                                            }
-                                            q.proposalTokens.assign(pv.hostTokens, pv.hostTokens + pv.slots);
-                                            q.proposalCandidateIds.assign(
-                                                pv.hostIds, pv.hostIds + size_t(pv.slots) * pv.topK);
-                                            q.proposalCandidateProbs.assign(
-                                                pv.hostProbs, pv.hostProbs + size_t(pv.slots) * pv.topK);
-                                            if (f.hostInputTokens && int(f.hostInputTokens->size()) == pv.slots + 1) {
-                                                auto &mutToks = const_cast<std::vector<int> &>(*f.hostInputTokens);
-                                                for (int kk = 0; kk < pv.slots; ++kk) mutToks[kk + 1] = pv.hostTokens[kk];
-                                            }
+                                        if (Qwen4ReadDraftPrefix(pv, draftTokens, selectorTopK, session,
+                                                                 f.hostInputTokens, true)) {
                                             tp.sharedMaterializedProposals[b] = q.proposalTokens;
                                         } else {
                                             allAsyncSynced = false;
@@ -2977,22 +2992,12 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                     } else {
                         auto &q = f.requestState->mtpState->dflashSession->proposal;
                         if (dflash) {
-                            const auto pv = dflash->PendingProposal(*f.requestState->mtpState->dflashSession);
-                            if (pv.pending) {
-                                if (pv.hostTokens && pv.hostIds && pv.hostProbs &&
-                                    pv.slots == draftTokens && pv.topK == selectorTopK) {
-                                    if (pv.readyEvent) FastllmCudaEventSynchronize(pv.readyEvent);
-                                    q.proposalTokens.assign(pv.hostTokens, pv.hostTokens + pv.slots);
-                                    q.proposalCandidateIds.assign(pv.hostIds, pv.hostIds + size_t(pv.slots) * pv.topK);
-                                    q.proposalCandidateProbs.assign(pv.hostProbs, pv.hostProbs + size_t(pv.slots) * pv.topK);
-                                    if (f.hostInputTokens && int(f.hostInputTokens->size()) == pv.slots + 1) {
-                                        auto &mutToks = const_cast<std::vector<int> &>(*f.hostInputTokens);
-                                        for (int kk = 0; kk < pv.slots; ++kk) mutToks[kk + 1] = pv.hostTokens[kk];
-                                    }
-                                } else {
-                                    exactOk = false;
-                                    break;
-                                }
+                            auto &session = *f.requestState->mtpState->dflashSession;
+                            const auto pv = dflash->PendingProposal(session);
+                            if (pv.pending && !Qwen4ReadDraftPrefix(pv, draftTokens, selectorTopK, session,
+                                                                   f.hostInputTokens, false)) {
+                                exactOk = false;
+                                break;
                             }
                         }
                         if (selectorTopK <= 0 || q.proposalTokens.size() < size_t(draftTokens) ||
@@ -3200,6 +3205,15 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     return results;
 }
 
+AdaptiveDraftWindow *Qwen4ExpModel::DraftWindow(int batch) {
+    const int limit = KvMemLookahead();
+    if (limit <= 1) return nullptr;
+    if (!servingBatchState) servingBatchState = std::make_shared<RequestBatchState>();
+    auto &window = servingBatchState->draftWindows[batch];
+    window.Reset(limit);
+    return &window;
+}
+
 void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests,
                                     const std::function<void()> &publishKv) {
     Qwen38ForwardScope dispatch;
@@ -3223,13 +3237,27 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
 #if defined(USE_CUDA) && !defined(USE_ROCM)
     std::set<void *> waitedProposalEvents;
 #endif
-    const float minP = DraftMinProbability();
-    if (minP > 0.f && (!attentionDpExpertGroup || !attentionDpExpertGroup->dpVerifyWave)) {
+    bool adaptive;
+    const float minP = DraftMinProbability(&adaptive);
+    const bool blockDraft = dflash || (threadTpOwner && threadTpOwner->hasDFlash);
+    auto *window = adaptive && std::all_of(requests.begin(), requests.end(), [](const auto *r) {
+        return r->verify && !r->config->IsSimpleGreedy();
+    }) ? DraftWindow(int(requests.size())) : nullptr;
+    const double verifyStart = window && threadTpRank <= 0 ? Qwen4DraftClock() : 0;
+    if ((minP > 0.f || window) && (!attentionDpExpertGroup || !attentionDpExpertGroup->dpVerifyWave)) {
         // A common prefix keeps all lanes in a single rectangular verification
         // graph. Each position depends only on the preceding proposal prefix.
         int width = std::numeric_limits<int>::max();
         for (auto *r : requests) {
-            if (r->verify) width = ConfidentDrafts(*r->state->mtpState, width, minP);
+            if (!r->verify) continue;
+            auto &mtp = *r->state->mtpState;
+            width = ConfidentDrafts(mtp, width, minP, window && blockDraft ? &mtp.draftPeaks : nullptr);
+        }
+        if (window && blockDraft && threadTpRank <= 0 && std::all_of(requests.begin(), requests.end(),
+                [&](const auto *r) { return int(r->state->mtpState->draftPeaks.size()) >= width; })) {
+            width = window->BlockWidth(int(requests.size()), width, [&](int lane, int pos) {
+                return requests[lane]->state->mtpState->draftPeaks[pos];
+            });
         }
 #ifdef USE_CUDA
         if (threadTpOwner && threadTpOwner->hasDFlash && attentionDpRank < 0)
@@ -3304,7 +3332,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
                        !mtp.proposals.empty() && mtp.proposals[0] < 0) {
                 const auto &spv = threadTpOwner->sharedAsyncProposals[i];
                 const bool okPeerAsync = !r->config->IsSimpleGreedy() &&
-                    spv.tokensCuda != nullptr && spv.slots == int(mtp.proposals.size());
+                    spv.tokensCuda != nullptr && spv.slots >= int(mtp.proposals.size());
                 if (okPeerAsync) {
                     usedAsyncProposal[i] = true;
                     if (spv.readyEvent && waitedProposalEvents.insert(spv.readyEvent).second) {
@@ -3367,7 +3395,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
         const int rows = requests.front()->input.dims[1];
         const bool verify = requests.front()->verify;
         const bool planned = (rows == (verify ? servingCache->verifyLookahead + 1 : 1) ||
-            (minP > 0 && verify && rows >= 2 && rows <= servingCache->verifyLookahead + 1)) &&
+            ((minP > 0 || window) && verify && rows >= 2 && rows <= servingCache->verifyLookahead + 1)) &&
             std::all_of(requests.begin(), requests.end(), [&](const BatchedRequest *request) {
                 return request->verify == verify && request->input.dims[1] == rows;
             });
@@ -3390,6 +3418,15 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
     // Restore the target's exact-projection/GDN scopes before draft execution,
     // just as the single-request ForwardTarget call does.
     frames.clear();
+    if (window && threadTpRank <= 0) {
+        const int width = int(requests.front()->state->mtpState->proposals.size());
+        if (!blockDraft) window->ObserveTime(width, Qwen4DraftClock() - verifyStart);
+        for (const auto *r : requests) {
+            const auto &accepted = r->accepted;
+            const auto n = std::find(accepted.begin(), accepted.end(), 0) - accepted.begin();
+            window->ObservePrefix(r->state->mtpState->draftPeaks, int(accepted.size()), int(n));
+        }
+    }
     bool anyAsyncDFlash = false;
 #ifdef USE_CUDA
     bool ranBatchedDFlash = false;
@@ -3859,7 +3896,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             // The native draft owns independent KV. Submit it from the accepted
             // hidden rows while the CPU restores the target checkpoint.
             const bool overlap = requests.size() == 1 && threadTpOwner && threadTpOwner->peerMtp &&
-                !r.config->IsSimpleGreedy() && minP == 0.f && Qwen4MtpDraftsPerStep() >= 3 &&
+                !r.config->IsSimpleGreedy() && minP == 0.f && !window && Qwen4MtpDraftsPerStep() >= 3 &&
                 UsesNativeMtpServingGraphs() && GetFastllmEnv().cudaGraph &&
                 ThreadTpAllTrue(r.hidden.cudaDataBorrowed && executionMode == ExecutionMode::Gpu &&
                     !threadTpOwner->hybrid.hostMoe && mtp.key.dims.size() == 3 &&
@@ -3915,8 +3952,9 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
 #endif
     if (!batchDraft) {
         for (auto *r : drafts)
-            GenerateMtpProposals(*r->state->mtpState, *r->config, r->hidden, r->tokens, r->positions);
-    } else if (!drafts.empty()) GenerateMtpProposalBatch(drafts);
+            GenerateMtpProposals(*r->state->mtpState, *r->config, r->hidden, r->tokens, r->positions,
+                                 drafts.size() == 1 ? window : nullptr);
+    } else if (!drafts.empty()) GenerateMtpProposalBatch(drafts, window);
 #ifdef USE_CUDA
     // Publish request state, including speculative rollback, without draining
     // the independent expert-admission stream. When async DFlash drafting is in
@@ -3926,6 +3964,14 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
         FastllmCudaSyncCurrentThreadStream();
     }
 #endif
+    // A round whose incoming draft finished synchronously during prefill while
+    // its outgoing draft stays asynchronous omits the draft pass latency.
+    if (window && blockDraft && threadTpRank <= 0) {
+        const bool asyncHalfRound = anyAsyncDFlash &&
+            std::none_of(usedAsyncProposal.begin(), usedAsyncProposal.end(), [](bool used) { return used; });
+        if (!asyncHalfRound)
+            window->ObserveTime(int(requests.front()->accepted.size()), Qwen4DraftClock() - verifyStart);
+    }
 }
 
 std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
@@ -4244,7 +4290,7 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
     if (graph) FinishBatchGraph(*graph, {}, requests);
 #ifndef USE_ROCM
     if (peerDraft && graph->indirectVerify && UsesNativeMtpServingGraphs() &&
-        requests[0]->state->mtpState->proposalCount == 0 && requests[0]->state->mtpState->proposalMinProbability == 0.f &&
+        requests[0]->state->mtpState->proposalCount == 0 && !requests[0]->state->mtpState->collectDraftPeak &&
         Qwen4MtpDraftsPerStep() >= 3 &&
         threadTpOwner->TryDraftChain(*this, requests, *graph, Qwen4MtpDraftsPerStep())) return {};
 #endif
@@ -4279,7 +4325,7 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
         auto *values = reinterpret_cast<float*>(top.cpuData);
         result[i] = int(values[0] + 1e-3f);
         if (useSubset) result[i] = mtpDraftSubsetIds.at(result[i]);
-        if (mtp.proposalMinProbability > 0.f) probabilities[i] = Qwen4TopProbability(row, values[1]);
+        if (mtp.collectDraftPeak) probabilities[i] = Qwen4TopProbability(row, values[1]);
     }
 #ifdef USE_CUDA
     // Queue sampling for the whole batch before any host readback.
@@ -4447,7 +4493,7 @@ bool Qwen4ExpModel::ThreadTpState::TryDraftChain(Qwen4ExpModel &model,
 }
 #endif
 
-void Qwen4ExpModel::GenerateMtpProposalBatch(const std::vector<BatchedRequest*> &requests) {
+void Qwen4ExpModel::GenerateMtpProposalBatch(const std::vector<BatchedRequest*> &requests, AdaptiveDraftWindow *window) {
     const int count = Qwen4MtpDraftsPerStep();
     const float minP = DraftMinProbability();
     std::vector<BatchedRequest*> active = requests;
@@ -4458,7 +4504,8 @@ void Qwen4ExpModel::GenerateMtpProposalBatch(const std::vector<BatchedRequest*> 
         auto &mtp = *r->state->mtpState;
         mtp.proposals.clear(); mtp.proposalCount = 0;
         mtp.sampleProposal = !r->config->IsSimpleGreedy();
-        mtp.proposalMinProbability = minP;
+        mtp.collectDraftPeak = minP > 0.f || window;
+        if (window) mtp.draftPeaks.clear();
         mtp.proposalTemperature = r->config->temperature;
         hidden.push_back(&r->hidden);
     }
@@ -4488,7 +4535,7 @@ void Qwen4ExpModel::GenerateMtpProposalBatch(const std::vector<BatchedRequest*> 
     std::vector<Data> previous;
     float *peaks = nullptr;
 #ifdef USE_CUDA
-    if (minP > 0.f && threadTpRank <= 0 && std::all_of(active.begin(), active.end(),
+    if ((minP > 0.f || window) && threadTpRank <= 0 && std::all_of(active.begin(), active.end(),
             [](const auto *r) { return r->state->mtpState->sampleProposal; })) {
         auto &buf = active.front()->state->batchState->draftPeaks;
         AssertInFastLLM(Qwen4PrepareDecodeGraphWorkspace(buf, FLOAT32, {int(active.size())}, device),
@@ -4496,6 +4543,7 @@ void Qwen4ExpModel::GenerateMtpProposalBatch(const std::vector<BatchedRequest*> 
         peaks = static_cast<float*>(buf.cudaData);
     }
 #endif
+    if (window && threadTpRank <= 0) window->BeginSequence(int(active.size()), Qwen4DraftClock());
     for (int step = 0; step < count && !active.empty(); ++step) {
         std::vector<Data> next;
         std::vector<float> probabilities;
@@ -4519,16 +4567,29 @@ void Qwen4ExpModel::GenerateMtpProposalBatch(const std::vector<BatchedRequest*> 
         }
         bool stop = false;
 #ifdef USE_CUDA
-        if (minP > 0.f) {
+        if (peaks)
+            FastllmCudaCopyFromDeviceToHost(probabilities.data(), peaks, probabilities.size() * sizeof(float));
+        if (window) {
+            using Action = AdaptiveDraftWindow::Action;
+            Action choice = Action::Finish;
+            if (threadTpRank <= 0) {
+                choice = window->Step(step, probabilities.data(), Qwen4DraftClock());
+                if (choice != Action::Discard) {
+                    for (size_t i = 0; i < active.size(); ++i)
+                        active[i]->state->mtpState->draftPeaks.push_back(probabilities[i]);
+                }
+            }
+            if (threadTpOwner) choice = Action(threadTpOwner->BroadcastToken(threadTpRank, int(choice)));
+            if (choice == Action::Discard) break;
+            stop = choice == Action::Finish;
+        } else if (minP > 0.f) {
             bool confident = true;
             if (peaks) {
-                // One compact read for the entire batch, after every lane's sampler.
-                FastllmCudaCopyFromDeviceToHost(probabilities.data(), peaks, probabilities.size() * sizeof(float));
                 confident = std::all_of(probabilities.begin(), probabilities.end(), [minP](float p) { return p >= minP; });
             } else if (threadTpRank <= 0) {
                 confident = std::all_of(active.begin(), active.end(), [&](const auto *r) {
                     const auto &mtp = *r->state->mtpState;
-                    return !mtp.sampleProposal || mtp.LastProposalMeetsThreshold(minP);
+                    return !mtp.sampleProposal || mtp.LastProposalPeak() >= minP;
                 });
             }
             stop = !ThreadTpAllTrue(confident);

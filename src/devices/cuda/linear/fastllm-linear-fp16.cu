@@ -7420,8 +7420,13 @@ static void LaunchVocabGemv8(const float *input, const half *weight, float *outp
     }
 }
 
-bool fastllm::qwen4::TryVerifyHead(const Data &input, Data &weight, Data &output) {
-    if (weight.dataType == FP8_E4M3) return TryBlockFp8Projection(input, weight, output);
+bool fastllm::qwen4::TryVerifyHead(const Data &input, Data &weight, Data &output, bool adaptiveWidth) {
+    if (weight.dataType == FP8_E4M3) {
+        // A large vocabulary provides enough tiles even when the adaptive
+        // verifier shrinks to just one proposal and the bonus row.
+        const bool wideHead = adaptiveWidth && weight.dims.size() == 2 && weight.dims[0] >= 32768;
+        return TryBlockFp8Projection(input, weight, output, wideHead);
+    }
     const auto &devices = input.dataDeviceIds;
     if (input.dataType != FLOAT32 || weight.dataType != FLOAT16 || devices.size() != 1 ||
         weight.dims.size() != 2 || !DenseOn(input, devices) || !DenseOn(weight, devices) ||
