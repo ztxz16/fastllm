@@ -110,7 +110,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
     g.device = device; g.recorder.device = device;
     const int64_t plannedRows = servingCache ? int64_t(maxBatch) * (1LL + servingCache->verifyLookahead) : 0;
     const bool stagedVerify = attentionDpRank < 0 && packedVerify && (threadTpRank >= 0 || fullHybridGraph);
-    g.reuseLayerScratch = indirectVerify && (embedTokens || localHybridVerify || stagedVerify) && !draft && hasDFlash &&
+    g.reuseLayerScratch = indirectVerify && (embedTokens || localHybridVerify || stagedVerify) && !draft && (hasDFlash || UsesNativeMtpServingGraphs()) &&
         plannedRows > 0 && plannedRows <= INT_MAX && count * hidden.front()->dims[1] <= size_t(plannedRows);
     g.firstLayer = firstLayer; g.endLayer = endLayer;
     std::vector<uint64_t> signature;
@@ -153,7 +153,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
     // A split target can retain its first group's records until after the second
     // launch. Such graphs keep their records private. Whole targets can reuse
     // them once the preceding requests' asynchronous commit streams are done.
-    const bool shareRecords = g.reuseLayerScratch && servingCache->graphBatchStride == 1 &&
+    const bool shareRecords = g.reuseLayerScratch && servingCache->graphBatchStride <= 1 &&
         packedVerify && firstLayer == 0 && endLayer == block_cnt;
     bool pleHistoryCurrent = true;
     if (g.reuseLayerScratch) {

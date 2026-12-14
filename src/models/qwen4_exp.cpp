@@ -8621,6 +8621,11 @@ namespace fastllm {
             }
             cachedLen = key.dims[1];
         }
+        const int minContextTokens = RecurrentPrefixMinContextTokens();
+        const int effectiveLen = std::max(cachedLen, promptLength);
+        if (minContextTokens > 0 && effectiveLen < minContextTokens) {
+            return false;
+        }
         const int interval = RecurrentPrefixInterval(GetPageLen());
         return cachedLen > 0 && cachedLen >= state.mediaEnd &&
             cachedLen == (int)state.processedTokens.size() &&
@@ -9059,7 +9064,9 @@ namespace fastllm {
     bool Qwen4ExpModel::FindHistoryForRequest(std::vector<int> &inputTokens, int &cacheLen,
             const std::vector<ResponseContext::PrefixImage> &images) {
         cacheLen = 0;
-        if (!PrefixCacheEnabled() || inputTokens.size() <= 1) {
+        const int minContextTokens = RecurrentPrefixMinContextTokens();
+        if (!PrefixCacheEnabled() || inputTokens.size() <= 1 ||
+            (minContextTokens > 0 && int(inputTokens.size()) < minContextTokens)) {
             return false;
         }
 
@@ -9597,7 +9604,10 @@ namespace fastllm {
             const int page = std::max(1, GetPageLen());
             int boundary = (length + restored - 1) / page * page - restored;
             if (boundary + restored < requestState->mediaEnd) boundary = length - 1;
-            if (!requestState->prefixImages.empty() && boundary > start && boundary < end &&
+            const int minContextTokens = RecurrentPrefixMinContextTokens();
+            const bool allowMmPrefixSplit = PrefixCacheEnabled() &&
+                (minContextTokens <= 0 || (length + restored) >= minContextTokens);
+            if (allowMmPrefixSplit && !requestState->prefixImages.empty() && boundary > start && boundary < end &&
                 boundary + restored >= requestState->mediaEnd) end = boundary;
             Data ids, pos, tokenTypes, embedding, images, videos, mask;
             splitCpu(inputIds, 1, start, end, ids);
