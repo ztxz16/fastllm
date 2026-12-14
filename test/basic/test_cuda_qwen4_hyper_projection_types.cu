@@ -1,4 +1,5 @@
 #include "cuda_gguf_data_test.cuh"
+#include "devices/cuda/fastllm-dflash-graph.h"
 #include "devices/cuda/qwen4-decode-fusion.h"
 #include "devices/cuda/qwen4-compact-head.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
@@ -214,6 +215,18 @@ static void CompactHeadLifecycle() {
     Check(qwen4::IsCompactHead(w), "head did not repack after releasing the view");
     Data dense(w);
     Check(!qwen4::IsCompactHead(dense) && equal(dense), "head copy lost original weight bits");
+    {
+        Data draft(BFLOAT16, {1, rows - 1, width}), logits;
+        Allocate(draft);
+        Cuda(cudaMemset(draft.cudaData, 0, draft.GetBytes()));
+        Check(!FastllmCudaDFlashProjectDenseFp16Sm70(draft, w, logits, true),
+              "DFlash dense projection accepted a packed head");
+        Check(qwen4::IsCompactHead(w) && !logits.cudaData, "DFlash fallback changed head or output");
+        Check(FastllmCudaDFlashProjectDenseFp16Sm70(draft, dense, logits, true),
+              "DFlash rejected the same head in dense FP16 layout");
+        const auto values = Download(logits, (rows - 1) * vocab);
+        for (half v : values) Check(__half2float(v) == 0.f, "DFlash dense projection mismatch");
+    }
     auto checkDraft = [&](auto quantize) {
         Data a, b;
         Check(quantize(dense, a) && quantize(w, b), "draft head quantization failed");

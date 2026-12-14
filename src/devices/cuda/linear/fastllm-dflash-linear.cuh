@@ -910,6 +910,9 @@ bool FastllmCudaDFlashProjectDenseFp16Sm70(const fastllm::Data &x, const fastllm
     const size_t rows = stride / size_t(k);
     if (rows < 1 || rows > 32) return false;
 
+    // A packed head still reports FP16 strides. Only dense weights can use this kernel.
+    if (qwen4::UseCompactHeadForProjection(w)) return false;
+
     auto dims = x.dims;
     dims.back() = n;
     y.dataType = outputHalf ? FLOAT16 : BFLOAT16;
