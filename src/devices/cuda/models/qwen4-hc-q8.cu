@@ -1,5 +1,6 @@
 #ifndef USE_ROCM
 #include "devices/cuda/qwen4-fusion-backend.h"
+#include "qwen4-hc-repack-sm75.cuh"
 #include "devices/cuda/fastllm-fp8-fused.h"
 #include "devices/cuda/fastllm-cuda-launch.cuh"
 #include "devices/cuda/fastllm-cuda-device-scope.h"
@@ -1342,7 +1343,12 @@ DataType HyperPrefillMixType(const Data &weight, DataType preferred) {
 Data *HyperPrefillWeight(Data &w, Data &scratch, int device) {
     if (w.dataDevice != CUDA || !w.cudaData || w.dataDeviceIds.size() != 1 ||
         w.dataDeviceIds[0] != device) return nullptr;
-    if (w.dataType == FLOAT16) return &w;
+    if (w.dataType == FLOAT16) {
+        if (GetSm75HcFp16Kind(w.cudaData, device) != Sm75HcFp16Kind::None) {
+            return UnpackSm75HcFp16Weight(w, scratch, device, cudaStreamPerThread) ? &scratch : nullptr;
+        }
+        return &w;
+    }
 #ifdef FASTLLM_ENABLE_QWEN4_HC_SM120
     if (w.dataType == FP8_E4M3 && FastllmCudaRuntimeArch() == 120 &&
         w.blockM == 128 && !w.IsRepacked && !FastllmCudaHasFp8MarlinLayout(w)) return &w;
@@ -1429,6 +1435,44 @@ static bool TryBlockFp8HyperMix(const Data &x, Data &down, Data &up, Data *injec
 
 bool TryPackedHyperMix(const Data &x, Data &down, Data &up, Data *inject, int groups,
                        DataType type, Data &mixed, Data *injection) {
+    if (x.dataDevice == CUDA && x.dataDeviceIds.size() == 1 &&
+        down.dataType == FLOAT16 && up.dataType == FLOAT16) {
+        const int dev = x.dataDeviceIds[0];
+        if (GetSm75HcFp16Kind(down.cudaData, dev) != Sm75HcFp16Kind::None ||
+            GetSm75HcFp16Kind(up.cudaData, dev) != Sm75HcFp16Kind::None) {
+            CudaDeviceScope guard(x.dataDeviceIds);
+            Data wd, wu;
+            auto *d = HyperPrefillWeight(down, wd, dev);
+            auto *u = HyperPrefillWeight(up, wu, dev);
+            if (!d || !u) return false;
+            Data &xMut = const_cast<Data &>(x);
+            Data bias;
+            if (inject && injection) {
+                if (TryHyperMix(true, x, nullptr, *d, *inject, *u, groups, type, mixed, *injection)) return true;
+                Data lowRank, inputMix, floatMix;
+                Linear(xMut, *d, bias, lowRank);
+                Linear(xMut, *inject, bias, *injection);
+                Qwen4HyperPrepare(lowRank, groups, lowRank);
+                Qwen4HyperInject(*injection, groups, *injection);
+                Linear(lowRank, *u, bias, inputMix);
+                Data &dst = (type == FLOAT32) ? mixed : floatMix;
+                Qwen4HyperMix(x, inputMix, groups, dst);
+                if (type != FLOAT32) ToDataType(dst, mixed, type);
+                return true;
+            }
+            if (!inject && !injection) {
+                Data lowRank, inputMix, floatMix;
+                Linear(xMut, *d, bias, lowRank);
+                Mul(lowRank, 1.0f / float(groups), lowRank);
+                Silu(lowRank, lowRank);
+                Linear(lowRank, *u, bias, inputMix);
+                Data &dst = (type == FLOAT32) ? mixed : floatMix;
+                Qwen4HyperMix(x, inputMix, groups, dst);
+                if (type != FLOAT32) ToDataType(dst, mixed, type);
+                return true;
+            }
+        }
+    }
 #ifdef FASTLLM_ENABLE_QWEN4_HC_SM120
     if (!inject && !injection && down.dataType == FP8_E4M3 && up.dataType == FP8_E4M3 &&
         x.dims.size() == 3 && x.dims[0] == 1 && x.dataType == FLOAT32 && x.dataDevice == CUDA &&

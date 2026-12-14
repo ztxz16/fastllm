@@ -118,7 +118,24 @@ bool TryHyperMix(bool independentDecode, const Data &normalized, const Data *hal
 
 bool TryFactoredHyperMix(const Data &residual, const Data &projection, const Data &scales, const Data &affine,
                          Data &down, Data &inject, Data &up, int groups, Data &mixed, Data &injection, DataType mixedType) {
-    return RunHyperMix(residual, &projection, down, inject, up, groups, mixedType, mixed, injection, &scales, &affine);
+    Data wd, wu;
+    Data *dPtr = &down;
+    Data *uPtr = &up;
+    if (down.dataDevice == CUDA && down.dataType == FLOAT16 && down.cudaData && down.dataDeviceIds.size() == 1) {
+        const int dev = down.dataDeviceIds[0];
+        if (GetSm75HcFp16Kind(down.cudaData, dev) != Sm75HcFp16Kind::None) {
+            if (!UnpackSm75HcFp16Weight(down, wd, dev, cudaStreamPerThread)) return false;
+            dPtr = &wd;
+        }
+    }
+    if (up.dataDevice == CUDA && up.dataType == FLOAT16 && up.cudaData && up.dataDeviceIds.size() == 1) {
+        const int dev = up.dataDeviceIds[0];
+        if (GetSm75HcFp16Kind(up.cudaData, dev) != Sm75HcFp16Kind::None) {
+            if (!UnpackSm75HcFp16Weight(up, wu, dev, cudaStreamPerThread)) return false;
+            uPtr = &wu;
+        }
+    }
+    return RunHyperMix(residual, &projection, *dPtr, inject, *uPtr, groups, mixedType, mixed, injection, &scales, &affine);
 }
 }
 #endif

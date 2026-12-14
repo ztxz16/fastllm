@@ -2131,16 +2131,18 @@ __global__ void GatePaged(T *context, const T *queryGate, int dim) {
 }
 
 // A short dense row has at most 32 active splits. The last CTA for
-// each row merges its eight heads without a second pass over inactive splits.
+// each (row, kvHead) group merges its eight heads without a second pass over inactive splits.
 template<bool Tiered = false, class Batch>
 __global__ __launch_bounds__(256) void Sm75QsaDenseMerge8(
         Batch batch, Geometry g, const half *query, const half *gate,
         float *partials, int *counters, half *out) {
-    const int row = blockIdx.y, tid = threadIdx.x;
+    const int row = blockIdx.y, kvh = blockIdx.z, tid = threadIdx.x;
+    const int headBase = kvh * 8;
     const auto &r = batch.items[0];
     if (r.valid && row >= *r.valid) {
         if (blockIdx.x == 0) {
-            for (int h = 0; h < 8; ++h) out[(row * 8 + h) * 256 + tid] = __float2half(0.f);
+            for (int h = 0; h < 8; ++h)
+                out[(uint64_t(row) * g.heads + headBase + h) * 256 + tid] = __float2half(0.f);
         }
         return;
     }
@@ -2151,17 +2153,18 @@ __global__ __launch_bounds__(256) void Sm75QsaDenseMerge8(
     __shared__ int last;
     if (!tid) {
         __threadfence();
-        last = atomicInc(reinterpret_cast<unsigned *>(counters + row), active - 1) == active - 1;
+        const int ctrIdx = row * g.keyHeads + kvh;
+        last = atomicInc(reinterpret_cast<unsigned *>(counters + ctrIdx), active - 1) == active - 1;
         __threadfence();
     }
     __syncthreads();
     if (!last) return;
 
-    constexpr int stride = 8 * 258;
+    const int stride = g.heads * 258;
     const int warp = tid >> 5, lane = tid & 31;
     const int splits = (g.budget + 63) / 64;
-    const int h = row * 8 + warp;
-    const float *base = partials + (row * splits * 8 + warp) * 258;
+    const int h = row * g.heads + headBase + warp;
+    const float *base = partials + (uint64_t(row) * splits * g.heads + headBase + warp) * 258;
     const float mx = lane < active ? base[lane * stride + 256] : -FLT_MAX;
     const float mass = lane < active ? base[lane * stride + 257] : 0.f;
     const float w = __expf(mx - Max(mx));
@@ -2592,6 +2595,361 @@ void Sm70QsaDenseAttnMerge256(
     const half context = __float2half_rn(sum > 0.0f ? (value / sum) : 0.0f);
     const half gate = qgate[(uint64_t(row) * g.heads + head) * 512 + 256 + tid];
     output[(uint64_t(row) * g.heads + head) * 256 + tid] = Qwen4AttentionGate(context, gate);
+}
+
+// SM75 multi-row dense QSA attention (rows=2..3, FP16 KV, headDim=256).
+// Shares each K and V load in registers across all ROWS with exact causal masking,
+// cutting KV traffic by 2x-3x while filling 128 CTAs (8 splits x 16 heads) cleanly.
+template<class Batch, int kSplits, int ROWS>
+__global__ __launch_bounds__(256, 2)
+void Sm75QsaDenseMultiRow256(
+        Batch batch, Geometry g,
+        const half * __restrict__ query,
+        const half * __restrict__ qgate,
+        float * __restrict__ partials,
+        int * __restrict__ grpCounters,
+        half * __restrict__ output) {
+    const int split = blockIdx.x;  // 0..kSplits-1
+    const int head = blockIdx.y;   // 0..g.heads-1
+    const int tid = threadIdx.x;   // 0..255
+    const int warp = tid >> 5;     // 0..7
+    const int lane = tid & 31;     // 0..31
+    const int dBase = lane * 8;
+    const Request &r = batch.items[0];
+    const int baseLen = r.meta[0];
+    const int validRows = r.valid ? min(ROWS, *r.valid) : ROWS;
+    const int kvHead = (g.keyHeads > 1) ? (head / (g.heads / g.keyHeads)) : 0;
+
+    const half2 s2 = __float2half2_rn(0.0625f);
+    half2 qh[ROWS][4];
+#pragma unroll
+    for (int ri = 0; ri < ROWS; ++ri) {
+        const uint4 qRaw = __ldg(reinterpret_cast<const uint4 *>(
+            query + (uint64_t(ri) * g.heads + head) * 256 + dBase));
+        const half2 *qp = reinterpret_cast<const half2 *>(&qRaw);
+        qh[ri][0] = __hmul2(qp[0], s2); qh[ri][1] = __hmul2(qp[1], s2);
+        qh[ri][2] = __hmul2(qp[2], s2); qh[ri][3] = __hmul2(qp[3], s2);
+    }
+
+    float m[ROWS], l[ROWS];
+    float a[ROWS][8];
+#pragma unroll
+    for (int ri = 0; ri < ROWS; ++ri) {
+        m[ri] = -FLT_MAX;
+        l[ri] = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) a[ri][j] = 0.0f;
+    }
+
+    if (validRows > 0) {
+        const int maxRowLen = baseLen + validRows;
+        const int tBegin = (maxRowLen * split) / kSplits;
+        const int tEnd = (maxRowLen * (split + 1)) / kSplits;
+        constexpr float kLog2E = 1.4426950408889634f;
+
+        for (int t = tBegin + warp; t < tEnd; t += 8) {
+            const auto kOff = r.address.Offset(false, kvHead, t, r.keyStride) + dBase;
+            const auto vOff = r.address.Offset(true, kvHead, t, r.valueStride) + dBase;
+            const uint4 kRaw = __ldg(reinterpret_cast<const uint4 *>(r.key + kOff));
+            const uint4 vRaw = __ldg(reinterpret_cast<const uint4 *>(r.value + vOff));
+            const half2 *kh = reinterpret_cast<const half2 *>(&kRaw);
+            const half2 *vh = reinterpret_cast<const half2 *>(&vRaw);
+            const float2 v0 = __half22float2(vh[0]);
+            const float2 v1 = __half22float2(vh[1]);
+            const float2 v2 = __half22float2(vh[2]);
+            const float2 v3 = __half22float2(vh[3]);
+
+#pragma unroll
+            for (int ri = 0; ri < ROWS; ++ri) {
+                if (ri < validRows && t <= baseLen + ri) {
+                    half2 d2 = __hmul2(kh[0], qh[ri][0]);
+                    d2 = __hfma2(kh[1], qh[ri][1], d2);
+                    d2 = __hfma2(kh[2], qh[ri][2], d2);
+                    d2 = __hfma2(kh[3], qh[ri][3], d2);
+                    const float2 df = __half22float2(d2);
+                    float sc = (df.x + df.y) * kLog2E;
+#pragma unroll
+                    for (int d = 16; d > 0; d >>= 1) sc += __shfl_xor_sync(0xffffffffu, sc, d);
+                    const float mNew = fmaxf(m[ri], sc);
+                    const float alpha = (m[ri] == -FLT_MAX) ? 0.0f : Sm70QsaFastExp2(m[ri] - mNew);
+                    const float p = Sm70QsaFastExp2(sc - mNew);
+                    l[ri] = fmaf(l[ri], alpha, p);
+                    m[ri] = mNew;
+                    a[ri][0] = fmaf(a[ri][0], alpha, p * v0.x); a[ri][1] = fmaf(a[ri][1], alpha, p * v0.y);
+                    a[ri][2] = fmaf(a[ri][2], alpha, p * v1.x); a[ri][3] = fmaf(a[ri][3], alpha, p * v1.y);
+                    a[ri][4] = fmaf(a[ri][4], alpha, p * v2.x); a[ri][5] = fmaf(a[ri][5], alpha, p * v2.y);
+                    a[ri][6] = fmaf(a[ri][6], alpha, p * v3.x); a[ri][7] = fmaf(a[ri][7], alpha, p * v3.y);
+                }
+            }
+        }
+    }
+
+    __shared__ float sWarpM[8];
+    __shared__ float sWarpL[8];
+    __shared__ float sReduce[8][256];
+
+#pragma unroll
+    for (int ri = 0; ri < ROWS; ++ri) {
+        if (lane == 0) {
+            sWarpM[warp] = m[ri];
+            sWarpL[warp] = l[ri];
+        }
+        __syncthreads();
+        float mCta = -FLT_MAX;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) mCta = fmaxf(mCta, sWarpM[w]);
+        const float scaleW = (m[ri] == -FLT_MAX) ? 0.0f : Sm70QsaFastExp2(m[ri] - mCta);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) sReduce[warp][dBase + j] = a[ri][j] * scaleW;
+        __syncthreads();
+        float sumVal = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) sumVal += sReduce[w][tid];
+        float *myP = partials + ((uint64_t(ri) * g.heads + head) * kSplits + split) * 258;
+        myP[tid] = sumVal;
+        if (tid == 0) {
+            float lCta = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                if (sWarpM[w] != -FLT_MAX) lCta = fmaf(sWarpL[w], Sm70QsaFastExp2(sWarpM[w] - mCta), lCta);
+            }
+            myP[256] = mCta;
+            myP[257] = lCta;
+        }
+        __syncthreads();
+    }
+
+    __shared__ int sIsLast;
+    if (tid == 0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        asm volatile("fence.acq_rel.gpu;" ::: "memory");
+#else
+        __threadfence();
+#endif
+        const int arr = atomicAdd(&grpCounters[head], 1) + 1;
+        sIsLast = (arr == kSplits) ? 1 : 0;
+        if (sIsLast) atomicExch(&grpCounters[head], 0);
+    }
+    __syncthreads();
+    if (!sIsLast) return;
+
+#pragma unroll
+    for (int ri = 0; ri < ROWS; ++ri) {
+        const int grpId = ri * g.heads + head;
+        const float *gp = partials + uint64_t(grpId) * kSplits * 258;
+        float maximum = -FLT_MAX;
+        float ms[kSplits], ls[kSplits], as[kSplits];
+#pragma unroll
+        for (int s = 0; s < kSplits; ++s) {
+            const float *p = gp + s * 258;
+            ms[s] = p[256];
+            ls[s] = p[257];
+            as[s] = p[tid];
+            maximum = fmaxf(maximum, ms[s]);
+        }
+        float sum = 0.0f, value = 0.0f;
+#pragma unroll
+        for (int s = 0; s < kSplits; ++s) {
+            if (ms[s] != -FLT_MAX) {
+                const float w = Sm70QsaFastExp2(ms[s] - maximum);
+                sum = fmaf(ls[s], w, sum);
+                value = fmaf(as[s], w, value);
+            }
+        }
+        const half ctx = __float2half_rn(sum > 0.0f ? (value / sum) : 0.0f);
+        const half gate = qgate[uint64_t(grpId) * 512 + 256 + tid];
+        output[uint64_t(grpId) * 256 + tid] = Qwen4AttentionGate(ctx, gate);
+    }
+}
+
+// SM75 fixed-wave 4-warp Tensor-Core 8-head GQA dense attention (rows=4..8, FP16 KV, headDim=256).
+// Zero wasted empty splits, 8x GQA KV reuse, mma.m16n8k8 QK + coalesced half2 PV, online softmax.
+template<class Batch, int kSplits>
+__global__ __launch_bounds__(128, 4)
+void Sm75QsaDenseWave16(
+        Batch batch, Geometry g,
+        const half * __restrict__ query,
+        const half * __restrict__ qgate,
+        float * __restrict__ partials,
+        int * __restrict__ grpCounters,
+        half * __restrict__ output) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750 && !defined(CUDA_NO_TENSOR_CORE)
+    const int split = blockIdx.x;
+    const int row = blockIdx.y;
+    const int kvh = blockIdx.z;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int headBase = kvh * 8;
+    const Request &r = batch.items[0];
+    const bool valid = (!r.valid || row < *r.valid);
+
+    __shared__ float sQk[4][8][16];
+    __shared__ float sProb[16][8];
+    __shared__ float sM[8];
+    __shared__ float sL[8];
+    __shared__ float sAlpha[8];
+    __shared__ uint64_t sKo[16];
+    __shared__ uint64_t sVo[16];
+
+    float2 acc[8];
+#pragma unroll
+    for (int hh = 0; hh < 8; ++hh) acc[hh] = make_float2(0.0f, 0.0f);
+    if (tid < 8) { sM[tid] = -FLT_MAX; sL[tid] = 0.0f; }
+    __syncthreads();
+
+    if (valid) {
+        const int length = r.meta[0] + row + 1;
+        const int tBegin = (length * split) / kSplits;
+        const int tEnd = (length * (split + 1)) / kSplits;
+
+        const half *qBase0 = query + (uint64_t(row) * g.heads + headBase) * 256;
+        const int pair = lane & 3;
+        const int gid = lane >> 2;
+        const int dOff0 = warp * 64 + pair * 8;
+        const uint4 qv0 = __ldg(reinterpret_cast<const uint4 *>(qBase0 + gid * 256 + dOff0));
+        const uint4 qv1 = __ldg(reinterpret_cast<const uint4 *>(qBase0 + gid * 256 + dOff0 + 32));
+
+        for (int t0 = tBegin; t0 < tEnd; t0 += 16) {
+            const int nKeys = min(16, tEnd - t0);
+            if (tid < nKeys) {
+                sKo[tid] = r.address.Offset(false, kvh, t0 + tid, r.keyStride);
+                sVo[tid] = r.address.Offset(true, kvh, t0 + tid, r.valueStride);
+            }
+            __syncthreads();
+
+            float dot[4] = {};
+            {
+                const uint4 a0 = (gid < nKeys) ? __ldcs(reinterpret_cast<const uint4 *>(r.key + sKo[gid] + dOff0)) : make_uint4(0, 0, 0, 0);
+                const uint4 b0 = (gid + 8 < nKeys) ? __ldcs(reinterpret_cast<const uint4 *>(r.key + sKo[gid + 8] + dOff0)) : make_uint4(0, 0, 0, 0);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                                 "{%0,%1,%2,%3},{%4,%5},{%6},{%0,%1,%2,%3};"
+                                 : "+f"(dot[0]), "+f"(dot[1]), "+f"(dot[2]), "+f"(dot[3])
+                                 : "r"(reinterpret_cast<const unsigned *>(&a0)[i]),
+                                   "r"(reinterpret_cast<const unsigned *>(&b0)[i]),
+                                   "r"(reinterpret_cast<const unsigned *>(&qv0)[i]));
+                }
+            }
+            {
+                const uint4 a1 = (gid < nKeys) ? __ldcs(reinterpret_cast<const uint4 *>(r.key + sKo[gid] + dOff0 + 32)) : make_uint4(0, 0, 0, 0);
+                const uint4 b1 = (gid + 8 < nKeys) ? __ldcs(reinterpret_cast<const uint4 *>(r.key + sKo[gid + 8] + dOff0 + 32)) : make_uint4(0, 0, 0, 0);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                                 "{%0,%1,%2,%3},{%4,%5},{%6},{%0,%1,%2,%3};"
+                                 : "+f"(dot[0]), "+f"(dot[1]), "+f"(dot[2]), "+f"(dot[3])
+                                 : "r"(reinterpret_cast<const unsigned *>(&a1)[i]),
+                                   "r"(reinterpret_cast<const unsigned *>(&b1)[i]),
+                                   "r"(reinterpret_cast<const unsigned *>(&qv1)[i]));
+                }
+            }
+            sQk[warp][pair * 2 + 0][gid]     = dot[0];
+            sQk[warp][pair * 2 + 1][gid]     = dot[1];
+            sQk[warp][pair * 2 + 0][gid + 8] = dot[2];
+            sQk[warp][pair * 2 + 1][gid + 8] = dot[3];
+            __syncthreads();
+
+            const int h = warp * 2 + (lane >> 4);
+            const int c = lane & 15;
+            const float sc = (c < nKeys)
+                ? ((sQk[0][h][c] + sQk[1][h][c]) + (sQk[2][h][c] + sQk[3][h][c])) * 0.0625f
+                : -FLT_MAX;
+            float tileMax = sc;
+#pragma unroll
+            for (int d = 8; d > 0; d >>= 1) tileMax = fmaxf(tileMax, __shfl_xor_sync(0xffffffffu, tileMax, d));
+            const float mOld = sM[h];
+            const float mNew = fmaxf(mOld, tileMax);
+            const float alpha = (mOld == -FLT_MAX) ? 0.0f : __expf(mOld - mNew);
+            const float p = (c < nKeys) ? __expf(sc - mNew) : 0.0f;
+            float tileL = p;
+#pragma unroll
+            for (int d = 8; d > 0; d >>= 1) tileL += __shfl_xor_sync(0xffffffffu, tileL, d);
+            sProb[c][h] = p;
+            if (c == 0) {
+                sM[h] = mNew;
+                sL[h] = fmaf(sL[h], alpha, tileL);
+                sAlpha[h] = alpha;
+            }
+            __syncthreads();
+
+#pragma unroll
+            for (int hh = 0; hh < 8; ++hh) {
+                const float al = sAlpha[hh];
+                acc[hh].x *= al;
+                acc[hh].y *= al;
+            }
+            for (int j = 0; j < nKeys; ++j) {
+                const float2 vf = __half22float2(__ldcs(reinterpret_cast<const half2 *>(r.value + sVo[j]) + tid));
+#pragma unroll
+                for (int hh = 0; hh < 8; ++hh) {
+                    const float pj = sProb[j][hh];
+                    acc[hh].x = fmaf(pj, vf.x, acc[hh].x);
+                    acc[hh].y = fmaf(pj, vf.y, acc[hh].y);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    const uint64_t pBase = (uint64_t(row) * kSplits + split) * g.heads;
+#pragma unroll
+    for (int hh = 0; hh < 8; ++hh) {
+        float *dst = partials + (pBase + headBase + hh) * 258;
+        reinterpret_cast<float2 *>(dst)[tid] = acc[hh];
+        if (tid == 0) {
+            dst[256] = sM[hh];
+            dst[257] = sL[hh];
+        }
+    }
+
+    __shared__ int isLast;
+    if (tid == 0) {
+        __threadfence();
+        const int ctrIdx = row * g.keyHeads + kvh;
+        isLast = atomicInc(reinterpret_cast<unsigned *>(grpCounters + ctrIdx), kSplits - 1) == kSplits - 1;
+        __threadfence();
+    }
+    __syncthreads();
+    if (!isLast) return;
+
+    const uint64_t stride = uint64_t(g.heads) * 258;
+#pragma unroll
+    for (int hi = 0; hi < 2; ++hi) {
+        const int hh = warp * 2 + hi;
+        const uint64_t hGlobal = uint64_t(row) * g.heads + headBase + hh;
+        const float *base = partials + (uint64_t(row) * kSplits * g.heads + headBase + hh) * 258;
+        const float mx = (lane < kSplits) ? base[lane * stride + 256] : -FLT_MAX;
+        const float ls = (lane < kSplits) ? base[lane * stride + 257] : 0.0f;
+        const float maxM = Max(mx);
+        const float w = (lane < kSplits && mx != -FLT_MAX) ? __expf(mx - maxM) : 0.0f;
+        float den = 0.0f;
+        float2 outAcc[4] = {};
+#pragma unroll 4
+        for (int s = 0; s < kSplits; ++s) {
+            const float ws = __shfl_sync(0xffffffffu, w, s);
+            den = fmaf(__shfl_sync(0xffffffffu, ls, s), ws, den);
+            if (ws != 0.0f) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 v = reinterpret_cast<const float2 *>(base + s * stride)[j * 32 + lane];
+                    outAcc[j].x = fmaf(v.x, ws, outAcc[j].x);
+                    outAcc[j].y = fmaf(v.y, ws, outAcc[j].y);
+                }
+            }
+        }
+        const float invD = den > 0.0f ? (1.0f / den) : 0.0f;
+        half *dstOut = output + hGlobal * 256;
+        const half *gRow = qgate + hGlobal * 512 + 256;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int d = 2 * (j * 32 + lane);
+            dstOut[d + 0] = Qwen4AttentionGate(__float2half_rn(outAcc[j].x * invD), gRow[d + 0]);
+            dstOut[d + 1] = Qwen4AttentionGate(__float2half_rn(outAcc[j].y * invD), gRow[d + 1]);
+        }
+    }
+#endif
 }
 
 bool PagedDecode(const FastllmCudaQwen4QSARequest &r, Geometry g, fastllm::Data &query,
@@ -3533,10 +3891,21 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
             }
         }
         if (rowCounters) {
-            // The Turing kernel addresses request zero and merges up to 32 active splits.
-            const bool sm75Tile = FastllmCudaRuntimeArch() == 75 && kvType == FLOAT16 &&
-                requests.size() == 1 && rows == 8 && heads == 8 && keyHeads == 1 && budget <= 2048;
-            const int splitCount = sm75Tile ? (budget + 63) / 64 : (heads == 4 ? 10 : 5);
+            const bool isSm75Fp16Single = FastllmCudaRuntimeArch() == 75 && kvType == FLOAT16 &&
+                requests.size() == 1 && headDim == 256 && budget <= 2048;
+            // For rows=2..3: 1-wave/2-wave multi-row KV reuse across rows (128 CTAs, 2x-3x less KV reads).
+            const bool sm75MultiRow = isSm75Fp16Single && (rows == 2 || rows == 3) &&
+                heads == 16 && keyHeads == 2 &&
+                Qwen4HasKernelImage<Sm75QsaDenseMultiRow256<IndirectRequests, 8, 2>, 75>();
+            // For rows=4..8: fixed 8-split 4-warp Tensor Core 8-head GQA (8x KV reuse, 0 wasted splits).
+            const bool sm75Wave16 = isSm75Fp16Single && rows >= 4 && rows <= 8 &&
+                keyHeads >= 1 && heads == keyHeads * 8 &&
+                Qwen4HasKernelImage<Sm75QsaDenseWave16<IndirectRequests, 8>, 75>();
+            const bool sm75Tile = !sm75Wave16 && isSm75Fp16Single &&
+                rows == 8 && heads == 8 && keyHeads == 1 &&
+                Qwen4HasKernelImage<Sm75QsaDenseMerge8<false, IndirectRequests>, 75>();
+            const int splitCount = (sm75MultiRow || sm75Wave16) ? 8 :
+                                   (sm75Tile ? (budget + 63) / 64 : (heads == 4 ? 10 : 5));
             Data partials(FLOAT32, {rows, splitCount, heads, headDim + 2});
             partials.ToDevice(CUDA, std::vector<int>{device}, false);
             partials.Allocate(false);
@@ -3552,9 +3921,25 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
                 if (heads == 4) attend(std::integral_constant<int, 10>{});
                 else attend(std::integral_constant<int, 5>{});
             };
-            if (sm75Tile) {
+            if (sm75MultiRow) {
                 prepareDense(std::false_type{}, std::false_type{});
-                Sm75QsaDenseMerge8<<<dim3(splitCount, rows), 256, 0, cudaStreamPerThread>>>(
+                if (rows == 2) {
+                    Sm75QsaDenseMultiRow256<IndirectRequests, 8, 2><<<dim3(8, heads, 1), 256, 0, cudaStreamPerThread>>>(
+                        indirectPacks.front(), g, (const half *)query.cudaData, (const half *)queryGate.cudaData,
+                        (float *)partials.cudaData, rowCounters, (half *)output.cudaData);
+                } else {
+                    Sm75QsaDenseMultiRow256<IndirectRequests, 8, 3><<<dim3(8, heads, 1), 256, 0, cudaStreamPerThread>>>(
+                        indirectPacks.front(), g, (const half *)query.cudaData, (const half *)queryGate.cudaData,
+                        (float *)partials.cudaData, rowCounters, (half *)output.cudaData);
+                }
+            } else if (sm75Wave16) {
+                prepareDense(std::false_type{}, std::false_type{});
+                Sm75QsaDenseWave16<IndirectRequests, 8><<<dim3(8, rows, keyHeads), 128, 0, cudaStreamPerThread>>>(
+                    indirectPacks.front(), g, (const half *)query.cudaData, (const half *)queryGate.cudaData,
+                    (float *)partials.cudaData, rowCounters, (half *)output.cudaData);
+            } else if (sm75Tile) {
+                prepareDense(std::false_type{}, std::false_type{});
+                Sm75QsaDenseMerge8<<<dim3(splitCount, rows, keyHeads), 256, 0, cudaStreamPerThread>>>(
                     indirectPacks.front(), g, (const half *)query.cudaData, (const half *)queryGate.cudaData,
                     (float *)partials.cudaData, rowCounters, (half *)output.cudaData);
             } else if (kvType == FP4_E2M1) launchDense(std::integral_constant<DataType, FP4_E2M1>{});

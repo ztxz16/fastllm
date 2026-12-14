@@ -5430,9 +5430,8 @@ __global__ void FastllmGemvFp32Fp16HyperProjectKernel(
             }
         }
         if (tid == 0) {
-            const float bias = isInjection
-                ? __ldg(injectionBias + row)
-                : __ldg(downBias + row);
+            const float *biasData = isInjection ? injectionBias : downBias;
+            const float bias = biasData ? __ldg(biasData + row) : 0.0f;
 #pragma unroll
             for (int x = 0; x < PART; ++x) {
                 if (first+x>=rows) continue;
@@ -5710,7 +5709,11 @@ void FastllmGemvFp32Fp16SubwarpKernel(
     for (int i = lane * 8; i < m; i += SUBWARP * 8) {
         const float4 a0 = *reinterpret_cast<const float4 *>(A + i);
         const float4 a1 = *reinterpret_cast<const float4 *>(A + i + 4);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+        const uint4 raw = __ldcs(reinterpret_cast<const uint4 *>(w + i));
+#else
         const uint4 raw = __ldg(reinterpret_cast<const uint4 *>(w + i));
+#endif
         sum = FastllmAccumulateFp32Half8(sum, a0, a1, raw);
     }
 #pragma unroll
@@ -5723,6 +5726,163 @@ void FastllmGemvFp32Fp16SubwarpKernel(
         C[row] = GATED ? projected * outputGate[0] : projected;
     }
 }
+
+#ifndef USE_ROCM
+// SM75 exact FP32xFP16->FP32 kernel for m == 256, k % 32 == 0, rows = 1..8 (e.g. HC mixer 8192x256).
+// 32 subwarps of 8 threads per CTA (32 output rows/CTA), 128B-coalesced __ldcs weight reads.
+template <int PART>
+__global__ __launch_bounds__(256)
+void FastllmSm75F32F16K256Kernel(
+        const float * __restrict__ input,
+        const half * __restrict__ weight,
+        float * __restrict__ output,
+        const float * __restrict__ bias,
+        int k) {
+    const int tid = int(threadIdx.x);
+    __shared__ float sX[PART][256];
+#pragma unroll
+    for (int p = 0; p < PART; ++p) {
+        sX[p][tid] = __ldg(input + size_t(p) * 256u + tid);
+    }
+    __syncthreads();
+    const int subwarp = tid >> 3;
+    const int slane = tid & 7;
+    const int outRow = int(blockIdx.x) * 32 + subwarp;
+    if (outRow >= k) return;
+    const uint4 *wRow = reinterpret_cast<const uint4 *>(weight + size_t(outRow) * 256u);
+    float acc[PART];
+#pragma unroll
+    for (int p = 0; p < PART; ++p) acc[p] = 0.0f;
+#pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        const int idx = it * 8 + slane;
+        const uint4 wv = __ldcs(wRow + idx);
+        const float2 w0 = __half22float2(*reinterpret_cast<const half2 *>(&wv.x));
+        const float2 w1 = __half22float2(*reinterpret_cast<const half2 *>(&wv.y));
+        const float2 w2 = __half22float2(*reinterpret_cast<const half2 *>(&wv.z));
+        const float2 w3 = __half22float2(*reinterpret_cast<const half2 *>(&wv.w));
+        const int col = idx * 8;
+#pragma unroll
+        for (int p = 0; p < PART; ++p) {
+            const float4 x0 = *reinterpret_cast<const float4 *>(&sX[p][col]);
+            const float4 x1 = *reinterpret_cast<const float4 *>(&sX[p][col + 4]);
+            acc[p] = fmaf(x0.x, w0.x, acc[p]);
+            acc[p] = fmaf(x0.y, w0.y, acc[p]);
+            acc[p] = fmaf(x0.z, w1.x, acc[p]);
+            acc[p] = fmaf(x0.w, w1.y, acc[p]);
+            acc[p] = fmaf(x1.x, w2.x, acc[p]);
+            acc[p] = fmaf(x1.y, w2.y, acc[p]);
+            acc[p] = fmaf(x1.z, w3.x, acc[p]);
+            acc[p] = fmaf(x1.w, w3.y, acc[p]);
+        }
+    }
+    const float bv = (bias != nullptr && slane == 0) ? __ldg(bias + outRow) : 0.0f;
+#pragma unroll
+    for (int p = 0; p < PART; ++p) {
+        float v = acc[p];
+        v += __shfl_down_sync(0xffffffffu, v, 4, 8);
+        v += __shfl_down_sync(0xffffffffu, v, 2, 8);
+        v += __shfl_down_sync(0xffffffffu, v, 1, 8);
+        if (slane == 0) output[size_t(p) * size_t(k) + outRow] = v + bv;
+    }
+}
+
+// SM75 exact FP32xFP16->FP32 warp-per-row kernel for m >= 1024, m % 128 == 0, k % 8 == 0, rows = 1..8.
+// Catches 8192x2048, 2048x2048 (target & draft), and 2048x4096 without precision downgrade.
+template <int ROWS>
+__global__ __launch_bounds__(256)
+void FastllmSm75F32F16WarpM128Kernel(
+        const float * __restrict__ input,
+        const half * __restrict__ weight,
+        float * __restrict__ output,
+        const float * __restrict__ bias,
+        int m, int k) {
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int outRow = int(blockIdx.x) * 8 + warp;
+    if (outRow >= k) return;
+    const int vec4Cols = m >> 2;
+    const uint2 *wRow = reinterpret_cast<const uint2 *>(weight + size_t(outRow) * size_t(m));
+    float acc[ROWS];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) acc[r] = 0.0f;
+#pragma unroll 4
+    for (int c = 0; c < vec4Cols; c += 32) {
+        const uint2 wv = __ldcs(wRow + c + lane);
+        const float2 w0 = __half22float2(*reinterpret_cast<const half2 *>(&wv.x));
+        const float2 w1 = __half22float2(*reinterpret_cast<const half2 *>(&wv.y));
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            const float4 xv = __ldg(reinterpret_cast<const float4 *>(input + size_t(r) * size_t(m)) + c + lane);
+            acc[r] = fmaf(xv.x, w0.x, acc[r]);
+            acc[r] = fmaf(xv.y, w0.y, acc[r]);
+            acc[r] = fmaf(xv.z, w1.x, acc[r]);
+            acc[r] = fmaf(xv.w, w1.y, acc[r]);
+        }
+    }
+    const float bv = (bias != nullptr && lane == 0) ? __ldg(bias + outRow) : 0.0f;
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        float v = acc[r];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+        if (lane == 0) output[size_t(r) * size_t(k) + outRow] = v + bv;
+    }
+}
+
+// SM75 exact single-row fused Shared Gate+Up+SwiGLU + scalar sigmoid gate (M=2048, inter=512).
+// Replaces 1025-CTA GEMV + separate SwiGLU kernel with 129 CTAs x 4 warps reading input once per warp.
+__global__ __launch_bounds__(128)
+void FastllmSm75SharedGateUpSwiglu1Kernel(
+        const float * __restrict__ input,
+        const half * __restrict__ gateUpWeight,
+        const half * __restrict__ gateWeight,
+        float * __restrict__ hidden,
+        float * __restrict__ gateOut) {
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    if (blockIdx.x == 128) {
+        if (warp != 0) return;
+        const uint4 *wRow = reinterpret_cast<const uint4 *>(gateWeight);
+        float acc = 0.0f;
+#pragma unroll 4
+        for (int c = 0; c < 256; c += 32) {
+            const uint4 wv = __ldcs(wRow + c + lane);
+            const float4 *xp = reinterpret_cast<const float4 *>(input) + ((c + lane) << 1);
+            const float4 x0 = __ldg(xp);
+            const float4 x1 = __ldg(xp + 1);
+            acc = FastllmAccumulateFp32Half8(acc, x0, x1, wv);
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+        if (lane == 0) gateOut[0] = 1.0f / (1.0f + expf(-acc));
+        return;
+    }
+    const int ch = int(blockIdx.x) * 4 + warp;
+    const uint4 *wG = reinterpret_cast<const uint4 *>(gateUpWeight + size_t(ch) * 2048u);
+    const uint4 *wU = reinterpret_cast<const uint4 *>(gateUpWeight + size_t(ch + 512) * 2048u);
+    float accG = 0.0f, accU = 0.0f;
+#pragma unroll 4
+    for (int c = 0; c < 256; c += 32) {
+        const uint4 wg = __ldcs(wG + c + lane);
+        const uint4 wu = __ldcs(wU + c + lane);
+        const float4 *xp = reinterpret_cast<const float4 *>(input) + ((c + lane) << 1);
+        const float4 x0 = __ldg(xp);
+        const float4 x1 = __ldg(xp + 1);
+        accG = FastllmAccumulateFp32Half8(accG, x0, x1, wg);
+        accU = FastllmAccumulateFp32Half8(accU, x0, x1, wu);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        accG += __shfl_down_sync(0xffffffffu, accG, off);
+        accU += __shfl_down_sync(0xffffffffu, accU, off);
+    }
+    if (lane == 0) {
+        hidden[ch] = (accG / (1.0f + expf(-accG))) * accU;
+    }
+}
+#endif
 
 // Share skinny/fixed-width projections across all small GEMV batches.
 template <int PART, bool GATED = false>
@@ -5757,6 +5917,27 @@ static void LaunchFastllmGemmFp32Fp16SmallRows(
         FastllmGemvFp32Fp16WarpRowsKernel<640, PART, 8, GATED>
             <<<(k + 7) / 8, 256>>>(input, weight, output, bias, k, gate);
 #ifndef USE_ROCM
+    } else if (!GATED && m == 256 && k >= 1024 && (k % 32) == 0 &&
+               ((uintptr_t(input) | uintptr_t(weight)) & 15) == 0 &&
+               fastllm::FastllmCudaGetLinearExactBatchThreshold() == 0 &&
+               FastllmCudaRuntimeArch() == 75) {
+        if (fastllm::sm75::LinearReady<FastllmSm75F32F16K256Kernel<PART>>()) {
+            FastllmSm75F32F16K256Kernel<PART><<<k / 32, 256>>>(input, weight, output, bias, k);
+            return;
+        }
+        FastllmGemvFp32Fp16Kernel2MultiRow<256, PART, 0, false, GATED>
+            <<<k, 256>>>(input, weight, output, bias, m, k, nullptr, nullptr, gate);
+    } else if (!GATED && m >= 1024 && (m % 128) == 0 &&
+               k >= 256 && (k % 8) == 0 &&
+               ((uintptr_t(input) | uintptr_t(weight)) & 15) == 0 &&
+               fastllm::FastllmCudaGetLinearExactBatchThreshold() == 0 &&
+               FastllmCudaRuntimeArch() == 75) {
+        if (fastllm::sm75::LinearReady<FastllmSm75F32F16WarpM128Kernel<PART>>()) {
+            FastllmSm75F32F16WarpM128Kernel<PART><<<k / 8, 256>>>(input, weight, output, bias, m, k);
+            return;
+        }
+        FastllmGemvFp32Fp16Kernel2MultiRow<256, PART, 0, false, GATED>
+            <<<k, 256>>>(input, weight, output, bias, m, k, nullptr, nullptr, gate);
     } else if (GATED && PART > 1 && PART <= 4 && m == 512 && FastllmCudaRuntimeArch() == 75) {
         FastllmGemvFp32Fp16WarpRowsKernel<512, PART, 8, GATED>
             <<<(k + 7) / 8, 256>>>(input, weight, output, bias, k, gate);
@@ -5804,6 +5985,30 @@ bool FastllmCudaFp32Fp16IndependentRows(const fastllm::Data &input, const fastll
     const int rows = input.Count(0) / m;
     if (rows < 1 || output.Count(0) != size_t(rows)*k) return false;
 #if !defined(USE_ROCM)
+    if (rows >= 2 && rows <= 8 && FastllmCudaRuntimeArch() == 75 && m >= 1024 && (m % 128) == 0 &&
+        k >= 256 && (k % 8) == 0 &&
+        FastllmCudaGetLinearExactBatchThreshold() == 0 &&
+        ((uintptr_t(input.cudaData) | uintptr_t(weight.cudaData)) & 15) == 0) {
+        if (fastllm::sm75::LinearReady<FastllmSm75F32F16WarpM128Kernel<4>>()) {
+            auto launchSm75 = [&](auto rTag) -> bool {
+                constexpr int R = decltype(rTag)::value;
+                FastllmSm75F32F16WarpM128Kernel<R><<<k / 8, 256, 0, cudaStreamPerThread>>>(
+                    static_cast<const float *>(input.cudaData),
+                    static_cast<const half *>(weight.cudaData),
+                    static_cast<float *>(output.cudaData), nullptr, m, k);
+                return cudaGetLastError() == cudaSuccess;
+            };
+            switch (rows) {
+                case 2: return launchSm75(std::integral_constant<int, 2>{});
+                case 3: return launchSm75(std::integral_constant<int, 3>{});
+                case 4: return launchSm75(std::integral_constant<int, 4>{});
+                case 5: return launchSm75(std::integral_constant<int, 5>{});
+                case 6: return launchSm75(std::integral_constant<int, 6>{});
+                case 7: return launchSm75(std::integral_constant<int, 7>{});
+                case 8: return launchSm75(std::integral_constant<int, 8>{});
+            }
+        }
+    }
     if (rows >= 2 && rows <= 8 && FastllmCudaRuntimeArch() == 120 && (m % 256) == 0 &&
         ((uintptr_t(input.cudaData) | uintptr_t(weight.cudaData)) & 15) == 0) {
         auto launchLm = [&](auto pTag) -> bool {
@@ -5854,6 +6059,7 @@ void LaunchFastllmGemmFp32Fp16(float *input, half *weight, float *output, float 
         case 5: LaunchFastllmGemmFp32Fp16SmallRows<5>(input, weight, output, bias, m, k); break;
         case 6: LaunchFastllmGemmFp32Fp16SmallRows<6>(input, weight, output, bias, m, k); break;
         case 7: LaunchFastllmGemmFp32Fp16SmallRows<7>(input, weight, output, bias, m, k); break;
+        case 8: LaunchFastllmGemmFp32Fp16SmallRows<8>(input, weight, output, bias, m, k); break;
         default:
             for (int i = 0; i < n; i++) {
                 FastllmGemvFp32Fp16Kernel2MultiRow<256, 1>
@@ -6741,6 +6947,24 @@ bool FastllmCudaQwen4SharedExpert(
 #endif
     if (rows > 8) return false;
 #if !defined(USE_ROCM)
+    if (rows == 1 && FastllmCudaRuntimeArch() == 75 && inputWidth == 2048 && intermediate == 512 &&
+        fastllm::FastllmCudaGetLinearExactBatchThreshold() == 0 &&
+        ((uintptr_t(input.cudaData) | uintptr_t(gateUpWeight.cudaData) | uintptr_t(gateWeight.cudaData) |
+          uintptr_t(downWeight.cudaData)) & 15) == 0) {
+        if (fastllm::sm75::LinearReady<FastllmSm75SharedGateUpSwiglu1Kernel>()) {
+            FastllmSm75SharedGateUpSwiglu1Kernel<<<129, 128, 0, cudaStreamPerThread>>>(
+                static_cast<const float *>(input.cudaData),
+                static_cast<const half *>(gateUpWeight.cudaData),
+                static_cast<const half *>(gateWeight.cudaData),
+                static_cast<float *>(hidden.cudaData),
+                static_cast<float *>(gate.cudaData));
+            LaunchFastllmGemmFp32Fp16SmallRows<1, true>(
+                static_cast<float *>(hidden.cudaData), static_cast<half *>(downWeight.cudaData),
+                static_cast<float *>(output.cudaData), nullptr, intermediate, inputWidth,
+                static_cast<float *>(gate.cudaData));
+            return cudaGetLastError() == cudaSuccess;
+        }
+    }
     if (rows >= 2 && FastllmCudaRuntimeArch() == 120 && (inputWidth % 256) == 0 && (intermediate % 256) == 0 &&
         ((uintptr_t(input.cudaData) | uintptr_t(gateUpWeight.cudaData) | uintptr_t(gateWeight.cudaData) |
           uintptr_t(downWeight.cudaData)) & 15) == 0) {
@@ -7581,11 +7805,21 @@ __global__ __launch_bounds__(128) void Qwen4MixWarpKernel(
 }
 #endif
 
+#include "../models/qwen4-hc-repack-sm75.cuh"
 static bool Qwen4RunProjectedMix(const fastllm::Data *scales, const fastllm::Data *weight,
         const fastllm::Data &normalized,
         const fastllm::Data &lowRank,
         fastllm::Data &upWeight,
         fastllm::Data &output, int groups) {
+    if (upWeight.dataDevice == fastllm::DataDevice::CUDA && upWeight.dataType == fastllm::DataType::FLOAT16 &&
+        upWeight.cudaData && upWeight.dataDeviceIds.size() == 1 &&
+        fastllm::qwen4::GetSm75HcFp16Kind(upWeight.cudaData, upWeight.dataDeviceIds[0]) != fastllm::qwen4::Sm75HcFp16Kind::None) {
+        fastllm::Data unpackedUp;
+        if (!fastllm::qwen4::UnpackSm75HcFp16Weight(upWeight, unpackedUp, upWeight.dataDeviceIds[0], cudaStreamPerThread)) {
+            return false;
+        }
+        return Qwen4RunProjectedMix(scales, weight, normalized, lowRank, unpackedUp, output, groups);
+    }
     if (normalized.dataDevice != fastllm::DataDevice::CUDA ||
         lowRank.dataDevice != fastllm::DataDevice::CUDA ||
         upWeight.dataDevice != fastllm::DataDevice::CUDA ||
@@ -8083,6 +8317,15 @@ static bool Qwen4HyperProjectReference(
         const fastllm::Data &input, fastllm::Data &downWeight,
         fastllm::Data &injectionWeight, fastllm::Data &activated,
         fastllm::Data &injection, int groups) {
+    if (downWeight.dataDevice == fastllm::DataDevice::CUDA && downWeight.dataType == fastllm::DataType::FLOAT16 &&
+        downWeight.cudaData && downWeight.dataDeviceIds.size() == 1 &&
+        fastllm::qwen4::GetSm75HcFp16Kind(downWeight.cudaData, downWeight.dataDeviceIds[0]) != fastllm::qwen4::Sm75HcFp16Kind::None) {
+        fastllm::Data unpackedDown;
+        if (!fastllm::qwen4::UnpackSm75HcFp16Weight(downWeight, unpackedDown, downWeight.dataDeviceIds[0], cudaStreamPerThread)) {
+            return false;
+        }
+        return Qwen4HyperProjectReference(input, unpackedDown, injectionWeight, activated, injection, groups);
+    }
     if (input.dataDevice != fastllm::DataDevice::CUDA ||
         downWeight.dataDevice != fastllm::DataDevice::CUDA ||
         injectionWeight.dataDevice != fastllm::DataDevice::CUDA ||
@@ -8143,16 +8386,14 @@ static bool Qwen4HyperProjectReference(
         return false;
     }
 
-    fastllm::Data emptyBias;
-    FastllmCudaFP16EnsureBiasOnDevice(downWeight, emptyBias, downRows);
-    FastllmCudaFP16EnsureBiasOnDevice(
-        injectionWeight, emptyBias, injectionRows);
+    // Both HC projections are bias-free. An unpacked weight can be a
+    // short-lived graph tensor, so never allocate a zero bias on it.
     void *cudaInputRaw = FastllmCudaPrepareInput(input);
     float *cudaInput = (float*)cudaInputRaw;
     float *cudaActivated = (float*)FastllmCudaPrepareOutput(activated);
     float *cudaInjection = (float*)FastllmCudaPrepareOutput(injection);
-    float *downBias = (float*)downWeight.extraCudaData[0];
-    float *injectionBias = (float*)injectionWeight.extraCudaData[0];
+    const float *downBias = nullptr;
+    const float *injectionBias = nullptr;
 
 #define FASTLLM_QWEN4_HYPER_PROJECT_LAUNCH(PART_VALUE) \
     FastllmGemvFp32Fp16HyperProjectKernel<256, PART_VALUE> \
@@ -8722,7 +8963,7 @@ template<int TILE> void LaunchHyperProjectRows(HyperProjectCase &c) {
         FastllmGemvFp32Fp16HyperProjectKernel<256,TILE,0,true><<<dim3(down+inject,(count+TILE-1)/TILE),256,0,cudaStreamPerThread>>>(
             (const float*)c.input->cudaData+size_t(first)*m,(const half*)c.down->cudaData,(const half*)c.inject->cudaData,
             (float*)c.activated->cudaData+size_t(first)*down,(float*)c.injection->cudaData+size_t(first)*inject,
-            (const float*)c.down->extraCudaData[0],(const float*)c.inject->extraCudaData[0],m,down,inject,c.groups,count);
+            nullptr, nullptr, m,down,inject,c.groups,count);
         first+=count;
     }
 }
@@ -8908,6 +9149,15 @@ bool RunHyperProject(void *opaque,int impl) {
 bool FastllmCudaQwen4HyperProject(const fastllm::Data &input,fastllm::Data &downWeight,
         fastllm::Data &injectionWeight,fastllm::Data &activated,fastllm::Data &injection,int groups) {
     using namespace fastllm;
+    if (downWeight.dataDevice == CUDA && downWeight.dataType == FLOAT16 &&
+        downWeight.cudaData && downWeight.dataDeviceIds.size() == 1 &&
+        qwen4::GetSm75HcFp16Kind(downWeight.cudaData, downWeight.dataDeviceIds[0]) != qwen4::Sm75HcFp16Kind::None) {
+        Data unpackedDown;
+        if (!qwen4::UnpackSm75HcFp16Weight(downWeight, unpackedDown, downWeight.dataDeviceIds[0], cudaStreamPerThread)) {
+            return false;
+        }
+        return FastllmCudaQwen4HyperProject(input, unpackedDown, injectionWeight, activated, injection, groups);
+    }
     if((input.dataType!=FLOAT32 && input.dataType!=FLOAT16) || input.dataDevice!=CUDA ||
        input.dims.empty() || input.dims.back()<=0 || downWeight.dataDevice!=CUDA ||
        injectionWeight.dataDevice!=CUDA || downWeight.dataType!=FLOAT16 || injectionWeight.dataType!=FLOAT16 ||
@@ -8927,9 +9177,6 @@ bool FastllmCudaQwen4HyperProject(const fastllm::Data &input,fastllm::Data &down
 #endif
     if (input.dataType != FLOAT32 || !kernels::Enabled())
         return Qwen4HyperProjectReference(input,downWeight,injectionWeight,activated,injection,groups);
-    Data emptyBias;
-    FastllmCudaFP16EnsureBiasOnDevice(downWeight,emptyBias,downWeight.dims[0]);
-    FastllmCudaFP16EnsureBiasOnDevice(injectionWeight,emptyBias,groups);
     kernels::Signature sig{{7,FastllmCudaRuntimeArch(),FastllmCudaGetDevice(),(int64_t)rows,
         input.dims.back(),downWeight.dims[0],groups}};
     kernels::CudaOutputsCase c{{&operation,RunHyperProject,HyperProjectUnsupported,nullptr,0,false},
@@ -8953,6 +9200,59 @@ static bool TryFastllmCudaHopperFp16Head(half *input, half *weight, half *output
 #endif
     return false;
 }
+
+#ifndef USE_ROCM
+// SM75 zero-SMEM 4-warp/CTA FP16xFP16->FP32->FP16 kernel for m == 2048, k % 4 == 0, n = 1..8.
+// Uses 160 CTAs for k=640 (vs 40 CTAs in TC), 128B-coalesced __ldcs weight reads, exact FP32 accumulation.
+template <int ROWS>
+__global__ __launch_bounds__(128)
+void FastllmSm75F16F16M2048WarpKernel(
+        const half * __restrict__ input,
+        const half * __restrict__ weight,
+        half * __restrict__ output,
+        int k) {
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int outRow = int(blockIdx.x) * 4 + warp;
+    if (outRow >= k) return;
+    const uint4 *wRow = reinterpret_cast<const uint4 *>(weight + size_t(outRow) * 2048u);
+    float acc[ROWS];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) acc[r] = 0.0f;
+#pragma unroll
+    for (int c = 0; c < 256; c += 32) {
+        const uint4 wv = __ldcs(wRow + c + lane);
+        const float2 w0 = __half22float2(*reinterpret_cast<const half2 *>(&wv.x));
+        const float2 w1 = __half22float2(*reinterpret_cast<const half2 *>(&wv.y));
+        const float2 w2 = __half22float2(*reinterpret_cast<const half2 *>(&wv.z));
+        const float2 w3 = __half22float2(*reinterpret_cast<const half2 *>(&wv.w));
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            const uint4 xv = __ldg(reinterpret_cast<const uint4 *>(input + size_t(r) * 2048u) + c + lane);
+            const float2 x0 = __half22float2(*reinterpret_cast<const half2 *>(&xv.x));
+            const float2 x1 = __half22float2(*reinterpret_cast<const half2 *>(&xv.y));
+            const float2 x2 = __half22float2(*reinterpret_cast<const half2 *>(&xv.z));
+            const float2 x3 = __half22float2(*reinterpret_cast<const half2 *>(&xv.w));
+            acc[r] = fmaf(x0.x, w0.x, acc[r]);
+            acc[r] = fmaf(x0.y, w0.y, acc[r]);
+            acc[r] = fmaf(x1.x, w1.x, acc[r]);
+            acc[r] = fmaf(x1.y, w1.y, acc[r]);
+            acc[r] = fmaf(x2.x, w2.x, acc[r]);
+            acc[r] = fmaf(x2.y, w2.y, acc[r]);
+            acc[r] = fmaf(x3.x, w3.x, acc[r]);
+            acc[r] = fmaf(x3.y, w3.y, acc[r]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        float v = acc[r];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+        if (lane == 0) output[size_t(r) * size_t(k) + outRow] = __float2half_rn(v);
+    }
+}
+#endif
 
 void LaunchFastllmGemmFp16Fp16(half *input, half *weight, half *output, half *bias,
                                int n, int m, int k, bool addTo,
@@ -8995,6 +9295,35 @@ void LaunchFastllmGemmFp16Fp16(half *input, half *weight, half *output, half *bi
         FastllmGemvFp16Fp16WarpRowsKernel<256, 4>
             <<< (k + 3) / 4, 128 >>>(
                 input, weight, output, bias, k, addTo);
+#ifndef USE_ROCM
+    } else if (!addTo && bias == nullptr && n >= 1 && n <= 8 &&
+               m == 2048 && k >= 128 && (k % 4) == 0 &&
+               ((uintptr_t(input) | uintptr_t(weight)) & 15) == 0 &&
+               fastllm::FastllmCudaGetLinearExactBatchThreshold() == 0 &&
+               FastllmCudaRuntimeArch() == 75) {
+        if (fastllm::sm75::LinearReady<FastllmSm75F16F16M2048WarpKernel<4>>()) {
+            switch (n) {
+                case 1: FastllmSm75F16F16M2048WarpKernel<1><<<k / 4, 128>>>(input, weight, output, k); return;
+                case 2: FastllmSm75F16F16M2048WarpKernel<2><<<k / 4, 128>>>(input, weight, output, k); return;
+                case 3: FastllmSm75F16F16M2048WarpKernel<3><<<k / 4, 128>>>(input, weight, output, k); return;
+                case 4: FastllmSm75F16F16M2048WarpKernel<4><<<k / 4, 128>>>(input, weight, output, k); return;
+                case 5: FastllmSm75F16F16M2048WarpKernel<5><<<k / 4, 128>>>(input, weight, output, k); return;
+                case 6: FastllmSm75F16F16M2048WarpKernel<6><<<k / 4, 128>>>(input, weight, output, k); return;
+                case 7: FastllmSm75F16F16M2048WarpKernel<7><<<k / 4, 128>>>(input, weight, output, k); return;
+                case 8: FastllmSm75F16F16M2048WarpKernel<8><<<k / 4, 128>>>(input, weight, output, k); return;
+            }
+        }
+        switch (n) {
+            case 1: FastllmGemvFp16Fp16Kernel2MultiRow<256, 1, false><<<k, 256>>>(input, weight, output, bias, m, k, addTo, nullptr, nullptr, false); break;
+            case 2: FastllmGemvFp16Fp16Kernel2MultiRow<256, 2, false><<<k, 256>>>(input, weight, output, bias, m, k, addTo, nullptr, nullptr, false); break;
+            case 3: FastllmGemvFp16Fp16Kernel2MultiRow<256, 3, false><<<k, 256>>>(input, weight, output, bias, m, k, addTo, nullptr, nullptr, false); break;
+            case 4: FastllmGemvFp16Fp16Kernel2MultiRow<256, 4, false><<<k, 256>>>(input, weight, output, bias, m, k, addTo, nullptr, nullptr, false); break;
+            case 5: FastllmGemvFp16Fp16Kernel2MultiRow<256, 5, false><<<k, 256>>>(input, weight, output, bias, m, k, addTo, nullptr, nullptr, false); break;
+            case 6: FastllmGemvFp16Fp16Kernel2MultiRow<256, 6, false><<<k, 256>>>(input, weight, output, bias, m, k, addTo, nullptr, nullptr, false); break;
+            case 7: FastllmGemvFp16Fp16Kernel2MultiRow<256, 7, false><<<k, 256>>>(input, weight, output, bias, m, k, addTo, nullptr, nullptr, false); break;
+            case 8: FastllmGemvFp16Fp16Kernel2MultiRow<256, 8, false><<<k, 256>>>(input, weight, output, bias, m, k, addTo, nullptr, nullptr, false); break;
+        }
+#endif
     } else if (n == 1) {
         FastllmGemvFp16Fp16Kernel2MultiRow<256, 1, false>
             <<<k, 256>>>(input, weight, output, bias, m, k, addTo,

@@ -7308,7 +7308,7 @@ bool TryFusedDecodeHyperMix(
 
     // The output precision of the expert backend is independent of HC
     // weight packing. Both FP8 and hybrid experts can produce FP32 here.
-    const bool localDraft = !allowPeerShard && !arPrepushed && FastllmCudaRuntimeArch() == 70;
+    const bool localDraft = !allowPeerShard && !arPrepushed && (arch == 70 || (arch == 75 && rows >= 1 && rows <= 8));
     const bool floatBlock = (local || localDraft) && blockInput && !outProjWeight && blockInput->dataType == FLOAT32;
     if (sharedBlock && (!local || !floatBlock || sharedBlock->dataDevice != CUDA || sharedBlock->dataType != FLOAT32 ||
         !sharedBlock->cudaData || sharedBlock->Count(0) != uint64_t(rows) * 2048 ||
@@ -7493,21 +7493,32 @@ bool TryFusedDecodeHyperMix(
             if (rows <= 16) return dispatch(std::integral_constant<int, 16>{});
             return dispatch(std::integral_constant<int, 32>{});
         }
+        const bool hcPacked = (!outProjWeight && arch == 75 && !fp8Mix && !local &&
+                               TryEnsureSm75HcFp16Repacked(downWeight, upWeight, deviceId, stream));
         auto launchLocal = [&](auto hbTag, auto hoTag, auto hiTag, const auto *block) {
             constexpr bool HB = decltype(hbTag)::value;
             constexpr bool HO = decltype(hoTag)::value;
             constexpr bool HI = decltype(hiTag)::value;
             DispatchSm70Reduction([&](auto policy) {
                 constexpr bool Ordered = decltype(policy)::value;
-                if (mixedType == FLOAT16) {
-                    Qwen4Sm70FusedHyperMixLocalKernel<HB, HO, HI, half, Ordered><<<64, 512, 0, stream>>>(
-                        hIn, block, opP, pInj, nW, wdP, wuP, iW, rOut,
-                        static_cast<half *>(mixedOut.cudaData), iOut, ws, rows, outProjK, eps);
-                } else {
-                    Qwen4Sm70FusedHyperMixLocalKernel<HB, HO, HI, float, Ordered><<<64, 512, 0, stream>>>(
-                        hIn, block, opP, pInj, nW, wdP, wuP, iW, rOut,
-                        static_cast<float *>(mixedOut.cudaData), iOut, ws, rows, outProjK, eps);
+                auto run = [&](auto packedTag) {
+                    constexpr bool Packed = decltype(packedTag)::value;
+                    if (mixedType == FLOAT16) {
+                        Qwen4Sm70FusedHyperMixLocalKernel<HB, HO, HI, half, Ordered, std::remove_cv_t<std::remove_pointer_t<decltype(block)>>, Packed>
+                            <<<64, 512, 0, stream>>>(
+                                hIn, block, opP, pInj, nW, wdP, wuP, iW, rOut,
+                                static_cast<half *>(mixedOut.cudaData), iOut, ws, rows, outProjK, eps);
+                    } else {
+                        Qwen4Sm70FusedHyperMixLocalKernel<HB, HO, HI, float, Ordered, std::remove_cv_t<std::remove_pointer_t<decltype(block)>>, Packed>
+                            <<<64, 512, 0, stream>>>(
+                                hIn, block, opP, pInj, nW, wdP, wuP, iW, rOut,
+                                static_cast<float *>(mixedOut.cudaData), iOut, ws, rows, outProjK, eps);
+                    }
+                };
+                if constexpr (!HO) {
+                    if (hcPacked) { run(std::true_type{}); return; }
                 }
+                run(std::false_type{});
             });
         };
         if (!blockInput) {
@@ -7716,6 +7727,61 @@ __device__ __forceinline__ float FastSiluPromotedSm70(float x) {
     q = __fma_rn(__fma_rn(-q, den, double(x)), rcp, q);
     return float(q);
 #endif
+}
+
+// SM75 1-wave 1-load small-output MultiLinear (colOffset <= 64, K == 2048, rows = 1..8)
+// Uses 1 CTA per output row (64 CTAs on 68 SMs vs 8 CTAs in Qwen4Sm70MultiLinear4Kernel).
+template <int ROWS>
+__global__ void __launch_bounds__(256) Qwen4Sm75SmallMultiLinearKernel(
+        const half * __restrict__ input,
+        const half * __restrict__ w0, const half * __restrict__ w1,
+        const half * __restrict__ w2, const half * __restrict__ w3,
+        half * __restrict__ o0, half * __restrict__ o1,
+        half * __restrict__ o2, half * __restrict__ o3,
+        int c1, int c2, int c3,
+        int n0, int n1, int n2, int n3) {
+    const int globalRow = int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const half * __restrict__ wBase = w0;
+    half * __restrict__ outPtr = o0;
+    int localRow = globalRow;
+    int outWidth = n0;
+    if (globalRow >= c3) {
+        wBase = w3; outPtr = o3; localRow = globalRow - c3; outWidth = n3;
+    } else if (globalRow >= c2) {
+        wBase = w2; outPtr = o2; localRow = globalRow - c2; outWidth = n2;
+    } else if (globalRow >= c1) {
+        wBase = w1; outPtr = o1; localRow = globalRow - c1; outWidth = n1;
+    }
+    const uint4 wv = __ldcs(reinterpret_cast<const uint4 *>(wBase + size_t(localRow) * 2048u) + tid);
+    const float2 w0f = __half22float2(*reinterpret_cast<const half2 *>(&wv.x));
+    const float2 w1f = __half22float2(*reinterpret_cast<const half2 *>(&wv.y));
+    const float2 w2f = __half22float2(*reinterpret_cast<const half2 *>(&wv.z));
+    const float2 w3f = __half22float2(*reinterpret_cast<const half2 *>(&wv.w));
+    __shared__ float sm[ROWS][8];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        const uint4 xv = __ldg(reinterpret_cast<const uint4 *>(input + size_t(r) * 2048u) + tid);
+        const float2 x0f = __half22float2(*reinterpret_cast<const half2 *>(&xv.x));
+        const float2 x1f = __half22float2(*reinterpret_cast<const half2 *>(&xv.y));
+        const float2 x2f = __half22float2(*reinterpret_cast<const half2 *>(&xv.z));
+        const float2 x3f = __half22float2(*reinterpret_cast<const half2 *>(&xv.w));
+        float s = w0f.x * x0f.x;
+        s = fmaf(w0f.y, x0f.y, s); s = fmaf(w1f.x, x1f.x, s); s = fmaf(w1f.y, x1f.y, s);
+        s = fmaf(w2f.x, x2f.x, s); s = fmaf(w2f.y, x2f.y, s); s = fmaf(w3f.x, x3f.x, s);
+        s = fmaf(w3f.y, x3f.y, s);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+        if (lane == 0) sm[r][warp] = s;
+    }
+    __syncthreads();
+    if (tid < ROWS) {
+        float tot = sm[tid][0] + sm[tid][1] + sm[tid][2] + sm[tid][3] +
+                    sm[tid][4] + sm[tid][5] + sm[tid][6] + sm[tid][7];
+        outPtr[size_t(tid) * outWidth + localRow] = __float2half_rn(tot);
+    }
 }
 
 template <typename InT, typename OutT, bool FullTile, bool GdnConv = false>
@@ -8952,6 +9018,30 @@ bool TryFusedDecodeProjections(
         return cudaGetLastError() == cudaSuccess;
     }
     if (rows > 8) return false;
+    if (arch == 75 && !convSpec && K == 2048 && colOffset > 0 && colOffset <= 64 && rows >= 1 && rows <= 8 &&
+        FastllmCudaGetLinearExactBatchThreshold() == 0 &&
+        Qwen4HasKernelImage<Qwen4Sm75SmallMultiLinearKernel<4>, 75>()) {
+        auto launchSmall = [&](auto rTag) {
+            constexpr int R = decltype(rTag)::value;
+            Qwen4Sm75SmallMultiLinearKernel<R><<<unsigned(colOffset), 256, 0, cudaStreamPerThread>>>(
+                static_cast<const half *>(input.cudaData),
+                wPtrs[0], wPtrs[1], wPtrs[2], wPtrs[3],
+                oPtrs[0], oPtrs[1], oPtrs[2], oPtrs[3],
+                colOffsets[1], colOffsets[2], colOffsets[3],
+                widths[0], widths[1], widths[2], widths[3]);
+        };
+        switch (rows) {
+            case 1: launchSmall(std::integral_constant<int, 1>{}); break;
+            case 2: launchSmall(std::integral_constant<int, 2>{}); break;
+            case 3: launchSmall(std::integral_constant<int, 3>{}); break;
+            case 4: launchSmall(std::integral_constant<int, 4>{}); break;
+            case 5: launchSmall(std::integral_constant<int, 5>{}); break;
+            case 6: launchSmall(std::integral_constant<int, 6>{}); break;
+            case 7: launchSmall(std::integral_constant<int, 7>{}); break;
+            case 8: launchSmall(std::integral_constant<int, 8>{}); break;
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
     auto launch = [&](auto full, auto conv) {
         Qwen4Sm70MultiLinear4Kernel<half, half, decltype(full)::value, decltype(conv)::value>
             <<<totalTiles8, 128, 0, cudaStreamPerThread>>>(

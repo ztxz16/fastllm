@@ -653,10 +653,14 @@ bool TryHyperRead(const Data &input, const Data *block, const Data *previousInje
     // GGUF and FP8 output projections stay packed and run before this call. Reuse
     // the local HC epilogue on the materialized block without packing any
     // extra matrices or depending on the token embedding layout.
-    if (referenceMode && (down.isGGUFData || down.dataType == FP8_E4M3) && block && residual && &input != residual &&
-        input.cudaData != residual->cudaData && input.dataDevice == CUDA && input.dataDeviceIds.size() == 1 &&
-        !input.dims.empty() && input.dims.back() == 8192 && input.Count(0) / 8192 <= 64 &&
-        FastllmCudaRuntimeArch() == 120) {
+    if (bool(block) == bool(residual) && bool(block) == bool(previousInjection) &&
+        (!residual || (&input != residual && input.cudaData != residual->cudaData)) &&
+        input.dataDevice == CUDA && input.dataDeviceIds.size() == 1 &&
+        !input.dims.empty() && input.dims.back() == 8192 &&
+        ((block && referenceMode && (down.isGGUFData || down.dataType == FP8_E4M3) &&
+          input.Count(0) / 8192 <= 64 && FastllmCudaRuntimeArch() == 120) ||
+         (down.isGGUFData && down.dataType == FLOAT16 && FastllmCudaRuntimeArch() == 75 &&
+          input.Count(0) >= 8192 && input.Count(0) <= 8 * 8192))) {
         CudaDeviceScope guard(input.dataDeviceIds);
         DirectVerifyWeights direct(true);
         if (TryFusedDecodeHyperMix(input, block, nullptr, previousInjection, norm, down, up, inject,
