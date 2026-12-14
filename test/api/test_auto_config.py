@@ -1672,6 +1672,36 @@ class AutoConfigTest(unittest.TestCase):
                         rank=lambda c: (-c['chunked_prefill_size'],))
         self.assertEqual((p['chunked_prefill_size'], q['chunked_prefill_size']), (4096, 256))
 
+    def test_manual_qwen4_graph_uses_effective_devices_without_changing_env(self):
+        with tempfile.TemporaryDirectory() as d:
+            runtime = MagicMock()
+            runtime.model.return_value.get_max_input_len.return_value = 8192
+            runtime.model.return_value.get_max_batch.return_value = 1
+            for model, options, override, expected in [
+                ("qwen4_exp", ["--device", "cuda:0", "--low_gpu_mem"], None, True),
+                ("qwen4_exp", ["--tp", "2", "--ngram_device", "disk"], None, True),
+                ("qwen4_moe", ["--device", "cudapp=2"], None, True),
+                ("qwen4_exp", ["--device", "cuda", "--moe_device", "cpu", "--moe_device_layers", "0"], None, True),
+                ("qwen4_exp", ["--tp", "2", "--moe_device", "numa", "--moe_device_layers", "1"], None, False),
+                ("qwen4_exp", ["--device", "cuda", "--moe_device", "['cuda:0', 'disk']"], None, False),
+                ("qwen4_exp", ["--device", "{'cuda:0': 3, 'cpu': 1}", "--moe_device", "cuda"], None, False),
+                ("qwen4_exp", ["--device", "cpu"], None, False),
+                ("qwen4_exp", ["--tp", "2"], "0", False),
+                ("qwen4_exp", ["--device", "cuda", "--moe_device", "cpu"], "1", True),
+                ("llama", ["--device", "cuda"], None, False),
+            ]:
+                env = {} if override is None else {"FASTLLM_CUDA_GRAPH": override}
+                with self.subTest(model=model, options=options, override=override), \
+                        patch.dict(os.environ, env, clear=True), redirect_stdout(io.StringIO()), \
+                        patch.dict(sys.modules, {"ftllm": types.SimpleNamespace(llm=runtime)}), \
+                        patch("fastllm_pytools.util._cuda_device_count", return_value=2):
+                    Path(d, "config.json").write_text(json.dumps({"model_type": model}))
+                    args = make_normal_parser("test").parse_args([d, "--threads", "1", "--tokens", "8192", *options])
+                    runtime.reset_mock()
+                    make_normal_llm_model(args)
+                    runtime.set_cuda_graph.assert_called_once_with(expected)
+                    self.assertEqual(os.environ.get("FASTLLM_CUDA_GRAPH"), override)
+
     def test_model_integration_and_saved_json_explicit_zero(self):
         self.check_saved_configuration({}, [], {}, True)
 

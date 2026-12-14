@@ -84,6 +84,8 @@ ftllm server /data/models/Qwen3.8-Flash-Next-NVFP4 \
 
 等待模型加载完成后，客户端使用 `http://服务器地址:8080/v1`，模型名填写 `qwen3.8-flash-next`。线程数应根据 CPU 物理核心数调整。
 
+手动部署 Qwen4 时，主干和所有专家都在 CUDA 上就默认启用 CUDA Graph。单卡、TP 和 PP 都适用，PLE 放在 CPU 或磁盘上不影响判断。`--low_gpu_mem` 可把词嵌入保留在 CPU 上。需要关图时设 `FASTLLM_CUDA_GRAPH=0`。混推可用 `FASTLLM_CUDA_GRAPH=1` 显式开图。`--auto` 沿用规划结果。具体请求能否回放完整图还取决于后端和输入形状。
+
 <a id="deployment"></a>
 
 ## 双卡混合部署

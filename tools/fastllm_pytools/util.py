@@ -256,6 +256,23 @@ def _uses_cuda_device(device) -> bool:
         return False
     return "cuda" in str(device).lower() or str(device).lower().startswith("cudapp=")
 
+def _cuda_only_device_map(device) -> bool:
+    """Match ExecutionDeviceIsGpu for a single device or an expanded PP map."""
+    import ast
+    spec = str(device or "").strip()
+    if spec.startswith(("[", "{")):
+        try:
+            devices = ast.literal_eval(spec)
+        except (SyntaxError, ValueError):
+            return False
+        if not isinstance(devices, (list, dict)):
+            return False
+    else:
+        devices = [spec]
+    return bool(devices) and all(
+        str(name).partition(":")[0].strip().lower() in ("cuda", "multicuda")
+        for name in devices)
+
 def _uses_multicuda_device(device) -> bool:
     if not device:
         return False
@@ -2289,8 +2306,15 @@ def make_normal_llm_model(args, startup_progress = None):
         "1" if _arg_enabled(getattr(args, "fast_prefill", False)) else "0")
     from ftllm import llm
     if hasattr(llm, "set_cuda_graph"):
-        graph_enabled = (automatic_plan["automatic"]["cuda_graph"] if automatic_plan is not None else
-                         _fastllm_env_flag_enabled("FASTLLM_CUDA_GRAPH"))
+        if automatic_plan is not None:
+            graph_enabled = automatic_plan["automatic"]["cuda_graph"]
+        elif is_qwen38_flash_next_model and "FASTLLM_CUDA_GRAPH" not in os.environ:
+            # Match Qwen4 execution mode after TP/PP expansion. A zero-layer
+            # tail leaves all experts on the main map. PLE storage is separate.
+            graph_enabled = (_cuda_only_device_map(args.device) and
+                             (args.moe_device_layers == 0 or _cuda_only_device_map(args.moe_device)))
+        else:
+            graph_enabled = _fastllm_env_flag_enabled("FASTLLM_CUDA_GRAPH")
         llm.set_cuda_graph(graph_enabled)
     llm.set_moe_device_layers(-1)
     cache_bytes = _memory_size_bytes(getattr(args, "moe_cuda_cache", 0))

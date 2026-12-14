@@ -82,6 +82,8 @@ ftllm server /data/models/Qwen3.8-Flash-Next-NVFP4 \
 
 After the model loads, connect clients to `http://SERVER:8080/v1` with the model name `qwen3.8-flash-next`. Adjust the thread count for your CPU's physical cores.
 
+Manual Qwen4 deployments enable CUDA Graph by default when the main layers and all experts run on CUDA, including single-GPU, TP and PP layouts. PLE can stay on the CPU or disk. Use `--low_gpu_mem` to keep embeddings on the CPU or `FASTLLM_CUDA_GRAPH=0` to disable graphs. Hybrid deployments can opt in with `FASTLLM_CUDA_GRAPH=1`. With `--auto`, the planner selects the graph setting. Full graph replay depends on the backend and request shape.
+
 <a id="deployment"></a>
 
 ## Two-GPU hybrid deployment
