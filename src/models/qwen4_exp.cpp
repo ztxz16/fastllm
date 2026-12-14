@@ -8619,7 +8619,7 @@ namespace fastllm {
             const std::vector<std::pair<Data, Data>> &pastKeyValues,
             const RequestState &state, int &cachedLen, int promptLength) const {
         if (kvMemConfig.enabled || (state.hasMultimodalInput && state.prefixImages.empty()) || autoWarmupRunning.load() ||
-            (servingCache && servingCache->preCapturingGraphs) || !PrefixCacheEnabled() ||
+            (servingCache && servingCache->preCapturingRows) || !PrefixCacheEnabled() ||
             (int)pastKeyValues.size() < this->block_cnt) {
             return false;
         }
@@ -10014,7 +10014,7 @@ namespace fastllm {
     float Qwen4ExpModel::DraftMinProbability(bool *adaptive, bool ignoreWarmup) const {
         if (adaptive) *adaptive = false;
         // Warm the maximum workspace before admitting smaller live shapes.
-        if (!ignoreWarmup && ((servingCache && servingCache->preCapturingGraphs) || autoWarmupRunning.load()))
+        if (!ignoreWarmup && ((servingCache && servingCache->preCapturingRows) || autoWarmupRunning.load()))
             return 0.f;
         const char *value = std::getenv("FASTLLM_QWEN4_MTP_MIN_P");
         if (!value || !*value) return 0.f;
@@ -13098,7 +13098,7 @@ namespace fastllm {
         const int drafts = hasDraft ? (isTp ? threadTpState->dflashLookahead : dflash->Lookahead()) : nativeDrafts;
         const int verifyRows = drafts + 1;
         if (maxBs < 1 || verifyRows > (nativeDrafts ? 9 : 8)) return;
-        const auto &cache = isTp ? threadTpState->ranks.front()->servingCache : servingCache;
+        const auto &cache = nativeOwner->servingCache;
         const int stride = hasDraft ? cache->graphBatchStride : 0;
         if (stride) maxBs = limit;
         std::vector<int> warmBatches;
@@ -13127,9 +13127,9 @@ namespace fastllm {
         } clearWarmup(autoWarmupRunning);
 
         std::vector<std::vector<std::pair<Data, Data>>> caches(maxBs);
-        auto setPreCapturing = [&](bool active, bool indexed = false) {
+        auto setPreCapturing = [&](int rows, bool indexed = false) {
             auto setMode = [&](ServingCache &target) {
-                target.preCapturingGraphs = active;
+                target.preCapturingRows = rows;
                 target.preCapturingIndexedQsa = indexed;
             };
             if (isTp) {
@@ -13137,7 +13137,7 @@ namespace fastllm {
             } else setMode(*servingCache);
         };
         auto cleanupAll = [&]() {
-            setPreCapturing(false);
+            setPreCapturing(0);
             if (threadTpState) {
                 threadTpState->RunRanks([](int) { ForceDeviceSync(); });
             } else {
@@ -13149,7 +13149,7 @@ namespace fastllm {
             std::function<void()> fn;
             ~CleanupGuard() { if (fn) fn(); }
         } guard{cleanupAll};
-        setPreCapturing(true);
+        setPreCapturing(verifyRows);
 
         const int promptLen = 16;
         const int vocab = std::max(16, Qwen4DictInt(weight.dicts, "vocab_size", 1024));
@@ -13205,11 +13205,14 @@ namespace fastllm {
             };
 
             auto allRanksCaptured = [&](int bs) {
+                const int rows = cache->preCapturingRows;
                 if (isTp) {
                     return std::all_of(threadTpState->ranks.begin(), threadTpState->ranks.end(),
-                        [&](const auto &rk) { return rk->HasCapturedIndirectGraph(bs, verifyRows); });
+                        [&](const auto &rk) { return rk->HasCapturedIndirectGraph(bs, rows); });
                 }
-                return HasCapturedIndirectGraph(bs, verifyRows) &&
+                // Native draft graphs keep the maximum first-step shape and a
+                // single-row continuation regardless of the verified prefix.
+                return HasCapturedIndirectGraph(bs, rows) &&
                     (!nativeDrafts || (HasCapturedIndirectGraph(bs, verifyRows, true) &&
                         (nativeDrafts == 1 || HasCapturedIndirectGraph(bs, 1, true))));
             };
@@ -13260,23 +13263,39 @@ namespace fastllm {
             };
             // Smaller serial replays can use scratch pinned at the largest shape.
             if (stride) std::reverse(warmBatches.begin(), warmBatches.end());
-            std::vector<int> indexedBatches;
-            int capturedCount = 0, indexedCount = 0;
-            for (int bs : warmBatches) {
-                if (!hasFreeHeadroom()) break;
-                if (!captureShape(bs)) continue;
-                ++capturedCount;
-                if (std::min(max_positions, tokensLimit) > indexerBudget &&
-                    RequestBatchState::ShortQsa(*nativeOwner, bs, verifyRows))
-                    indexedBatches.push_back(bs);
+            bool adaptive = false;
+            if (drafts > 1) nativeOwner->DraftMinProbability(&adaptive, true);
+            const int minRows = adaptive ? 2 : verifyRows;
+            const bool canIndex = std::min(max_positions, tokensLimit) > indexerBudget;
+            // Prepare the maximum width first. Both QSA layouts occupy one
+            // cache entry, so shorter prefixes must only use the remaining slots.
+            const size_t capacity = RequestBatchState::IndirectCapacity(maxBatch);
+            size_t entries = 0;
+            struct CaptureCounts {
+                int captured = 0, indexed = 0, plannedIndexed = 0;
+            } full, prefixes;
+            for (int rows = verifyRows; rows >= minRows; --rows) {
+                setPreCapturing(rows);
+                auto &counts = rows == verifyRows ? full : prefixes;
+                std::vector<int> indexedBatches;
+                for (int bs : warmBatches) {
+                    const bool bothLayouts = canIndex && RequestBatchState::ShortQsa(*nativeOwner, bs, rows);
+                    if (bothLayouts) ++counts.plannedIndexed;
+                    if (++entries > capacity || !hasFreeHeadroom() || !captureShape(bs)) continue;
+                    ++counts.captured;
+                    if (bothLayouts) indexedBatches.push_back(bs);
+                }
+                // Use the same real KV pages and positions, changing only the QSA layout.
+                setPreCapturing(rows, true);
+                for (int bs : indexedBatches) {
+                    if (!hasFreeHeadroom()) break;
+                    if (captureShape(bs)) ++counts.indexed;
+                }
             }
-            // Capture with the actual serving pages and real positions. Only
-            // the topology changes; no synthetic long KV or index entries.
-            setPreCapturing(true, true);
-            for (int bs : indexedBatches) {
-                if (!hasFreeHeadroom()) break;
-                if (captureShape(bs)) ++indexedCount;
-            }
+            if (adaptive)
+                std::printf("[Fastllm] Qwen4 pre-captured adaptive verify variants: %d/%d.\n",
+                            prefixes.captured + prefixes.indexed,
+                            (verifyRows - minRows) * int(warmBatches.size()) + prefixes.plannedIndexed);
             const double secs = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - t0).count();
             const char *graphName = hasDraft ? "DFlash2 verify+draft" : "decode";
@@ -13286,10 +13305,10 @@ namespace fastllm {
                             stride);
             }
             std::printf("[Fastllm] Qwen4 pre-captured %s graphs: %d/%d (bs=1..%d, rows=%d) in %.2fs.\n",
-                        graphName, capturedCount, int(warmBatches.size()), maxBs, verifyRows, secs);
-            if (!indexedBatches.empty())
-                std::printf("[Fastllm] Qwen4 pre-captured indexed QSA variants: %d/%zu.\n",
-                            indexedCount, indexedBatches.size());
+                        graphName, full.captured, int(warmBatches.size()), maxBs, verifyRows, secs);
+            if (full.plannedIndexed)
+                std::printf("[Fastllm] Qwen4 pre-captured indexed QSA variants: %d/%d.\n",
+                            full.indexed, full.plannedIndexed);
             std::fflush(stdout);
         } catch (const std::exception &e) {
             std::fprintf(stderr, "[Fastllm] Qwen4 serving graph pre-capture skipped: %s\n", e.what());
@@ -14065,8 +14084,13 @@ namespace fastllm {
             throw;
         }
         ClearWarmupCache(cache);
-        PreCaptureServingGraphs();
 #ifdef USE_CUDA
+        // Native MTP on TP shares capture scratch across shapes. Pinning even
+        // one oversized prefill block there forces long prompts to allocate
+        // again. Consolidate the idle warmup blocks before capture on each rank.
+        const bool reservePrefillFirst = threadTpState && !threadTpState->ranks.empty() &&
+            threadTpState->ranks.front()->UsesNativeMtpServingGraphs();
+        if (!reservePrefillFirst) PreCaptureServingGraphs();
         // Exchange routes vary between chunks. Reuse unpinned warmup storage
         // for the resulting expert shapes once decode graphs own their buffers.
         if ((executionMode == ExecutionMode::Gpu || BatchGraph::StagedDecode(*this)) && !GetKVCacheInCPU()) {
@@ -14092,6 +14116,7 @@ namespace fastllm {
                 retain(*this);
             }
         }
+        if (reservePrefillFirst) PreCaptureServingGraphs();
 #endif
         if (!threadTpState && threadTpRank < 0 && GetMoeCpuCacheBytes() &&
             std::any_of(weights.begin(), weights.end(), [](const auto &layer) {

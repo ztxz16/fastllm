@@ -109,6 +109,9 @@ struct Qwen4ExpModel::RequestBatchState {
     std::map<int, std::map<Key, Entry>> graphs;
     std::map<int, size_t> peakRows;
     uint64_t clock = 0;
+    static size_t IndirectCapacity(int capacity) {
+        return std::max<size_t>(64, size_t(std::max(1, capacity)) * 2);
+    }
     std::shared_ptr<BatchGraph> &Select(int phase, const Key &key, int capacity,
                                        const ServingCache *cache = nullptr, bool shortQsa = false) {
         auto &variants = graphs[phase];
@@ -122,7 +125,7 @@ struct Qwen4ExpModel::RequestBatchState {
         peakRows[phase] = std::max(peakRows[phase], rows);
         if (isIndirect) {
             // The retention bound counts shapes, not individual QSA layouts.
-            const size_t maxEntries = std::max<size_t>(64, size_t(std::max(1, capacity)) * 2);
+            const size_t maxEntries = IndirectCapacity(capacity);
             if (!variants.count(key)) {
                 while (variants.size() >= maxEntries) {
                     auto oldest = variants.end();
@@ -3289,6 +3292,11 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
 #endif
         if (r->verify) {
             auto &mtp = *r->state->mtpState;
+            // Capture the requested verifier prefix without shrinking the draft graph.
+            if (servingCache && servingCache->preCapturingRows > 1) {
+                const size_t width = servingCache->preCapturingRows - 1;
+                if (mtp.proposals.size() > width) mtp.proposals.resize(width);
+            }
 #if defined(USE_CUDA) && !defined(USE_ROCM)
             if (dflash && mtp.dflashSession) {
                 auto pv = dflash->PendingProposal(*mtp.dflashSession);

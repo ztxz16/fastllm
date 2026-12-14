@@ -396,7 +396,8 @@ namespace fastllm {
             // stride and the maximum batch. Any other batch needs two distinct
             // graphs, so the first group's verification records survive both.
             int graphBatchStride = 0;
-            bool preCapturingGraphs = false;
+            // Rows per request, including the anchor. Zero outside graph preparation.
+            int preCapturingRows = 0;
             // Exercise the indexed graph with real, short warmup KV. The
             // indexer selects all visible blocks until the budget is exceeded.
             bool preCapturingIndexedQsa = false;
