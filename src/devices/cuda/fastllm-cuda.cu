@@ -20011,13 +20011,62 @@ void FastllmDFlashConvAddRmsNormBf16Kernel(
     reinterpret_cast<DFlashU16x4 *>(normOut)[idx] = nout;
 }
 
+// One eight-token block. Preserve the BF16 rounding of both taps and
+// the strided pair order of FastllmRMSNormKernelInner1<512>.
+template<bool SrcHalf>
+__global__ void FastllmDFlashConvNorm2048(
+        const void *__restrict__ source, const __nv_bfloat16 *__restrict__ dynamic,
+        const __nv_bfloat162 *__restrict__ base, __nv_bfloat162 *__restrict__ residual,
+        const float2 *__restrict__ weight, __nv_bfloat162 *__restrict__ output,
+        float eps) {
+    constexpr int pairs = 2048 / 2, pairsPerGroup = 16 / 2;
+    constexpr int groups = pairs / pairsPerGroup;
+    const int row = blockIdx.x, tid = threadIdx.x;
+    dynamic += (row * 4 + 2) * groups;
+    float2 x[2], w[2];
+    float sum = 0.f;
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int col = tid + p * 512, i = row * pairs + col;
+        w[p] = __ldg(weight + col);
+        auto tap = [&](int t) {
+            const int off = i - pairs * t;
+            __nv_bfloat162 v;
+            if constexpr (SrcHalf)
+                v = __float22bfloat162_rn(__half22float2(static_cast<const half2 *>(source)[off]));
+            else
+                v = static_cast<const __nv_bfloat162 *>(source)[off];
+            const auto delta = __bfloat162bfloat162(dynamic[t * groups + col / pairsPerGroup]);
+            return __hmul2_rn(v, __hadd2_rn(base[(2 + t) * pairs + col], delta));
+        };
+        auto v = tap(0);
+        if (row > 0) v = __hadd2_rn(v, tap(1));
+        v = __hadd2_rn(residual[i], v);
+        residual[i] = v;
+        x[p] = __bfloat1622float2(v);
+        sum += x[p].x * x[p].x + x[p].y * x[p].y;
+    }
+    __shared__ float partial[16];
+    for (int d = 16; d; d >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, d);
+    const int lane = tid & 31;
+    if (lane == 0) partial[tid >> 5] = sum;
+    __syncthreads();
+    sum = lane < 16 ? partial[lane] : 0.f;
+    for (int d = 16; d; d >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, d);
+    const float inv = rsqrtf(__shfl_sync(0xffffffffu, sum, 0) / 2048.f + eps);
+#pragma unroll
+    for (int p = 0; p < 2; ++p)
+        output[row * pairs + tid + p * 512] = __floats2bfloat162_rn(
+            x[p].x * inv * w[p].x, x[p].y * inv * w[p].y);
+}
+
 bool FastllmCudaDFlashConvAddRmsNorm(const fastllm::Data &source, const fastllm::Data &dynamicProjection,
                                      const fastllm::Data &baseKernel, fastllm::Data &residualInOut,
                                      const fastllm::Data &normWeight, fastllm::Data &normOut,
                                      int blockSize, int groupSize, float eps) {
     const int arch = FastllmCudaRuntimeArch();
-    if (arch != 70 && arch != 75 && arch != 89) return false;
-    const bool halfSource = (arch == 75 || arch == 89) && source.dataType == fastllm::FLOAT16;
+    if (arch != 70 && arch != 75 && arch != 89 && arch != 120) return false;
+    const bool halfSource = arch != 70 && source.dataType == fastllm::FLOAT16;
     if ((!halfSource && source.dataType != fastllm::BFLOAT16) || dynamicProjection.dataType != fastllm::BFLOAT16 ||
         baseKernel.dataType != fastllm::BFLOAT16 || residualInOut.dataType != fastllm::BFLOAT16 ||
         normWeight.dataType != fastllm::FLOAT32) {
@@ -20041,6 +20090,7 @@ bool FastllmCudaDFlashConvAddRmsNorm(const fastllm::Data &source, const fastllm:
         return false;
     }
     const uint64_t tokenCount = source.Count(0) / hiddenSize;
+    if (arch == 120 && (blockSize != 8 || tokenCount != 8 || groupSize != 16)) return false;
     const int groups = hiddenSize / groupSize;
     if (tokenCount == 0 || tokenCount > 64 ||
         dynamicProjection.Count(0) != tokenCount * 4 * groups) {
@@ -20059,6 +20109,15 @@ bool FastllmCudaDFlashConvAddRmsNorm(const fastllm::Data &source, const fastllm:
     normOut.Allocate(false);
     if (!normOut.cudaData || (uintptr_t(normOut.cudaData) & 15) != 0) return false;
     auto launch = [&](auto srcHalf) {
+        if (arch == 120) {
+            FastllmDFlashConvNorm2048<decltype(srcHalf)::value><<<int(tokenCount), 512, 0, cudaStreamPerThread>>>(
+                source.cudaData, static_cast<const __nv_bfloat16 *>(dynamicProjection.cudaData),
+                static_cast<const __nv_bfloat162 *>(baseKernel.cudaData),
+                static_cast<__nv_bfloat162 *>(residualInOut.cudaData),
+                static_cast<const float2 *>(normWeight.cudaData),
+                static_cast<__nv_bfloat162 *>(normOut.cudaData), eps);
+            return;
+        }
         FastllmDFlashConvAddRmsNormBf16Kernel<decltype(srcHalf)::value><<<int(tokenCount), 512, 0, cudaStreamPerThread>>>(
             static_cast<const DFlashBf16Channels *>(source.cudaData),
             static_cast<const __nv_bfloat16 *>(dynamicProjection.cudaData),

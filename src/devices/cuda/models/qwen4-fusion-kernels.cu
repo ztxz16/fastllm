@@ -11061,7 +11061,7 @@ bool FastllmSm70Tp4DraftHeadRecv(void *packedPeerDst, size_t perPeerBytes) {
 }
 
 // ============================================================================
-// Single-Kernel Exact SM70 FP16 DFlash TopK
+// Single-kernel FP16 DFlash TopK
 // ============================================================================
 namespace {
 
@@ -11380,6 +11380,131 @@ __device__ __forceinline__ uint32_t Sm70WarpBitonicSort32Desc(uint32_t v, int la
     return v;
 }
 
+// Each block ranks at most 8192 logits. The low 16 bits encode a local
+// index, so 32 sorted lists of 16 keys fit the existing per-row scratch.
+constexpr int kDraftChunks = 32;
+constexpr int kDraftChunkSize = 8192;
+constexpr int kDraftTopK = 16;
+static_assert(kDraftChunks * kDraftTopK * sizeof(uint32_t) <= sizeof(Sm70DFlashTopKRowScratch::cand));
+
+__global__ void Qwen4DFlashTop16Kernel(
+        const half *__restrict__ logits, int *__restrict__ outIds, float *__restrict__ outScores,
+        Sm70DFlashTopKRowScratch *__restrict__ scratch, int n, int offset) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+    constexpr int k = kDraftTopK, candidates = kDraftChunks * k;
+    constexpr int vectors = kDraftChunkSize / (256 * 8);
+    const int row = blockIdx.y, chunk = blockIdx.x;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int stride = (n / 8 + kDraftChunks - 1) / kDraftChunks;
+    const int start = chunk * stride;
+    logits += size_t(row) * n;
+    uint32_t keys[vectors * 8];
+    uint32_t best = 0;
+#pragma unroll
+    for (int j = 0; j < vectors; ++j) {
+        const int v = tid + 256 * j;
+        const bool valid = v < stride && start + v < n / 8;
+        const uint4 r = valid ? __ldg(reinterpret_cast<const uint4 *>(logits) + start + v)
+                              : make_uint4(0, 0, 0, 0);
+        const uint32_t words[] = {r.x, r.y, r.z, r.w};
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint16_t h = uint16_t(words[i / 2] >> ((i & 1) * 16));
+            const uint32_t key = valid ? (Sm70HalfOrderKey(h) << 16) | (65535u - (8 * v + i)) : 0;
+            keys[j * 8 + i] = key;
+            best = max(best, key);
+        }
+    }
+
+    // The 16th largest of a subset is a lower bound. Retain every key
+    // at or above that bound, even if several belong to the same thread.
+    __shared__ uint32_t temp[candidates];
+    __shared__ int count, last;
+    const uint32_t sample = Sm70WarpBitonicSort32Desc(best, lane);
+    if (lane < 4) temp[warp * 4 + lane] = sample;
+    if (tid == 0) count = 0;
+    __syncthreads();
+    if (warp == 0) {
+        const uint32_t sorted = Sm70WarpBitonicSort32Desc(temp[lane], lane);
+        if (lane == k - 1) temp[32] = sorted;
+    }
+    __syncthreads();
+    const uint32_t threshold = temp[32];
+    if (best >= threshold) {
+#pragma unroll
+        for (uint32_t key : keys) {
+            if (key >= threshold) {
+                const int pos = atomicAdd(&count, 1);
+                if (pos < 32) temp[pos] = key;
+            }
+        }
+    }
+    __syncthreads();
+    auto *cand = reinterpret_cast<uint32_t *>(scratch[row].cand);
+    if (count <= 32) {
+        if (warp == 0) {
+            const uint32_t x = Sm70WarpBitonicSort32Desc(lane < count ? temp[lane] : 0u, lane);
+            if (lane < k) cand[chunk * k + lane] = x;
+        }
+    } else {
+        // Clustered logits may exceed the fast buffer. Select each rank
+        // from all keys in registers, without dropping ties.
+        for (int rank = 0; rank < k; ++rank) {
+            const uint32_t wm = __reduce_max_sync(0xffffffffu, best);
+            if (lane == 0) temp[warp] = wm;
+            __syncthreads();
+            const uint32_t pick = __reduce_max_sync(0xffffffffu, lane < 8 ? temp[lane] : 0u);
+            if (tid == 0) cand[chunk * k + rank] = pick;
+            if (best == pick) {
+                best = 0;
+#pragma unroll
+                for (uint32_t key : keys) {
+                    if (key < pick) best = max(best, key);
+                }
+            }
+            __syncthreads();
+        }
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        last = atomicAdd(&scratch[row].done, 1) == kDraftChunks - 1;
+        if (last) scratch[row].done = 0;
+    }
+    __syncthreads();
+    if (!last) return;
+
+    // For equal scores, chunk order then rank is exactly token ID order.
+#pragma unroll
+    for (int i = tid; i < candidates; i += 256)
+        temp[i] = (LoadGlobalCgU32(cand + i) & 0xffff0000u) | (65535u - i);
+    __syncthreads();
+    // Merge adjacent sorted lists, pairing the second list in reverse.
+    const int first = (tid / k) * (2 * k), rank = tid % k;
+#pragma unroll
+    for (int active = candidates / 2; active >= k; active >>= 1) {
+        uint32_t x = 0;
+        if (tid < active) x = max(temp[first + rank], temp[first + 2 * k - 1 - rank]);
+        __syncthreads();
+        if (tid < active) {
+#pragma unroll
+            for (int d = k / 2; d; d >>= 1) {
+                const uint32_t other = __shfl_xor_sync(active == k ? 0xffffu : 0xffffffffu, x, d);
+                x = (lane & d) ? min(x, other) : max(x, other);
+            }
+            temp[tid] = x;
+        }
+        __syncthreads();
+    }
+    if (tid < k) {
+        const int pos = 65535u - (temp[tid] & 65535u);
+        const int id = (pos / k) * stride * 8 + 65535u - (LoadGlobalCgU32(cand + pos) & 65535u);
+        outIds[row * k + tid] = id + offset;
+        outScores[row * k + tid] = __half2float(logits[id]);
+    }
+#endif
+}
+
 // Fast zero-spill 1-pass exact threshold-knockout 32-bit packed key TopK for N <= 65536 and topK <= 16.
 // 100% bit-exact ties & ordering (with exact CTA-wide fallback on degenerate >128-survivor chunks).
 __global__ __launch_bounds__(256, 4)
@@ -11569,7 +11694,11 @@ bool TrySm70DFlashTopK1(const void *logitsHalf, int *outIds, float *outScores,
     if (!scratch || reinterpret_cast<uintptr_t>(scratch) % alignof(Sm70DFlashTopKRowScratch) ||
         scratchBytes < sizeof(Sm70DFlashTopKRowScratch) * size_t(rows)) return false;
     auto *ws = static_cast<Sm70DFlashTopKRowScratch *>(scratch);
-    if (channels <= 65536 && topk <= 16) {
+    if (topk == kDraftTopK && channels > 65536 && channels <= kDraftChunks * kDraftChunkSize && rows <= 65535 &&
+        FastllmCudaRuntimeArch() == 120 && Qwen4HasKernelImage<Qwen4DFlashTop16Kernel, 120>()) {
+        Qwen4DFlashTop16Kernel<<<dim3(kDraftChunks, rows), 256, 0, cudaStreamPerThread>>>(
+            static_cast<const half *>(logitsHalf), outIds, outScores, ws, channels, globalIdOffset);
+    } else if (channels <= 65536 && topk <= 16) {
         Qwen4Sm70DFlashTopK32Kernel<<<16 * rows, 256, 0, cudaStreamPerThread>>>(
             static_cast<const half *>(logitsHalf), outIds, outScores, ws, channels, topk, globalIdOffset);
     } else {
