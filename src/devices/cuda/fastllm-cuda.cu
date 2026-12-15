@@ -194,10 +194,15 @@ void showError(cudaError_t result, char const* const message, const char* const 
     if (cudaSuccess != result) {
         fastllmCudaThreadErrorFlag = true;
         fastllmCudaGraphErrorFlag.store(true, std::memory_order_release);
-        printf("%s\n  CUDA error = %d, %s at %s:%d\n  '%s'\n",
+        fprintf(stderr, "%s\n  CUDA error = %d, %s at %s:%d\n  '%s'\n",
             message, result, cudaGetErrorName(result), file, line, cudaGetErrorString(result));
-        fflush(stdout);
-    }  
+        fflush(stderr);
+        // A device illegal address invalidates the context. Do not let peer
+        // ranks keep submitting work or bury the first error under retries.
+        if (result == cudaErrorIllegalAddress) {
+            std::_Exit(EXIT_FAILURE);
+        }
+    }
 }
 
 static std::atomic<bool> fastllmCudaMallocDisabled(false);
@@ -5908,7 +5913,7 @@ void * FastllmCudaDirectMalloc(size_t size) {
     std::lock_guard<std::mutex> lock(*view.lock);
     state = FastllmCudaCheckedMallocWithIdlePoolRetry(&ret, size, id, view, __FILE__, __LINE__);
     if (cudaSuccess != state) {
-        printf("Error: CUDA error when allocating %lu kB memory! maybe there's no enough memory left on device.", size >> 10);
+        fprintf(stderr, "Error: CUDA error when allocating %zu KB memory on device %d!", size >> 10, id);
         checkCudaErrors("", state);
         return nullptr;
     }
@@ -6612,10 +6617,9 @@ retryPoolAllocation:
             }
             size_t freeMem = 0, totalMem = 0;
             cudaMemGetInfo(&freeMem, &totalMem);
-            printf("Error: CUDA error when allocating %lu MB memory on device %d! "
-                   "gpuFree: %lu MB / %lu MB.\n",
+            fprintf(stderr, "Error: CUDA error when allocating %zu MB memory on device %d! "
+                   "gpuFree: %zu MB / %zu MB.\n",
                    size >> 20, id, freeMem >> 20, totalMem >> 20);
-            fflush(stdout);
             checkCudaErrors("", state);
             return nullptr;
         }
@@ -6718,10 +6722,9 @@ retryPoolAllocation:
         }
         size_t freeMem = 0, totalMem = 0;
         cudaMemGetInfo(&freeMem, &totalMem);
-        printf("Error: CUDA error when allocating %lu KB memory on device %d! "
-               "gpuFree: %lu MB / %lu MB.\n",
+        fprintf(stderr, "Error: CUDA error when allocating %zu KB memory on device %d! "
+               "gpuFree: %zu MB / %zu MB.\n",
                size >> 10, id, freeMem >> 20, totalMem >> 20);
-        fflush(stdout);
         checkCudaErrors("", state);
         return nullptr;
     }
@@ -7145,7 +7148,7 @@ void FastllmCudaMallocBigBuffer(size_t size) {
     auto &bigBuffers = *view.bigBuffers;
     auto state = FastllmCudaCheckedMallocWithIdlePoolRetry(&ret, size, id, view, __FILE__, __LINE__);
     if (cudaSuccess != state) {
-        printf("Error: CUDA error when allocating %lu MB memory! maybe there's no enough memory left on device.", size >> 20);
+        fprintf(stderr, "Error: CUDA error when allocating %zu MB memory on device %d!", size >> 20, id);
         checkCudaErrors("", state);
         return;
     }
