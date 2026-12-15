@@ -1,6 +1,7 @@
 #include "../moe/fastllm-moe-gguf-resident.h"
 #include "../moe/fastllm-moe-gguf-reduce.cuh"
 #include "devices/cuda/fastllm-cuda-graph-api.cuh"
+#include "devices/cuda/fastllm-cuda-graph-workspace.h"
 // SM70, SM75, SM89 and SM120 fused CUDA kernels for Qwen4-35B-A3B speculative decoding and verification.
 // Design references: 1CatAI/1Cat-vLLM v1.6.1, csrc/sm70_turbomind/ops (Apache-2.0).
 // See sm70_router.cuh and qwen38_gdn_input_batch_sm70.cu for warp scans and
@@ -966,7 +967,8 @@ __device__ __forceinline__ uint4 LoadSharedFp8(
 }
 
 // 64 split-K router CTAs plus shared expert W13, SwiGLU and exact FP32 Top-8.
-template <int kInter = 128, typename InputT = half, bool FullTile = false, bool PackFp8 = false, bool Fp8Up = false>
+template <int kInter = 128, typename InputT = half, bool FullTile = false, bool PackFp8 = false, bool Fp8Up = false,
+          bool Tiled = false>
 __global__ __launch_bounds__(256, 4)
 void Qwen4FusedRouterSharedKernel(
         const InputT * __restrict__ input,
@@ -1088,6 +1090,8 @@ void Qwen4FusedRouterSharedKernel(
         const int kBase = sBegin * 32 + qp * 8;
         auto readWeight = [&](int step) {
             if constexpr (Fp8Up) return LoadSharedFp8(sharedUp, sharedMarlin, channel, kBase + step * 32);
+            else if constexpr (Tiled)
+                return LoadGlobalCsU4(sharedGateUpW + (sCta * 128 + warp * 16 + step) * 32 + lane);
             else return __ldg(sharedGateUpW + channel * 256 + kBase / 8 + step * 4);
         };
 #if QWEN4_VERIFY_MMA
@@ -1162,12 +1166,17 @@ void Qwen4FusedRouterSharedKernel(
                 fp16_mma884::LoadInput8Half(input + r * kHidden + start);
         }
     }
-    // CTAs 0..63: 32 colTiles x 2 split-K halves, row-major weights
+    // CTAs 0..63: 32 colTiles x 2 split-K halves
     const int colTile = bid & 31;
     const int sp = bid >> 5;
     const int colBase = colTile * 8;
     const int sBegin = sp * 32 + warp * 4;
-    const uint4 *wp = routerW + (colBase + rLane) * 256 + sBegin * 4 + qp;
+    const uint4 *wp = Tiled ? routerW + (bid * 32 + warp * 4) * 32 + lane :
+                              routerW + (colBase + rLane) * 256 + sBegin * 4 + qp;
+    auto readRouter = [&](int step) {
+        if constexpr (Tiled) return LoadGlobalCsU4(wp + step * 32);
+        else return __ldg(wp + step * 4);
+    };
 #if QWEN4_VERIFY_MMA
         float frag[4]={};
         mma16816::dot8<4>(frag,wp,4,validRow?xRow+sBegin*32:nullptr);
@@ -1179,8 +1188,8 @@ void Qwen4FusedRouterSharedKernel(
 #pragma unroll
         for (int st = 0; st < 4; st += 2) {
             const int k0 = ((sBegin + st) << 5) + (qp << 3);
-            const uint4 w0 = __ldg(wp + st * 4);
-            const uint4 w1 = __ldg(wp + (st + 1) * 4);
+            const uint4 w0 = readRouter(st);
+            const uint4 w1 = readRouter(st + 1);
             const uint4 a0 = fp16_mma884::LoadInput8Half(xRow + k0);
             const uint4 a1 = fp16_mma884::LoadInput8Half(xRow + k0 + 32);
             fp16_mma884::Mma884(acc, a0.x, a0.y, w0.x, w0.y);
@@ -1192,8 +1201,8 @@ void Qwen4FusedRouterSharedKernel(
 #pragma unroll
         for (int st = 0; st < 4; st += 2) {
             const int k0 = ((sBegin + st) << 5) + (qp << 3);
-            const uint4 w0 = __ldg(wp + st * 4);
-            const uint4 w1 = __ldg(wp + (st + 1) * 4);
+            const uint4 w0 = readRouter(st);
+            const uint4 w1 = readRouter(st + 1);
             uint4 a0 = make_uint4(0, 0, 0, 0), a1 = make_uint4(0, 0, 0, 0);
             if (validRow) {
                 a0 = fp16_mma884::LoadInput8Half(xRow + k0);
@@ -2641,6 +2650,7 @@ void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
         const half * __restrict__ sharedAct,
         const Q4_GRID_CONSTANT Table downTable,
         const half * __restrict__ sharedDownW,
+        const uint4 * __restrict__ sharedTile,
         const Sm70MoeRouteMeta * __restrict__ meta,
         Sm70W2Scratch * __restrict__ w2Ws,
         OutT * __restrict__ output,
@@ -3010,12 +3020,22 @@ void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
         for (int step = 0; step < kSteps; ++step) {
             uint4 w0, w1, w2, w3;
             const int k = (step * 4 + split) * 32;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+            if (sharedTile) {
+                const uint4 *p = sharedTile + ((colTile * 4 + split) * kSteps + step) * 128 + lane;
+                w0 = LoadGlobalCsU4(p);
+                w1 = LoadGlobalCsU4(p + 32);
+                w2 = LoadGlobalCsU4(p + 64);
+                w3 = LoadGlobalCsU4(p + 96);
+            } else {
+#else
             if (sharedW.scales) {
                 w0 = LoadSharedFp8(sharedW, sharedMarlin, colBase + col, k);
                 w1 = LoadSharedFp8(sharedW, sharedMarlin, colBase + col, k + 8);
                 w2 = LoadSharedFp8(sharedW, sharedMarlin, colBase + col, k + 16);
                 w3 = LoadSharedFp8(sharedW, sharedMarlin, colBase + col, k + 24);
             } else {
+#endif
                 const half *wRow = sharedDownW + size_t(colBase + col) * kInter + k;
                 w0 = __ldg(reinterpret_cast<const uint4 *>(wRow + 0));
                 w1 = __ldg(reinterpret_cast<const uint4 *>(wRow + 8));
@@ -3391,6 +3411,132 @@ static bool IsLocalHalfMatrix(const Data &w, int rows, int cols, int device) {
            w.dims.size() == 2 && w.dims[0] == rows && w.dims[1] == cols &&
            w.dataDeviceIds.size() == 1 && w.dataDeviceIds.front() == device &&
            (reinterpret_cast<uintptr_t>(w.cudaData) & 15) == 0;
+}
+
+static bool Sm70GraphLayouts(int device) {
+    return FastllmCudaRuntimeArch() == 70 && FastllmCudaGetDevice() == device &&
+           GetFastllmEnv().cudaGraph && !DirectVerifyWeights::Enabled();
+}
+
+static bool Sm70PeerLayouts(int device) {
+    if (!Sm70GraphLayouts(device)) return false;
+    FastllmVoltaTaggedPeerTransport peers{};
+    return FastllmGetVoltaTaggedPeerTransport(device, peers) && (peers.worldSize == 2 || peers.worldSize == 4);
+}
+
+enum class Sm70Tile { Router, SharedUp, SharedDown, DraftFc };
+struct Sm70TileEntry {
+    const void *source;
+    int device;
+    Sm70Tile kind;
+    int shard;
+    void *data;
+};
+
+struct Sm70Tiles {
+    std::mutex mutex;
+    std::unordered_multimap<const Data *, Sm70TileEntry> entries;
+};
+
+static Sm70Tiles &DecodeTiles() {
+    // Late model destructors must still be able to retire their allocations.
+    static auto *tiles = new Sm70Tiles;
+    return *tiles;
+}
+
+// The original FP16 allocation remains canonical. Install derived tiles only
+// during preparation, before any rank can wait on another inside a graph.
+template<class Fill>
+static const uint4 *Sm70TileData(const Data &w, int device, Sm70Tile kind, int shard,
+                                 size_t bytes, bool prepare, Fill fill) {
+    if (!w.isModelWeight || w.isFake || w.cudaDataBorrowed || w.cudaWorkspace || w.IsRepacked ||
+        w.multiDeviceData || w.dataType != FLOAT16 || !w.cudaData || w.dataDeviceIds.size() != 1 ||
+        !Sm70PeerLayouts(w.dataDeviceIds.front())) return nullptr;
+    auto &tiles = DecodeTiles();
+    std::lock_guard<std::mutex> lock(tiles.mutex);
+    auto range = tiles.entries.equal_range(&w);
+    for (auto it = range.first; it != range.second; ++it) {
+        const auto &e = it->second;
+        if (e.source == w.cudaData && e.device == device && e.kind == kind && e.shard == shard)
+            return static_cast<const uint4 *>(e.data);
+    }
+    if (!prepare || FastllmCudaGraphIsCapturingFast()) return nullptr;
+    CudaDeviceScope scope({device});
+    if (FastllmCudaGetDevice() != device || FastllmCudaRuntimeArch() != 70) return nullptr;
+    ScopedRelaxedCaptureMode relaxed;
+    const auto stream = cudaStreamPerThread;
+    cudaStreamCaptureStatus status;
+    if (cudaStreamIsCapturing(stream, &status) != cudaSuccess || status != cudaStreamCaptureStatusNone)
+        return nullptr;
+    uint4 *dst = nullptr;
+    if (cudaMalloc(&dst, bytes) != cudaSuccess) {
+        cudaGetLastError();
+        return nullptr;
+    }
+    std::unique_ptr<void, decltype(&cudaFree)> storage(dst, cudaFree);
+    if (!fill(dst, stream) || cudaStreamSynchronize(stream) != cudaSuccess) {
+        cudaGetLastError();
+        return nullptr;
+    }
+    tiles.entries.emplace(&w, Sm70TileEntry{w.cudaData, device, kind, shard, dst});
+    storage.release();
+    return dst;
+}
+
+// One uint4 per lane. Store each warp's consecutive K steps together.
+__global__ void PackSm70MoeTile(const uint4 *src, uint4 *dst, Sm70Tile kind, int inter) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int lane = i & 31;
+    const int row = (lane & 3) | ((lane & 16) >> 2);
+    const int qp = (lane >> 2) & 3;
+    const int step = i >> 5;
+    int offset;
+    if (kind == Sm70Tile::Router) {
+        const int col = ((step >> 5) & 31) * 8 + row;
+        offset = col * 256 + ((step & 31) + (step >> 10) * 32) * 4 + qp;
+    } else if (kind == Sm70Tile::SharedUp) {
+        const int col = ((step >> 6) & 1) * inter + (step >> 7) * 8 + row;
+        offset = col * 256 + (step & 63) * 4 + qp;
+    } else {
+        // W2 consumes [column tile, split, K step, vector, lane].
+        const int kSteps = inter / 128;
+        const int split = (step / 4) / kSteps;
+        const int col = (split / 4) * 32 + qp * 8 + row;
+        const int k = ((step / 4) % kSteps) * 4 + (split % 4);
+        offset = col * (inter / 8) + k * 4 + (step % 4);
+    }
+    dst[i] = src[offset];
+}
+
+static const uint4 *Sm70MoeTile(const Data &w, int device, Sm70Tile kind, bool prepare = false) {
+    const bool down = kind == Sm70Tile::SharedDown;
+    if (w.dims.size() != 2) return nullptr;
+    const int inter = down ? w.dims[1] : w.dims[0] / 2;
+    if ((inter != 128 && inter != 256) || (kind == Sm70Tile::Router && inter != 128) ||
+        !IsLocalHalfMatrix(w, down ? 2048 : 2 * inter, down ? inter : 2048, device)) return nullptr;
+    const size_t bytes = (down ? inter : 2 * inter) * 2048 * sizeof(half);
+    if (w.GetBytes() != bytes || w.strides.size() != 2 || w.strides[0] != w.dims[1] || w.strides[1] != 1)
+        return nullptr;
+    return Sm70TileData(w, device, kind, 0, bytes, prepare, [&](uint4 *dst, cudaStream_t stream) {
+        PackSm70MoeTile<<<bytes / (256 * sizeof(uint4)), 256, 0, stream>>>(
+            static_cast<const uint4 *>(w.cudaData), dst, kind, inter);
+        return cudaGetLastError() == cudaSuccess;
+    });
+}
+
+void ReleaseSm70DecodeTiles(const Data *weight) {
+    auto &tiles = DecodeTiles();
+    std::unique_lock<std::mutex> lock(tiles.mutex);
+    auto range = tiles.entries.equal_range(weight);
+    if (range.first == range.second) return;
+    std::vector<Sm70TileEntry> retired;
+    for (auto it = range.first; it != range.second; ++it) retired.push_back(it->second);
+    tiles.entries.erase(range.first, range.second);
+    lock.unlock();
+    for (auto &e : retired) {
+        CudaDeviceScope scope({e.device});
+        cudaFree(e.data);
+    }
 }
 
 static bool GetLocalHalfSlots(Data **weights, int count, int device,
@@ -3949,17 +4095,27 @@ bool TryFusedDecodeMoe(
             static_cast<int *>(indexOut.cudaData), static_cast<float *>(scoreOut.cudaData),
             sharedAct, meta, counter, rows, routeScale)) return false;
     } else if (inputIsHalf) {
-        auto launch = [&](auto width) {
-            Qwen4FusedRouterSharedKernel<decltype(width)::value>
+        auto launch = [&](auto width, auto tiled, const uint4 *route, const uint4 *up) {
+            Qwen4FusedRouterSharedKernel<decltype(width)::value, half, false, false, false, decltype(tiled)::value>
                 <<<dim3(64 + inter / 8, tiles), 256, 0, stream>>>(
-                    static_cast<const half *>(input.cudaData), routerW, gateW,
-                    static_cast<const uint4 *>(sharedGateUpWeight.cudaData),
+                    static_cast<const half *>(input.cudaData), route, gateW, up,
                     static_cast<int32_t *>(indexOut.cudaData), static_cast<float *>(scoreOut.cudaData),
                     sharedAct, meta, counter, rows, routeScale);
         };
-        if (inter == 128) launch(std::integral_constant<int, 128>{});
-        else if (inter == 256) launch(std::integral_constant<int, 256>{});
-        else launch(std::integral_constant<int, 512>{});
+        const auto *up = static_cast<const uint4 *>(sharedGateUpWeight.cudaData);
+        const auto *routeTile = arch == 70 && inter <= 256 ?
+            Sm70MoeTile(routerWeight, device, Sm70Tile::Router) : nullptr;
+        const auto *upTile = routeTile ? Sm70MoeTile(sharedGateUpWeight, device, Sm70Tile::SharedUp) : nullptr;
+        if (arch == 70 && inter == 512 && rows == 8) {
+            Qwen4FusedRouterSharedKernel<512, half, true><<<128, 256, 0, stream>>>(
+                static_cast<const half *>(input.cudaData), routerW, gateW, up,
+                static_cast<int32_t *>(indexOut.cudaData), static_cast<float *>(scoreOut.cudaData),
+                sharedAct, meta, counter, rows, routeScale);
+        } else if (upTile && inter == 256) launch(std::integral_constant<int, 256>{}, std::true_type{}, routeTile, upTile);
+        else if (upTile) launch(std::integral_constant<int, 128>{}, std::true_type{}, routeTile, upTile);
+        else if (inter == 128) launch(std::integral_constant<int, 128>{}, std::false_type{}, routerW, up);
+        else if (inter == 256) launch(std::integral_constant<int, 256>{}, std::false_type{}, routerW, up);
+        else launch(std::integral_constant<int, 512>{}, std::false_type{}, routerW, up);
     } else if (blockFp8) {
         Qwen4FusedRouterSharedKernel<256, float, false, true><<<80, 256, 0, stream>>>(
             static_cast<const float *>(input.cudaData), routerW, gateW, nullptr,
@@ -3999,7 +4155,7 @@ bool TryFusedDecodeMoe(
                 Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel<half, 256, decltype(send)::value, 2,
                                                        decltype(policy)::value, false, true, SharedFp8>
                     <<<dim3(64, 1, 5), 128, 0, stream>>>(
-                        routedAct, sharedAct, slots.down, rawDown, meta, w2Ws,
+                        routedAct, sharedAct, slots.down, rawDown, nullptr, meta, w2Ws,
                         static_cast<half *>(output.cudaData), peers, rows, slots.downScales, sharedDown, downMarlin);
             };
             DispatchSm70Reduction([&](auto policy) {
@@ -4072,6 +4228,8 @@ bool TryFusedDecodeMoe(
         const dim3 w2Grid(64, 5, 1);
         if (grouped) {
             const half *sdOrig = static_cast<const half *>(sharedDownWeight.cudaData);
+            const auto *downTile = arch == 70 && inter <= 256 ?
+                Sm70MoeTile(sharedDownWeight, device, Sm70Tile::SharedDown) : nullptr;
             Sm70HyperMixPeerBuffers sentPeers{};
             auto launchW2E4M3 = [&](auto interTag, auto policy, auto fp8Tag, const auto &table) {
                 // Adjacent request tiles read the same expert intervals while they are hot in L2.
@@ -4085,23 +4243,23 @@ bool TryFusedDecodeMoe(
                         GetSm70HyperMixPeerBuffers(device, sentPeers)) {
                         if (sentPeers.worldSize == 2) {
                             Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel<half, kI, true, 2, Ordered><<<groupedGrid, 128, 0, stream>>>(
-                                routedAct, sharedAct, downWeights, sdOrig,
+                                routedAct, sharedAct, downWeights, sdOrig, downTile,
                                 meta, w2Ws, static_cast<half *>(output.cudaData), sentPeers, rows, nullptr, sharedDown, downMarlin);
                         } else {
                             Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel<half, kI, true, 4, Ordered><<<groupedGrid, 128, 0, stream>>>(
-                                routedAct, sharedAct, downWeights, sdOrig,
+                                routedAct, sharedAct, downWeights, sdOrig, downTile,
                                 meta, w2Ws, static_cast<half *>(output.cudaData), sentPeers, rows, nullptr, sharedDown, downMarlin);
                         }
                         gSm70W2Prepushed = true;
                         gSm70W2PrepushedRows = rows;
                     } else {
                         Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel<half, kI, false, 4, Ordered, Fp8><<<groupedGrid, 128, 0, stream>>>(
-                            routedAct, sharedAct, table, sdOrig,
+                            routedAct, sharedAct, table, sdOrig, downTile,
                             meta, w2Ws, static_cast<half *>(output.cudaData), sentPeers, rows, slots.downScales, sharedDown, downMarlin);
                     }
                 } else {
                     Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel<float, kI, false, 4, Ordered, Fp8><<<groupedGrid, 128, 0, stream>>>(
-                        routedAct, sharedAct, table, sdOrig,
+                        routedAct, sharedAct, table, sdOrig, downTile,
                         meta, w2Ws, static_cast<float *>(output.cudaData), sentPeers, rows, slots.downScales, sharedDown, downMarlin);
                 }
             };
@@ -9682,14 +9840,23 @@ bool PrepareSm70DFlashFcTp4(int rootDevice, const Data &fcWeight, const void **p
 
     const int world = peer.worldSize;
     if (world != 2 && world != 4) return false;
+    const bool localShards = Sm70PeerLayouts(rootDevice);
+    if (localShards && (fcWeight.dataDeviceIds.size() != 1 || fcWeight.dataDeviceIds[0] != rootDevice)) return false;
     const int colsPerRank = 2048 / world;
 
     for (int r = 1; r < world; ++r) {
         const int device = peer.devices[r];
         if (device < 0 || device >= 8) return false;
-        // Tagged peer transport has already established bidirectional P2P.
-        // The FC matrix outlives the captured graph on every participating rank.
-        peerShards[device] = rootW + size_t(r) * colsPerRank * 10240;
+        const half *start = rootW + size_t(r) * colsPerRank * 10240;
+        if (localShards) {
+            const size_t bytes = size_t(colsPerRank) * 10240 * sizeof(half);
+            peerShards[device] = Sm70TileData(fcWeight, device, Sm70Tile::DraftFc, r, bytes, true,
+                [&](uint4 *dst, cudaStream_t stream) {
+                    return cudaMemcpyPeerAsync(dst, device, start, rootDevice, bytes, stream) == cudaSuccess;
+                });
+            if (peerShards[device]) continue;
+        }
+        peerShards[device] = start;
     }
     return true;
 }
@@ -13731,6 +13898,16 @@ void PreparePeerMoeWeights(
         const Data &sharedGateUpWeight,
         const Data &sharedDownWeight) {
     if (!DecodeFusion::Current().hasLocalKernels()) return;
+    const int inter = sharedDownWeight.dims.size() == 2 ? sharedDownWeight.dims[1] : 0;
+    if ((inter == 128 || inter == 256) && Sm70PeerLayouts(deviceId) &&
+        IsLocalHalfMatrix(sharedDownWeight, 2048, inter, deviceId) &&
+        IsLocalHalfMatrix(sharedGateUpWeight, inter * 2, 2048, deviceId) &&
+        IsLocalHalfMatrix(routerWeight, 256, 2048, deviceId)) {
+        Sm70MoeTile(routerWeight, deviceId, Sm70Tile::Router, true);
+        Sm70MoeTile(sharedGateUpWeight, deviceId, Sm70Tile::SharedUp, true);
+        Sm70MoeTile(sharedDownWeight, deviceId, Sm70Tile::SharedDown, true);
+        return;
+    }
     for (auto *w : {&sharedGateUpWeight, &sharedDownWeight}) {
         if (w->dataType == FP8_E4M3 && w->dataDevice == CUDA && w->cudaData &&
             w->dataDeviceIds == std::vector<int>{deviceId} && !w->scales.empty())

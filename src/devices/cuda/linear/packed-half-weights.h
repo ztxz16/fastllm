@@ -1,6 +1,7 @@
 #pragma once
 
 namespace fastllm { class Data; }
+namespace fastllm::qwen4 { void ReleaseSm70DecodeTiles(const Data *weight); }
 bool FastllmCudaIsTiledProjection(const fastllm::Data &weight);
 void FastllmCudaReleaseTiledProjection(fastllm::Data &weight, bool restore);
 

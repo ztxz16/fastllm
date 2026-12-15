@@ -4083,6 +4083,7 @@ bool FastllmCudaCoalesceHalfWeights(fastllm::Data *const *weights, int count) {
 #endif
 void FastllmCudaReleasePackedHalfWeights(const fastllm::Data *weight) {
 #ifndef USE_ROCM
+    fastllm::qwen4::ReleaseSm70DecodeTiles(weight);
     fastllm::sm75::ReleaseWeight(weight->cudaData);
 #endif
 #ifdef FASTLLM_ENABLE_BASALT_I8_SM120
