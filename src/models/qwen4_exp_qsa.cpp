@@ -1823,6 +1823,10 @@ namespace fastllm {
             }
         }
 #endif
+        // An empty mask on the dense path means bottom-right causal attention,
+        // including when the suffix starts inside a restored prefix.
+        const int denseMaskType = qsaDeviceCompatibleMask && qsaMask.dims.empty() &&
+            (sequence > 1 || keyRows->kvMemCache) ? 0 : 1;
         if (!qsaIndices.dims.empty()) {
             bool contextReady = false;
 #ifdef USE_CUDA
@@ -1901,15 +1905,12 @@ namespace fastllm {
                 denseValue.Allocate();
                 AssertInFastLLM(FastllmCudaQwen4GatherKV(readKey, readValue, indices, denseKey, denseValue),
                                 "Qwen4 masked paged attention gather failed.\n");
-                // An empty QSA mask represents the causal prefix. The dense
-                // backend needs the causal flag when reading a multi-row chunk.
-                const int maskType = readKey.kvMemCache && qsaDeviceCompatibleMask && qsaMask.dims.empty() ? 0 : 1;
-                Attention(query, denseKey, denseValue, qsaMask, context, attentionGroup, attentionScale, maskType);
+                Attention(query, denseKey, denseValue, qsaMask, context, attentionGroup, attentionScale, denseMaskType);
 #endif
             }
         } else {
             Attention(query, *keyRows, *valueRows, qsaMask, context,
-                      attentionGroup, attentionScale, 1);
+                      attentionGroup, attentionScale, denseMaskType);
         }
 #ifdef USE_CUDA
         if (!fusedOutput && context.dataDevice == DataDevice::CUDA) {
@@ -1994,16 +1995,10 @@ namespace fastllm {
             } else
 #endif
             {
-                Data causal, positions;
+                Data positions;
                 positions.CopyFrom(row.positions);
                 positions.ToDevice(part.dataDevice, part.dataDeviceIds);
-                const Data *mask = &row.mask;
-                if (row.length > 1 && mask->dims.empty() &&
-                    !(part.dataDevice == CUDA && row.previous >= indexerBudget)) {
-                    causal.CopyFrom(Qwen4BuildCausalMask(row.previous, row.length));
-                    mask = &causal;
-                }
-                RunFullAttention(layer, part, *mask, positions, row.compatibleMask, kv.first, kv.second,
+                RunFullAttention(layer, part, row.mask, positions, row.compatibleMask, kv.first, kv.second,
                     row.state, unused, row.capture ? &row.capture->qsaRawKeys[layer] : nullptr,
                     row.reserve, &sliced, &contexts[i]);
             }

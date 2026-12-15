@@ -1309,8 +1309,8 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     for (size_t i = 0; i < frames.size(); ++i) {
         auto &f = *frames[i]->work;
         attentionRows.push_back({starts[i], f.inputIds.dims[1], f.pastKeyValues, *f.requestState,
-            f.attentionMask, f.positionIds, f.qsaDeviceCompatibleMask, f.qsaPreviousLength,
-            f.decodeReserveTokens, f.verificationCapture});
+            f.attentionMask, f.positionIds, f.qsaDeviceCompatibleMask, f.decodeReserveTokens,
+            f.verificationCapture});
 #ifdef USE_CUDA
         if (graph) {
             auto &row = attentionRows.back();

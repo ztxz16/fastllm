@@ -877,7 +877,41 @@ struct Qwen4GGUFTestAccess {
             input.CopyFrom(Data(FLOAT16,{1,rows,16},values)); pos.CopyFrom(Data(FLOAT32,{1,rows},positions));
             input.ToDevice(CUDA, std::vector<int>{0}); pos.ToDevice(CUDA, std::vector<int>{0});
         };
-        double worst = 0;
+        // A custom mask can hide the current token as well as future tokens.
+        // Only the second query should change when it can see just the first key.
+        {
+            Data input, pos, causal, custom;
+            inputs(0, 2, input, pos);
+            auto run = [&](bool hideSelf, Data &result) {
+                Qwen4ExpModel::RequestState state;
+                Data key(FLOAT16), value(FLOAT16), mask = Qwen4BuildCausalMask(0, 2);
+                if (hideSelf) ((float *)mask.cpuData)[3] = 1;
+                ToDataType(mask, FLOAT16);
+                m.RunFullAttentionWithPrefix(0, prefix, input, mask, pos, !hideSelf, key, value, state, result);
+                result.ToDevice(CPU);
+            };
+            run(false, causal);
+            run(true, custom);
+            const size_t rowBytes = causal.GetBytes() / 2;
+            Check(rowBytes && causal.dims == custom.dims &&
+                  !std::memcmp(causal.cpuData, custom.cpuData, rowBytes) &&
+                  std::memcmp(causal.cpuData + rowBytes, custom.cpuData + rowBytes, rowBytes),
+                  "custom attention mask");
+        }
+        auto relativeError = [](Data &expected, Data &actual) {
+            Check(expected.dims == actual.dims, "attention output shape");
+            ToDataType(actual, FLOAT32);
+            actual.ToDevice(CPU);
+            double error = 0, norm = 0;
+            for (uint64_t i = 0; i < expected.Count(0); ++i) {
+                const double a = ((float *)expected.cpuData)[i], b = ((float *)actual.cpuData)[i];
+                Check(std::isfinite(b), "attention nonfinite output");
+                error += (a - b) * (a - b);
+                norm += a * a;
+            }
+            return std::sqrt(error / std::max(norm, 1e-20));
+        };
+        double worst = 0, worstImplicit = 0;
         for (int previous : {31, 127, 128, 129}) for (int rows : {1, 2, 3, 4}) {
             Qwen4ExpModel::RequestState reference, candidate;
             Qwen4ExpModel::DecodeCudaGraphState graph;
@@ -896,6 +930,19 @@ struct Qwen4GGUFTestAccess {
             mask.CopyFrom(Qwen4BuildCausalMask(previous,rows));
             Data expected, actual;
             m.RunFullAttentionWithPrefix(0,prefix,input,mask,pos,true,refKey,refValue,reference,expected);
+            ToDataType(expected, FLOAT32);
+            expected.ToDevice(CPU);
+            // Exercise the ordinary eager suffix path independently of the graph.
+            if (rows > 1) {
+                Qwen4ExpModel::RequestState state;
+                Data k(FLOAT16), v(FLOAT16), x, p, implicit;
+                inputs(0, previous, x, p);
+                m.RunFullAttentionWithPrefix(0,prefix,x,Data(),p,true,k,v,state,ignored);
+                m.RunFullAttentionWithPrefix(0,prefix,input,Data(),pos,true,k,v,state,implicit);
+                const double relative = relativeError(expected, implicit);
+                Check(relative < .005, "implicit attention differs from causal mask");
+                worstImplicit = std::max(worstImplicit, relative);
+            }
             std::vector<uint64_t> signature;
             Check(m.PrepareFullAttentionGraphStorage(0,key,value,candidate,rows,0,nullptr,signature), "attention graph storage");
             Qwen4PrepareDecodeGraphTensor(graph.positionIds,pos,0);
@@ -914,24 +961,29 @@ struct Qwen4GGUFTestAccess {
                 FastllmCudaCopyFromHostToDevice(indices.cudaData,values.data(),values.size()*sizeof(int));
             }
             Check(m.RunFullAttentionGraph(0,prefix,input,key,value,candidate,&graph,0,width,dense,false,nullptr,actual), "attention graph body");
-            ToDataType(expected,FLOAT32); ToDataType(actual,FLOAT32);
-            expected.ToDevice(CPU); actual.ToDevice(CPU);
-            double error=0,norm=0;
-            for(uint64_t i=0;i<expected.Count(0);++i) {
-                float a=((float*)expected.cpuData)[i],b=((float*)actual.cpuData)[i];
-                Check(std::isfinite(b),"attention graph nonfinite output");
-                error+=(a-b)*(a-b); norm+=a*a;
-            }
-            const double relative=std::sqrt(error/std::max(norm,1e-20)); worst=std::max(worst,relative);
+            const double relative = relativeError(expected, actual);
+            worst = std::max(worst, relative);
             std::cout<<"attention previous="<<previous<<" rows="<<rows<<" relative_L2="<<relative<<"\n";
             Check(relative<.005,"graph attention differs from eager");
         }
-        std::cout<<"PASS: dense/sparse attention graph math, all verifier widths, oversized KV; worst_L2="<<worst<<"\n";
+        std::cout<<"PASS: dense/sparse attention graph math, all verifier widths, oversized KV; worst_L2="<<worst
+                 <<" implicit_L2="<<worstImplicit<<"\n";
 #endif
     }
     static void CheckQsaCausalMask() {
 #ifdef USE_CUDA
         SetDeviceMap({{"cuda:0", 1}});
+        Qwen4ExpModel serving;
+        for (int rows : {1, 2, 1016, 1023, 1024, 4096}) {
+            constexpr int cached = 219648;
+            Check(!serving.NeedAttentionMask(rows, cached + rows), "dense Qwen4 prefix mask");
+            Data ids, mask, positions;
+            std::vector<std::vector<float>> tokens(1, std::vector<float>(rows, 1));
+            serving.FillLLMInputs(tokens, {{"promptLen", cached + rows}, {"index", 0}}, ids, mask, positions);
+            Check(mask.dims.empty() && !mask.cpuData && !mask.cudaData &&
+                  ((float *)positions.cpuData)[0] == cached &&
+                  ((float *)positions.cpuData)[rows - 1] == cached + rows - 1, "cached prefix input");
+        }
         for (DataType type : {FLOAT32, FLOAT16}) {
             Qwen4ExpModel model;
             model.dataType = type;

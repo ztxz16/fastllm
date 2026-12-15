@@ -120,6 +120,9 @@ namespace fastllm {
         void ConfigureAttentionParallel(int size) override;
         const char *AttentionParallelMediaError() const override;
         bool SetSaveHistoryChat(bool save) override;
+        // QSA derives the causal boundary from the live KV length. Never build
+        // a [suffix, full prompt] mask for ordinary single-request inputs.
+        bool NeedAttentionMask(int, int) override { return false; }
         bool SupportsPrefillBatching() const override;
         void HintPrefillTokens(const Data *cacheKey, const Data &allInputIds, int chunkSize) override;
         PagedCacheManager *GetPagedKVCacheManager(int layerIndex, bool isKey) const override;
@@ -935,7 +938,7 @@ namespace fastllm {
             RequestState &state;
             const Data &mask, &positions;
             bool compatibleMask;
-            int previous, reserve;
+            int reserve;
             TargetVerificationCapture *capture;
             DecodeCudaGraphState *graph = nullptr;
             int graphDevice = -1, width = 0;
