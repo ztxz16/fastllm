@@ -86,8 +86,8 @@ namespace fastllm {
     }
 
     static void ErrorInFastLLM(const std::string &error) {
-        printf("FastLLM Error: %s\n", error.c_str());
-        printf("Press any key to exit...\n");
+        std::fprintf(stderr, "FastLLM Error: %s\nPress any key to exit...\n", error.c_str());
+        std::fflush(stderr);
         getchar();
         exit(0);
     }
