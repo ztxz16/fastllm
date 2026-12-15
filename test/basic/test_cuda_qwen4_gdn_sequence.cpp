@@ -246,8 +246,16 @@ static void RunFusedOutput(int batch, int keyHeads, int valueHeads,
         Require(FastllmCudaQwen4GatedDeltaRuleDecode(q, alpha, b, alog, dt,
             referenceState, core, keyHeads, valueHeads, 128, 128, 1e-6f),
             "reference GDN rejected");
-        Require(FastllmCudaQwen4GdnOutputGateExact(core, nw, gate, reference, 1e-6f),
-                "reference GDN gate rejected");
+        // The SM75 decode kernel rounds to FP16 before RMSNorm and after the
+        // sigmoid. The aligned four-warp gate uses a different rounding order.
+        if (FastllmCudaRuntimeArch() == 75) {
+            Require(FastllmFloatToHalf(core.cudaData, reference.cudaData, core.Count(0)) &&
+                    FastllmCudaRMSNorm(reference, nw, reference, 1e-6f) &&
+                    FastllmCudaSigmoidMulTo(reference, gate), "reference GDN gate rejected");
+        } else {
+            Require(FastllmCudaQwen4GdnOutputGateExact(core, nw, gate, reference, 1e-6f),
+                    "reference GDN gate rejected");
+        }
         if (graph) Require(cudaGraphLaunch(executable, cudaStreamPerThread) == cudaSuccess,
                            "GDN graph launch failed");
         else Require(fused(), "fused GDN rejected");
@@ -306,6 +314,11 @@ int main() {
             // The first two WY tiles exercise every accumulator slot and carry
             // a nonzero state across the chunk boundary with grouped heads.
             Run(1, 8, 16, 128, FLOAT16, true, 2, false, false, true);
+            if (FastllmCudaRuntimeArch() == 75) {
+                // Check both extremes of a partial 64-row tile, including the carried state.
+                Run(1, 8, 16, 129, FLOAT16, true, 2, false, false, true);
+                Run(1, 8, 16, 191, FLOAT16, false, 2, false, false, true);
+            }
         }
         for (DataType dtype : {FLOAT32, FLOAT16, BFLOAT16})
             for (bool outOfPlace : {false, true})

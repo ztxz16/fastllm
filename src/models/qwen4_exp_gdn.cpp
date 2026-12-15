@@ -156,10 +156,10 @@ namespace fastllm {
             bool halfSeqGdn = false;
 #ifdef USE_CUDA
             halfSeqGdn = sequentialGdn && !mixedGdnPrefill && !sequentialMtpDecode && !convInputCapture &&
-                batch == 1 && sequence >= 128 && (sequence % 64 == 0) &&
+                batch == 1 &&
                 this->head_k_dim == 128 && this->head_v_dim == 128 &&
                 qkv.dataDevice == DataDevice::CUDA && qkv.dataType == DataType::FLOAT16 &&
-                !FastllmCudaGraphIsCapturingFast() && qwen4::SupportsGdnConvPrefill();
+                qwen4::SupportsGdnConvPrefill(sequence) && !FastllmCudaGraphIsCapturingFast();
 #endif
             fastllm::CausalDepthwiseConv1DPrefill(
                 qkv, this->weight[linear + "conv1d.weight"],
@@ -377,9 +377,18 @@ namespace fastllm {
             Data gatedCore;
             Qwen4PrefillTemporaries({&gatedCore});
             Data *outputCore = &core;
+            bool tiled = false;
 #ifdef USE_CUDA
+            // The gate can write GGUF head order directly. Keep the logical
+            // order for captured activations and the separate verify path.
+            const bool tileGate = sequence >= 128 && !outputProjectionInput &&
+                GdnProjectionPass() != qwen4::GdnProjectionPass::Verify &&
+                GdnOutputUsesTiledLayout(weight[linear + "out_proj.weight"]);
             if (qwen4::TryGdnOutputGate(core, z, weight[linear + "norm.weight"], dataType,
-                                        rms_norm_eps, gatedCore)) outputCore = &gatedCore;
+                                        rms_norm_eps, gatedCore, tileGate, num_k_heads, num_v_heads)) {
+                outputCore = &gatedCore;
+                tiled = tileGate;
+            }
 #endif
             if (outputCore == &core) {
                 ToDataType(core, this->dataType);
@@ -399,8 +408,9 @@ namespace fastllm {
                 outputProjectionInput->CopyFrom(*outputCore);
                 return;
             }
-            RunGdnOutputProjection(*outputCore,
-                   this->weight[linear + "out_proj.weight"], output);
+            Data &projection = this->weight[linear + "out_proj.weight"];
+            if (tiled) Linear(*outputCore, projection, Data(), output);
+            else RunGdnOutputProjection(*outputCore, projection, output);
             ThreadTpAllReduce(output);
             return;
         }

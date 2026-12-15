@@ -357,17 +357,26 @@ static void CheckFp4SnapshotCopy() {
     }
 }
 
+template<bool UnionPages = false>
 static void CheckPackedPrefill(DataType packed, bool gated) {
-    constexpr int rows = 1024, heads = 8, dim = 256, width = 513, pageLen = 17, pages = 63;
+    constexpr int rows = UnionPages ? 137 : 1024, heads = 8, dim = 256, width = 513;
+    constexpr int pageLen = UnionPages ? 16 : 17, pages = 63;
     Data query(FLOAT16, {heads, rows, dim}), indices(INT32, {rows, width});
     Allocate(query);
     Upload(query, Random(query.Count(0), 194, true));
     Allocate(indices);
     std::vector<int> ids(rows * width);
-    // Repeated IDs select the per-row fallback. For the gated path use
-    // distinct IDs so the eight-query page plan can be consumed directly.
-    const int step = gated ? 1 : pageLen;
-    for (int i = 0; i < rows * width; ++i) ids[i] = (step * (i % width) + i / width) % (pages * pageLen);
+    // Mix union and repeated-index groups in a single dispatch. The last
+    // partial group has one query and K/V use different physical pages.
+    for (int row = 0; row < rows; ++row) {
+        const int step = gated || (UnionPages && (row / 8) % 2 == 0) ? 1 : pageLen;
+        for (int col = 0; col < width; ++col)
+            ids[row * width + col] = (step * col + row) % (pages * pageLen);
+    }
+    if constexpr (UnionPages) {
+        std::fill_n(ids.data() + width, width, -1);
+        ids.back() = pages * pageLen - 1;
+    }
     Cuda(cudaMemcpy(indices.cudaData, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
 
     Data expected(FLOAT16, query.dims), actual(FLOAT16, query.dims);
@@ -438,6 +447,7 @@ int main(int argc,char**argv){try{
         CheckPackedPrefill(FP4_E2M1, false);
     }
     if (argc > 1 && std::string(argv[1]) == "--fp4-prefill") return 0;
+    if (arch == 75) CheckPackedPrefill<true>(FP8_E4M3, false);
     const bool reference = argc > 1 && std::string(argv[1]) == "--reference";
     const char *policy = argc == 1 ? R"({"mode":"off"})" : reference
         ? R"({"mode":"quick","families":["attention.qsa.requests.fp16"],"force":{"attention.qsa.requests.fp16":"cuda.qsa.requests.reference64"}})"
@@ -471,6 +481,10 @@ int main(int argc,char**argv){try{
     // then exercise top-k selection on a contiguous cache longer than its budget.
     Case(2,8,8,1,256,4,128,4,2048,true,56,false,FP8_E4M3);
     Case(1,1,8,1,256,4,128,4,128,false,132,false,FP8_E4M3);
+    if (arch == 75) {
+        // Replay an eight-row FP8 verification across the 2048-key selection boundary.
+        Case(1,8,16,2,256,4,128,4,2048,true,2045,false,FP8_E4M3,0,GraphMode::Indexed);
+    }
     if (arch == 120) {
         CheckPackedPrefill(FP8_E4M3, true);
         CheckPackedPrefill(FP4_E2M1, true);

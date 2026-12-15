@@ -3007,6 +3007,7 @@ bool PagedDecode(const FastllmCudaQwen4QSARequest &r, Geometry g, fastllm::Data 
 }
 
 #include "qwen4-qsa-mma.cuh"
+#include "qwen4-qsa-decode-sm75.cuh"
 
 struct AttentionCase {
     const std::vector<Requests> *packs;
@@ -3051,6 +3052,21 @@ void LaunchAttention(const AttentionCase &c) {
             for (int first = pack.first; first < pack.first + pack.rows;) {
                 const int count = std::min(65535, pack.first + pack.rows - first);
                 const dim3 grid(splits, count, c.g.keyHeads * tiles);
+#ifndef CUDA_NO_TENSOR_CORE
+                if constexpr (kernel == SimtKernel::Fp8Lookup && D == 256 && H == 8 && Chunk == 64 &&
+                              std::is_same_v<T, half>) {
+                    if (FastllmCudaRuntimeArch() == 75 && c.g.heads == H * c.g.keyHeads &&
+                        !(uintptr_t(qPtr) & 15u) && !(uintptr_t(c.scratch) & 7u) &&
+                        Qwen4HasKernelImage<AttentionFp8Sm75<PackT>, 75>()) {
+                        AttentionFp8Sm75<<<grid,128,0,cudaStreamPerThread>>>(
+                            pack,c.g,qPtr,c.indices,c.scratch,first);
+                        MergeGate<D,Chunk,T><<<dim3(c.g.heads,count),D,0,cudaStreamPerThread>>>(
+                            c.g,c.scratch,gPtr,oPtr,first);
+                        first += count;
+                        continue;
+                    }
+                }
+#endif
                 if constexpr (kernel == SimtKernel::Chunked || kernel == SimtKernel::TieredHalf) {
                     if constexpr (D == 256 && H == 8 && Chunk == 64 && std::is_same_v<T, half>) {
                         AttentionSm75x8<kernel == SimtKernel::TieredHalf><<<grid,256,0,cudaStreamPerThread>>>(

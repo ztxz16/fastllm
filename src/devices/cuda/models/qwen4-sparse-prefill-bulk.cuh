@@ -107,9 +107,13 @@ struct Qwen4PagedKVTile {
     }
 
     __device__ __forceinline__ void prefetch(const int *indices, Vector (&regs)[4]) const {
+        prefetchRows(indices + (threadIdx.x / 32) * 4, regs);
+    }
+
+    __device__ __forceinline__ void prefetchRows(const int *rows, Vector (&regs)[4]) const {
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const int physical = indices[(threadIdx.x / 32) * 4 + i];
+            const int physical = rows[i];
             if constexpr (Packed == 2) {
                 regs[i] = physical < 0 ? make_uint4(0, 0, 0, 0) : address.Fp4Row(data, offset(physical)).Load8(0);
             } else if constexpr (Packed == 1) {
@@ -383,6 +387,12 @@ __global__ void Qwen4PagedPrefillPVCoalesced(const half * __restrict__ prob,
     if (width <= 0) return;
 
     const Tile values{value, kvHeads, kv, address};
+    // On Turing issue the page-table load before the dependent FP8 load.
+    // Resolved index rows have a pitch rounded up to 16 entries.
+    int4 nextIds{};
+    if constexpr (Tile::shifted) {
+        if (width > 16) nextIds = reinterpret_cast<const int4 *>(indices + 16)[warp];
+    }
     values.load(indices, vSmem[0]);
     if constexpr (!Tile::asyncCopy) __syncthreads();
     const int rLd = lane & 15;
@@ -401,7 +411,14 @@ __global__ void Qwen4PagedPrefillPVCoalesced(const half * __restrict__ prob,
             }
             __syncthreads();
         } else if (nextK < width) {
-            values.prefetch(indices + nextK, vPref);
+            if constexpr (Tile::shifted) {
+                const int ids[] = {nextIds.x, nextIds.y, nextIds.z, nextIds.w};
+                values.prefetchRows(ids, vPref);
+                if (nextK + 16 < width)
+                    nextIds = reinterpret_cast<const int4 *>(indices + nextK + 16)[warp];
+            } else {
+                values.prefetch(indices + nextK, vPref);
+            }
         }
 
         unsigned a[4] = {};

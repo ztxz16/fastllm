@@ -37,7 +37,12 @@ namespace fastllm::qwen4 {
 bool SupportsBFloat16Reduction() { return FastllmCudaRuntimeArch() >= 80; }
 bool PreferLongPrefillReuse() { return FastllmCudaRuntimeArch() == 75; }
 bool KeepPackedQsaGate() { return FastllmCudaRuntimeArch() == 75; }
-bool SupportsGdnConvPrefill() { return FastllmCudaRuntimeArch() >= 70; }
+bool SupportsGdnConvPrefill(int sequence) {
+    if (sequence < 128) return false;
+    const int arch = FastllmCudaRuntimeArch();
+    // Only the SM75 partial-tile recurrence has been validated.
+    return arch >= 70 && (sequence % 64 == 0 || arch == 75);
+}
 
 bool CanFuseHyperPrefill(const Data &input, int groups) {
     if (input.dims.size() != 3 || input.dataDeviceIds.empty()) return false;

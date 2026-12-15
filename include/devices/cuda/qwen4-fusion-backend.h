@@ -154,7 +154,7 @@ inline bool PreferCompactTpMemory() {
     return TpUsesHostEmbedding() && PreferLongPrefillReuse();
 }
 bool KeepPackedQsaGate();
-bool SupportsGdnConvPrefill();
+bool SupportsGdnConvPrefill(int sequence);
 bool CanFuseHyperPrefill(const Data &input, int groups);
 bool TryFusedHyperPrefill(const Data &input, const Data *block, const Data *previous,
                           const Data &norm, const Data &down, const Data &up, const Data *inject,

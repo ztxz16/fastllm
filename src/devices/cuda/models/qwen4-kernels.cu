@@ -400,12 +400,17 @@ namespace {
         const GdnAccumulatorLayout layout(&sh1.wy.a[0][0]);
 
         if (tid < 64) {
-            const size_t gi = (rowBase + tid) * valueHeads + head;
-            const float x = Qwen4GdnGateToFloat(alpha[gi]) + dtBias[head];
-            const float sp = x > 20.0f ? x : log1pf(__expf(x));
-            shG[tid] = -expf(aLog[head]) * sp;
-            const float bv = Qwen4GdnGateToFloat(beta[gi]);
-            shBeta[tid] = betaIsProb ? bv : (1.0f / (1.0f + __expf(-bv)));
+            // Pad the last WY tile with identity updates, including the log decay.
+            if (rowBase + tid >= sequence) {
+                shG[tid] = shBeta[tid] = 0.0f;
+            } else {
+                const size_t gi = (rowBase + tid) * valueHeads + head;
+                const float x = Qwen4GdnGateToFloat(alpha[gi]) + dtBias[head];
+                const float sp = x > 20.0f ? x : log1pf(__expf(x));
+                shG[tid] = -expf(aLog[head]) * sp;
+                const float bv = Qwen4GdnGateToFloat(beta[gi]);
+                shBeta[tid] = betaIsProb ? bv : (1.0f / (1.0f + __expf(-bv)));
+            }
         }
         __syncthreads();
         if (tid < 64) {
@@ -428,10 +433,10 @@ namespace {
         const float inv2 = inv * inv;
         for (int r = warp; r < 64; r += 8) {
             const size_t tRow = rowBase + r;
-            const half *qp = qkv + tRow * channels + keyHead * 128;
+            const half *qp = qkv + (tRow < sequence ? tRow : 0) * channels + keyHead * 128;
             const half *kp = qp + keyHeads * 128;
-            float4 q = Qwen4GdnLoad4(qp, lane);
-            float4 k = Qwen4GdnLoad4(kp, lane);
+            float4 q = tRow < sequence ? Qwen4GdnLoad4(qp, lane) : make_float4(0, 0, 0, 0);
+            float4 k = tRow < sequence ? Qwen4GdnLoad4(kp, lane) : make_float4(0, 0, 0, 0);
             float qs = q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w;
             float ks = k.x*k.x + k.y*k.y + k.z*k.z + k.w*k.w;
             #pragma unroll
@@ -614,7 +619,9 @@ namespace {
         const size_t vOff = size_t(2 * keyHeads + head) * 128;
         for (int r = warp; r < 64; r += 8) {
             const float b = shBeta[r];
-            const float4 vv = Qwen4GdnLoad4(qkv + (rowBase + r) * channels + vOff, lane);
+            const float4 vv = rowBase + r < sequence
+                ? Qwen4GdnLoad4(qkv + (rowBase + r) * channels + vOff, lane)
+                : make_float4(0, 0, 0, 0);
             const int c4 = lane << 2;
             *reinterpret_cast<half2 *>(&shK[r][c4 + 0]) = __floats2half2_rn(vv.x * b, vv.y * b);
             *reinterpret_cast<half2 *>(&shK[r][c4 + 2]) = __floats2half2_rn(vv.z * b, vv.w * b);
@@ -815,6 +822,7 @@ namespace {
                 #pragma unroll
                 for (int s = 0; s < 4; ++s) {
                     const int r = oRow0 + s * 16;
+                    if (rowBase + r >= sequence) continue;
                     *reinterpret_cast<float4 *>(&output[((rowBase + r) * valueHeads + head) * 128 + vBase + oCol4]) =
                         *reinterpret_cast<const float4 *>(&shTmp.tmp[r][oCol4]);
                 }
@@ -960,6 +968,7 @@ namespace {
                 #pragma unroll
                 for (int s = 0; s < 2; ++s) {
                     const int r = oRow0 + s * 32;
+                    if (rowBase + r >= sequence) continue;
                     *reinterpret_cast<float4 *>(&output[((rowBase + r) * valueHeads + head) * 128 + vBase + oCol4]) =
                         *reinterpret_cast<const float4 *>(&shTmp.tmp[r][oCol4]);
                 }
@@ -7723,6 +7732,7 @@ namespace {
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
 #include "qwen4-sparse-prefill.cuh"
 #include "qwen4-sparse-prefill-bulk.cuh"
+#include "qwen4-sparse-prefill-sm75.cuh"
 #include "qwen4-gated-sparse-prefill.cuh"
 #endif
 
@@ -10997,9 +11007,8 @@ bool FastllmCudaGatedDeltaRuleSequence(
         int keyHeads, int valueHeads, int keyDim, int valueDim,
         float recurrentEps, fastllm::Data *stateOutput, bool betaIsProbability) {
     const bool halfQkvInput = (qkv.dataType == fastllm::DataType::FLOAT16 &&
-        qkv.dims.size() == 3 && qkv.dims[0] == 1 && qkv.dims[1] >= 128 &&
-        (qkv.dims[1] % 64 == 0) && keyDim == 128 && valueDim == 128 &&
-        FastllmCudaRuntimeArch() >= 70);
+        qkv.dims.size() == 3 && qkv.dims[0] == 1 && keyDim == 128 && valueDim == 128 &&
+        fastllm::qwen4::SupportsGdnConvPrefill(qkv.dims[1]));
     auto canRun = [&]() -> bool {
         if (!halfQkvInput) {
             return Qwen4CanRunGatedDeltaRule(qkv, alpha, beta, aLog, dtBias, state,
@@ -11067,7 +11076,7 @@ bool FastllmCudaGatedDeltaRuleSequence(
                 cudaGetLastError();
                 gdnCarveoutDev = curDev;
             }
-            const int numChunks = sequence / 64;
+            const int numChunks = (sequence + 63) / 64;
             const size_t valueTile = size_t(valueHeads) * 64 * 128 * sizeof(half);
             const size_t keyTile = size_t(keyHeads) * 64 * 128 * sizeof(half);
             const size_t matrixTile = size_t(valueHeads) * 64 * 64 * sizeof(half);
@@ -11091,7 +11100,7 @@ bool FastllmCudaGatedDeltaRuleSequence(
                     auto *stateDst = (float *)(stateOutput ? stateOutput->cudaData : state.cudaData);
                     for (int chunkStart = 0; chunkStart < numChunks; chunkStart += stepChunks) {
                         const int curChunks = std::min(stepChunks, numChunks - chunkStart);
-                        const int curSeq = curChunks * 64;
+                        const int curSeq = std::min(sequence - chunkStart * 64, curChunks * 64);
                         const size_t tokOff = size_t(chunkStart) * 64;
                         auto launchPrep = [&](auto *typedAlpha, auto *typedBeta) {
                             using GateT = std::remove_cv_t<std::remove_pointer_t<decltype(typedAlpha)>>;
@@ -12890,6 +12899,16 @@ bool FastllmCudaQwen4SparsePrefill(const fastllm::Data &query, const fastllm::Da
     return fastllm::Qwen4KvMem::SparsePrefill(query, key, value, indices, output, groups, scale, nullptr);
 }
 
+static int Qwen4PageShift(int pageLen) {
+    if (pageLen <= 0 || (pageLen & (pageLen - 1))) return -1;
+    int shift = 0;
+    while (pageLen > 1) {
+        ++shift;
+        pageLen >>= 1;
+    }
+    return shift;
+}
+
 bool fastllm::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, const Data &value,
                                         const Data &indices, Data &output, int groups, float scale,
                                         const Qwen4KvMem *tileSource) {
@@ -13123,11 +13142,8 @@ bool fastllm::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, cons
                         static_cast<const int32_t *>(indices.cudaData),
                         planPages, planMasks, planCounts,
                         rows, width, key.dims[1], numPages, numPages);
-                    int pageShift = -1, pageMask = 0;
-                    if (address.pageLen > 0 && (address.pageLen & (address.pageLen - 1)) == 0) {
-                        pageShift = __builtin_ctz(address.pageLen);
-                        pageMask = address.pageLen - 1;
-                    }
+                    const int pageShift = Qwen4PageShift(address.pageLen);
+                    const int pageMask = pageShift < 0 ? 0 : address.pageLen - 1;
                     const dim3 grid(numGroups, int(key.dims[0]));
                     Qwen4SparseFlashPage4Sm70<isFp8, pageGroups><<<grid, 256, 0, cudaStreamPerThread>>>(
                         static_cast<const half *>(query.cudaData), prefillKey, prefillValue,
@@ -13181,6 +13197,43 @@ bool fastllm::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, cons
     const bool resolvePages = bulk && address.keyPages && address.valuePages &&
         !key.pagedKVCacheData->dims.empty() && !value.pagedKVCacheData->dims.empty() &&
         std::max(key.pagedKVCacheData->dims[0], value.pagedKVCacheData->dims[0]) <= INT_MAX / address.pageLen;
+    // At longer prefixes the eight queries share fewer pages. Bound the
+    // length relative to the selection width and the bitmap to 32 KiB.
+    if (arch == 75 && resolvePages && address.fp8 && groups == 8 && !tileSource &&
+        address.pageLen >= 4 && (address.pageLen & (address.pageLen - 1)) == 0 &&
+        key.dims[1] <= std::min(width * 16, 32768) && Qwen4HasKernelImage<qwen4_sm75::UnionPrefill, 75>()) {
+        const int pages = (key.dims[1] + 3) / 4;
+        const int blocks = (rows + 7) / 8;
+        const size_t entries = size_t(blocks) * pages;
+        const size_t bytes = entries * (sizeof(int32_t) + sizeof(uint32_t)) + size_t(blocks) * sizeof(int32_t);
+        output.Resize(query.dims);
+        output.Allocate(false);
+        bool owned = false;
+        auto *plan = static_cast<int32_t *>(Qwen4BorrowSparsePlan(value, bytes, owned));
+        if (plan) {
+            auto *masks = reinterpret_cast<uint32_t *>(plan + entries);
+            auto *counts = plan + 2 * entries;
+            const auto *ids = static_cast<const int32_t *>(indices.cudaData);
+            const auto *q = static_cast<const half *>(query.cudaData);
+            auto *out = static_cast<half *>(output.cudaData);
+            const float roundedScale = __half2float(__float2half_rn(scale));
+            Qwen4SparsePage4PlanSm70<<<blocks, 256, pages * sizeof(uint32_t), cudaStreamPerThread>>>(
+                ids, plan, masks, counts, rows, width, key.dims[1], pages, pages);
+            qwen4_sm75::UnionPrefill<<<dim3(blocks, address.heads), 128, 0, cudaStreamPerThread>>>(
+                q, keyData, valueData, out, plan, masks, counts, rows, pages,
+                Qwen4PageShift(address.pageLen), roundedScale, address);
+            // Duplicate indices cannot be represented by a bitmap. The row kernel
+            // processes only those groups the device planner marked as invalid.
+            Qwen4SparseFlashSm70<true><<<dim3(rows, address.heads), 256, 0, cudaStreamPerThread>>>(
+                q, keyData, valueData, ids, out, rows, heads, groups, key.dims[1], width,
+                key.strides[0], value.strides[0], roundedScale, address, counts);
+            const auto err = cudaGetLastError();
+            if (owned) FastllmCudaSyncCurrentThreadStream();
+            FastllmReleaseCudaTempBuffer(plan, owned);
+            AssertInFastLLM(err == cudaSuccess, "Qwen4 SM75 sparse prefill launch failed.");
+            return true;
+        }
+    }
     // Round only the temporary score/page rows. Padded logits are -infinity
     // and padded values are zero, so they contribute nothing to softmax or PV.
     const int pitch = resolvePages ? (width + 15) / 16 * 16 : width;
