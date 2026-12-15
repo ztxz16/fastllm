@@ -437,6 +437,31 @@ static void ForProjectionRows(int count, F dot) {
 }
 
 #ifdef FASTLLM_HOST_NVFP4_AVX2
+#ifndef __AVX512F__
+// The seven magnitude bits of E4M3 form a half at 1/256 of the value.
+// Decode in registers and apply the scale before the FMA, just as in the
+// scalar unpack + CanonicalRowDots path. The payload stays in checkpoint order.
+static float ExchangeFp8Dot128(const uint8_t *q, const float *scales, const float *x, int cols) {
+    __m256 sum = _mm256_setzero_ps();
+    for (int c = 0; c < cols; c += 128) {
+        const __m256 scale = _mm256_set1_ps(scales[c / 128] * 256.f);
+        for (int k = c; k < c + 128; k += 16) {
+            const auto bytes = _mm_loadu_si128(reinterpret_cast<const __m128i *>(q + k));
+            const auto h = _mm256_andnot_si256(_mm256_set1_epi16(0x4000),
+                _mm256_slli_epi16(_mm256_cvtepi8_epi16(bytes), 7));
+            const auto lo = _mm256_cvtph_ps(_mm256_castsi256_si128(h));
+            const auto hi = _mm256_cvtph_ps(_mm256_extracti128_si256(h, 1));
+            sum = _mm256_fmadd_ps(_mm256_mul_ps(lo, scale), _mm256_loadu_ps(x + k), sum);
+            sum = _mm256_fmadd_ps(_mm256_mul_ps(hi, scale), _mm256_loadu_ps(x + k + 8), sum);
+        }
+    }
+    float lanes[8], result = 0;
+    _mm256_storeu_ps(lanes, sum);
+    for (float v : lanes) result += v;
+    return result;
+}
+#endif
+
 // The exchange stores ordinary Q8_0 blocks. Keep the same FMA and lane
 // reduction order as CanonicalRowDots without materializing a float row.
 template<int N>
@@ -487,6 +512,14 @@ static void CanonicalProjection(const Data &w, const uint8_t *payload, const flo
         return;
     }
 #ifdef FASTLLM_HOST_NVFP4_AVX2
+#ifndef __AVX512F__
+    if (w.dataType == FP8_E4M3 && count == 1 && cols % 128 == 0 && w.blockM == 128 && w.blockK > 0) {
+        for (int row = first; row < last; ++row)
+            out[row - first] = ExchangeFp8Dot128(payload + size_t(row) * cols,
+                w.scales.data() + size_t(row / w.blockK) * (cols / 128), input, cols);
+        return;
+    }
+#endif
     if (w.dataType == DATA_GGUF_FORMAT && w.ggmlType == GGML_TYPE_Q8_0 && cols % QK8_0 == 0) {
         const auto *blocks = reinterpret_cast<const block_q8_0 *>(payload);
         ForProjectionRows(count, [&](int i, auto n) {

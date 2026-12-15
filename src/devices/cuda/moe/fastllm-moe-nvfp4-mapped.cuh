@@ -160,8 +160,16 @@ struct MappedNVFP4Source {
         size_t page = 0;
         size_t budget = fastllm::HostExpertPinBudget(props.luid, props.luidDeviceNodeMask, page);
 #if defined(__linux__)
-        // Exchange must map every host home. Preserve the low-memory guard.
-        if (group.exchange && budget) budget = LinuxExpertPinBudget(budget);
+        // The exchange owns already loaded, anonymous host matrices. Registering
+        // them locks those pages in place rather than allocating a second copy.
+        // Limit this pool to half of RAM and keep checking reclaimable memory.
+        if (group.exchange) {
+            const long pageSize = sysconf(_SC_PAGESIZE), pages = sysconf(_SC_PHYS_PAGES);
+            if (pageSize > 0 && pages > 0) {
+                page = size_t(pageSize);
+                budget = std::min(LinuxExpertAvailableMemory(), size_t(pages) / 2 * page);
+            }
+        }
 #endif
         budget = std::min(limit, budget);
         if (!budget || !page) {
@@ -239,7 +247,12 @@ struct MappedNVFP4Source {
             s.tried = true;
             if (s.pageBytes > budget - pinned) return false;
             if (pinned >= checkAt) {
-                if (!fastllm::HostExpertPinHeadroom()) { lowMemory = true; return false; }
+                const bool enough =
+#if defined(__linux__)
+                    group.exchange ? LinuxExpertAvailableMemory() > (2ull << 30) :
+#endif
+                    fastllm::HostExpertPinHeadroom();
+                if (!enough) { lowMemory = true; return false; }
                 checkAt = pinned + (32u << 20);
             }
             auto *base = reinterpret_cast<void *>(s.begin);

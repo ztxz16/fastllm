@@ -96,21 +96,21 @@ __global__ void CopyRawMappedExperts(const void *const *sources, uint8_t *destin
 }
 
 #if defined(__linux__)
-// Keep at least half of available host memory pageable. A cold model load
-// can leave most reclaimable memory in the kernel's file cache.
-static size_t LinuxExpertPinBudget(size_t fallback = 0) {
+// A cold model load can leave most reclaimable memory in the file cache.
+static size_t LinuxExpertAvailableMemory() {
     FILE *memory = std::fopen("/proc/meminfo", "r");
-    if (!memory) return fallback;
+    if (!memory) return 0;
     char line[256];
     unsigned long long kib;
+    size_t bytes = 0;
     while (std::fgets(line, sizeof(line), memory)) {
         if (std::sscanf(line, "MemAvailable: %llu kB", &kib) == 1) {
-            fallback = size_t(kib) * 1024 / 2;
+            bytes = size_t(kib) * 1024;
             break;
         }
     }
     std::fclose(memory);
-    return fallback;
+    return bytes;
 }
 #endif
 
@@ -143,7 +143,7 @@ struct PageableExpertSource {
     bool InitDirect(int device) {
 #if defined(__linux__)
         if (group.rawHostWeights.empty()) return false;
-        const size_t budget = LinuxExpertPinBudget();
+        const size_t budget = LinuxExpertAvailableMemory() / 2;
         const long pageValue = sysconf(_SC_PAGESIZE);
         if (!budget || pageValue <= 0) return false;
         const size_t page = size_t(pageValue);
