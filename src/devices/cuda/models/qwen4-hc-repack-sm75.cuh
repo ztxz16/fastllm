@@ -63,9 +63,20 @@ __device__ __forceinline__ void FetchHyperPacked(
     tile.d = __ldcs(reinterpret_cast<const half *>(packed + HcElements / sizeof(uint4)) + group + lane);
 }
 
+// Volta TP4 reads one contiguous stripe per rank. Local PLE and the
+// prefill/transfer paths use this same mapping for all four stripes.
+__device__ __forceinline__ int HyperPackedOffset(int bid, int pass, int warp, int lane) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    const int group = (2 * pass + (warp >> 3)) * 512 + bid * 8 + (warp & 7);
+#else
+    const int group = (bid * 2 + pass) * 16 + warp;
+#endif
+    return group * 128 + lane;
+}
+
 __device__ __forceinline__ void FetchHyperPacked(
         uint4 (&w)[4], const uint4 * __restrict__ packed, int bid, int pass, int warp, int lane) {
-    const uint4 *p = packed + ((((bid * 2 + pass) * 16 + warp) * 4) * 32) + lane;
+    const uint4 *p = packed + HyperPackedOffset(bid, pass, warp, lane);
 #pragma unroll
     for (int st = 0; st < 4; ++st) {
         w[st] = __ldcs(p + st * 32);
