@@ -44,6 +44,7 @@
 | [LOAD-33](#paged-host-hit) | 有磁盘层，CPU 命中免读盘 | 只从 CPU 将缺失专家换入 GPU |
 | [LOAD-34](#paged-host-replace) | 有磁盘层，GPU、CPU 双未命中 | 从磁盘按需补读，CPU 缓存满时按 LRU 原址替换 |
 | [LOAD-35](#batch-weight-reuse) | 普通 copy 与分组预取在批内共用 GPU 权重副本 | 单卡 Eager，同一 Decode 批次或同一 Prefill 块中的 token 共用一份稠密层权重 |
+| [LOAD-36](#weight-transfer-speed) | 讨论如何加速 CPU 权重读取与 GPU 权重卸载 | 分别评估 Prefill 和 Decode 等待权重就绪、释放或复用显存的时间 |
 
 <a id="load-01"></a>
 
@@ -224,3 +225,14 @@
 | <a id="paged-host-replace"></a>5. 双未命中且 CPU 缓存已满（LOAD-34） | 目标步骤开始时 GPU、CPU 均缺 E，CPU 两槽为 C、D。用先前的访问顺序确认 C 可替换且比 D 更久未用。本轮只选 E，应从磁盘把 E 读入 C 的原槽，保留 D，再从该槽把 E 复制到 GPU。核对两级槽内内容与搬运顺序。紧接着再次选仍驻留的 E，其磁盘补读和 CPU → GPU 搬运次数都应为 0。 |
 
 初始化时无法分配所需专家槽按 [LOAD-23](INITIALIZATION_AND_TEST_CASES.md#paged-gpu-capacity) 报错。运行时激活、输出或工作区的显存分配失败，按实际失败原因报告。
+
+<a id="weight-transfer-speed"></a>
+
+## LOAD-36｜讨论如何加速 CPU 权重读取与 GPU 权重卸载
+
+**讨论目标**　找出推理过程中哪些权重搬运让 GPU 等待，确定哪些传输可以省掉、哪些可以和计算重叠，以及需要付出多少额外显存。
+
+- **从 CPU 读取权重**　稠密层能否通过调整预取步长、合并小块复制或批内复用减少等待？小批量 MoE Decode 每步只用少数专家时，UVA 直读、按需换入和提前预取各在什么条件下更快？预测错误会多搬多少数据？
+- **从 GPU 卸载权重**　CPU 或磁盘已有相同权重时，GPU 最后一次读取完成后即可释放副本或复用槽位，省去回传。哪些场景确实需要把权重从 GPU 写回 CPU？若必须回传，能否用锁页内存和异步分块复制，让回传与后续计算重叠？何时可以安全复用原显存？
+
+**比较方法**　固定模型、硬件、卸载权重集合、输入和并发，分别测长 Prefill 与小批量 Decode。结合执行时间线核对双向传输量、计算等待时间和峰值显存，再比较首 token 延迟、每个输出 token 的耗时和吞吐量。UVA 直读产生的跨设备流量单独统计，不能用显式复制次数代替。
