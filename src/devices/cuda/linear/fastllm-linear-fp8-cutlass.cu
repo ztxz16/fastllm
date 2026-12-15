@@ -890,6 +890,61 @@ static bool FastllmCutlassEnsureWeightCache(
     return true;
 }
 
+// One CTA per 16 output columns. Each warp computes two K blocks and
+// the first warp combines them in the same order as the CUTLASS GEMM.
+constexpr int kDownWarps = 24;
+__global__ void FastllmFp8Down8x2048(
+        const uint8_t *__restrict__ x, const uint8_t *__restrict__ w,
+        const float *__restrict__ sx, const float *__restrict__ sw,
+        __nv_bfloat16 *__restrict__ out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    constexpr int K = 6144, N = 2048, groups = K / 128;
+    const int lane = threadIdx.x & 31, quad = lane & 3, row = lane / 4;
+    const int col = 16 * blockIdx.x;
+    __shared__ float4 partial[groups][32];
+    __shared__ float2 scales[groups][4];
+#pragma unroll
+    for (int g = threadIdx.x / 32; g < groups; g += kDownWarps) {
+        const int k = 128 * g + 4 * quad;
+        auto load = [&](const uint8_t *p, int i, int offset) {
+            return *reinterpret_cast<const uint32_t *>(p + i * K + k + offset);
+        };
+        float4 d = make_float4(0, 0, 0, 0);
+#pragma unroll
+        for (int j = 0; j < 128; j += 32) {
+            asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                : "+f"(d.x), "+f"(d.y), "+f"(d.z), "+f"(d.w)
+                : "r"(load(w, col + row, j)), "r"(load(w, col + row + 8, j)),
+                  "r"(load(w, col + row, j + 16)), "r"(load(w, col + row + 8, j + 16)),
+                  "r"(load(x, row, j)), "r"(load(x, row, j + 16)));
+        }
+        partial[g][lane] = d;
+        if (lane < 4) {
+            const float2 t = reinterpret_cast<const float2 *>(sx)[g * 4 + lane];
+            const float v = sw[(col / 128) * groups + g];
+            scales[g][lane] = make_float2(t.x * v, t.y * v);
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float4 v = make_float4(0, 0, 0, 0);
+#pragma unroll
+        for (int g = 0; g < groups; ++g) {
+            const auto d = partial[g][lane];
+            const auto s = scales[g][quad];
+            v.x = fmaf(d.x, s.x, v.x); v.y = fmaf(d.y, s.y, v.y);
+            v.z = fmaf(d.z, s.x, v.z); v.w = fmaf(d.w, s.y, v.w);
+        }
+        out += (quad * 2) * N + col + row;
+        out[0] = __float2bfloat16_rn(v.x);
+        out[N] = __float2bfloat16_rn(v.y);
+        out[8] = __float2bfloat16_rn(v.z);
+        out[N + 8] = __float2bfloat16_rn(v.w);
+    }
+#endif
+}
+
 template <typename Gemm>
 static bool FastllmRunCutlassFp8Blockwise(
     cutlass::float_e4m3_t *input, cutlass::float_e4m3_t *weightTN,
@@ -1158,9 +1213,18 @@ static bool FastllmCudaCutlassLinearFP8E4M3Block128Impl(
         }
     } else {
         const int width = second ? output.dims.back() : k;
-        ok = FastllmDispatchCutlassFp8Blockwise(
-            scratch->input, cache->weightTN, scratch->inputScales, cache->weightScales,
-            (cutlass::bfloat16_t*)outputData, n, width, m, stream);
+        if (arch == 120 && n == 8 && m == 6144 && k == 2048 && !second &&
+            (reinterpret_cast<uintptr_t>(cache->weightTN) & 3) == 0) {
+            FastllmFp8Down8x2048<<<k / 16, kDownWarps * 32, 0, stream>>>(
+                reinterpret_cast<const uint8_t *>(scratch->input),
+                reinterpret_cast<const uint8_t *>(cache->weightTN),
+                scratch->inputScales, cache->weightScales, static_cast<__nv_bfloat16 *>(outputData));
+            ok = cudaGetLastError() == cudaSuccess;
+        } else {
+            ok = FastllmDispatchCutlassFp8Blockwise(
+                scratch->input, cache->weightTN, scratch->inputScales, cache->weightScales,
+                (cutlass::bfloat16_t*)outputData, n, width, m, stream);
+        }
         if (ok && second) {
             // The joined weight and its scale plane have the same row-block boundary.
             ok = FastllmDispatchCutlassFp8Blockwise(

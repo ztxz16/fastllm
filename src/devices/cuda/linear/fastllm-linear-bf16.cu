@@ -1083,15 +1083,21 @@ void FastllmGemvFp32Bf16WarpRows(
     }
 }
 
-template <int ROWS, int FIXED_M = 0>
+template <int ROWS, int FIXED_M = 0, int FIXED_K = 0>
 __global__ __launch_bounds__(128)
 void FastllmGemvBf16Bf16WarpRowsGen(
         const __nv_bfloat16 * __restrict__ input,
         const __nv_bfloat16 * __restrict__ weight,
         __nv_bfloat16 * __restrict__ output,
         const __nv_bfloat16 * __restrict__ bias,
-        int mArg, int k) {
+        int mArg, int kArg) {
     const int m = (FIXED_M > 0) ? FIXED_M : mArg;
+    const int k = (FIXED_K > 0) ? FIXED_K : kArg;
+    if constexpr (FIXED_K > 0) {
+        // Fixed-width tiles can split independent input rows across grid.y.
+        input += blockIdx.y * ROWS * m;
+        output += blockIdx.y * ROWS * k;
+    }
     const int lane = threadIdx.x & 31;
     const int row0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * 2;
     if (row0 >= k) return;
@@ -2730,10 +2736,17 @@ void LaunchFastllmGemmBf16Bf16(__nv_bfloat16 *input, __nv_bfloat16 *weight, __nv
         }
         if (!n) return;
     }
-    if (n >= 1 && n <= 8 && k >= 256 && m > 0 && (m & 7) == 0 &&
-        ((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(weight)) & 15) == 0 &&
-        FastllmCudaRuntimeArch() >= 80) {
+    const bool warpRows = n >= 1 && n <= 8 && k >= 256 && m > 0 && (m & 7) == 0 &&
+        ((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(weight)) & 15) == 0;
+    const int gemvArch = warpRows ? FastllmCudaRuntimeArch() : 0;
+    if (gemvArch >= 80) {
         const int grid = (k + 7) / 8;
+        // Double the number of CTAs without splitting any FP32 dot product.
+        if (gemvArch == 120 && n == 8 && m == 2048 && k == 512) {
+            FastllmGemvBf16Bf16WarpRowsGen<4, 2048, 512><<<dim3(grid, 2), 128>>>(
+                input, weight, output, bias, m, k);
+            return;
+        }
         auto launchGen = [&](auto rTag) {
             constexpr int R = decltype(rTag)::value;
             if (m == 2048) FastllmGemvBf16Bf16WarpRowsGen<R, 2048><<<grid, 128>>>(input, weight, output, bias, 2048, k);
