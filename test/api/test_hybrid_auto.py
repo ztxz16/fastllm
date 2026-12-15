@@ -80,6 +80,46 @@ class QwenDenseQ8BudgetTest(unittest.TestCase):
             auto.weight_costs(tensors[2:] + tensors[:1], g, args(mtp=mtp))
             self.assertEqual(g.tp_dense_shard_bytes, 0)
 
+    def test_resident_qwen4_uses_only_supported_native_savings(self):
+        g, _, gpu, ram = fixture()
+        g.family = "qwen4"
+        prefix = "model.language_model.layers.0."
+        expert = prefix + "mlp.experts.0.gate_proj.weight"
+        weights = [
+            auto.Tensor(expert, (128, 1024), 128 * 1024, "U8"),
+            auto.Tensor(expert + "_scale", (128, 128), 128 * 128, "F8_E4M3"),
+            auto.Tensor(prefix + "self_attn.q_proj.weight", (257, 128), 257 * 256, "BF16"),
+            auto.Tensor(prefix + "mlp.gate.weight", (128, 128), 32768, "BF16"),
+            auto.Tensor(prefix + "other.weight", (128, 128), 32768, "BF16"),
+            auto.Tensor("model.language_model.embed_tokens.weight", (128, 128), 32768, "BF16")]
+        a = args(projection_type="fp8", moe_device_layers=0)
+        def estimate():
+            costs = auto.weight_costs(weights, g, a)
+            return auto.plan(a, g, costs, "pp", {0: 1}, gpu, ram, allow_full_gpu=True)["gpu_estimated_bytes"][0]
+        original = estimate()
+        gpu[0]["capability"] = 120
+        projected = estimate()
+        self.assertEqual(original - projected, 257 * 128 - 3 * 4)
+        gpu[0]["compact_nvfp4_moe"] = True
+        compact = estimate()
+        self.assertEqual(projected - compact, 128 * (128 * 3 - 4))
+        a.auto_gpu_memory_limit = compact
+        self.assertEqual(estimate(), compact)
+        gpu[0]["compact_nvfp4_moe"] = False
+        with self.assertRaisesRegex(ValueError, "memory budget"):
+            estimate()
+
+    def test_qwen4_ple_native_fp8_requires_its_scale(self):
+        g, weights = self.fixture()
+        name = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
+        weights.append(auto.Tensor(name + ".shard_0.weight", (4096, 128), 524288, "F8_E4M3"))
+        a = args(ngram_device="cpu")
+        unscaled = auto.weight_costs(weights, g, a)[3]
+        weights.append(auto.Tensor(name + ".weight_scale", (), 4, "F32"))
+        self.assertEqual(auto.weight_costs(weights, g, a)[3], unscaled - 524288 + 4)
+        a.ngram_device = "disk"
+        self.assertEqual(auto.weight_costs(weights, g, a)[3], unscaled - 2 * 524288)
+
     def test_plain_resident_tp_budgets_rank_local_projections_and_state(self):
         g, costs, gpu, ram = fixture()
         g.family = 'qwen4'

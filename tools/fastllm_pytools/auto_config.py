@@ -704,7 +704,8 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
         raise ValueError("--auto requires positive CPU threads")
     metadata, tensors, model = memory.model_inputs(base)
     apply_model_defaults(base, metadata)
-    if hardware is None:
+    probe_cuda = hardware is None
+    if probe_cuda:
         hardware = cuda_hardware()
     info, peers = hardware
     numa = env.use_numas if use_numa is None else use_numa
@@ -796,6 +797,14 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
     model = memory.geometry(metadata, kv_dtype, base.mtp, base.dspark)
     model.dflash = dflash
     gpu = {d: dict(query_gpu(d), capability=info[d].get("capability", 0), sm=info[d]["sm"]) for d in info}
+    # Qwen4ExpModel::GetTensorMap uses the expert block scales as its NVFP4 marker.
+    if model.family == "qwen4" and any(t.kind == "F8_E4M3" and ".mlp.experts." in t.name and
+                                       t.name.endswith(".weight_scale") for t in tensors):
+        if probe_cuda:
+            from .llm import cuda_supports_compact_nvfp4_moe
+        for d, card in gpu.items():
+            card["compact_nvfp4_moe"] = (cuda_supports_compact_nvfp4_moe(d) if probe_cuda else
+                                         info[d].get("compact_nvfp4_moe", False))
     # Release phase scratch only in the bounded single-NUMA, single-request
     # configuration covered by long-context regressions. Larger devices and
     # concurrent serving retain their previous workspace lifetime policy.

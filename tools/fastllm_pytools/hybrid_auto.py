@@ -368,6 +368,7 @@ class Geometry:
     tp_dense_shard_bytes: int = 0
     gdn_verify_row_bytes: int = 0
     qsa_budget: int = 0
+    fp8_projection_savings: int = 0
 
 
 def geometry(metadata, kv_dtype, mtp, dspark=0):
@@ -852,6 +853,23 @@ def _qwen35_weight_sizes(tensors, args):
     return sizes
 
 
+def _qwen_fp8_projection_bytes(tensor):
+    # Mirror SelectDenseProjectionFormat and the native Qwen4 text linear map.
+    # Leave routers, embeddings, vision and unrecognized weights at source size.
+    if (tensor.kind not in ("BF16", "F16") or len(tensor.shape) != 2 or
+            min(tensor.shape) <= 0 or tensor.bytes != math.prod(tensor.shape) * 2):
+        return tensor.bytes
+    if tensor.name not in ("lm_head.weight", "mtp.fc_embedding.weight", "mtp.fc_hidden.weight") and not re.fullmatch(
+            r"(?:model\.language_model|mtp)\.(?:hyper_connection_mixer\.input_mix_weight_(?:down|up)|"
+            r"layers\.\d+\.(?:(?:attn|mlp)_hyper_connection\.(?:input_mix_weight_(?:down|up)|block_inject_weight)|"
+            r"linear_attn\.(?:in_proj_(?:qkv|z|a|b)|out_proj)|self_attn\.(?:[qkvo]_proj|indexer\.index_qk_proj)|"
+            r"mlp\.(?:shared_expert_gate|shared_expert\.(?:gate|up|gateup|down)_proj)|"
+            r"ple\.(?:key|value)_proj))\.weight", tensor.name):
+        return tensor.bytes
+    rows, cols = tensor.shape
+    return rows * cols + 4 * math.ceil(rows / 128) * math.ceil(cols / 128)
+
+
 def _qwen_q8_rules(args):
     """Budget only explicit, exact-name Q8 overrides understood by the loader.
 
@@ -924,8 +942,13 @@ def weight_costs(tensors, model, args):
     shared_q5_gate = {}
     model.eager_expert_layers = set()
     model.compact_expert_savings.clear()
+    model.fp8_projection_savings = 0
     model.tp_dense_shard_bytes = 0
     qwen_tp_weights = model.family == "qwen4"
+    fp8_projections = qwen_tp_weights and getattr(args, "projection_type", None) in ("fp8", "fp8_e4m3")
+    ple_scales = {t.name.removesuffix(".weight_scale") for t in tensors
+                  if t.name.endswith(".ple_embedding.ngram_embedding.weight_scale") and
+                  t.kind == "F32" and t.bytes == 4} if qwen_tp_weights else set()
     compact_savings = {} if qwen_tp_weights else None
     packed_sizes = _packed_fp4_sizes(tensors, args, compact_savings)
     q8_sizes = _qwen_q8_weight_sizes(tensors, model, args)
@@ -1002,12 +1025,16 @@ def weight_costs(tensors, model, args):
                 size = packed_sizes[name]
             elif tensor.kind in ("F16", "BF16", "F32"):
                 size = max(size, math.prod(tensor.shape) * (4 if dtype == "float32" else 2))
+                if fp8_projections and not is_expert and dtype == "auto":
+                    model.fp8_projection_savings += max(0, size - _qwen_fp8_projection_bytes(tensor))
             elif tensor.kind in ("U8", "I8"):
                 # Unknown packed layouts retain the conservative bound. Explicit
                 # conversions count two unpacked values per stored byte.
                 size *= 8 if dtype == "float32" else 4 if dtype in ("float16", "bfloat16") else 2
             elif tensor.kind in ("F8_E4M3", "F8_E4M3FN", "F8_E5M2", "F8_E8M0"):
-                if dtype in ("float16", "bfloat16", "float32") or (dtype == "auto" and not is_expert):
+                scaled_ple = (tensor.kind == "F8_E4M3" and name.endswith(".weight") and
+                              name.partition(".shard_")[0] in ple_scales)
+                if dtype in ("float16", "bfloat16", "float32") or (dtype == "auto" and not is_expert and not scaled_ple):
                     # Model adapters may force auxiliary FP8 projections to BF16.
                     size = max(size, math.prod(tensor.shape) * (4 if dtype == "float32" else 2))
             elif tensor.kind in ("I16", "I32", "I64", "U16", "U32", "U64", "BOOL") and not name.endswith(".weight"):
@@ -1749,6 +1776,14 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                 for d in mapping:
                     used[d] += math.ceil(model.dflash.vocab * model.hidden / (len(mapping) if mode == "tp" and len(mapping) == 2 else 1))
             qwen_resident_tp = model.family == "qwen4" and mode == "tp" and resident == model.layers
+            if model.family == "qwen4" and mode == "pp" and len(mapping) == 1 and resident == model.layers:
+                # Host experts and conversion scratch still need the fallback layout.
+                # Only credit the single-GPU target when its native kernels are available.
+                d = next(iter(mapping))
+                if gpu[d].get("compact_nvfp4_moe"):
+                    used[d] -= sum(model.compact_expert_savings.values())
+                if gpu[d].get("capability", 0) >= 89:
+                    used[d] -= model.fp8_projection_savings
             if qwen_resident_tp:
                 for d in mapping:
                     used[d] -= model.tp_dense_shard_bytes - math.ceil(model.tp_dense_shard_bytes / len(mapping))

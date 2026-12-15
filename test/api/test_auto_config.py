@@ -1613,6 +1613,23 @@ class AutoConfigTest(unittest.TestCase):
         self.assertLess(hybrid['resident_layers'], self.g.layers)
         self.assertEqual(hybrid['gpu_mem_ratio'], .9)
 
+    def test_native_mtp_plans_compact_single_gpu_before_growing_kv(self):
+        self.g.context = 1048576
+        self.g.kv = [8192] * 4
+        # The unpacked experts alone fill the card. With compact weights,
+        # the resident plan can use the same 64K window as the test above.
+        self.costs = ([2 * GiB] * 4, *self.costs[1:])
+        self.g.compact_expert_savings = {i: GiB for i in range(4)}
+        self.hardware[0][0].update(capability=120, compact_nvfp4_moe=True)
+        scale = 'model.language_model.layers.0.mlp.experts.0.gate_proj.weight_scale'
+        tensors = [memory.Tensor(scale, (64, 128), 8192, 'F8_E4M3')]
+        args = self.args('--device', 'cuda:0', '--mtp', '7')
+        p = self.resolve(args, tensors=tensors)
+        self.assertEqual((p['resident_layers'], p['planning_tokens'], args.tokens), (4, 65536, -1))
+        self.hardware[0][0]['compact_nvfp4_moe'] = False
+        fallback = self.resolve(self.args('--device', 'cuda:0', '--mtp', '7'), tensors=tensors)
+        self.assertLess(fallback['resident_layers'], 4)
+
     def test_native_mtp_uses_resident_tp_verifier_when_it_fits(self):
         self.costs = ([2 * GiB] * 4, *self.costs[1:])
         args = self.args('--mtp', '3')
