@@ -5,6 +5,7 @@
 #include "basellm.h"
 #include "parallel/model.h"
 #include "models/mimo_tool_grammar.h"
+#include "devices/disk/diskdevice.h"
 #include "utils.h"
 #include "utils/cuda_cache_budget.h"
 #include "utils/inference_trace.h"
@@ -4473,9 +4474,7 @@ namespace fastllm {
                             }
                             auto prefillStartTime = std::chrono::steady_clock::now();
                             if (trace) trace->Mark("pre_forward_ms");
-#ifdef USE_CUDA
                             try {
-#endif
                             std::vector<bool> mediaForward;
                             for (size_t row = 0; row < selectedContexts.size(); ++row) {
                                 auto &ctx = *selectedContexts[row];
@@ -4593,22 +4592,31 @@ namespace fastllm {
                                 PrintLoopProfile("old", seqLens, (int)ret.size(), profileStartTime);
                             }
                             if (trace) trace->Mark("legacy_forward_log_ms");
+                            } catch (const std::exception &error) {
+                                const bool diskReadFailed = dynamic_cast<const DiskEmbeddingReadError *>(&error);
 #ifdef USE_CUDA
-                            } catch (const CudaWorkspaceExhausted &error) {
+                                if (!diskReadFailed && !dynamic_cast<const CudaWorkspaceExhausted *>(&error)) throw;
+#else
+                                if (!diskReadFailed) throw;
+#endif
                                 if (trace) trace->failed = true;
                                 forwardLocker.unlock();
                                 if (!dictLocker.owns_lock()) dictLocker.lock();
                                 fprintf(stderr, "[Fastllm] %s\n", error.what());
+                                fflush(stderr);
+                                bool retryPages = false;
+#ifdef USE_CUDA
                                 // A peer can reject a grant after prefix COW or snapshot retention.
                                 // Forward may already have touched private state, but has not
                                 // published tokens. Rebuild affected rows from committed history.
-                                const bool retryPages = managedReplay && dynamic_cast<const PagedKVExhausted *>(&error) &&
+                                retryPages = managedReplay && dynamic_cast<const PagedKVExhausted *>(&error) &&
                                     std::all_of(selectedContexts.begin(), selectedContexts.end(), canReplay) &&
                                     (handles.size() > 1 || std::any_of(model->responseContextDict.dicts.begin(),
                                         model->responseContextDict.dicts.end(), [&](const auto &entry) {
                                             return entry.first != handles.front() && !entry.second->isEnding &&
                                                 (!entry.second->NeedsPrefill() || entry.second->prefillOffset);
                                         }));
+#endif
                                 for (int handle : handles) {
                                     auto *context = model->responseContextDict.GetHandle(handle);
                                     if (context) {
@@ -4617,7 +4625,8 @@ namespace fastllm {
                                             continue;
                                         }
                                         context->isEnding = true;
-                                        context->error = ResponseContextErrorPromptTooLong;
+                                        context->error = diskReadFailed ? ResponseContextErrorRuntime :
+                                                                          ResponseContextErrorPromptTooLong;
                                     }
                                 }
                                 model->NotifyResponseReady();
@@ -4626,7 +4635,6 @@ namespace fastllm {
                                 for (auto *position : ownedPositionIds) delete position;
                                 continue;
                             }
-#endif
                             forwardLocker.unlock();
                             dictLocker.lock();
                             if (trace) trace->Mark("result_lock_ms");

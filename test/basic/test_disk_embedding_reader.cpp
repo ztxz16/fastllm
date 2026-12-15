@@ -68,10 +68,42 @@ static void Verify(Fixture &f, const DiskEmbeddingRowReader::Ticket &ticket) {
               "native/conversion bitwise mismatch");
     }
 }
+static void VerifyReadFailure() {
+    Fixture f(FP8_E4M3, FP8_E4M3, 256);
+    DiskEmbeddingRowReader reader(f.weight, 65536, 2);
+    const auto &part = f.weight.diskWeightParts.back();
+    // Truncate at an aligned boundary so both buffered reads and O_DIRECT hit EOF.
+    Check(truncate(f.path.c_str(), 8192) == 0, "truncate fixture");
+    auto expectFailure = [&](auto read) {
+        try { read(); }
+        catch (const DiskEmbeddingReadError &e) {
+            Check(std::string(e.what()).find(f.path) != std::string::npos, "missing failing path");
+            return;
+        }
+        throw std::runtime_error("missing disk error");
+    };
+    for (int n : {1, 512}) {
+        expectFailure([&] { reader.ReadAsync(std::vector<int32_t>(n, 34)).values.get(); });
+    }
+    // The synchronous EmbeddingDirect fallback reads the same invalid row.
+    Data input(INT32, {1}), output;
+    input.Allocate();
+    *reinterpret_cast<int32_t *>(input.cpuData) = 34;
+    DiskEmbeddingOp op(true);
+    DataDict data{{"input", &input}, {"weight", &f.weight}, {"output", &output}};
+    op.Reshape("EmbeddingDirect", data, {}, {});
+    expectFailure([&] { op.Run("EmbeddingDirect", data, {}, {}); });
+    Verify(f, reader.ReadAsync({0, 1}));
+    // Failed rows must not poison the cache, even when the same file recovers.
+    Check(truncate(f.path.c_str(), part.fileOffset + part.bytes) == 0, "restore fixture");
+    Verify(f, reader.ReadAsync({34}));
+}
+
 int main() {
     try {
         for (int direct : {0, 1}) {
             setenv("FASTLLM_DISK_DIRECT_IO", direct ? "1" : "0", 1);
+            VerifyReadFailure();
             for (auto types : {std::make_pair(DATA_GGUF_FORMAT, DATA_GGUF_FORMAT),
                                std::make_pair(FP8_E4M3, FP8_E4M3),
                                std::make_pair(INT8, INT8),

@@ -177,6 +177,13 @@ namespace fastllm {
         return threads;
     }
 
+    enum class DiskReadKind { Weight, Embedding };
+
+    static void DiskReadFailure(DiskReadKind kind, const std::string &message) {
+        if (kind == DiskReadKind::Embedding) throw DiskEmbeddingReadError(message);
+        ErrorInFastLLM(message);
+    }
+
     class DiskFileCache {
     public:
         ~DiskFileCache() {
@@ -188,7 +195,7 @@ namespace fastllm {
             }
         }
 
-        int Get(const std::string &fileName, bool direct = false) {
+        int Get(const std::string &fileName, bool direct = false, DiskReadKind kind = DiskReadKind::Weight) {
             std::lock_guard<std::mutex> guard(locker);
             int flags = O_RDONLY;
 #ifdef O_DIRECT
@@ -203,9 +210,12 @@ namespace fastllm {
             if (it != cache.end()) {
                 return it->second;
             }
-            int fd = open(fileName.c_str(), flags);
+            int fd;
+            do { fd = open(fileName.c_str(), flags); } while (fd < 0 && errno == EINTR);
             if (fd < 0) {
-                ErrorInFastLLM("Disk device can't open weight file: " + fileName + "\n");
+                const int err = errno;
+                DiskReadFailure(kind, "Disk device can't open weight file: " + fileName +
+                                      ", errno = " + std::to_string(err));
             }
             cache[fileName] = fd;
             return fd;
@@ -262,25 +272,22 @@ namespace fastllm {
     class DiskDirectRange {
     public:
         DiskDirectRange(const DiskWeightPart &part, uint64_t offset, uint64_t bytes,
-                        bool allowScratch = true, uint8_t *readBuffer = nullptr) {
-            AssertInFastLLM(part.fileOffset >= 0 && offset <= part.bytes &&
-                            bytes <= part.bytes - offset && bytes > 0,
-                            "Disk direct read range is invalid: " + part.fileName + "\n");
+                        bool allowScratch = true, uint8_t *readBuffer = nullptr,
+                        DiskReadKind kind = DiskReadKind::Weight) {
+            if (part.fileOffset < 0 || offset > part.bytes || !bytes || bytes > part.bytes - offset)
+                DiskReadFailure(kind, "Disk direct read range is invalid: " + part.fileName);
             const uint64_t alignment = 4096;
             const uint64_t maxFileOffset = (uint64_t)std::numeric_limits<off_t>::max();
-            AssertInFastLLM((uint64_t)part.fileOffset <= maxFileOffset &&
-                            offset <= maxFileOffset - (uint64_t)part.fileOffset &&
-                            bytes <= maxFileOffset - ((uint64_t)part.fileOffset + offset),
-                            "Disk direct read file offset is too large: " + part.fileName + "\n");
+            if (uint64_t(part.fileOffset) > maxFileOffset || offset > maxFileOffset - part.fileOffset ||
+                bytes > maxFileOffset - part.fileOffset - offset)
+                DiskReadFailure(kind, "Disk direct read file offset is too large: " + part.fileName);
             uint64_t absoluteOffset = (uint64_t)part.fileOffset + offset;
             uint64_t alignedOffset = absoluteOffset / alignment * alignment;
             prefixBytes = (size_t)(absoluteOffset - alignedOffset);
-            AssertInFastLLM(bytes <= std::numeric_limits<size_t>::max() - prefixBytes,
-                            "Disk direct read range is too large.\n");
+            if (bytes > std::numeric_limits<size_t>::max() - prefixBytes - (alignment - 1))
+                DiskReadFailure(kind, "Disk direct read range is too large: " + part.fileName);
             size_t requiredBytes = prefixBytes + (size_t)bytes;
-            AssertInFastLLM(requiredBytes <=
-                                std::numeric_limits<size_t>::max() - (alignment - 1),
-                            "Disk direct read aligned range is too large.\n");
+            const int fd = GetDiskFileCache().Get(part.fileName, true, kind);
             bufferBytes = (requiredBytes + alignment - 1) / alignment * alignment;
             buffer = readBuffer ? readBuffer : (allowScratch ? diskDirectScratch.Acquire(bufferBytes) : nullptr);
             if (readBuffer) {
@@ -289,27 +296,22 @@ namespace fastllm {
                 usesScratch = true;
             } else {
                 void *ptr = nullptr;
-                AssertInFastLLM(posix_memalign(&ptr, alignment, bufferBytes) == 0 && ptr != nullptr,
-                                "Disk direct read buffer allocation failed.\n");
+                if (posix_memalign(&ptr, alignment, bufferBytes) != 0 || !ptr)
+                    DiskReadFailure(kind, "Disk direct read buffer allocation failed.");
                 buffer = (uint8_t*)ptr;
             }
 
-            int fd = GetDiskFileCache().Get(part.fileName, true);
             size_t done = 0;
             while (done < requiredBytes) {
                 ssize_t ret = pread(fd, buffer + done, bufferBytes - done,
                                     (off_t)(alignedOffset + done));
-                if (ret < 0) {
-                    if (errno == EINTR) {
-                        continue;
-                    }
+                if (ret < 0 && errno == EINTR) continue;
+                if (ret <= 0) {
+                    const int err = ret < 0 ? errno : 0;
                     ReleaseBuffer();
-                    ErrorInFastLLM("Disk direct read failed: " + part.fileName +
-                                   ", errno = " + std::to_string(errno) + "\n");
-                }
-                if (ret == 0) {
-                    ReleaseBuffer();
-                    ErrorInFastLLM("Disk direct read EOF: " + part.fileName + "\n");
+                    DiskReadFailure(kind, std::string(err ? "Disk direct read failed: " : "Disk direct read EOF: ") +
+                        part.fileName + ", offset = " + std::to_string(alignedOffset + done) +
+                        (err ? ", errno = " + std::to_string(err) : ""));
                 }
                 done += (size_t)ret;
             }
@@ -441,32 +443,33 @@ namespace fastllm {
     };
 
     static void ReadDiskPartRange(const DiskWeightPart &part, uint64_t offset,
-                                  uint64_t bytes, uint8_t *dst, int cachedFd = -1) {
-        if (offset > part.bytes || bytes > part.bytes - offset)
-            ErrorInFastLLM("Disk weight read range is out of bounds: " + part.fileName + "\n");
+                                  uint64_t bytes, uint8_t *dst, DiskReadKind kind = DiskReadKind::Weight,
+                                  int cachedFd = -1) {
+        const uint64_t maxOffset = std::numeric_limits<off_t>::max();
+        if (offset > part.bytes || bytes > part.bytes - offset || part.fileOffset < 0 ||
+            uint64_t(part.fileOffset) > maxOffset || offset > maxOffset - part.fileOffset ||
+            bytes > maxOffset - part.fileOffset - offset)
+            DiskReadFailure(kind, "Disk weight read range is out of bounds: " + part.fileName);
         if (bytes == 0) {
             return;
         }
-        if (diskExpertReadBatch && diskExpertReadBatch->Read(part, offset, bytes, dst)) return;
+        if (kind == DiskReadKind::Weight && diskExpertReadBatch && diskExpertReadBatch->Read(part, offset, bytes, dst)) return;
         if (DiskDirectIoEnabled()) {
-            DiskDirectRange direct(part, offset, bytes);
+            DiskDirectRange direct(part, offset, bytes, true, nullptr, kind);
             memcpy(dst, direct.Get(), bytes);
             return;
         }
-        const int fd = cachedFd >= 0 ? cachedFd : GetDiskFileCache().Get(part.fileName);
+        const int fd = cachedFd >= 0 ? cachedFd : GetDiskFileCache().Get(part.fileName, false, kind);
         uint64_t done = 0;
         while (done < bytes) {
             ssize_t ret = pread(fd, dst + done, bytes - done,
                                 part.fileOffset + offset + done);
-            if (ret < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                ErrorInFastLLM("Disk device read weight failed: " + part.fileName +
-                               ", errno = " + std::to_string(errno) + "\n");
-            }
-            if (ret == 0) {
-                ErrorInFastLLM("Disk device read EOF: " + part.fileName + "\n");
+            if (ret < 0 && errno == EINTR) continue;
+            if (ret <= 0) {
+                const int err = ret < 0 ? errno : 0;
+                DiskReadFailure(kind, std::string(err ? "Disk device read weight failed: " : "Disk device read EOF: ") +
+                    part.fileName + ", offset = " + std::to_string(part.fileOffset + offset + done) +
+                    (err ? ", errno = " + std::to_string(err) : ""));
             }
             done += ret;
         }
@@ -1534,19 +1537,21 @@ namespace fastllm {
         Impl(const Data &weight, size_t budget, int threads)
             : type(weight.dataType), rowBytes(DiskTypeRowBytes(type, weight.dims.at(1), weight)),
               rows(weight.dims.at(0)), columns(weight.dims.at(1)) {
-            AssertInFastLLM(weight.isDiskWeight && weight.dims.size() == 2 &&
-                            rowBytes > 0 && threads > 0,
-                            "Disk embedding reader metadata is invalid.\n");
+            if (!weight.isDiskWeight || weight.dims.size() != 2 || !rowBytes || threads <= 0)
+                throw DiskEmbeddingReadError("Disk embedding reader metadata is invalid.");
             size_t first = 0;
             for (const auto &part : weight.diskWeightParts) {
                 if (part.isScalePart) continue;
                 const size_t count = DiskPartRows(part);
-                int fd = !DiskDirectIoEnabled() ? GetDiskFileCache().Get(part.fileName) : -1;
-                parts.push_back({part, first, count,
-                    DiskTypeRowBytes(part.sourceDataType, columns, weight), fd});
+                const size_t stride = DiskTypeRowBytes(part.sourceDataType, columns, weight);
+                if (!count || count > rows - first || !stride || count > part.bytes / stride ||
+                    !CanConvertDiskStorageType(type, part.sourceDataType))
+                    throw DiskEmbeddingReadError("Invalid disk embedding shard: " + part.fileName);
+                int fd = !DiskDirectIoEnabled() ? GetDiskFileCache().Get(part.fileName, false, DiskReadKind::Embedding) : -1;
+                parts.push_back({part, first, count, stride, fd});
                 first += count;
             }
-            AssertInFastLLM(first == rows, "Disk embedding reader shard rows mismatch.\n");
+            if (first != rows) throw DiskEmbeddingReadError("Disk embedding reader shard rows mismatch.");
             const size_t slots = std::min(rows, budget / (rowBytes + sizeof(int32_t)));
             tags.assign(slots, -1);
             cache.resize(slots * rowBytes);
@@ -1576,17 +1581,16 @@ namespace fastllm {
             }
             const Part &part = parts[lo];
             if (r >= part.first && r - part.first < part.count) return part;
-            ErrorInFastLLM("Disk embedding reader row is out of bounds.\n");
-            return parts[0];
+            throw DiskEmbeddingReadError("Disk embedding reader row is out of bounds.");
         }
         void Read(int32_t row, uint8_t *dst) {
             const Part &part = FindPart(row);
             const uint64_t offset = ((size_t)row - part.first) * part.rowBytes;
             if (part.metadata.sourceDataType == type) {
-                ReadDiskPartRange(part.metadata, offset, part.rowBytes, dst, part.fd);
+                ReadDiskPartRange(part.metadata, offset, part.rowBytes, dst, DiskReadKind::Embedding, part.fd);
             } else {
                 std::vector<uint8_t> source(part.rowBytes);
-                ReadDiskPartRange(part.metadata, offset, part.rowBytes, source.data(), part.fd);
+                ReadDiskPartRange(part.metadata, offset, part.rowBytes, source.data(), DiskReadKind::Embedding, part.fd);
                 ConvertDiskPart(dst, type, source.data(), part.metadata.sourceDataType, columns);
             }
         }
@@ -1603,11 +1607,11 @@ namespace fastllm {
         }
         void PrepareBatch(Batch &batch) {
             const auto &rlist = batch.rows;
-            AssertInFastLLM(rlist.size() <= std::numeric_limits<size_t>::max() / rowBytes,
-                            "Disk embedding reader batch is too large.\n");
+            if (rlist.size() > std::numeric_limits<size_t>::max() / rowBytes)
+                throw DiskEmbeddingReadError("Disk embedding reader batch is too large.");
             batch.bytes.resize(rlist.size() * rowBytes);
-            for (int32_t row : rlist) AssertInFastLLM(row >= 0 && (size_t)row < rows,
-                                                      "Disk embedding reader invalid row.\n");
+            for (int32_t row : rlist) if (row < 0 || size_t(row) >= rows)
+                throw DiskEmbeddingReadError("Disk embedding reader invalid row: " + std::to_string(row));
             struct DedupSlot { int32_t key; uint32_t idx; };
             constexpr size_t kStackCap = 1024;
             constexpr size_t kMaxTlsCap = 65536;
@@ -1828,16 +1832,16 @@ namespace fastllm {
 
             size_t localRow = 0;
             const DiskWeightPart *part = FindDiskRowPart(weight, token, localRow);
-            AssertInFastLLM(part != nullptr,
-                            "Disk Embedding row metadata is incomplete.\n");
+            if (!part || !CanConvertDiskStorageType(weight.dataType, part->sourceDataType))
+                throw DiskEmbeddingReadError("Disk embedding row metadata is invalid.");
             size_t sourceRowBytes = DiskTypeRowBytes(part->sourceDataType, columns, weight);
             if (part->sourceDataType == weight.dataType) {
                 ReadDiskPartRange(*part, localRow * sourceRowBytes,
-                                  sourceRowBytes, targetRow.data());
+                                  sourceRowBytes, targetRow.data(), DiskReadKind::Embedding);
             } else {
                 sourceRow.resize(sourceRowBytes);
                 ReadDiskPartRange(*part, localRow * sourceRowBytes,
-                                  sourceRowBytes, sourceRow.data());
+                                  sourceRowBytes, sourceRow.data(), DiskReadKind::Embedding);
                 ConvertDiskPart(targetRow.data(), weight.dataType, sourceRow.data(),
                                 part->sourceDataType, columns);
             }

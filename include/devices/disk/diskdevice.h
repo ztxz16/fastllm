@@ -5,8 +5,15 @@
 #include "devices/cpu/cpudevice.h"
 #include "devices/cpu/kimi_k3_ops.h"
 #include <future>
+#include <stdexcept>
 
 namespace fastllm {
+    // The scheduler can discard a failed forward without closing the model.
+    class DiskEmbeddingReadError : public std::runtime_error {
+    public:
+        using std::runtime_error::runtime_error;
+    };
+
     // Immutable disk embedding rows, with a bounded host cache and dedicated
     // sleeping I/O workers. Tickets own their buffers until every read finishes.
     class DiskEmbeddingRowReader {

@@ -1521,6 +1521,15 @@ namespace fastllm {
         if (!consumeDraft) pendingDraft.Resolve();
         rankFailed.store(false, std::memory_order_release);
         std::vector<std::exception_ptr> errors(devices.size());
+        std::exception_ptr firstFailure;
+        auto failRank = [&] {
+            // Publish the original exception before a peer can report a failed barrier.
+            // Hold the waiter's mutex so a notification cannot race its wait_for.
+            std::lock_guard<std::mutex> lock(barrierMutex);
+            if (!firstFailure) firstFailure = std::current_exception();
+            rankFailed.store(true, std::memory_order_release);
+            barrierCv.notify_all();
+        };
         auto rankBody = [&](int r) {
             CudaPrefillReservationScope reservation(r < (int)ranks.size() && ranks[r]
                 ? &ranks[r]->prefillReservation : nullptr);
@@ -1546,13 +1555,11 @@ namespace fastllm {
                 if (syncStreams) FastllmCudaSyncCurrentThreadStream();
             } catch (const std::exception &e) {
                 std::fprintf(stderr, "[Qwen4 TP rank %d error]: %s\n", r, e.what());
-                rankFailed.store(true, std::memory_order_release);
-                barrierCv.notify_all();
+                failRank();
                 throw;
             } catch (...) {
                 std::fprintf(stderr, "[Qwen4 TP rank %d error]: unknown exception\n", r);
-                rankFailed.store(true, std::memory_order_release);
-                barrierCv.notify_all();
+                failRank();
                 throw;
             }
         };
@@ -1576,6 +1583,7 @@ namespace fastllm {
             generation.fetch_add(1, std::memory_order_release);
             rankFailed.store(false, std::memory_order_release);
         }
+        if (firstFailure) std::rethrow_exception(firstFailure);
         for (const auto &error : errors) if (error) std::rethrow_exception(error);
     }
 #endif

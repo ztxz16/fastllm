@@ -1184,6 +1184,13 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                 graph->pleUpload.Upload(embedding, pleRows.data(), embedding.GetBytes());
             }
         }
+        // A peer must not submit a graph with collectives if rank zero's disk
+        // lookup failed. The packed path normally consumes its ticket at layer 1.
+        if (graph && threadTpRank >= 0 && ngramDevice == "disk" &&
+            pleLayer >= firstLayer && pleLayer < endLayer) {
+            if (hasPendingDiskPle) pendingDiskPleTicket.values.get();
+            threadTpOwner->Barrier();
+        }
         if (dpWave && graph) BindDpGraphPair(*graph);
         lastGraph = graph;
 #else
