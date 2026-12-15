@@ -8,6 +8,7 @@ struct CudaHeadStorage {
     void *metadata = nullptr;
     const half *scales = nullptr;
     bool compact = false;
+    bool tiled = false;
     bool captured = false;
 
     ~CudaHeadStorage() {
