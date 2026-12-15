@@ -2895,8 +2895,15 @@ namespace fastllm {
 #endif
             RestoreGdnOutputWeight(get("out_proj.weight"), tpSize);
         }
+        ggufWeightsRestored = true;
+    }
+
+    void Qwen4ExpModel::OnModelWeightsLoaded() {
+        RestoreGgufWeights();
+        // Hybrid GGUF restores the backbone before the parallel MTP reads.
+        // Only the final load notification guarantees the projection and gate are ready.
         auto eh = weight.weight.find("mtp.eh_proj.weight");
-        if (eh != weight.weight.end()) {
+        if (ggufWeightsRestored && eh != weight.weight.end()) {
             const auto &input = eh->second;
             AssertInFastLLM(input.dataType == FLOAT16 && input.cpuData &&
                             input.dims == std::vector<int>({embed_dim, 2 * embed_dim}),
@@ -2918,11 +2925,6 @@ namespace fastllm {
             if (gate != weight.weight.end() && gate->second.dims.size() == 1)
                 gate->second.Reshape({1, embed_dim});
         }
-        ggufWeightsRestored = true;
-    }
-
-    void Qwen4ExpModel::OnModelWeightsLoaded() {
-        RestoreGgufWeights();
         RestoreQwenGGUFVisionPatch(*this, visualPrefix);
         if (this->ngramDevice != "disk") {
             if (MoeCudaCacheRequested()) {

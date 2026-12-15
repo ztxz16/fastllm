@@ -1397,7 +1397,7 @@ static std::string WriteMtpFixture(Fixture &fixture, int expertWidth = 32) {
     fixture.files.push_back(path);
     return path;
 }
-static void TestEmbeddedMtpImport() {
+static void TestEmbeddedMtpImport(ExecutionMode expectedMode = ExecutionMode::Cpu) {
     Fixture fixture;
     fixture.meta["qwen4exp.block_count"] = 3;
     fixture.meta["qwen4exp.nextn_predict_layers"] = 1;
@@ -1408,7 +1408,10 @@ static void TestEmbeddedMtpImport() {
         for (int d : dims) n *= d;
         tensors.push_back(FloatTensor("blk.2." + name + ".weight", dims, type, std::vector<float>(n, .5f)));
     };
-    add("nextn.eh_proj", {256, 512});
+    std::vector<float> projection(256 * 512, .5f);
+    for (int row = 0; row < 256; ++row)
+        std::fill_n(projection.data() + row * 512, 256, .25f);
+    tensors.push_back(FloatTensor("blk.2.nextn.eh_proj.weight", {256, 512}, GGML_TYPE_F16, projection));
     add("nextn.enorm", {256}, GGML_TYPE_F32);
     add("nextn.hnorm", {512}, GGML_TYPE_F32);
     add("nextn.hc_head_norm", {512}, GGML_TYPE_F32);
@@ -1443,7 +1446,12 @@ static void TestEmbeddedMtpImport() {
     auto loaded = CreateLLMModelFromGGUFFile(fixture.files[0], "");
     auto *model = dynamic_cast<Qwen4ExpModel *>(loaded.get());
     Check(model && model->block_cnt == 2 && Qwen4GGUFTestAccess::HasMtp(*model), "embedded GGUF MTP was dropped");
-    Check(At(model->weight["mtp.fc_hidden.weight"], 0) == .5f, "embedded MTP projection missing");
+    Check(model->GetExecutionMode() == expectedMode, "unexpected embedded MTP execution mode");
+    Check(!model->weight.weight.count("mtp.eh_proj.weight") &&
+          At(model->weight["mtp.fc_embedding.weight"], 0) == .25f &&
+          At(model->weight["mtp.fc_hidden.weight"], 0) == .5f, "embedded MTP input split");
+    Check(model->weight["mtp.layers.0.mlp.shared_expert_gate.weight"].dims == std::vector<int>({1, 256}),
+          "embedded MTP shared gate shape");
     Qwen4GGUFTestAccess::Prepare(*model);
     Check(At(model->weight["mtp.pre_fc_norm_hidden.weight"], 0) == .5f, "embedded GGUF norm offset changed");
     auto overridden = CreateLLMModelFromGGUFFile(fixture.files[0], "", WriteMtpFixture(fixture));
@@ -1645,6 +1653,9 @@ static int TestHybridBackboneImport() {
 #ifdef USE_CUDA
     if (FastllmCudaGetDeviceCount() < 1) return 77;
     unsetenv("FASTLLM_TP");
+    SetDeviceMap({{"cuda:0", 1}}); SetMoeDeviceMap({{"cpu", 1}});
+    SetNgramDevice("disk");
+    TestEmbeddedMtpImport(ExecutionMode::Hybrid);
     Fixture fixture(true);
     const std::string mtpPath = WriteMtpFixture(fixture, 64);
     const int lastDevice = FastllmCudaGetDeviceCount() >= 2 ? 1 : 0;
