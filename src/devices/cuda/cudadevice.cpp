@@ -138,11 +138,6 @@ namespace fastllm {
         return cudaMergeMOEUsedGraphUnsafeFallback;
     }
 
-    static uint64_t GetConvertedBufferBytes(const Data &data) {
-        uint64_t elementCount = data.expansionSize > 0 ? data.expansionSize : data.Count(0);
-        return (elementCount * data.unitSize - 1) / data.unitSizeDiv + 1;
-    }
-
     static bool CudaEnvFlagEnabled(const char *name) {
         const char *v = std::getenv(name);
         return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0 &&
@@ -5067,222 +5062,124 @@ namespace fastllm {
         return true;
     }
 
+    static void RunCudaCast(DataType source, void *src, Data &output, uint64_t count) {
+        // Failed captures carry borrowed placeholders until the TP abort barrier.
+        if (FastllmCudaGetThreadError() && FastllmCudaGraphIsCapturingFast()) return;
+        const DataType target = output.dataType;
+        void *dst = output.cudaData;
+        if (!src || !dst) throw std::runtime_error("Missing CUDA type conversion buffer");
+        if (source == target) FastllmCudaCopyFromDeviceToDevice(dst, src, output.GetBytes());
+        else if (count > INT_MAX) throw std::runtime_error("CUDA type conversion exceeds kernel index range");
+        else if (source == FLOAT32 && target == FLOAT16) FastllmFloatToHalf(src, dst, count);
+        else if (source == FLOAT32 && target == BFLOAT16) FastllmFloatToBF16(src, dst, count);
+        else if (source == FLOAT16 && target == FLOAT32) FastllmHalfToFloat(src, dst, count);
+        else if (source == BFLOAT16 && target == FLOAT32) FastllmBF16ToFloat(src, dst, count);
+        else if (source == FLOAT16 && target == BFLOAT16) FastllmHalfToBF16(src, dst, count);
+        else if (source == BFLOAT16 && target == FLOAT16) FastllmBF16ToHalf(src, dst, count);
+        else throw std::runtime_error("Unsupported CUDA type conversion");
+    }
+
+    static void CastCudaTensor(Data &data, DataType target) {
+        const DataType source = data.dataType;
+        if (source == target) return;
+        const uint64_t count = data.dims.empty() ? 0 : data.Count(0);
+        const uint64_t capacity = std::max(data.expansionSize, count);
+        if (count && (!data.cudaData || count > INT_MAX ||
+                      (source != FLOAT32 && source != FLOAT16 && source != BFLOAT16))) {
+            throw std::runtime_error("Invalid CUDA type conversion from " + GetDataTypeName(source));
+        }
+        const bool borrowed = data.cudaDataBorrowed || data.isFake;
+        void *old = data.cudaData;
+        const bool allocate = count ? (borrowed || source == FLOAT32 || target == FLOAT32)
+                                    : (old && capacity && target == FLOAT32);
+        if (allocate && (data.isFake || data.mappedHostEmbedding)) {
+            data.cpuData = nullptr;
+            data.isFake = data.mappedHostEmbedding = false;
+        }
+        // An empty, pre-expanded cache can release its old storage before widening.
+        if (!count && allocate && !borrowed) data.FreeSpace();
+        data.dataType = target;
+        data.UpdateUnitSize();
+        // Use the normal checked allocation and capture-abort paths.
+        if (allocate) data.MallocSpace(capacity, !count);
+        if (!count) return;
+        RunCudaCast(source, old, data, count);
+        if (allocate && !borrowed) {
+            if (data.directMemory) FastllmCudaDirectFree(old);
+            else FastllmCudaFree(old);
+        }
+        InvalidateCpuMirror(data);
+    }
+
+    static void ReshapeCudaCast(const DataDict &datas, DataType target) {
+        const Data &input = *datas.at("input");
+        Data &output = *datas.at("output");
+        // Allocate() tracks capacity in elements, not bytes.
+        if (output.dataType != target && output.expansionSize && !output.isFake) {
+            output.FreeSpace();
+            output.expansionDims.clear();
+        }
+        output.dataType = target;
+        if (input.dims.empty()) {
+            output.dims.clear();
+            output.UpdateUnitSize();
+            return;
+        }
+        output.Resize(input.dims);
+        if (!input.expansionDims.empty()) output.Expansion(input.expansionDims);
+    }
+
+    static void ConvertCudaTensor(const DataDict &datas) {
+        const Data &input = *datas.at("input");
+        Data &output = *datas.at("output");
+        if (input.dims.empty() || !input.Count(0)) return;
+        output.Allocate(false);
+        RunCudaCast(input.dataType, input.cudaData, output, input.Count(0));
+    }
+
     void CudaToFloat16::Run(const std::string &opType, const fastllm::DataDict &datas,
                            const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &data = *(datas.find("input")->second);
-        if (data.dataType == DataType::FLOAT16) {
-            return;
-        }
-        if (data.dims.size() == 0) {
-            data.dataType = DataType::FLOAT16;
-            data.UpdateUnitSize();
-            return;
-        }
-        if (data.dataType == DataType::FLOAT32) {
-            float *old = (float*)data.cudaData;
-            data.dataType = DataType::FLOAT16;
-            data.UpdateUnitSize();
-            uint64_t newBytes = GetConvertedBufferBytes(data);
-            data.cudaData = FastllmCudaMalloc(newBytes);
-            int len = data.Count(0);
-            FastllmFloatToHalf(old, data.cudaData, len);
-            if (!data.cudaDataBorrowed) FastllmCudaFree(old);
-            data.cudaDataBorrowed = false;
-        } else if (data.dataType == DataType::BFLOAT16) {
-            data.dataType = DataType::FLOAT16;
-            data.UpdateUnitSize();
-            int len = data.Count(0);
-            void *old = data.cudaData;
-            // A borrowed view must not change its owner's representation or
-            // release the underlying persistent allocation.
-            if (data.cudaDataBorrowed) {
-                data.cudaData = FastllmCudaMalloc(GetConvertedBufferBytes(data));
-                data.cudaDataBorrowed = false;
-            }
-            FastllmBF16ToHalf(old, data.cudaData, len);
-        } else {
-            ErrorInFastLLM("ToFloat16: unsupport dataType.\n");
-        }
-        data.expansionBytes = GetConvertedBufferBytes(data);
-        InvalidateCpuMirror(data);
+        CastCudaTensor(*datas.at("input"), FLOAT16);
     }
 
     void CudaToFloat32::Run(const std::string &opType, const fastllm::DataDict &datas,
                            const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &data = *(datas.find("input")->second);
-        if (data.dataType == DataType::FLOAT32) {
-            return;
-        }
-        if (data.dims.size() == 0) {
-            // Empty KV caches can already own pre-expanded storage. Widening an
-            // empty BF16/FP16 cache by only changing unitSize leaves the old
-            // two-byte allocation in place, so the first FP32 append writes
-            // past the buffer. There are no logical elements to preserve, but
-            // the capacity must be reallocated for the new element width.
-            uint64_t oldExpansionSize = data.expansionSize;
-            bool hadStorage = data.cudaData != nullptr;
-            if (hadStorage) {
-                data.FreeSpace();
-            }
-            data.dataType = DataType::FLOAT32;
-            data.UpdateUnitSize();
-            if (hadStorage && oldExpansionSize > 0) {
-                data.MallocSpace(oldExpansionSize);
-            }
-            return;
-        }
-        if (data.dataType == DataType::FLOAT16) {
-            uint16_t *old = (uint16_t*)data.cudaData;
-            data.dataType = DataType::FLOAT32;
-            data.UpdateUnitSize();
-            uint64_t newBytes = GetConvertedBufferBytes(data);
-            data.cudaData = FastllmCudaMalloc(newBytes);
-            int len = data.Count(0);
-            FastllmHalfToFloat(old, data.cudaData, len);
-            if (!data.cudaDataBorrowed) FastllmCudaFree(old);
-            data.cudaDataBorrowed = false;
-        } else if (data.dataType == DataType::BFLOAT16) {
-            uint16_t *old = (uint16_t*)data.cudaData;
-            data.dataType = DataType::FLOAT32;
-            data.UpdateUnitSize();
-            uint64_t newBytes = GetConvertedBufferBytes(data);
-            data.cudaData = FastllmCudaMalloc(newBytes);
-            int len = data.Count(0);
-            FastllmBF16ToFloat(old, data.cudaData, len);
-            if (!data.cudaDataBorrowed) FastllmCudaFree(old);
-            data.cudaDataBorrowed = false;
-        } else {
-            ErrorInFastLLM("ToFloat32: unsupport dataType.\n");
-        }
-        data.expansionBytes = GetConvertedBufferBytes(data);
-        InvalidateCpuMirror(data);
+        CastCudaTensor(*datas.at("input"), FLOAT32);
     }
 
     void CudaConvertToFloat16::Reshape(const std::string &opType, const fastllm::DataDict &datas,
         const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data *input = (datas.find("input")->second);
-        Data *output = (datas.find("output")->second);
-        output->dataType = DataType::FLOAT16;
-        output->Resize(input->dims);
-        output->UpdateUnitSize();
-        if (input->expansionDims.size() != 0)
-            output->Expansion(input->expansionDims);
+        ReshapeCudaCast(datas, FLOAT16);
     }
 
     void CudaConvertToFloat16::Run(const std::string &opType, const fastllm::DataDict &datas,
                            const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &output = *(datas.find("output")->second);
-        output.Allocate(false);
-        if (input.dataType == DataType::FLOAT16) {
-            FastllmCudaCopyFromDeviceToDevice(output.cudaData, input.cudaData, input.GetBytes());
-            return;
-        }
-        if (input.dataType == DataType::FLOAT32) {
-            FastllmFloatToHalf(input.cudaData, output.cudaData, input.Count(0));
-        } else if (input.dataType == DataType::BFLOAT16) {
-            FastllmBF16ToHalf(input.cudaData, output.cudaData, input.Count(0));
-        } else {
-            ErrorInFastLLM("ToFloat16: unsupport dataType.\n");
-        }
+        ConvertCudaTensor(datas);
     }
 
     void CudaConvertToFloat32::Reshape(const std::string &opType, const fastllm::DataDict &datas,
         const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data *input = (datas.find("input")->second);
-        Data *output = (datas.find("output")->second);
-        output->dataType = DataType::FLOAT32;
-        output->Resize(input->dims);
-        output->UpdateUnitSize();
-        if (input->expansionDims.size() != 0)
-            output->Expansion(input->expansionDims);
+        ReshapeCudaCast(datas, FLOAT32);
     }
 
     void CudaConvertToFloat32::Run(const std::string &opType, const fastllm::DataDict &datas,
                            const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &output = *(datas.find("output")->second);
-        output.Allocate(false);
-        if (input.dataType == DataType::FLOAT32) {
-            FastllmCudaCopyFromDeviceToDevice(output.cudaData, input.cudaData, input.GetBytes());
-            return;
-        }
-        if (input.dataType == DataType::FLOAT16) {
-            FastllmHalfToFloat(input.cudaData, output.cudaData, input.Count(0));
-        } else if (input.dataType == DataType::BFLOAT16) {
-            FastllmBF16ToFloat(input.cudaData, output.cudaData, input.Count(0));
-        } else {
-            ErrorInFastLLM("ToFloat32: unsupport dataType.\n");
-        }
+        ConvertCudaTensor(datas);
     }
 
     void CudaToBFloat16::Run(const std::string &opType, const fastllm::DataDict &datas,
                            const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &data = *(datas.find("input")->second);
-        if (data.dataType == DataType::BFLOAT16) {
-            return;
-        }
-        if (data.dims.size() == 0) {
-            data.dataType = DataType::BFLOAT16;
-            data.UpdateUnitSize();
-            return;
-        }
-        if (data.dataType == DataType::FLOAT32) {
-            float *old = (float*)data.cudaData;
-            data.dataType = DataType::BFLOAT16;
-            data.UpdateUnitSize();
-            uint64_t newBytes = GetConvertedBufferBytes(data);
-            data.cudaData = FastllmCudaMalloc(newBytes);
-            int len = data.Count(0);
-            FastllmFloatToBF16(old, data.cudaData, len);
-            if (!data.cudaDataBorrowed) FastllmCudaFree(old);
-            data.cudaDataBorrowed = false;
-        } else if (data.dataType == DataType::FLOAT16) {
-            data.dataType = DataType::BFLOAT16;
-            data.UpdateUnitSize();
-            int len = data.Count(0);
-            void *old = data.cudaData;
-            // A borrowed view must not change its owner's representation or
-            // release the underlying persistent allocation.
-            if (data.cudaDataBorrowed) {
-                data.cudaData = FastllmCudaMalloc(GetConvertedBufferBytes(data));
-                data.cudaDataBorrowed = false;
-            }
-            FastllmHalfToBF16(old, data.cudaData, len);
-        } else {
-            ErrorInFastLLM("ToBFloat16: unsupport dataType.\n");
-        }
-        data.expansionBytes = GetConvertedBufferBytes(data);
-        InvalidateCpuMirror(data);
+        CastCudaTensor(*datas.at("input"), BFLOAT16);
     }
 
     void CudaConvertToBFloat16::Reshape(const std::string &opType, const fastllm::DataDict &datas,
         const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data *input = (datas.find("input")->second);
-        Data *output = (datas.find("output")->second);
-        output->dataType = DataType::BFLOAT16;
-        output->Resize(input->dims);
-        output->UpdateUnitSize();
-        if (input->expansionDims.size() != 0)
-            output->Expansion(input->expansionDims);
+        ReshapeCudaCast(datas, BFLOAT16);
     }
 
     void CudaConvertToBFloat16::Run(const std::string &opType, const fastllm::DataDict &datas,
                            const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        Data &input = *(datas.find("input")->second);
-        Data &output = *(datas.find("output")->second);
-        output.Allocate(false);
-        if (input.dataType == DataType::BFLOAT16) {
-            FastllmCudaCopyFromDeviceToDevice(output.cudaData, input.cudaData, input.GetBytes());
-            return;
-        }
-        if (input.dataType == DataType::FLOAT32) {
-            FastllmFloatToBF16(input.cudaData, output.cudaData, input.Count(0));
-        } else if (input.dataType == DataType::FLOAT16) {
-            FastllmHalfToBF16(input.cudaData, output.cudaData, input.Count(0));
-        } else {
-            ErrorInFastLLM("ToBFloat16: unsupport dataType.\n");
-        }
+        ConvertCudaTensor(datas);
     }
 
     void DoCudaAttentionReshape(Data &q, Data &v, Data &output) {

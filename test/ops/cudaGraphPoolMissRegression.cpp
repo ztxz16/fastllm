@@ -1,4 +1,5 @@
 #include "fastllm.h"
+#include "executor.h"
 #include "devices/cuda/fastllm-cuda.cuh"
 
 #include <cuda_runtime_api.h>
@@ -384,6 +385,8 @@ int main() {
     for (int device = 0; device < participants; device++) {
         workers.emplace_back([&, device]() {
             FastllmCudaSetDevice(device);
+            fastllm::Executor executor(fastllm::Executor::Scope::CudaOnly);
+            executor.SetFirstDevice("cuda:" + std::to_string(device));
             if (cudaMalloc(&copySources[device], 4096) != cudaSuccess) {
                 captureErrors[device] = "failed to prepare the copy source";
                 return;
@@ -449,6 +452,16 @@ int main() {
                 cudaPeekAtLastError() != cudaSuccess ||
                 FastllmCudaGraphCaptureInvalidated()) {
                 captureErrors[device] = "pool miss escaped to a CUDA copy or cuBLAS call";
+                return;
+            }
+
+            // A widening cast must not submit work with a null destination
+            // or free the borrowed input on a failed capture.
+            halfInput.cudaData = copySources[device];
+            executor.Run("ToFloat32", {{"input", &halfInput}}, {}, {});
+            if (!halfInput.cudaData || !halfInput.cudaDataBorrowed || halfInput.expansionSize ||
+                halfInput.dataType != fastllm::FLOAT32 || FastllmCudaGraphCaptureInvalidated()) {
+                captureErrors[device] = "conversion lost the capture failure placeholder";
                 return;
             }
 
