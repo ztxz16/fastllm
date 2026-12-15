@@ -1,5 +1,6 @@
 #include "devices/cuda/fastllm-cuda-conv.cuh"
 #include "fastllm-cuda.cuh"
+#include "../moe/fastllm-moe-gguf-reduce.cuh"
 #include "qwen4-kernel-image.cuh"
 #include "devices/cuda/fastllm-splitk-workspace.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
@@ -2299,6 +2300,25 @@ namespace {
             hyperInput, blockOutput, blockType, injection, injectionType,
             index, row * blockChannels + channel, row * groups + group);
     }
+
+#if !defined(USE_ROCM) && CUDART_VERSION >= 11030
+    __global__ void Qwen4MoeHyperCombineKernel(fastllm_moe_soa_sm75::SliceInput input,
+            const float *hyper, const float *injection, float *output) {
+        const int row = blockIdx.y, route = threadIdx.y, lane = threadIdx.x;
+        const int col = blockIdx.x * 32 + lane;
+        __shared__ float sums[8][32];
+        sums[route][lane] = input.routeSum(row * 8 + route, col);
+        __syncthreads();
+        if (!route) {
+            const float block = input.finish(row * 2048 + col, sums, lane);
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const int idx = (row * 4 + g) * 2048 + col;
+                output[idx] = hyper[idx] + block * injection[row * 4 + g];
+            }
+        }
+    }
+#endif
 
     __global__ void Qwen4HyperCombineFp32Vec4Kernel(
             const float4 * __restrict__ hyperInput,
@@ -8971,6 +8991,21 @@ bool FastllmCudaQwen4HyperCombine(
               reinterpret_cast<uintptr_t>(output.cudaData) |
               reinterpret_cast<uintptr_t>(blockOutput.cudaData)) & 15u) == 0u;
         if (canVec4) {
+#if !defined(USE_ROCM) && CUDART_VERSION >= 11030
+            fastllm_moe_soa_sm75::CapturedReduction reduction;
+            if (groups == 4 && blockChannels == 2048 && blockOutput.dataType == fastllm::FLOAT32 &&
+                FastllmCudaRuntimeArch() == 75 && reduction.match(blockOutput.cudaData, rows)) {
+                // The temporary slice buffer may have been recycled for the residual.
+                auto overlaps = [&](const void *ptr, size_t bytes) {
+                    const auto dst = uintptr_t(output.cudaData), src = uintptr_t(ptr);
+                    return dst < src + bytes && src < dst + count * sizeof(float);
+                };
+                if (!overlaps(reduction.input.partials, rows * 64 * 2048 * sizeof(float)) &&
+                    !overlaps(reduction.input.indices, rows * 8 * sizeof(int32_t)) &&
+                    reduction.replace(Qwen4MoeHyperCombineKernel, dim3(64, rows), dim3(32, 8),
+                        reduction.input, hyperInput.cudaData, injection.cudaData, output.cudaData)) return true;
+            }
+#endif
             const int blockChannels4 = blockChannels / 4;
             const uint64_t totalVecs = (uint64_t)rows * (uint64_t)blockChannels4;
             const int vecBlocks = (int)((totalVecs + threads - 1) / threads);

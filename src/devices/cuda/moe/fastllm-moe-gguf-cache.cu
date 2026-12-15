@@ -26,7 +26,9 @@ using gguf_cache_q8::ggml_cuda_dp4a;
 #include "fastllm-moe-v41-q8.cuh"
 #include "fastllm-cuda-v41-gguf.h"
 #if !defined(USE_ROCM)
+#include "devices/cuda/qwen4-fusion-backend.h"
 #include "fastllm-moe-gguf-soa-sm75.cuh"
+#include "devices/cuda/fastllm-cuda-graph-api.cuh"
 #include "../sm75-weight-layout.cuh"
 #include "../linear/packed-half-weights.h"
 #endif
@@ -40,6 +42,37 @@ using gguf_cache_q8::ggml_cuda_dp4a;
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
+
+#if !defined(USE_ROCM) && CUDART_VERSION >= 11030
+// Only replace a terminal reduction immediately preceding its consumer on
+// this stream. A join, another user or a different output keeps both nodes.
+bool fastllm_moe_soa_sm75::CapturedReduction::match(const void *block, int rows) {
+    if (rows < 1 || rows > 8 || !FastllmCudaGraphIsCapturingFast() ||
+        cudaPeekAtLastError() != cudaSuccess) return false;
+    cudaStreamCaptureStatus status{};
+    const cudaGraphNode_t *deps = nullptr;
+    size_t count = 0;
+    if (FastllmCudaStreamGetCaptureDependencies(cudaStreamPerThread, &status, nullptr, &deps, &count)
+            != cudaSuccess || status != cudaStreamCaptureStatusActive || count != 1) return false;
+    node = deps[0];
+    return FastllmCudaGraphNodeGetDependentNodes(node, nullptr, &count) == cudaSuccess && !count &&
+           read(node, block, rows);
+}
+
+bool fastllm_moe_soa_sm75::CapturedReduction::read(cudaGraphNode_t candidate, const void *block, int rows) {
+    cudaGraphNodeType type;
+    cudaKernelNodeParams p{};
+    if (cudaGraphNodeGetType(candidate, &type) != cudaSuccess || type != cudaGraphNodeTypeKernel ||
+        !FastllmCudaGraphInspectKernel(candidate, p) || p.func != reinterpret_cast<void *>(ReduceMoeSlices) ||
+        p.gridDim.x != kDModel / 32 || p.gridDim.y != rows || !p.kernelParams ||
+        *static_cast<float **>(p.kernelParams[3]) != block) return false;
+    input = {*static_cast<const uint8_t *const **>(p.kernelParams[0]),
+             *static_cast<const int32_t **>(p.kernelParams[1]),
+             *static_cast<const float **>(p.kernelParams[2]),
+             *static_cast<float **>(p.kernelParams[3])};
+    return true;
+}
+#endif
 
 namespace {
 // One CTA quantizes a 256-element activation block, using the positive FP32
@@ -587,20 +620,25 @@ __global__ void __launch_bounds__(256, 2) KBatchPrepareSoaSubwarp64Kernel(
             return;
         }
     }
-    constexpr int sBase = qBase + 2;
+    // In verification, quantizing eight rows on two CTAs used to outlast
+    // the shared projection. Independent row tiles own complete Q8 blocks.
+    constexpr int sBase = qBase + 2 * ROWS;
     if (bid < sBase) {
-        const int qHalf = bid - qBase; // 0 -> cols 0..1023, 1 -> cols 1024..2047
+        const int tile = bid - qBase;
 #pragma unroll
-        for (int r = 0; r < ROWS; ++r) {
-#pragma unroll
-            for (int t4 = 0; t4 < 4; ++t4) {
-                QuantizeQ8Tile(input, qInput, 2048, r, (qHalf * 4 + t4) * 256 + tid);
-            }
-        }
+        for (int i = 0; i < 4; ++i)
+            QuantizeQ8Tile(input, qInput, 2048, tile / 2, ((tile & 1) * 4 + i) * 256 + tid);
         return;
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750 && !defined(CUDA_NO_TENSOR_CORE)
+    if constexpr (ROWS >= 4) {
+        Qwen4SharedDownTile32Sm75(branch.hidden, branch.weight, outF32, branch.gate,
+                                  ROWS, bid - sBase, tid);
+        return;
+    }
+#endif
     Qwen4SharedDownSubwarp64Sm75<ROWS>(branch.hidden, branch.weight, outF32, branch.gate,
-                                       bid - sBase, tid);
+                                      bid - sBase, tid);
 }
 
 template <typename InT, bool WithSharedDown>
@@ -1722,7 +1760,8 @@ static bool RunSoaResidentChunks(const fastllm::Data &input, fastllm::Data &outp
     const bool needTmpOut = (input.dataType != fastllm::FLOAT32);
     const size_t outTmpBytes = needTmpOut ? Align16(size_t(maxChunk) * 2048u * sizeof(float)) : 0u;
     const size_t partialOffset = qBytes + grpBytes + outTmpBytes;
-    const size_t totalBytes = partialOffset + fastllm_moe_soa_sm75::SlicePartialBytes(maxChunk);
+    const bool ordered = fastllm::qwen4::Sm75ReductionScope::Ordered();
+    const size_t totalBytes = partialOffset + (ordered ? fastllm_moe_soa_sm75::SlicePartialBytes(maxChunk) : 0);
     if (totalBytes > size_t(INT32_MAX)) return false;
 
     AllocateTensor(output, input.dataType, {rows, 2048}, device);
@@ -1774,7 +1813,7 @@ static bool RunSoaResidentChunks(const fastllm::Data &input, fastllm::Data &outp
         }
         if (!fastllm_moe_soa_sm75::LaunchPersistentSliceMoe(
                 layer.gateType, layer.downType, table, grp, idxChunk, scChunk,
-                qInput, 0.0f, reinterpret_cast<float *>(static_cast<uint8_t *>(workspace.cudaData) + partialOffset),
+                qInput, 0.0f, ordered ? reinterpret_cast<float *>(static_cast<uint8_t *>(workspace.cudaData) + partialOffset) : nullptr,
                 outF32, count, stream)) {
             return false;
         }
@@ -1989,7 +2028,8 @@ bool fastllm::TryGgufRoutedMoe(const Data &input, const Data &router, const Data
     if (TryEnsureResidentSoa(*layer, 8, cudaStreamPerThread)) {
         const size_t qBytes = Align16(Q8Bytes(rows, 2048));
         const size_t partialOffset = qBytes + Align16(sizeof(fastllm_moe_soa_sm75::MoeSoaLptGroups));
-        const size_t soaBytes = partialOffset + fastllm_moe_soa_sm75::SlicePartialBytes(rows);
+        const bool ordered = fastllm::qwen4::Sm75ReductionScope::Ordered();
+        const size_t soaBytes = partialOffset + (ordered ? fastllm_moe_soa_sm75::SlicePartialBytes(rows) : 0);
         Data hidden, gates;
         AllocateTensor(hidden, FLOAT16, {rows, down.dims[1]}, device);
         AllocateTensor(gates, FLOAT32, {rows}, device);
@@ -2010,7 +2050,7 @@ bool fastllm::TryGgufRoutedMoe(const Data &input, const Data &router, const Data
         const kbatch_moe::SharedDown branch{static_cast<const half *>(hidden.cudaData),
             static_cast<const half *>(w2), outF32, static_cast<const float *>(gates.cudaData), down.dims[1]};
         if (down.dims[1] == 512 && rows >= 1 && rows <= 8) {
-            const unsigned prepGrid = unsigned(((rows > 1) ? 1 : 0) + 2 + 64);
+            const unsigned prepGrid = unsigned((rows > 1 ? 1 : 0) + 2 * rows + 64);
             const auto *inF32 = static_cast<const float *>(input.cudaData);
             auto prepare = [&](auto size) {
                 KBatchPrepareSoaSubwarp64Kernel<decltype(size)::value><<<prepGrid, 256, 0, stream>>>(
@@ -2039,7 +2079,7 @@ bool fastllm::TryGgufRoutedMoe(const Data &input, const Data &router, const Data
         }
         return fastllm_moe_soa_sm75::LaunchPersistentSliceMoe(
             layer->gateType, layer->downType, table, grp, idxPtr, scPtr, qInput, 0.0f,
-            reinterpret_cast<float *>(static_cast<uint8_t *>(workspace.cudaData) + partialOffset),
+            ordered ? reinterpret_cast<float *>(static_cast<uint8_t *>(workspace.cudaData) + partialOffset) : nullptr,
             outF32, rows, stream) &&
             cudaGetLastError() == cudaSuccess;
     }

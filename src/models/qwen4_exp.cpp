@@ -3731,38 +3731,41 @@ namespace fastllm {
             }
         });
 
-        if (!q8Cache.shardPtrs.empty() && sequence <= 16 && this->ngramHeads <= 32) {
+        if (!q8Cache.shardPtrs.empty() && this->ngramHeads <= 32) {
             std::vector<float> embeddings((size_t)batch * sequence * this->pleEmbedDim);
             const uint8_t *ptrs[512];
             int previous1 = state.previousToken1 < 0 ? this->eosToken : state.previousToken1;
             int previous2 = state.previousToken2 < 0 ? this->eosToken : state.previousToken2;
-            const int totalLookups = sequence * this->ngramHeads;
-            for (int tokenIndex = 0; tokenIndex < sequence; ++tokenIndex) {
-                const int current = ids[tokenIndex];
-                const int shifted[3] = {current, previous1, previous2};
-                for (int head = 0; head < this->ngramHeads; ++head) {
-                    const int64_t globalRow = PLEHashRow(shifted, head);
-                    AssertInFastLLM(globalRow >= 0 && globalRow / q8Cache.rowsPerShard < (int64_t)q8Cache.shardPtrs.size(),
-                                    "Qwen4 PLE hash selected an invalid Q8 shard.");
-                    const int si = int(globalRow / q8Cache.rowsPerShard);
-                    const int64_t sr = globalRow % q8Cache.rowsPerShard;
-                    const uint8_t *src = q8Cache.shardPtrs[si] + size_t(sr) * q8Cache.rowBytes;
-                    ptrs[tokenIndex * this->ngramHeads + head] = src;
+            static const auto q8ToFloat = ggml_type_to_float(GGML_TYPE_Q8_0);
+            // Bound the prefetch window for long prompts. History crosses window boundaries.
+            for (int base = 0; base < sequence; base += 16) {
+                const int count = std::min(16, sequence - base);
+                for (int i = 0; i < count; ++i) {
+                    const int current = ids[base + i];
+                    const int shifted[3] = {current, previous1, previous2};
+                    for (int head = 0; head < this->ngramHeads; ++head) {
+                        const int64_t globalRow = PLEHashRow(shifted, head);
+                        AssertInFastLLM(globalRow >= 0 && globalRow / q8Cache.rowsPerShard < (int64_t)q8Cache.shardPtrs.size(),
+                                        "Qwen4 PLE hash selected an invalid Q8 shard.");
+                        const int si = int(globalRow / q8Cache.rowsPerShard);
+                        const int64_t sr = globalRow % q8Cache.rowsPerShard;
+                        const uint8_t *src = q8Cache.shardPtrs[si] + size_t(sr) * q8Cache.rowBytes;
+                        ptrs[i * this->ngramHeads + head] = src;
 #if defined(__GNUC__) || defined(__clang__)
-                    __builtin_prefetch(src, 0, 0);
-                    if (q8Cache.rowBytes > 64) __builtin_prefetch(src + 64, 0, 0);
-                    if (q8Cache.rowBytes > 128) __builtin_prefetch(src + 128, 0, 0);
+                        __builtin_prefetch(src, 0, 0);
+                        if (q8Cache.rowBytes > 64) __builtin_prefetch(src + 64, 0, 0);
+                        if (q8Cache.rowBytes > 128) __builtin_prefetch(src + 128, 0, 0);
 #endif
+                    }
+                    AdvancePLEHistory(current, this->eosToken, previous1, previous2);
                 }
-                AdvancePLEHistory(current, this->eosToken, previous1, previous2);
+                float *dst = embeddings.data() + size_t(base) * this->pleEmbedDim;
+                for (int i = 0; i < count * this->ngramHeads; ++i) {
+                    q8ToFloat(ptrs[i], dst + size_t(i) * this->ngramHeadDim, this->ngramHeadDim);
+                }
             }
             state.previousToken1 = previous1;
             state.previousToken2 = previous2;
-            static const auto q8ToFloat = ggml_type_to_float(GGML_TYPE_Q8_0);
-            for (int li = 0; li < totalLookups; ++li) {
-                float *dst = embeddings.data() + size_t(li) * this->ngramHeadDim;
-                q8ToFloat(ptrs[li], dst, this->ngramHeadDim);
-            }
             return embeddings;
         }
         const std::string ple = languagePrefix + "layers." +
@@ -10402,6 +10405,12 @@ namespace fastllm {
         }
     }
 
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+    static bool Qwen4NeedsOrderedDecode(const GenerationConfig &cfg) {
+        return cfg.output_logits || !cfg.do_sample || cfg.top_k <= 1 || !(cfg.temperature > 0.f);
+    }
+#endif
+
     std::vector<int> Qwen4ExpModel::ForwardBatchInternal(
             int batch,
             const Data &inputIds,
@@ -10502,6 +10511,14 @@ namespace fastllm {
         if (!prefill && !precomputedEmbedding && TryForwardDecodeBatch(inputIds, attentionMask, positionIds,
                 pastKeyValues, *requestState, generationConfig, lastTokens, retLogits, batchedToken))
             return {batchedToken};
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        // With graph replay disabled, one-token decode bypasses ForwardMtpBatch.
+        std::optional<qwen4::Sm75ReductionScope> reductions;
+        if (!GetFastllmEnv().cudaGraph && !prefill && !precomputedEmbedding && rows == 1 &&
+            !pastKeyValues.front().first.dims.empty()) {
+            reductions.emplace(Qwen4NeedsOrderedDecode(generationConfig));
+        }
+#endif
 #ifdef USE_CUDA
         if (requestState->deferredLinearCommitted > 0) {
             FlushDeferredLinearCommit(*requestState, pastKeyValues);

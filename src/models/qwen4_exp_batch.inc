@@ -90,7 +90,16 @@ struct Qwen4ExpModel::RequestBatchState {
     // Keep both QSA topologies in one LRU entry. They share the rank's target
     // workspace, but own their graph executables and request upload buffers.
     struct Entry {
-        std::shared_ptr<BatchGraph> graph, shortGraph;
+        // Kernel choices are frozen at capture. Allocate each combination
+        // lazily, sharing the target workspace and the shape's LRU slot.
+        std::shared_ptr<BatchGraph> graphs[2][2]; // [short QSA][atomic reductions]
+        std::shared_ptr<BatchGraph> &Select(bool shortQsa) {
+#ifdef USE_ROCM
+            return graphs[shortQsa][0];
+#else
+            return graphs[shortQsa][!qwen4::Sm75ReductionScope::Ordered()];
+#endif
+        }
         uint64_t used = 0;
         size_t rows = 0;
     };
@@ -141,7 +150,7 @@ struct Qwen4ExpModel::RequestBatchState {
                 }
             }
             auto &entry = variants[key]; entry.used = ++clock; entry.rows = rows;
-            return shortQsa ? entry.shortGraph : entry.graph;
+            return entry.Select(shortQsa);
         }
         // Cache reuse must not restore the old quadratic graph-memory budget.
         // Keep at most two largest observed row worksets per stage, with an
@@ -172,7 +181,7 @@ struct Qwen4ExpModel::RequestBatchState {
             retained -= oldest->second.rows; variants.erase(oldest);
         }
         auto &entry = variants[key]; entry.used = ++clock; entry.rows = rows;
-        return entry.graph;
+        return entry.Select(false);
     }
     void Remove(const RequestState *state) {
         for (auto &phase : graphs) for (auto it = phase.second.begin(); it != phase.second.end();) {
@@ -214,9 +223,10 @@ bool Qwen4ExpModel::HasCapturedIndirectGraph(int batch, int rowsPerRequest, bool
     auto it = ph->second.find(RequestBatchState::IndirectKey(batch, rowsPerRequest));
     if (it == ph->second.end()) return false;
     const auto &entry = it->second;
-    const auto &graph = RequestBatchState::ShortQsa(*this, batch, rowsPerRequest)
-        ? entry.shortGraph : entry.graph;
-    return graph && graph->CanReplay();
+    const bool shortQsa = RequestBatchState::ShortQsa(*this, batch, rowsPerRequest);
+    for (const auto &graph : entry.graphs[shortQsa])
+        if (graph && graph->CanReplay()) return true;
+    return false;
 #else
     (void)batch; (void)rowsPerRequest; (void)draft;
     return false;
@@ -1345,6 +1355,13 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     // With host-routed TP there is one real host boundary per layer. Capture
     // everything after it up to the next route publication in one segment.
     const bool joinSegments = graph && graph->hostTpVerify && !flatWholeGraph && attentionDpRank < 0;
+#ifndef USE_ROCM
+    // Put the last residual and mixer on the vocabulary branch. These small
+    // kernels let the cache transfer start before a full-device head GEMV.
+    const bool stageFinalMix = graph && graph->staged && runHead && rangeEnd == block_cnt &&
+        rangeEnd > rangeBegin && endLayer == block_cnt && !flatWholeGraph;
+    bool finalFusedMix = false;
+#endif
     auto nextMixPrefix = [&](int layer) {
         return layer + 1 == block_cnt
             ? languagePrefix + "hyper_connection_mixer."
@@ -1891,6 +1908,10 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         };
 #ifdef USE_CUDA
         if (graph && !flatWholeGraph) {
+#ifndef USE_ROCM
+            if (stageFinalMix && layer + 1 == block_cnt) finalFusedMix = fuseLocalMoeTailHyperMix;
+            else
+#endif
             if (!joinSegments || layer + 1 == rangeEnd) graph->Dense(layer*3+2, tail);
         } else
 #endif
@@ -2048,7 +2069,10 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     if (graph && !flatWholeGraph) {
         if (runHead && endLayer == block_cnt) graph->Dense(block_cnt*3, [&] {
 #ifndef USE_ROCM
-            if (graph->staged) return graph->staged->OverlapCacheUpdate(head);
+            if (graph->staged) return graph->staged->OverlapCacheUpdate([&] {
+                if (stageFinalMix) graphTail(block_cnt-1, false, finalFusedMix);
+                head();
+            });
 #endif
             head();
         });
@@ -3220,6 +3244,13 @@ AdaptiveDraftWindow *Qwen4ExpModel::DraftWindow(int batch) {
 void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests,
                                     const std::function<void()> &publishKv) {
     Qwen38ForwardScope dispatch;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+    // A mixed batch shares the verification kernels. Preserve greedy order
+    // for the whole batch if any request needs it.
+    qwen4::Sm75ReductionScope reductions(std::any_of(requests.begin(), requests.end(), [](const auto *r) {
+        return Qwen4NeedsOrderedDecode(*r->config);
+    }));
+#endif
     const bool persistent = std::all_of(requests.begin(), requests.end(),
         [](const auto *r) { return r->state->servingSlot != nullptr; });
     auto &pool = persistent || threadTpRank >= 0 || (servingCache != nullptr)

@@ -4,6 +4,18 @@
 struct FastllmCudaQwen4QSARequest;
 
 namespace fastllm::qwen4 {
+// Select once per decode batch. The graph cache and all three reduction
+// sites must agree, including on TP worker threads.
+class Sm75ReductionScope {
+public:
+    explicit Sm75ReductionScope(bool requireOrdered);
+    ~Sm75ReductionScope();
+    Sm75ReductionScope(const Sm75ReductionScope &) = delete;
+    Sm75ReductionScope &operator=(const Sm75ReductionScope &) = delete;
+    static bool Ordered();
+private:
+    bool previous;
+};
 bool RepeatDecodeEmbedding(const Data &ids, const Data &table, Data &hidden, int groups);
 bool TryPlePrefillGateNorm(const Data &key, const Data &query, const Data &value,
     Data &normWeight, Data &gated, Data &normalized, int groups, float eps);

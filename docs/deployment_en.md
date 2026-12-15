@@ -183,6 +183,8 @@ Qwen4 LM head candidate screening is off by default. To enable it on SM70, SM75,
 
 Qwen4 on SM70 (V100) uses fast reductions by default. To investigate greedy output differences between ordinary decoding and DFlash2 verification, set `FASTLLM_SM70_STRICT_REDUCTION=1` before starting the process. This fixes the floating-point reduction order for supported MoE W2, local and two-GPU HyperMix, and sharded PLE kernels. It uses additional workspace memory and can slow decoding. Random samples, draft acceptance lengths, and results across different hardware may still vary. Unset the variable or set it to `0` and restart to restore the default.
 
+On SM75 (RTX 20 series), Qwen4 selects the reduction order per decode batch. Batches containing only sampling requests use FP32 atomic accumulation. Any greedy request (including `top_k=1`), zero temperature, or a request for logits selects fixed-order reductions for the whole batch. Floating-point rounding can change expert routing and generated tokens. Set `FASTLLM_SM75_STRICT_REDUCTION=1` before startup to force fixed order, or `0` to force atomics. Unset it or use `auto` for automatic selection. This setting applies to supported GGUF MoE, local HyperMix, and PLE decode kernels.
+
 Qwen3.5 MTP and DFlash drafts support the following settings. Compatible paths use NVFP4 by default once the corresponding draft algorithm is enabled. Environment variables can override these defaults before startup:
 
 | Environment variable | Default | Description |
