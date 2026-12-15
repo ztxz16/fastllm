@@ -599,7 +599,7 @@ __global__ void Quantize(Source input, block_q8_1_mmq *output,
                          const int *groupRoutes, const int *activeRows,
                          int columns, int capacity, int rowOffset = 0) {
     const int row = rowOffset + blockIdx.y;
-    if (row >= *activeRows) return;
+    if (activeRows && row >= *activeRows) return;
     const int col = blockIdx.x*blockDim.x+threadIdx.x;
     const int padded = ((columns+255)/256)*256;
     if (col >= padded) return;
@@ -1701,6 +1701,7 @@ static void PrepareRoutes(const uint8_t *const *weights, const int *indices,
 }
 #include "fastllm-gguf-moe-v41.cuh"
 #include "fastllm-gguf-moe-glm5.cuh"
+#include "fastllm-gguf-moe-soa-prefill-sm75.cuh"
 template<class T>
 static void MatrixSoa(int type, const uint8_t *const *weights, int part, Workspace &w, T *out,
                       int experts, int columns, int width, cudaStream_t stream) {
@@ -1745,11 +1746,15 @@ static bool Run(const T *input, T *gate, T *output, const uint8_t *const *weight
         }
     }
     if constexpr (std::is_same<T, half>::value) {
-        if (!soa && !deepSeekV41 && RunPrefillFusedHmma(input, output, weights, scores, w,
+        if (soa) {
+            soa_prefill::Run(input, output, weights, scores, w, gt, dt, stream);
+            return cudaGetLastError() == cudaSuccess;
+        }
+        if (!deepSeekV41 && RunPrefillFusedHmma(input, output, weights, scores, w,
                 gt, dt, rows, hidden, inter, experts, topk, swigluLimit, downWeightsReady, stream)) {
             return true;
         }
-        if (!soa && !deepSeekV41 && RunPrefillCublasHalf(input, output, weights, scores, w,
+        if (!deepSeekV41 && RunPrefillCublasHalf(input, output, weights, scores, w,
                 gt, dt, rows, hidden, inter, experts, topk, downWeightsReady, stream)) {
             return true;
         }

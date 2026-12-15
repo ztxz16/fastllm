@@ -2114,7 +2114,9 @@ bool FastllmCudaMergeMOEGGUFResidentIndexed(
     if (layer->soaRepacked.load(std::memory_order_acquire)) {
         using namespace fastllm_moe_soa_sm75;
         const int rows = input.dims[0];
-        if (rows > 32 && topk == 8 && IsSoaMoeDownType(layer->gateType) && IsSoaMoeDownType(layer->downType)) {
+        if (rows > 32 && topk == 8 && IsSoaMoeDownType(layer->downType) &&
+            (IsSoaMoeDownType(layer->gateType) ||
+             (layer->gateType == kTypeIQ1M && input.dataType == fastllm::FLOAT16))) {
             const size_t bytes = FastllmCudaMoeGGUFGroupedWorkspaceBytes(
                 layer->gateType, layer->downType, rows, layer->hidden, layer->inter, layer->experts, topk);
             if (bytes && bytes <= size_t(INT32_MAX)) {

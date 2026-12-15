@@ -1149,15 +1149,14 @@ __global__ void __launch_bounds__(256) DequantSoa32Kernel(
     const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= total_blks) return;
 
-    const int kc = int(idx & 7u);
-    const size_t rs = idx >> 3;
-    const int64_t sb = int64_t(rs % size_t(n_sb));
-    const int64_t row = int64_t(rs / size_t(n_sb));
-    const int64_t rt = row >> 5;
-    const int lane = int(row & 31);
-
-    const auto &T = tiles[size_t(rt) * n_sb + sb];
-    DstT *out = dst + size_t(row) * n_in + sb * 256 + kc * 32;
+    // One warp reads a single sub-block across all 32 lanes of the SoA tile.
+    const int lane = int(idx & 31u);
+    const int kc = int((idx >> 5) & 7u);
+    const size_t tile = idx >> 8;
+    const int64_t sb = int64_t(tile % size_t(n_sb));
+    const int64_t row = int64_t(tile / size_t(n_sb)) * 32 + lane;
+    const auto &T = tiles[tile];
+    alignas(16) DstT out[32];
 
     if constexpr (TY == kTypeQ6K) {
         const uint4 sc_vec = T.sc[lane];
@@ -1170,6 +1169,7 @@ __global__ void __launch_bounds__(256) DequantSoa32Kernel(
         const uint2 qh = T.qh[kc][lane];
         const uint32_t u[4] = {ql.x, ql.y, ql.z, ql.w};
         const uint32_t h[2] = {qh.x, qh.y};
+#pragma unroll
         for (int g = 0; g < 8; ++g) {
             const uint32_t uw = u[g >> 1];
             const uint32_t lo = (g & 1) ? ((uw >> 4) & 0x0f0f0f0fu) : (uw & 0x0f0f0f0fu);
@@ -1195,6 +1195,7 @@ __global__ void __launch_bounds__(256) DequantSoa32Kernel(
         const uint32_t u[4] = {qs.x, qs.y, qs.z, qs.w};
         uint32_t qh_w = 0;
         if constexpr (TY == kTypeQ5K) qh_w = T.qh[kc][lane];
+#pragma unroll
         for (int g = 0; g < 8; ++g) {
             const uint32_t uw = u[g >> 1];
             uint32_t qv = (g & 1) ? ((uw >> 4) & 0x0f0f0f0fu) : (uw & 0x0f0f0f0fu);
@@ -1220,6 +1221,7 @@ __global__ void __launch_bounds__(256) DequantSoa32Kernel(
         Iq4nlTable16(qs.y, qv[1], qv[5]);
         Iq4nlTable16(qs.z, qv[2], qv[6]);
         Iq4nlTable16(qs.w, qv[3], qv[7]);
+#pragma unroll
         for (int g = 0; g < 8; ++g) {
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
@@ -1227,6 +1229,12 @@ __global__ void __launch_bounds__(256) DequantSoa32Kernel(
                 StoreOutVal<DstT, 0>(out + g * 4 + i, sf * float(qi));
             }
         }
+    }
+
+    DstT *rowOut = dst + size_t(row) * n_in + sb * 256 + kc * 32;
+#pragma unroll
+    for (int i = 0; i < int(sizeof(out) / sizeof(uint4)); ++i) {
+        reinterpret_cast<uint4 *>(rowOut)[i] = reinterpret_cast<const uint4 *>(out)[i];
     }
 }
 

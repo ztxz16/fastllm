@@ -2819,6 +2819,81 @@ bool FastllmCudaMatMulBFloat16(const fastllm::Data &input, fastllm::Data &weight
     return true;
 }
 
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+namespace {
+// SM75 has no native BF16 MMA. Keep the BF16 operand rounding of the cuBLAS
+// path. Moving the weight exponent by 13 bits preserves tiny coefficients
+// while covering magnitudes up to 7.996. Validate both operands on device.
+constexpr float Sm75Bf16Scale = 8192.f;
+template<bool Weight>
+__global__ void Sm75Bf16Stage(const half *input, const __nv_bfloat16 *weight,
+                             half *staged, int *redo, int width) {
+    const int base = blockIdx.x * width;
+    bool inexact = false;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+        const int at = base + i;
+        const float x = Weight ? __bfloat162float(weight[at])
+                               : __bfloat162float(__float2bfloat16_rn(__half2float(input[at])));
+        const half h = __float2half_rn(Weight ? x * Sm75Bf16Scale : x);
+        staged[at] = h;
+        const float restored = Weight ? __half2float(h) / Sm75Bf16Scale : __half2float(h);
+        inexact |= !isfinite(x) || __float_as_uint(x) != __float_as_uint(restored);
+    }
+    const int bad = __syncthreads_or(inexact);
+    if (!threadIdx.x) redo[blockIdx.x] = bad;
+}
+
+__global__ void Sm75Bf16Finish(const float *product, const int *redo, const half *input,
+                              const __nv_bfloat16 *weight, half *output, int rows, int width, int cols) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * cols) return;
+    const int row = i / cols, col = i % cols;
+    float acc = product[i];
+    // Recompute affected dots only, with the original BF16 operands.
+    if (redo[row] || redo[rows + col]) {
+        acc = 0;
+        for (int j = 0; j < width; ++j) {
+            const float x = __bfloat162float(__float2bfloat16_rn(__half2float(input[row * width + j])));
+            acc = __fmaf_rn(x, __bfloat162float(weight[col * width + j]), acc);
+        }
+    }
+    output[i] = __float2half_rn(__bfloat162float(__float2bfloat16_rn(acc)));
+}
+
+bool TrySm75Bf16Prefill(const half *input, const __nv_bfloat16 *weight, half *output,
+                        int rows, int width, int cols) {
+    if (rows < 256 || rows > 8192 || width != 2048 || cols != 512 ||
+        FastllmCudaRuntimeArch() != 75 || FastllmCudaGraphIsCapturingFast()) return false;
+    auto handle = getFastllmCublasHandle();
+    cudaStream_t stream;
+    if (cublasGetStream(handle, &stream) != CUBLAS_STATUS_SUCCESS) return false;
+    const size_t need = size_t(rows + cols) * (width * sizeof(half) + sizeof(int)) +
+                        size_t(rows) * cols * sizeof(float);
+    size_t bytes = 0;
+    bool own = false;
+    auto *x = static_cast<half *>(FastllmBorrowDequantScratch(need, &bytes, &own));
+    if (!x || bytes < need) {
+        if (x) FastllmReleaseDequantScratch(x, own);
+        return false;
+    }
+    half *w = x + rows * width;
+    auto *product = reinterpret_cast<float *>(w + cols * width);
+    auto *redo = reinterpret_cast<int *>(product + rows * cols);
+    Sm75Bf16Stage<false><<<rows, 256, 0, stream>>>(input, nullptr, x, redo, width);
+    Sm75Bf16Stage<true><<<cols, 256, 0, stream>>>(nullptr, weight, w, redo + rows, width);
+    const float alpha = 1.f / Sm75Bf16Scale, beta = 0.f;
+    const auto status = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, cols, rows, width,
+        &alpha, w, CUDA_R_16F, width, x, CUDA_R_16F, width, &beta, product, CUDA_R_32F,
+        cols, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    if (status == CUBLAS_STATUS_SUCCESS)
+        Sm75Bf16Finish<<<(rows * cols + 255) / 256, 256, 0, stream>>>(
+            product, redo, input, weight, output, rows, width, cols);
+    FastllmReleaseDequantScratch(x, own);
+    return status == CUBLAS_STATUS_SUCCESS;
+}
+} // namespace
+#endif
+
 // FP16 input × BF16 weight -> FP16 output
 bool FastllmCudaHalfMatMulBFloat16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
     fastllm::CudaLinearBias linearBias;
@@ -2831,69 +2906,10 @@ bool FastllmCudaHalfMatMulBFloat16(const fastllm::Data &input, fastllm::Data &we
         n < fastllm::FastllmCudaGetLinearExactBatchThreshold();
     if (n < 8 || exactRows) {
         LaunchFastllmGemmFp16Bf16(cudaInput, weightPtr, cudaOutput, cudaBiasData, n, m, k);
-    } else if (false) {
-        auto fastllmCublasHandle = getFastllmCublasHandle();
-
-        size_t wsBytes = 0;
-        bool ownScratch = false;
-        half *cudaFp16Weight = (half *) FastllmBorrowDequantScratch((size_t)k * m * sizeof(half), &wsBytes, &ownScratch);
-        size_t bytesPerRow = (size_t)m * sizeof(half);
-        int maxRowsPerChunk = (int)std::min<size_t>((size_t)k, std::max<size_t>(1, wsBytes / bytesPerRow));
-
-#ifdef CUDA_NO_TENSOR_CORE
-        float *cudaFp32Output = (float *) FastllmCudaMalloc((size_t)n * k * sizeof(float));
-        float h_alpha = 1.0, h_beta = 0.0;
-        cudaDataType_t AType = CUDA_R_16F, BType = CUDA_R_16F, CType = CUDA_R_32F, ComputeType = CUDA_R_32F;
-#else
-        __half h_alpha = __float2half_rn(1.0), h_beta = __float2half_rn(0.0);
-        cudaDataType_t AType = CUDA_R_16F, BType = CUDA_R_16F, CType = CUDA_R_16F, ComputeType = CUDA_R_16F;
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+    } else if (TrySm75Bf16Prefill(cudaInput, weightPtr, cudaOutput, n, m, k)) {
+        if (cudaBiasData) FastllmCudaBiasKernel<<<n, 256>>>(cudaOutput, cudaBiasData, k);
 #endif
-        cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
-        int threadPerBlock = std::min(256, m);
-
-        for (int kOff = 0; kOff < k; kOff += maxRowsPerChunk) {
-            int kc = std::min(maxRowsPerChunk, k - kOff);
-            int chunkLen = kc * m;
-            FastllmCudaBF162HalfKernel <<<(chunkLen - 1) / threadPerBlock + 1, threadPerBlock>>>(
-                (__nv_bfloat16 *)weight.cudaData + (size_t)kOff * m,
-                cudaFp16Weight, chunkLen);
-#ifdef CUDA_NO_TENSOR_CORE
-            status = cublasGemmEx(fastllmCublasHandle,
-                                    CUBLAS_OP_T, CUBLAS_OP_N,
-                                    kc, n, m,
-                                    &h_alpha, cudaFp16Weight, AType,
-                                    m, cudaInput, BType,
-                                    m, &h_beta,
-                                    cudaFp32Output + kOff, CType,
-                                    k, ComputeType, static_cast<cublasGemmAlgo_t>(CUBLAS_GEMM_DEFAULT));
-#else
-            status = cublasGemmEx(fastllmCublasHandle,
-                                    CUBLAS_OP_T, CUBLAS_OP_N,
-                                    kc, n, m,
-                                    &h_alpha, cudaFp16Weight, AType,
-                                    m, cudaInput, BType,
-                                    m, &h_beta,
-                                    cudaOutput + kOff, CType,
-                                    k, ComputeType, static_cast<cublasGemmAlgo_t>(CUBLAS_GEMM_DEFAULT));
-#endif
-
-            if (status != CUBLAS_STATUS_SUCCESS) {
-                printf("Error: cublas error.\n");
-                throw("cublas error");
-                exit(0);
-            }
-        }
-
-#ifdef CUDA_NO_TENSOR_CORE
-        int len = n * k;
-        FastllmCudaFloat2HalfKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock >>>(cudaFp32Output, cudaOutput, len);
-        FastllmCudaFree(cudaFp32Output);
-#endif
-        if (cudaBiasData) {
-            FastllmCudaBiasKernel <<< n, 256 >>> (cudaOutput, cudaBiasData, k);
-        }
-
-        FastllmReleaseDequantScratch(cudaFp16Weight, ownScratch);
     } else {
         auto fastllmCublasHandle = getFastllmCublasHandle();
         __nv_bfloat16 *cudaBF16Input;
