@@ -1211,6 +1211,11 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     parser.add_argument("--cache_history", type = str, default = "", help = "缓存历史对话")
     parser.add_argument("--cache_fast", type = str, default = "", help = "是否启用快速缓存（会消耗一定显存）")
     parser.add_argument("--enable_thinking", type = str, default = "", help = "是否开启硬思考开关（需要模型支持）")
+    strict = parser.add_mutually_exclusive_group()
+    strict.add_argument("--enable-strict-thinking", "--enable_strict_thinking", action="store_true",
+                        default=None, help="思考期间屏蔽模型 EOS 和工具调用标记，要求单 token 的 <think> 和 </think>（Qwen4 默认开启）")
+    strict.add_argument("--no-strict-thinking", "--no_strict_thinking", action="store_false",
+                        dest="enable_strict_thinking", default=None, help="关闭思考期间的 EOS 和工具调用标记约束")
     parser.add_argument("--cuda_shared_expert", "--cuda_se", type = str, default = "true", help = "是否使用cuda来执行共享专家")
     parser.add_argument("--enable_amx", "--amx", type = str, default = "false", help = "是否开启amx加速")
     parser.add_argument("--max_context_length", "--max-context-length", dest = "max_context_length",
@@ -2497,6 +2502,8 @@ def make_normal_llm_model(args, startup_progress = None):
                 mode="self_speculative" if args.speculative_algorithm == "clover" else "low_confidence",
                 block_size=(args.speculative_num_draft_tokens if args.speculative_num_draft_tokens > 0 else 32))
         llm.report_model_load_progress("weights_finalize", 0, 1)
+        if getattr(args, "enable_strict_thinking", None) is not None:
+            model.set_strict_thinking(args.enable_strict_thinking)
         if (args.enable_thinking.lower() in ["", "false", "0", "off"]):
             model.enable_thinking = False
         model.set_atype(args.atype)

@@ -3692,6 +3692,13 @@ class model:
         if not configure(*args):
             raise ValueError("Local FastKV L2 needs a warmed Naive paged GPU model with history enabled")
 
+    def set_strict_thinking(self, enabled: bool):
+        """Block model EOS and tool delimiters until a prompt's open <think> is closed."""
+        setter = fastllm_lib.set_strict_thinking
+        setter.argtypes = [ctypes.c_int, ctypes.c_bool]
+        setter.restype = None
+        setter(self.model, enabled)
+
     def set_save_history(self, save: bool):
         if (getattr(self, "kvmem_enabled", False) and save and
                 not fastllm_lib.supports_kvmem_prefix_cache_llm_model(self.model)):

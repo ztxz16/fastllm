@@ -308,6 +308,21 @@ namespace fastllm {
         std::map<std::string, std::vector<Data*>> dataPtrVectorMap;
     };
 
+    struct ThinkingTokens {
+        int open = -1, close = -1, turnStart = -1;
+        std::vector<int> blocked;
+
+        bool Blocks(int id) const {
+            return std::find(blocked.begin(), blocked.end(), id) != blocked.end();
+        }
+        // Row zero predicts draft[0]. A proposed close frees the next row.
+        int MaskedRows(const int *draft, int count) const {
+            for (int i = 0; i < count; ++i)
+                if (draft[i] == close) return i + 1;
+            return count + 1;
+        }
+    };
+
     class basellm {
     public:
         basellm() {};
@@ -324,7 +339,26 @@ namespace fastllm {
         std::shared_ptr<ToolCallConstraintCache> toolCallConstraintCache;
         std::mutex toolCallConstraintCacheMutex;
 
+    private:
+        ThinkingTokens thinkingTokens;
+        std::once_flag thinkingTokensOnce;
+        void InitThinkingTokens();
+
     public:
+        std::atomic<bool> strictThinking{false};
+        // Both the scheduler (int) and the synchronous API (float) supply token IDs.
+        template<class T> const ThinkingTokens *PromptThinkingMask(const std::vector<T> &prompt) {
+            if (!strictThinking || prompt.empty()) return nullptr;
+            std::call_once(thinkingTokensOnce, &basellm::InitThinkingTokens, this);
+            const auto &t = thinkingTokens;
+            if (t.blocked.empty()) return nullptr;
+            for (auto it = prompt.rbegin(); it != prompt.rend(); ++it) {
+                const int id = static_cast<int>(*it);
+                if (id == t.open) return &t;
+                if (id == t.close || id == t.turnStart || t.Blocks(id)) break;
+            }
+            return nullptr;
+        }
 
         virtual void LoadFromFile(const std::string &fileName); // 从文件读取 
 

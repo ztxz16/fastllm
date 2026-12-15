@@ -20,6 +20,14 @@ from fastllm_pytools.util import make_normal_llm_model, make_normal_parser
 
 
 class SpeculativeDraftCliAliasesTest(unittest.TestCase):
+    def test_strict_thinking_preserves_model_default_unless_overridden(self):
+        parser = make_normal_parser("test")
+        self.assertIsNone(parser.parse_args([]).enable_strict_thinking)
+        for flag, expected in (("--enable-strict-thinking", True), ("--no-strict-thinking", False)):
+            self.assertIs(parser.parse_args([flag]).enable_strict_thinking, expected)
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parser.parse_args(["--enable-strict-thinking", "--no-strict-thinking"])
+
     def test_dfly2_width_is_scoped_to_the_requested_model(self):
         with tempfile.TemporaryDirectory() as target, tempfile.TemporaryDirectory() as other:
             self.write_draft_config(target, {"model_type": "hy_v4_flash", "architectures": ["HYV4FlashForCausalLM"]})

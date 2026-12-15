@@ -191,6 +191,7 @@ ftllm server "$MODEL" "${COMMON[@]}" \
 | `--prefix_cache true` | 复用重复文本前缀，适合多轮对话 |
 | `--max_context_length` | 上下文长度上限，仍受模型和缓存容量限制 |
 | `--enable_thinking true` | 开启模型思考模式 |
+| `--enable-strict-thinking` / `--no-strict-thinking` | Qwen4 默认开启。若提示中有尚未闭合的 `<think>`，普通解码、MTP 和 DFlash2 会在 `</think>` 前屏蔽模型 EOS、`<tool_call>` 和 `</tool_call>`。此选项不主动开启思考，输出长度上限和自定义停止词仍然生效。 |
 
 ### MTP
 

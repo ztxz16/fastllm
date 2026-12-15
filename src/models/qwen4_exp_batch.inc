@@ -297,7 +297,7 @@ std::function<bool()> Qwen4ExpModel::ThreadTpState::PrepareShardVerification(
     if (!graph || !graph->inGraphTopKValid || graph->inGraphTopKBounded ||
         graph->inGraphTopKInv != 1.f || graph->inGraphTopKRows != rows || graph->inGraphTopKWidth != width ||
         logits.Count(0) != uint64_t(rows) * width || cfg.temperature != 1.f ||
-        cfg.output_token_least > 0 || cfg.output_logits || cfg.repeat_penalty != 1.f ||
+        cfg.thinking || cfg.output_token_least > 0 || cfg.output_logits || cfg.repeat_penalty != 1.f ||
         cfg.tool_call_token_mask || !cfg.tool_call_allowed_token_ids.empty() ||
         !FastllmCudaMtpCanVerifyShards(devices.size(), rows, cfg.top_k, cfg.top_p) ||
         !qwen4::CanSampleMtpShards(devices, rank)) return {};
@@ -354,21 +354,11 @@ void Qwen4ExpModel::SampleIndependentTpBatch(BatchGraph &graph,
         Qwen4PrepareDecodeGraphWorkspace(sampling.candidates, INT32, {int(count*2)}, device);
     if (!ThreadTpAllTrue(ready)) return;
 
-    // Minimum output lengths and request-specific stop tokens apply before
-    // selection. Coalesce adjacent rows with the same mask into one launch.
+    // Coalesce adjacent rows with the same mask into one launch.
     auto maskedIds = [&](int row) {
-        std::vector<int> ids;
         const auto &f = *frames[row]->work;
-        const auto &config = f.generationConfig;
-        if (config.output_token_least > 0 &&
-            config.output_token_least > f.qsaPreviousLength + 1 - config.input_token_length) {
-            auto append = [&](int id) {
-                if (id >= range.first && id < range.second) ids.push_back(id - range.first);
-            };
-            append(eos_token_id);
-            for (int id : eos_token_ids) append(id);
-            for (int id : config.stop_token_ids) append(id);
-        }
+        auto ids = f.MinOutputRows() ? f.MinimumIds(width, range.first) : std::vector<int>{};
+        f.AppendThinkingIds(ids, width, range.first);
         return ids;
     };
     auto ids = maskedIds(0);
@@ -2329,9 +2319,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         bool allVerifying = commonSeq > 1 && rows == int(frames.size()) * commonSeq && commonSeq <= 32;
         for (size_t i = 0; i < frames.size() && allVerifying; ++i) {
             const auto &f = *frames[i]->work;
-            const size_t eosCount = 1 + this->eos_token_ids.size() + f.generationConfig.stop_token_ids.size();
             if (f.inputIds.dims[1] != commonSeq || starts[i] != int(i) * commonSeq ||
-                (f.generationConfig.output_token_least > 0 && eosCount > 16) ||
                 !f.allVerificationTokens || !f.hostInputTokens || int(f.hostInputTokens->size()) != commonSeq ||
                 !f.requestState || !f.requestState->mtpState) {
                 allVerifying = false;
@@ -2356,7 +2344,8 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
             const auto &cfg = f.generationConfig;
             const bool greedy = cfg.IsSimpleGreedy();
             const float inv = greedy ? 1.0f : (1.0f / cfg.temperature);
-            if (cfg.output_logits || (!greedy && (cfg.top_k <= 0 || cfg.top_k > capacity || !f.verificationAccepted)) ||
+            const int reserved = f.CandidateMaskSize(false);
+            if (cfg.output_logits || (!greedy && (cfg.top_k <= 0 || cfg.top_k > capacity - reserved || !f.verificationAccepted)) ||
                 !std::isfinite(inv) || inv <= 0.0f || std::fabs(cfg.repeat_penalty - 1.0f) > 1e-6f ||
                 cfg.tool_call_token_mask || !cfg.tool_call_allowed_token_ids.empty()) {
                 canSparse = false;
@@ -2398,13 +2387,9 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                         const auto &cfg = frames[i]->work->generationConfig;
                         const bool greedy = cfg.IsSimpleGreedy();
                         const float inv = greedy ? 1.0f : (1.0f / cfg.temperature);
-                        const size_t eosCount = 1 + this->eos_token_ids.size() + cfg.stop_token_ids.size();
-                        const bool eosOk = (cfg.output_token_least <= 0) ||
-                            (eosCount <= 16 && (greedy || (cfg.top_k > 0 && cfg.top_k + int(eosCount) <= capacity)));
-                        const int needCert = greedy ? (cfg.output_token_least > 0 ? 1 + int(eosCount) : 1)
-                                                    : (cfg.top_k + (cfg.output_token_least > 0 ? int(eosCount) : 0));
-                        const bool certCapOk = !graph->inGraphTopKBounded || (needCert < capacity - 1);
-                        if (!eosOk || !certCapOk || !std::isfinite(inv) || inv <= 0.0f) {
+                        const int needCert = (greedy ? 1 : cfg.top_k) + frames[i]->work->CandidateMaskSize(true);
+                        const int available = graph->inGraphTopKBounded ? capacity - 2 : capacity;
+                        if (needCert > available || !std::isfinite(inv) || inv <= 0.0f) {
                             match = false;
                         }
                     }
@@ -2455,36 +2440,9 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                 ensureMaterializedLogits();
                 for (size_t i = 0; i < frames.size(); ++i) {
                     auto &f = *frames[i]->work;
-                    const auto &cfg = f.generationConfig;
-                    if (cfg.output_token_least > 0) {
-                        uint32_t rowMask = 0u;
-                        for (int r = 0; r < commonSeq; ++r) {
-                            const int rowCacheLength = f.qsaPreviousLength + r + 1;
-                            if (cfg.output_token_least - rowCacheLength + cfg.input_token_length > 0) rowMask |= (1u << r);
-                        }
-                        if (rowMask != 0u) {
-                            std::vector<int> localEos;
-                            auto addEos = [&](int id) {
-                                if (id >= range.first && id < range.second) localEos.push_back(id - range.first);
-                            };
-                            addEos(this->eos_token_id);
-                            for (int id : this->eos_token_ids) addEos(id);
-                            for (int id : cfg.stop_token_ids) addEos(id);
-                            if (!localEos.empty() && localEos.size() <= 16) {
-                                AssertInFastLLM(::FastllmCudaQwen4MaskEosLogits(
-                                    static_cast<float *>(logits.cudaData) + size_t(starts[i]) * width,
-                                    commonSeq, width, localEos.data(), int(localEos.size()), rowMask),
-                                    "Qwen4 TP batch EOS masking failed.");
-                            } else if (!localEos.empty()) {
-                                for (int r = 0; r < commonSeq; ++r) {
-                                    if (!(rowMask & (1u << r))) continue;
-                                    Data span;
-                                    Qwen4BatchView(span, logits, starts[i] + r, 1);
-                                    FastllmResetLogitsOfEOSAll(1, &span, localEos);
-                                }
-                            }
-                        }
-                    }
+                    // Rank zero handles the thinking boundary after merging the sparse candidates.
+                    f.MaskMinimumLogits(static_cast<float *>(logits.cudaData) + size_t(starts[i]) * width,
+                                        width, range.first);
                     if (f.samplingSubmitted) { f.samplingSubmitted(); f.samplingSubmitted = {}; }
                 }
                 auto *selected = static_cast<FastllmCudaTopKCandidate *>(sampling->candidates.cudaData);
@@ -2569,32 +2527,8 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                         for (size_t b = 0; b < frames.size() && exactOk; ++b) {
                             const auto &f = *frames[b]->work;
                             const auto &cfg = f.generationConfig;
-                            uint32_t cpuEosRowMask = 0u;
-                            int cpuEosIds[16];
-                            int cpuEosCnt = 0;
-                            if (usedInGraphAll && cfg.output_token_least > 0) {
-                                for (int r = 0; r < commonSeq; ++r) {
-                                    const int rowCacheLength = f.qsaPreviousLength + r + 1;
-                                    if (cfg.output_token_least - rowCacheLength + cfg.input_token_length > 0) {
-                                        cpuEosRowMask |= (1u << r);
-                                    }
-                                }
-                                if (cpuEosRowMask != 0u) {
-                                    auto addEos = [&](int id) {
-                                        if (id < 0 || cpuEosCnt >= 16) return;
-                                        for (int e = 0; e < cpuEosCnt; ++e) if (cpuEosIds[e] == id) return;
-                                        cpuEosIds[cpuEosCnt++] = id;
-                                    };
-                                    addEos(this->eos_token_id);
-                                    for (int id : this->eos_token_ids) addEos(id);
-                                    for (int id : cfg.stop_token_ids) addEos(id);
-                                }
-                            }
-                            auto isCpuEosMasked = [&](int step, int tok) -> bool {
-                                if (!(cpuEosRowMask & (1u << step))) return false;
-                                for (int e = 0; e < cpuEosCnt; ++e) if (cpuEosIds[e] == tok) return true;
-                                return false;
-                            };
+                            const int minRows = usedInGraphAll ? f.MinOutputRows() : 0;
+                            auto isMasked = [&](int step, int tok) { return f.MaskedCandidate(step, tok, minRows); };
                             if (cfg.IsSimpleGreedy()) {
                                 allAsyncSynced = false;
                                 for (int step = 0; step < commonSeq; ++step) {
@@ -2606,13 +2540,13 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                                         const auto *shard = tp.verifyTopKHostPtrs[r] + rIdx;
                                         const int baseTok = tp.verifyTopKBaseOffsets[r];
                                         int j = 0;
-                                        while (j < capacity && shard[j].token >= 0 && isCpuEosMasked(step, baseTok + shard[j].token)) ++j;
+                                        while (j < capacity && shard[j].token >= 0 && isMasked(step, baseTok + shard[j].token)) ++j;
                                         if (j >= capacity || shard[j].token < 0) { exactOk = false; break; }
                                         if (shard[j].score > bestScore || bestTok < 0) {
                                             bestTok = baseTok + shard[j].token;
                                             bestScore = shard[j].score;
                                             int j2 = j + 1;
-                                            while (j2 < capacity && shard[j2].token >= 0 && isCpuEosMasked(step, baseTok + shard[j2].token)) ++j2;
+                                            while (j2 < capacity && shard[j2].token >= 0 && isMasked(step, baseTok + shard[j2].token)) ++j2;
                                             tied = j2 < capacity && shard[j2].token >= 0 && shard[j2].score == bestScore;
                                         } else if (shard[j].score == bestScore) {
                                             tied = true;
@@ -2672,7 +2606,8 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                                 int keptTok[32][FastllmCudaLogitsTopKCapacity];
                                 float keptProb[32][FastllmCudaLogitsTopKCapacity];
 
-                                const int perShardScan = std::min(capacity, k + cpuEosCnt + 4);
+                                const int maskedCount = f.CandidateMaskSize(usedInGraphAll);
+                                const int perShardScan = std::min(capacity, k + maskedCount + 4);
                                 const bool orderedShards = (worldSize == 4 &&
                                     tp.verifyTopKBaseOffsets[0] < tp.verifyTopKBaseOffsets[1] &&
                                     tp.verifyTopKBaseOffsets[1] < tp.verifyTopKBaseOffsets[2] &&
@@ -2698,7 +2633,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                                             float bestS = -std::numeric_limits<float>::infinity();
                                             for (int r = 0; r < 4; ++r) {
                                                 while (pos[r] < capacity && sh[r][pos[r]].token >= 0 &&
-                                                       isCpuEosMasked(step, tp.verifyTopKBaseOffsets[r] + sh[r][pos[r]].token)) {
+                                                       isMasked(step, tp.verifyTopKBaseOffsets[r] + sh[r][pos[r]].token)) {
                                                     ++pos[r];
                                                 }
                                                 const int p = pos[r];
@@ -2755,13 +2690,13 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                                             const int baseTok = tp.verifyTopKBaseOffsets[r];
                                             int limit = perShardScan;
                                             if (k > 0 && k < capacity && limit < capacity) {
-                                                const float kthScore = scaledScore(sh[std::min(capacity - 1, k + cpuEosCnt - 1)].score);
+                                                const float kthScore = scaledScore(sh[std::min(capacity - 1, k + maskedCount - 1)].score);
                                                 while (limit < capacity && scaledScore(sh[limit].score) == kthScore) ++limit;
                                             }
                                             for (int j = 0; j < limit; ++j) {
                                                 const auto &c = sh[j];
                                                 const float cs = scaledScore(c.score);
-                                                if (c.token >= 0 && std::isfinite(cs) && !isCpuEosMasked(step, baseTok + c.token)) {
+                                                if (c.token >= 0 && std::isfinite(cs) && !isMasked(step, baseTok + c.token)) {
                                                     merged.emplace_back(cs, baseTok + c.token);
                                                 }
                                             }
@@ -2845,24 +2780,9 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                     tp.sharedVerifiedTokens.assign(frames.size(), std::vector<int>(commonSeq, -1));
                     tp.sharedAcceptedFlags.assign(frames.size(), {});
                     for (size_t i = 0; i < frames.size(); ++i) {
-                        auto &f = *frames[i]->work;
-                        const auto &cfg = f.generationConfig;
-                        if (cfg.output_token_least > 0) {
-                            uint32_t rowMask = 0u;
-                            for (int r = 0; r < commonSeq; ++r) {
-                                const int rowCacheLength = f.qsaPreviousLength + r + 1;
-                                if (cfg.output_token_least - rowCacheLength + cfg.input_token_length > 0) rowMask |= (1u << r);
-                            }
-                            if (rowMask != 0u) {
-                                std::vector<int> eosIds = {this->eos_token_id};
-                                eosIds.insert(eosIds.end(), this->eos_token_ids.begin(), this->eos_token_ids.end());
-                                eosIds.insert(eosIds.end(), cfg.stop_token_ids.begin(), cfg.stop_token_ids.end());
-                                AssertInFastLLM(::FastllmCudaQwen4MaskEosLogits(
-                                    static_cast<float *>(tp.gatheredLogits.cudaData) + size_t(starts[i]) * tp.vocabSize,
-                                    commonSeq, tp.vocabSize, eosIds.data(), int(eosIds.size()), rowMask),
-                                    "Qwen4 TP full gather EOS masking failed.");
-                            }
-                        }
+                        frames[i]->work->MaskVerificationLogits(
+                            static_cast<float *>(tp.gatheredLogits.cudaData) + size_t(starts[i]) * tp.vocabSize,
+                            tp.vocabSize);
                     }
                     if (nativeSampled) {
                         std::vector<ForwardWorkspace*> lanes;
@@ -2941,9 +2861,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                 const auto &cfg = f.generationConfig;
                 const bool greedy = cfg.IsSimpleGreedy();
                 const float inv = greedy ? 1.0f : (1.0f / cfg.temperature);
-                const size_t eosCount = 1 + this->eos_token_ids.size() + cfg.stop_token_ids.size();
                 if (f.inputIds.dims[1] != commonSeq || starts[b] != int(b) * commonSeq ||
-                    (cfg.output_token_least > 0 && eosCount > 16) ||
                     !f.allVerificationTokens || !f.hostInputTokens || int(f.hostInputTokens->size()) != commonSeq ||
                     !f.requestState || !f.requestState->mtpState ||
                     cfg.output_logits || !std::isfinite(inv) || inv <= 0.0f ||
@@ -2980,43 +2898,19 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                 for (size_t b = 0; b < frames.size() && exactOk; ++b) {
                     const auto &f = *frames[b]->work;
                     const auto &cfg = f.generationConfig;
-                    uint32_t cpuEosRowMask = 0u;
-                    int cpuEosIds[16];
-                    int cpuEosCnt = 0;
-                    if (cfg.output_token_least > 0) {
-                        for (int r = 0; r < commonSeq; ++r) {
-                            const int rowCacheLength = f.qsaPreviousLength + r + 1;
-                            if (cfg.output_token_least - rowCacheLength + cfg.input_token_length > 0) {
-                                cpuEosRowMask |= (1u << r);
-                            }
-                        }
-                        if (cpuEosRowMask != 0u) {
-                            auto addEos = [&](int id) {
-                                if (id < 0 || cpuEosCnt >= 16) return;
-                                for (int e = 0; e < cpuEosCnt; ++e) if (cpuEosIds[e] == id) return;
-                                cpuEosIds[cpuEosCnt++] = id;
-                            };
-                            addEos(this->eos_token_id);
-                            for (int id : this->eos_token_ids) addEos(id);
-                            for (int id : cfg.stop_token_ids) addEos(id);
-                        }
-                    }
-                    auto isCpuEosMasked = [&](int step, int tok) -> bool {
-                        if (!(cpuEosRowMask & (1u << step))) return false;
-                        for (int e = 0; e < cpuEosCnt; ++e) if (cpuEosIds[e] == tok) return true;
-                        return false;
-                    };
+                    const int minRows = f.MinOutputRows();
+                    auto isMasked = [&](int step, int tok) { return f.MaskedCandidate(step, tok, minRows); };
                     if (cfg.IsSimpleGreedy()) {
                         for (int step = 0; step < commonSeq; ++step) {
                             const size_t rIdx = size_t(starts[b] + step) * capacity;
                             const auto *sh = hostCands + rIdx;
                             int j = 0;
-                            while (j < capacity - 1 && sh[j].token >= 0 && isCpuEosMasked(step, sh[j].token)) ++j;
+                            while (j < capacity - 1 && sh[j].token >= 0 && isMasked(step, sh[j].token)) ++j;
                             if (j >= capacity - 1 || sh[j].token < 0 || !std::isfinite(sh[j].score)) { exactOk = false; break; }
                             const int bestTok = sh[j].token;
                             const float bestScore = sh[j].score;
                             int j2 = j + 1;
-                            while (j2 < capacity - 1 && sh[j2].token >= 0 && isCpuEosMasked(step, sh[j2].token)) ++j2;
+                            while (j2 < capacity - 1 && sh[j2].token >= 0 && isMasked(step, sh[j2].token)) ++j2;
                             const bool tied = (j2 < capacity - 1 && sh[j2].token >= 0 && sh[j2].score == bestScore);
                             const auto &meta = sh[capacity - 1];
                             if (tied || meta.token != -3 || !std::isfinite(meta.score) ||
@@ -3060,7 +2954,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
                             for (int j = 0; j < capacity - 1; ++j) {
                                 const auto &c = sh[j];
                                 if (c.token < 0) break;
-                                if (isCpuEosMasked(step, c.token)) continue;
+                                if (isMasked(step, c.token)) continue;
                                 const float cs = c.score * scoreScale;
                                 if (!std::isfinite(cs)) continue;
                                 if (validK >= k && cs < cutS) break;
@@ -3121,11 +3015,10 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         for (size_t i = 0; i < frames.size() && canBatchVerify; ++i) {
             const auto &f = *frames[i]->work;
             const auto &cfg = f.generationConfig;
-            const size_t nEos = 1 + this->eos_token_ids.size() + cfg.stop_token_ids.size();
             // A certified candidate set has already completed rejection sampling.
             // Its full logits buffer was intentionally never materialized.
             if (f.verificationPrecomputed || f.inputIds.dims[1] != commonSeq || starts[i] != int(i) * commonSeq ||
-                commonSeq > 32 || (cfg.output_token_least > 0 && nEos > 16) ||
+                commonSeq > 32 ||
                 !f.allVerificationTokens || !f.verificationAccepted || !f.hostInputTokens ||
                 int(f.hostInputTokens->size()) != commonSeq || cfg.IsSimpleGreedy() ||
                 cfg.output_logits ||
@@ -3141,26 +3034,8 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
             Qwen4CudaDeviceGuard vguard({vdev});
             const int vocab = logits.dims.back();
             for (size_t i = 0; i < frames.size(); ++i) {
-                auto &f = *frames[i]->work;
-                const auto &cfg = f.generationConfig;
-                if (cfg.output_token_least > 0) {
-                    uint32_t rowMask = 0u;
-                    for (int row = 0; row < commonSeq; ++row) {
-                        const int rowCacheLength = f.qsaPreviousLength + row + 1;
-                        if (cfg.output_token_least - rowCacheLength + cfg.input_token_length > 0) {
-                            rowMask |= (1u << row);
-                        }
-                    }
-                    if (rowMask != 0u) {
-                        std::vector<int> eosIds = {this->eos_token_id};
-                        eosIds.insert(eosIds.end(), this->eos_token_ids.begin(), this->eos_token_ids.end());
-                        eosIds.insert(eosIds.end(), cfg.stop_token_ids.begin(), cfg.stop_token_ids.end());
-                        AssertInFastLLM(::FastllmCudaQwen4MaskEosLogits(
-                            static_cast<float *>(logits.cudaData) + size_t(starts[i]) * vocab,
-                            commonSeq, vocab, eosIds.data(), int(eosIds.size()), rowMask),
-                            "Qwen4 batch EOS masking failed.");
-                    }
-                }
+                frames[i]->work->MaskVerificationLogits(
+                    static_cast<float *>(logits.cudaData) + size_t(starts[i]) * vocab, vocab);
             }
             auto prepareCommit = [&] {
                 for (auto *frame : frames) {

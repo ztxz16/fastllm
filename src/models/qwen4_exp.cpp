@@ -2066,6 +2066,7 @@ namespace fastllm {
         this->canDoConcurrentForward = true;
         this->model_type = "qwen4_exp";
         this->model_struct = "qwen4_exp";
+        this->strictThinking = true;
         this->defaultChunkedPrefillSize = 4096;
         this->block_cnt = 48;
         this->rotary_dim = 64;
@@ -11116,6 +11117,93 @@ namespace fastllm {
         TargetVerificationCapture *verificationCapture;
 #ifdef USE_CUDA
         BatchedRequest *pendingMtpInput = nullptr;
+        int MinOutputRows() const {
+            const auto &cfg = generationConfig;
+            if (cfg.output_token_least <= 0) return 0;
+            const int64_t remaining = int64_t(cfg.output_token_least) + cfg.input_token_length - qsaPreviousLength - 1;
+            return int(std::clamp<int64_t>(remaining, 0, inputIds.dims[1]));
+        }
+
+        int CandidateMaskSize(bool includeEos) const {
+            const auto &cfg = generationConfig;
+            const size_t eos = includeEos && MinOutputRows() > 0
+                ? 1 + model.eos_token_ids.size() + cfg.stop_token_ids.size() : 0;
+            return int(eos + (cfg.thinking ? cfg.thinking->blocked.size() : 0));
+        }
+
+        // The sparse sampler materializes the proposal before reading candidates.
+        bool MaskedCandidate(int row, int id, int minRows) const {
+            const auto &cfg = generationConfig;
+            if (row < minRows && (id == model.eos_token_id || model.eos_token_ids.count(id) ||
+                                  cfg.stop_token_ids.count(id))) return true;
+            return cfg.thinking && cfg.thinking->Blocks(id) &&
+                   (row == 0 || row < cfg.thinking->MaskedRows(hostInputTokens->data() + 1, row));
+        }
+
+        int ThinkingRows() const {
+            if (!generationConfig.thinking) return 0;
+            if (!allVerificationTokens) return 1;
+            const int count = inputIds.dims[1] - 1;
+            AssertInFastLLM(hostInputTokens && int(hostInputTokens->size()) == count + 1,
+                            "Qwen4 missing verification tokens.");
+            const int *draft = hostInputTokens->data() + 1;
+#ifndef USE_ROCM
+            // Dense DFlash verification can still have placeholders on the host.
+            if (requestState->activeDeviceProposalTokens && model.dflash &&
+                requestState->mtpState && requestState->mtpState->dflashSession) {
+                auto pv = model.dflash->PendingProposal(*requestState->mtpState->dflashSession);
+                if (pv.pending) {
+                    AssertInFastLLM(pv.hostTokens && pv.slots >= count, "Qwen4 missing DFlash prefix.");
+                    if (pv.readyEvent) FastllmCudaEventSynchronize(pv.readyEvent);
+                    draft = pv.hostTokens;
+                }
+            }
+#endif
+            return generationConfig.thinking->MaskedRows(draft, count);
+        }
+
+        // The CUDA kernel takes up to 16 IDs and a 32-bit row mask per launch.
+        static void MaskPrefix(float *logits, int width, int rows, const std::vector<int> &ids) {
+            for (int r = 0; r < rows; r += 32) {
+                const int n = std::min(rows - r, 32);
+                for (int i = 0; i < int(ids.size()); i += 16) {
+                    AssertInFastLLM(::FastllmCudaQwen4MaskEosLogits(
+                        logits + size_t(r) * width, n, width, ids.data() + i,
+                        std::min(16, int(ids.size()) - i), UINT32_MAX >> (32 - n)),
+                        "Qwen4 verification logit mask failed.");
+                }
+            }
+        }
+
+        std::vector<int> MinimumIds(int width, int offset) const {
+            std::vector<int> ids;
+            auto add = [&](int id) {
+                if (id >= offset && id - offset < width) ids.push_back(id - offset);
+            };
+            add(model.eos_token_id);
+            for (int id : model.eos_token_ids) add(id);
+            for (int id : generationConfig.stop_token_ids) add(id);
+            return ids;
+        }
+
+        void AppendThinkingIds(std::vector<int> &ids, int width, int offset) const {
+            if (generationConfig.thinking) {
+                for (int id : generationConfig.thinking->blocked)
+                    if (id >= offset && id - offset < width) ids.push_back(id - offset);
+            }
+        }
+
+        void MaskMinimumLogits(float *logits, int width, int offset = 0) const {
+            const int rows = MinOutputRows();
+            if (rows) MaskPrefix(logits, width, rows, MinimumIds(width, offset));
+        }
+
+        void MaskVerificationLogits(float *logits, int width) const {
+            if (generationConfig.thinking)
+                MaskPrefix(logits, width, ThinkingRows(), generationConfig.thinking->blocked);
+            MaskMinimumLogits(logits, width);
+        }
+
         FastllmMtpProposalView ProposalView() const {
             const auto &q = *requestState->mtpState;
             return {static_cast<const float*>(q.proposalLogits.cudaData),
@@ -12775,6 +12863,22 @@ namespace fastllm {
                             "Qwen4 batch verification produced no tokens.");
             return {allVerificationTokens->front()};
         }
+#ifdef USE_CUDA
+        // Greedy TP selects a local maximum on every rank. Mask each shard
+        // before that reduction so all ranks still get the same accepted prefix.
+        if (generationConfig.thinking && threadTpOwner && threadTpOwner->vocabSize > 0 &&
+            generationConfig.IsSimpleGreedy() && !generationConfig.output_logits && !Qwen4TensorDumpDirectory()) {
+            const auto range = qwen4_tp::VocabRange(threadTpOwner->vocabSize,
+                                                    threadTpOwner->devices.size(), threadTpRank);
+            const int width = range.second - range.first;
+            std::vector<int> ids;
+            f.AppendThinkingIds(ids, width, range.first);
+            if (!ids.empty()) {
+                Qwen4CudaDeviceGuard guard(logits.dataDeviceIds);
+                f.MaskPrefix(static_cast<float *>(logits.cudaData), width, f.ThinkingRows(), ids);
+            }
+        }
+#endif
         int tpToken;
         if (threadTpOwner != nullptr && threadTpOwner->TrySampleLogits(
                 threadTpRank, logits, generationConfig,
@@ -12783,52 +12887,15 @@ namespace fastllm {
             if (asynchronousVerification) finishExperts();
             return {tpToken};
         }
-        if (allVerificationTokens != nullptr && generationConfig.output_token_least > 0) {
+        if (!allVerificationTokens) {
+            ResetLogitsOfEOS(1, &logits, pastKeyValues, generationConfig);
+        } else if (generationConfig.thinking || generationConfig.output_token_least > 0) {
 #ifdef USE_CUDA
-            const int rows = inputIds.dims[1];
-            std::vector<int> resetLengths(rows, 0);
-            std::vector<int> eosIds = {this->eos_token_id};
-            eosIds.insert(eosIds.end(), this->eos_token_ids.begin(),
-                          this->eos_token_ids.end());
-            eosIds.insert(eosIds.end(),
-                          generationConfig.stop_token_ids.begin(),
-                          generationConfig.stop_token_ids.end());
-            std::vector<int> eosCounts(rows, (int)eosIds.size());
-            std::vector<int> flattenedEosIds;
-            flattenedEosIds.reserve((size_t)rows * eosIds.size());
-            bool needsReset = false;
-            for (int row = 0; row < rows; row++) {
-                const int rowCacheLength = qsaPreviousLength + row + 1;
-                resetLengths[row] =
-                    generationConfig.output_token_least - rowCacheLength +
-                    generationConfig.input_token_length;
-                needsReset |= resetLengths[row] > 0;
-                flattenedEosIds.insert(flattenedEosIds.end(),
-                                       eosIds.begin(), eosIds.end());
-            }
-            if (needsReset) {
-                ToDataType(logits, DataType::FLOAT32);
-                uint32_t rowMask = 0u;
-                if (rows <= 32 && eosIds.size() <= 16 && logits.dataDevice == CUDA &&
-                    logits.cudaData && !logits.multiDeviceData) {
-                    for (int row = 0; row < rows; ++row)
-                        if (resetLengths[row] > 0) rowMask |= (1u << row);
-                }
-                if (rowMask == 0u || !::FastllmCudaQwen4MaskEosLogits(
-                        static_cast<float *>(logits.cudaData), rows, logits.dims.back(),
-                        eosIds.data(), int(eosIds.size()), rowMask)) {
-                    FastllmResetLogitsOfEOS(
-                        rows, &logits, resetLengths,
-                        eosCounts, flattenedEosIds);
-                }
-            }
+            Qwen4CudaDeviceGuard guard(logits.dataDeviceIds);
+            f.MaskVerificationLogits(static_cast<float *>(logits.cudaData), logits.dims.back());
 #else
-            ResetLogitsOfEOS(
-                1, &logits, pastKeyValues, generationConfig);
+            ResetLogitsOfEOS(1, &logits, pastKeyValues, generationConfig);
 #endif
-        } else {
-            ResetLogitsOfEOS(
-                1, &logits, pastKeyValues, generationConfig);
         }
         DumpTensorIfRequested("logits", logits);
 

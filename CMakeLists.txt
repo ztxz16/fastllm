@@ -2111,6 +2111,10 @@ if (UNIT_TEST)
     fastllm_add_checked_test(pending_response_tokens pending_response_tokens_test "ALL_PASS" 60)
     set_tests_properties(pending_response_tokens PROPERTIES RUN_SERIAL TRUE)
 
+    add_executable(strict_thinking_test test/basic/test_strict_thinking.cpp)
+    target_link_libraries(strict_thinking_test PRIVATE fastllm)
+    fastllm_add_checked_test(strict_thinking strict_thinking_test "ALL_PASS" 30)
+
     add_executable(legacy_scheduler_history_test test/basic/test_legacy_scheduler_history.cpp)
     target_link_libraries(legacy_scheduler_history_test PRIVATE fastllm)
     fastllm_add_checked_test(legacy_scheduler_history legacy_scheduler_history_test "ALL_PASS" 60)

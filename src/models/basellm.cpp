@@ -634,6 +634,36 @@ namespace fastllm {
         size_t stateBytes = 0;
     };
 
+    void basellm::InitThinkingTokens() {
+        const auto &tokenizer = weight.tokenizer;
+        auto tokenId = [&](const std::string &text) -> int {
+            for (const auto &item : tokenizer.tokenizerConfig["added_tokens_decoder"].object_items()) {
+                if (item.second["content"].string_value() != text) continue;
+                char *end = nullptr;
+                long id = std::strtol(item.first.c_str(), &end, 10);
+                if (end != item.first.c_str() && !*end && id >= 0 && id <= INT_MAX) return int(id);
+            }
+            auto it = tokenizer.stringToTokenDict.find(text);
+            return it == tokenizer.stringToTokenDict.end() ? -1 : it->second;
+        };
+        auto &t = thinkingTokens;
+        t.open = tokenId("<think>");
+        t.close = tokenId("</think>");
+        t.turnStart = tokenId("<|im_start|>");
+        if (t.open < 0 || t.close < 0 || t.open == t.close) return;
+        auto block = [&](int id) {
+            if (id >= 0 && id != t.close && !t.Blocks(id)) t.blocked.push_back(id);
+        };
+        block(eos_token_id);
+        for (int id : eos_token_ids) block(id);
+        for (auto text : {"<|im_end|>", "<|endoftext|>", "<tool_call>", "</tool_call>"})
+            block(tokenId(text));
+    }
+
+    static void AdvanceThinking(GenerationConfig &config, int token) {
+        if (config.thinking && token == config.thinking->close) config.thinking = nullptr;
+    }
+
     void basellm::PrepareToolCallConstraint(ResponseContext *context, GenerationConfig &generationConfig) {
         if (context) generationConfig.tool_call_grammar_state = context->generationConfig.tool_call_grammar_state;
         generationConfig.tool_call_generated_text = context ? context->toolCallConstraintGeneratedText : "";
@@ -782,6 +812,7 @@ namespace fastllm {
     }
 
     void basellm::UpdateToolCallConstraintState(ResponseContext *context, int tokenId) {
+        if (context) AdvanceThinking(context->generationConfig, tokenId);
         if (context && context->generationConfig.tool_call_grammar && tokenId >= 0) {
             AdvanceToolCallGrammar(context->generationConfig, tokenId);
             return;
@@ -1196,7 +1227,8 @@ namespace fastllm {
     }
 
     std::string basellm::Response(const std::string &oriInput, RuntimeResult retCb,
-                                  const fastllm::GenerationConfig &generationConfig) {
+                                  const fastllm::GenerationConfig &requestConfig) {
+        auto generationConfig = requestConfig;
         std::string input = oriInput;
         if (this->saveHistoryChat) {
             if (lastKeyValues != nullptr) {
@@ -1240,6 +1272,7 @@ namespace fastllm {
                 tokens.units[0].Push((int) ((float *) inputTokenData.cpuData)[i]);
         }
 
+        generationConfig.thinking = PromptThinkingMask(inputTokens[0]);
         if (lastKeyValues == nullptr) {
             lastKeyValues = new std::vector<std::pair<Data, Data> >();
             for (int i = 0; i < block_cnt; i++) {
@@ -1261,6 +1294,7 @@ namespace fastllm {
         while (true) {
             auto st = std::chrono::system_clock::now();
             int ret = Forward(inputIds, attentionMask, positionIds, pastKeyValues, generationConfig, tokens);
+            AdvanceThinking(generationConfig, ret);
             tokens.units[0].Push(ret);
             if (ret == eos_token_id
                 || generationConfig.stop_token_ids.find(ret) != generationConfig.stop_token_ids.end()
@@ -3320,7 +3354,7 @@ namespace fastllm {
             const bool first = c->curTokens == 0 && admittedPD && admittedPD->count(entry.first) &&
                 c->pdPending && !c->HasPendingPD() && c->preTokens > 0;
             if (c->isAbort || (!first && c->NeedsPrefill()) || c->currentTokens.size() != 1 ||
-                c->generationConfig.NeedsTokenHistory() || c->generationConfig.output_logits ||
+                c->generationConfig.thinking || c->generationConfig.NeedsTokenHistory() || c->generationConfig.output_logits ||
                 !c->multimodalInput.empty() || c->HasPendingPD()) return false;
             // Bind the first grammar state before the sampler compiles it. Use
             // a copy just as the ordinary scheduler does for per-step masks.
@@ -4777,6 +4811,7 @@ namespace fastllm {
         context->currentTokens = inputTokens;
         context->allTokens = inputTokens;
         context->generationConfig = generationConfig;
+        context->generationConfig.thinking = PromptThinkingMask(inputTokens);
         context->multimodalInput = multimodalInput;
         context->tokens = LastTokensUnit(generationConfig.last_n);
 
@@ -5596,114 +5631,81 @@ namespace fastllm {
         return resetLengths;
     }
 
-    void basellm::ResetLogitsOfEOS(int batch, Data *logits, std::vector <std::pair <Data, Data> > &pastKeyValues,
-            const GenerationConfig &generationConfig) {
-        auto &config = generationConfig;
-        if (config.output_token_least <= 0) {
+    // A thinking span excludes model EOS and tool delimiters. User stops only
+    // enter the mask while the independently configured minimum length applies.
+    static void MaskOutputTokens(const basellm &model, Data &logits, int batch,
+                                 const GenerationConfig *configs, const int *minimum, bool shared) {
+        if (batch <= 0 || logits.dims.empty()) return;
+        const int vocab = logits.dims.back();
+        auto active = [&](int i) { return configs[i].thinking || minimum[i] > 0; };
+        const int count = shared ? 1 : batch;
+        int first = 0;
+        while (first < count && !active(first)) ++first;
+        if (first == count) return;
+        ToDataType(logits, DataType::FLOAT32);
+
+        auto collect = [&](int i, std::vector<int> &ids) {
+            const auto &cfg = configs[i];
+            auto add = [&](int id) {
+                if (id >= 0 && id < vocab) ids.push_back(id);
+            };
+            if (cfg.thinking) {
+                for (int id : cfg.thinking->blocked) add(id);
+            }
+            if (minimum[i] > 0) {
+                add(model.eos_token_id);
+                for (int id : model.eos_token_ids) add(id);
+                for (int id : cfg.stop_token_ids) add(id);
+            }
+        };
+        std::vector<int> ids;
+        collect(first, ids);
+        bool uniform = first == 0;
+        for (int i = 1; uniform && i < count; ++i) {
+            uniform = configs[i].thinking == configs[0].thinking &&
+                      (minimum[i] > 0) == (minimum[0] > 0) &&
+                      (minimum[i] <= 0 || configs[i].stop_token_ids == configs[0].stop_token_ids);
+        }
+#ifdef USE_CUDA
+        if (logits.dataDevice == DataDevice::CUDA) {
+            if (uniform) {
+                FastllmResetLogitsOfEOSAll(batch, &logits, ids);
+            } else {
+                std::vector<int> counts(batch);
+                counts[first] = int(ids.size());
+                for (int i = first + 1; i < batch; ++i) {
+                    const size_t start = ids.size();
+                    collect(i, ids);
+                    counts[i] = int(ids.size() - start);
+                }
+                // CUDA uses the first array only to test whether a row is active.
+                if (!ids.empty()) FastllmResetLogitsOfEOS(batch, &logits, counts, counts, ids);
+            }
             return;
         }
-        int cacheLen = GetTokenGrowingCacheLen(this, pastKeyValues);
-        if (logits->dataDevice == DataDevice::CUDA) {
-#ifdef USE_CUDA
-            bool need_reset = false;
-            std::vector<int> common_eos_ids;
-            common_eos_ids.push_back(this->eos_token_id);
-            for (auto id: this->eos_token_ids) {
-                common_eos_ids.push_back(id);
-            }
-            for (auto id: config.stop_token_ids) {
-                common_eos_ids.push_back(id);
-            }
-            for (int b = 0; b < batch; b++) {
-                need_reset |= config.output_token_least - cacheLen + config.input_token_length > 0;
-            }
-            if (need_reset) {
-                ToDataType(*logits, DataType::FLOAT32);
-                FastllmResetLogitsOfEOSAll(batch, logits, common_eos_ids);
-            }
 #endif
-        } else {
-            for (int b = 0; b < batch; b++) {
-                if (config.output_token_least > cacheLen - config.input_token_length) {
-                    ToDataType(*logits, DataType::FLOAT32);
-                    float *logit = ((float*)logits->cpuData) + logits->Count(0) / batch * b;
-                    logit[this->eos_token_id] = -1.0e30f;
-                    for (auto id: this->eos_token_ids)
-                        logit[id] = -1.0e30f;
-                    for (auto id: config.stop_token_ids)
-                        logit[id] = -1.0e30f;
-                }
+        for (int b = first; b < batch; ++b) {
+            if (!uniform && b > first) {
+                ids.clear();
+                collect(b, ids);
             }
+            auto *row = reinterpret_cast<float *>(logits.cpuData) + logits.Count(0) / batch * b;
+            for (int id : ids) row[id] = -1.0e30f;
         }
-        return;
     }
 
-    void basellm::ResetLogitsOfEOS(int batch, Data *logits, std::vector <std::pair <Data*, Data*> > &pastKeyValues,
-            const std::vector <GenerationConfig> &generationConfigs) {
-        std::vector<int> resetLengths = GetMinOutputResetLengths(
-            batch, pastKeyValues, generationConfigs);
-        bool needReset = false;
-        for (int remaining : resetLengths) {
-            needReset |= remaining > 0;
-        }
-        if (!needReset) {
-            return;
-        }
-        if (logits->dataDevice == DataDevice::CUDA) {
-#ifdef USE_CUDA
-            auto buildEosIds = [&](const GenerationConfig &config) {
-                std::vector<int> ids;
-                ids.push_back(this->eos_token_id);
-                for (auto id: this->eos_token_ids) {
-                    ids.push_back(id);
-                }
-                for (auto id: config.stop_token_ids) {
-                    ids.push_back(id);
-                }
-                return ids;
-            };
-            bool all_need_reset = true, same_eos_ids = true;
-            std::vector<int> common_eos_ids;
-            for (int b = 0; b < batch; b++) {
-                auto &config = generationConfigs[b];
-                bool curNeedReset = resetLengths[b] > 0;
-                all_need_reset &= curNeedReset;
-                std::vector<int> cur_eos_ids = buildEosIds(config);
-                if (b == 0) {
-                    common_eos_ids = std::move(cur_eos_ids);
-                } else if (cur_eos_ids != common_eos_ids) {
-                    same_eos_ids = false;
-                }
-            }
-            ToDataType(*logits, DataType::FLOAT32);
-            if (all_need_reset && same_eos_ids) {
-                FastllmResetLogitsOfEOSAll(batch, logits, common_eos_ids);
-            } else {
-                std::vector<int> eos_nums, eos_ids;
-                for (int b = 0; b < batch; b++) {
-                    auto &config = generationConfigs[b];
-                    std::vector<int> cur_eos_ids = buildEosIds(config);
-                    eos_nums.push_back((int)cur_eos_ids.size());
-                    eos_ids.insert(eos_ids.end(), cur_eos_ids.begin(), cur_eos_ids.end());
-                }
-                FastllmResetLogitsOfEOS(batch, logits, resetLengths, eos_nums, eos_ids);
-            }
-#endif
-        } else {
-            ToDataType(*logits, DataType::FLOAT32);
-            for (int b = 0; b < batch; b++) {
-                auto &config = generationConfigs[b];
-                if (resetLengths[b] > 0) {
-                    float *logit = ((float*)logits->cpuData) + logits->Count(0) / batch * b;
-                    logit[this->eos_token_id] = -1.0e30f;
-                    for (auto id: this->eos_token_ids)
-                        logit[id] = -1.0e30f;
-                    for (auto id: config.stop_token_ids)
-                        logit[id] = -1.0e30f;
-                }
-            }
-        }
-        return;
+    void basellm::ResetLogitsOfEOS(int batch, Data *logits, std::vector<std::pair<Data, Data>> &pastKeyValues,
+                                   const GenerationConfig &config) {
+        if (!config.thinking && config.output_token_least <= 0) return;
+        const int remaining = config.output_token_least > 0
+            ? config.output_token_least - GetTokenGrowingCacheLen(this, pastKeyValues) + config.input_token_length : 0;
+        MaskOutputTokens(*this, *logits, batch, &config, &remaining, true);
+    }
+
+    void basellm::ResetLogitsOfEOS(int batch, Data *logits, std::vector<std::pair<Data*, Data*>> &pastKeyValues,
+                                   const std::vector<GenerationConfig> &generationConfigs) {
+        const auto remaining = GetMinOutputResetLengths(batch, pastKeyValues, generationConfigs);
+        MaskOutputTokens(*this, *logits, batch, generationConfigs.data(), remaining.data(), false);
     }
 
     void basellm::AutoWarmup() {

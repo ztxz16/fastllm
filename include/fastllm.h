@@ -160,6 +160,8 @@ namespace fastllm {
 
     class MimoToolGrammar;
 
+    struct ThinkingTokens;
+
     struct GenerationConfig {
         int output_token_limit = -1; // 最多输出多少, <= 0代表无限制
         int output_token_least = 0; // 最低输出的多少
@@ -207,6 +209,8 @@ namespace fastllm {
         int tool_call_content_top_k = 1;
         float tool_call_content_top_p = 1.0f;
         float tool_call_content_temperature = 1.0f;
+        // Borrowed from the model while this request is inside a reasoning span.
+        const ThinkingTokens *thinking = nullptr;
 
         // History is consumed only by repetition penalties. Keep every
         // non-unit value: CPU and model-specific samplers use different epsilons.

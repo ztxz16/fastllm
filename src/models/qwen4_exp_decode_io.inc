@@ -257,6 +257,7 @@ void Qwen4ExpModel::BatchGraph::SampleCandidates(const std::vector<ForwardState*
         for (int i = 0; i < k; ++i) {
             const auto &candidate = candidates[i];
             if (candidate.token < 0 || !std::isfinite(candidate.score)) { ok = false; break; }
+            if (f.generationConfig.thinking && f.generationConfig.thinking->Blocks(candidate.token)) { ok = false; break; }
             if (f.generationConfig.output_token_least > 0 &&
                 (candidate.token == f.model.eos_token_id || f.model.eos_token_ids.count(candidate.token) ||
                  f.generationConfig.stop_token_ids.count(candidate.token) ||

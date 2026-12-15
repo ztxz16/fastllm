@@ -189,6 +189,7 @@ Fixed placement allocates VRAM for every expert in selected layers. Dynamic cach
 | `--prefix_cache true` | Reuse repeated text prefixes across requests |
 | `--max_context_length` | Context limit, subject to model and cache capacity |
 | `--enable_thinking true` | Enable thinking mode |
+| `--enable-strict-thinking` / `--no-strict-thinking` | Enabled by default on Qwen4. When the prompt leaves a `<think>` block open, ordinary decoding, MTP and DFlash2 suppress model EOS, `<tool_call>` and `</tool_call>` until `</think>`. This flag does not start reasoning. Output limits and custom stop sequences still apply. |
 
 ### MTP
 

@@ -850,6 +850,10 @@ extern "C" {
         return configure_host_prefix_cache_budgets(modelId, bytes, -1, -1);
     }
 
+    DLL_EXPORT void set_strict_thinking(int modelId, bool enabled) {
+        models.GetModel(modelId)->strictThinking = enabled;
+    }
+
     DLL_EXPORT bool try_set_save_history(int modelId, bool save) {
         return models.GetModel(modelId)->SetSaveHistoryChat(save);
     }
