@@ -1197,8 +1197,16 @@ vocabulary rows before the target head is split. The selected rows are then
 partitioned across TP ranks with 256-row-aligned boundaries. Token mapping and
 TopK tie ordering use the original subset-row positions. A subset too small
 to give every rank an aligned shard retains the full-vocabulary TP path.
-The target head and greedy verification always keep the full vocabulary;
-sampled or device-chained proposals retain their existing full-head paths.
+Target verification always uses the full vocabulary. TP sampling and
+device-chained greedy proposals also keep the full draft head.
+
+For single-GPU Qwen4 MTP with `FASTLLM_MTP_DRAFT_VOCAB`, set
+`FASTLLM_DRAFT_QUANT=nvfp4_head` or `nvfp4` to convert the draft shortlist to NVFP4
+on supported CUDA devices. The full Q6_K or Q8_0 target remains unchanged.
+Only one draft shortlist is stored. Without this opt-in, or if the shape
+is unsupported, the shortlist retains its GGUF encoding. Sampled proposals
+use the actual draft distribution mapped back to target token IDs. Check
+acceptance and tokens per second as well as time per round.
 
 The draft Graph includes local TopK and confidence reduction. Each rank reads
 back one compact tuple containing its row ID, local top probability and maximum

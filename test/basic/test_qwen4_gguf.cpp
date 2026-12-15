@@ -1111,7 +1111,7 @@ struct Qwen4GGUFTestAccess {
     static void CheckDraftVocabulary(const std::string &directory, ggml_type type) {
 #ifdef USE_CUDA
         Qwen4ExpModel model;
-        constexpr int vocab = 64, width = 256;
+        constexpr int vocab = 128, width = 256;
         std::vector<float> values(vocab * width);
         for (size_t i = 0; i < values.size(); ++i) values[i] = float(int(i * 37 % 97) - 48) / 8;
         const auto tensor = FloatTensor("lm_head.weight", {vocab, width}, type, values);
@@ -1126,7 +1126,46 @@ struct Qwen4GGUFTestAccess {
             std::ofstream file(path, std::ios::binary);
             file.write(reinterpret_cast<const char *>(tokens.data()), tokens.size() * sizeof(int32_t));
         };
-        write(ids); setenv("FASTLLM_MTP_DRAFT_VOCAB", path.c_str(), 1);
+        setenv("FASTLLM_MTP_DRAFT_VOCAB", path.c_str(), 1);
+#ifndef USE_ROCM
+        if (FastllmCudaMarlinNVFP4Supported(64, width)) {
+            // Use a non-contiguous, reordered shortlist. Compare against a test-only
+            // full conversion before Marlin is allowed to repack the draft.
+            std::vector<int32_t> selected(64);
+            for (int i = 0; i < 64; ++i) selected[i] = (37 * i + 5) % vocab;
+            write(selected);
+            Qwen4ExpModel quantized;
+            quantized.weight.AddEmptyGGMLWeight("lm_head.weight", {vocab, width}, DATA_GGUF_FORMAT, type);
+            auto &target = quantized.weight["lm_head.weight"];
+            target.Allocate();
+            std::memcpy(target.cpuData, tensor.bytes.data(), tensor.bytes.size());
+            target.ToDevice(CUDA, std::vector<int>{0});
+            auto *targetPtr = target.cudaData;
+            setenv("FASTLLM_DRAFT_QUANT", "nvfp4_head", 1);
+            quantized.PrepareMtpDraftSubsetHead();
+            unsetenv("FASTLLM_DRAFT_QUANT");
+            auto &draft = quantized.mtpDraftSubsetHead;
+            Check(draft.dataType == NVFP4_BLOCK_16 && draft.dims == std::vector<int>({64, width}) &&
+                  !draft.cpuData && !quantized.mtpDraftLmHeadWeight.cudaData &&
+                  quantized.mtpDraftSubsetIds == std::vector<int>(selected.begin(), selected.end()),
+                  "expected a single NVFP4 draft shortlist");
+            Data reference;
+            Check(FastllmCudaQuantizeLinearWeightNVFP4Block16(head, reference), "reference quantization failed");
+            std::vector<uint8_t> ref(reference.GetBytes()), rows(draft.GetBytes());
+            FastllmCudaCopyFromDeviceToHost(ref.data(), reference.cudaData, ref.size());
+            FastllmCudaCopyFromDeviceToHost(rows.data(), draft.cudaData, rows.size());
+            const size_t stride = ref.size() / vocab;
+            Check(rows.size() == selected.size() * stride && draft.scales == reference.scales, "wrong draft layout");
+            for (size_t i = 0; i < selected.size(); ++i)
+                Check(!std::memcmp(rows.data() + i * stride, ref.data() + selected[i] * stride, stride),
+                      "NVFP4 draft rows do not match token IDs");
+            std::vector<uint8_t> preserved(target.GetBytes());
+            FastllmCudaCopyFromDeviceToHost(preserved.data(), target.cudaData, preserved.size());
+            Check(target.dataType == DATA_GGUF_FORMAT && target.ggmlType == type && target.cudaData == targetPtr &&
+                  !target.IsRepacked && preserved == tensor.bytes, "NVFP4 draft modified verification weights");
+        }
+#endif
+        write(ids);
         model.PrepareMtpDraftSubsetHead();
         Check(model.mtpDraftSubsetIds == std::vector<int>(ids.begin(), ids.end()), "draft vocabulary map changed");
         std::vector<uint8_t> copied(model.mtpDraftSubsetHead.GetBytes()), original(head.GetBytes());
@@ -1185,7 +1224,7 @@ struct Qwen4GGUFTestAccess {
         Check(std::abs(q[padded] - std::log(sum)) < 1e-5 &&
               std::abs(q[padded + 1] - std::exp(2 * scores.back()) / sum) < 1e-5,
               "wrong draft subset normalizer or peak probability");
-        for (const auto &invalid : {std::vector<int32_t>{3,3}, std::vector<int32_t>{-1}, std::vector<int32_t>{64}}) {
+        for (const auto &invalid : {std::vector<int32_t>{3,3}, std::vector<int32_t>{-1}, std::vector<int32_t>{vocab}}) {
             write(invalid); model.mtpDraftSubsetAttempted = false;
             bool rejected = false;
             try { model.PrepareMtpDraftSubsetHead(); } catch (const std::runtime_error &) { rejected = true; }

@@ -3309,11 +3309,29 @@ namespace fastllm {
         }
         const size_t rowBytes = ggml_row_size(static_cast<ggml_type>(head.ggmlType), head.dims[1]);
         require(head.GetBytes() == rowBytes * head.dims[0], "MTP head row layout mismatch.");
-        // Preserve the target head and its quantization exactly. This one-time
-        // copy selects vocabulary rows; verification still uses the full head.
+        // Requantize only the selected draft rows, before the first verifier
+        // can repack the target in place. Never materialize a second shortlist.
+        bool nvfp4 = false;
+#ifndef USE_ROCM
+        const char *quant = std::getenv("FASTLLM_DRAFT_QUANT");
+        if (!prepareTp && head.dataDeviceIds.size() == 1 && quant &&
+            (!std::strcmp(quant, "nvfp4_head") || !std::strcmp(quant, "nvfp4"))) {
+            Qwen4CudaDeviceGuard guard(head.dataDeviceIds);
+            if (FastllmCudaMarlinNVFP4Supported(int(ids.size()), head.dims[1])) {
+                nvfp4 = FastllmCudaQuantizeLinearWeightNVFP4Block16Rows(head, mtpDraftSubsetHead, ids);
+                if (!nvfp4) {
+                    // A failed conversion can leave an empty CUDA destination.
+                    mtpDraftSubsetHead.FreeSpace();
+                    mtpDraftSubsetHead.dataDevice = CPU;
+                    mtpDraftSubsetHead.dataDeviceIds.clear();
+                    mtpDraftSubsetHead.blockK = mtpDraftSubsetHead.blockM = -1;
+                }
+            }
+        }
+#endif
         std::vector<uint8_t> source;
         const uint8_t *canonical = head.cpuData;
-        if (!canonical) {
+        if (!nvfp4 && !canonical) {
             source.resize(head.GetBytes());
             FastllmCudaCopyFromDeviceToHost(source.data(), head.cudaData, source.size());
             canonical = source.data();
@@ -3321,18 +3339,20 @@ namespace fastllm {
         auto prepare = [&](Qwen4ExpModel &model, int first, int end,
                            const std::vector<int> &devices) {
             auto &subset = model.mtpDraftSubsetHead;
-            subset.dataType = DATA_GGUF_FORMAT;
-            subset.ggmlType = head.ggmlType;
-            subset.isGGUFData = true;
-            subset.Resize({end - first, head.dims[1]});
-            subset.Allocate(false);
-            for (int row = first; row < end; ++row)
-                std::memcpy(subset.cpuData + size_t(row - first) * rowBytes,
-                    canonical + size_t(ids[row]) * rowBytes, rowBytes);
-            subset.name = head.name + ".mtp_draft_subset";
+            if (!nvfp4) {
+                subset.dataType = DATA_GGUF_FORMAT;
+                subset.ggmlType = head.ggmlType;
+                subset.isGGUFData = true;
+                subset.Resize({end - first, head.dims[1]});
+                subset.Allocate(false);
+                for (int row = first; row < end; ++row)
+                    std::memcpy(subset.cpuData + size_t(row - first) * rowBytes,
+                        canonical + size_t(ids[row]) * rowBytes, rowBytes);
+            }
+            subset.name = "lm_head.weight.mtp_draft_subset";
             subset.weightType = WeightType::LINEAR;
             subset.isModelWeight = true;
-            subset.ToDevice(CUDA, devices);
+            if (!nvfp4) subset.ToDevice(CUDA, devices);
             model.mtpDraftSubsetIds.assign(ids.begin() + first, ids.begin() + end);
             model.mtpDraftSubsetOffset = first;
             model.mtpDraftSubsetAttempted = true;
@@ -3365,8 +3385,9 @@ namespace fastllm {
             prepare(*this, 0, ids.size(), head.dataDeviceIds);
         }
         mtpDraftSubsetAttempted = true;
-        std::fprintf(stderr, "[Qwen4-Exp MTP] draft vocabulary %zu/%d, %.2f MiB total, %zu rank(s); full target head retained.\n",
-            ids.size(), head.dims[0], ids.size() * rowBytes / 1048576.0,
+        const size_t bytesUsed = nvfp4 ? mtpDraftSubsetHead.GetBytes() : ids.size() * rowBytes;
+        std::fprintf(stderr, "[Qwen4-Exp MTP] draft vocabulary %zu/%d, %s, %.2f MiB total, %zu rank(s); full target head retained.\n",
+            ids.size(), head.dims[0], nvfp4 ? "NVFP4" : "GGUF", bytesUsed / 1048576.0,
             prepareTp ? threadTpState->ranks.size() : size_t(1));
 #endif
     }
@@ -3439,7 +3460,8 @@ namespace fastllm {
 #endif
         Data halfInput, projected;
         Data *input = &hidden;
-        if (!useSubset && mtpDraftLmHeadReady && hidden.dataType == FLOAT32) {
+        if ((useSubset && head.dataType == NVFP4_BLOCK_16 && hidden.dataType != FLOAT16) ||
+            (!useSubset && mtpDraftLmHeadReady && hidden.dataType == FLOAT32)) {
             ToDataType(hidden, halfInput, FLOAT16);
             input = &halfInput;
         }

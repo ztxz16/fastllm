@@ -1078,6 +1078,15 @@ static float *MarlinReductionWorkspace(int device, int sms) {
 
 }  // namespace
 
+bool fastllm_sm75::TryNvfp4DraftHead(const half *input, const uint32_t *weight,
+                                    const uint8_t *scales, const float *globalScale,
+                                    half *output, int rows, int columns, int inner) {
+    // A wide shortlist already supplies enough N tiles. Avoid a split-K reduction.
+    if (rows < 1 || rows > 8 || inner != 2048 || columns < 65536 || columns % 64 ||
+        (uintptr_t(input) & 15) || (uintptr_t(weight) & 15) || (uintptr_t(scales) & 7)) return false;
+    return LaunchSm75Nvfp4<1, 2, 1>(input, weight, scales, globalScale, output, rows, columns, inner);
+}
+
 extern "C" bool FastllmCudaMarlinNVFP4DecodeTuneEnabled(
         int size_m, int size_n, int size_k, bool swiglu) {
     if (!Sm75Nvfp4DecodeTuneShape(size_m, size_n, size_k, swiglu)) return false;

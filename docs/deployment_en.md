@@ -185,6 +185,8 @@ Qwen4 on SM70 (V100) uses fast reductions by default. To investigate greedy outp
 
 On SM75 (RTX 20 series), Qwen4 selects the reduction order per decode batch. Batches containing only sampling requests use FP32 atomic accumulation. Any greedy request (including `top_k=1`), zero temperature, or a request for logits selects fixed-order reductions for the whole batch. Floating-point rounding can change expert routing and generated tokens. Set `FASTLLM_SM75_STRICT_REDUCTION=1` before startup to force fixed order, or `0` to force atomics. Unset it or use `auto` for automatic selection. This setting applies to supported GGUF MoE, local HyperMix, and PLE decode kernels.
 
+Single-GPU Qwen4 MTP keeps the original Q6_K or Q8_0 encoding for draft rows selected by `FASTLLM_MTP_DRAFT_VOCAB`. On supported CUDA devices, set `FASTLLM_DRAFT_QUANT=nvfp4_head` or `nvfp4` to convert those rows to NVFP4. Only one draft shortlist is stored. Target verification keeps the original weights and full vocabulary. Conversion can change draft acceptance.
+
 Qwen3.5 MTP and DFlash drafts support the following settings. Compatible paths use NVFP4 by default once the corresponding draft algorithm is enabled. Environment variables can override these defaults before startup:
 
 | Environment variable | Default | Description |

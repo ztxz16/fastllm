@@ -9,6 +9,7 @@
  */
 
 #include "fastllm-cuda.cuh"
+#include "sm75-linear.cuh"
 #include "devices/cuda/fastllm-dflash-graph.h"
 #include "devices/cuda/fastllm-nvfp4-prefill.h"
 #include "devices/cuda/fastllm-cuda-nvfp4-fused.h"
@@ -540,7 +541,10 @@ extern "C" bool FastllmCudaTryMarlinHalfMatMulFloatNVFP4Block16(
             FastllmCudaFree(paddedOutput);
         }
     };
-    bool ok = FastllmCudaMarlinHalfNVFP4Gemm(
+    const bool draftHead = k == packedN && k >= 65536 && weight.name == "lm_head.weight.mtp_draft_subset" &&
+        sms == 68 && Nvfp4MarlinRuntimeArch() == 75 &&
+        fastllm_sm75::TryNvfp4DraftHead(cudaInput, marlinWeight, marlinScales, globalScale, cudaOutput, n, k, m);
+    bool ok = draftHead || FastllmCudaMarlinHalfNVFP4Gemm(
         cudaInput, marlinWeight, marlinScales, globalScale,
         packedN != k ? paddedOutput : cudaOutput,
         n, packedN, m, workspace, cTmp);

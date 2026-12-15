@@ -5,6 +5,9 @@
 
 namespace fastllm_sm75 {
 
+bool TryNvfp4DraftHead(const half *input, const uint32_t *weight, const uint8_t *scales,
+                       const float *globalScale, half *output, int rows, int columns, int inner);
+
 // Every split writes its own FP32 plane. Reducing in split order makes replay
 // independent of CTA scheduling. The capture pool owns captured addresses.
 class SplitPartials {
