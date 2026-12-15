@@ -26,6 +26,7 @@
 #include "qwen4-hc-repack-sm75.cuh"
 #include "../sm75-weight-layout.cuh"
 #include "gguf.h"
+#include "../linear/qwen4-projection-sm70.cuh"
 #include "../linear/fastllm-fp8-float-tile.cuh"
 
 #include <cuda_bf16.h>
@@ -5274,6 +5275,21 @@ __device__ __forceinline__ const uint4 *HyperUpRow(
     const int row = first + ((lane >> 2) & 3) * 2048 + bid * 32 + (lane & 3) + ((lane & 16) >> 2);
     return w + row * 32 + (warp & 7) * 4;
 }
+
+// fp8_decode_quad carries a 2^-8 factor. Apply the inverse once per
+// 128-element quantization block, after accumulating the MMA results.
+__device__ __forceinline__ void Sm70AccumulateFp8(float (&acc)[8], uint4 a, uint2 b) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 700
+    half2 decoded[4];
+    fp8sm70::fp8_decode_quad(b.x, decoded[0], decoded[1]);
+    fp8sm70::fp8_decode_quad(b.y, decoded[2], decoded[3]);
+    uint4 w;
+    memcpy(&w, decoded, sizeof(w));
+    fp16_mma884::Mma884(acc, a.x, a.y, w.x, w.y);
+    fp16_mma884::Mma884(acc, a.z, a.w, w.z, w.w);
+#endif
+}
+
 // Each warp handles 64, 128 or 256 columns for TP4, TP2 or TP1.
 template<typename Phase>
 __device__ __forceinline__ void Sm70HyperMixOutProj(
@@ -7302,6 +7318,36 @@ bool CanFuseDecodeHyperMix(int deviceId, DataType activation, int rows, int hcCo
     return true;
 }
 
+// Only reorder owning matrices during graph preparation. The FP8 codes and scales are unchanged.
+// Ineligible shapes and low-memory loads retain the row-major implementation.
+static void PrepareSm70Projection(const Data &w, int device, int width) {
+    if (w.IsRepacked || !w.isModelWeight || w.isFake || w.cudaDataBorrowed || w.cudaWorkspace || w.isGGUFData ||
+        w.dims.size() != 2 || w.dims[0] % 128 || w.extraCudaData.size() > 2 ||
+        !fp8_fused::ValidBlock128Fp8RowMajor(w, device, width, w.dims[0]) ||
+        !Sm70GraphLayouts(device) || FastllmCudaGraphIsCapturingFast()) return;
+    const auto stream = cudaStreamPerThread;
+    cudaStreamCaptureStatus cap;
+    if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) return;
+
+    const size_t bytes = w.GetBytes();
+    void *tmp = nullptr;
+    if (cudaMalloc(&tmp, bytes) != cudaSuccess) {
+        cudaGetLastError();
+        return;
+    }
+    std::unique_ptr<void, decltype(&cudaFree)> scratch(tmp, cudaFree);
+    auto &registry = sm75::Layouts();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    if (registry.packed.count(w.cudaData)) return;
+    ReorderProjection<true>(w.cudaData, tmp, bytes, width, stream);
+    if (cudaGetLastError() != cudaSuccess ||
+        cudaMemcpyAsync(w.cudaData, tmp, bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess)
+        throw std::runtime_error("Failed to pack SM70 FP8 projection");
+    registry.packed.emplace(w.cudaData, sm75::Layout::Fp8Projection);
+    const_cast<Data &>(w).IsRepacked = true;
+}
+
 static bool CanDeferSm7xOutputProjection(const Data &w, int deviceId, int rows, bool needsPeer) {
     if (w.dataType == FLOAT16) return true;
     bool marlin = false;
@@ -8090,12 +8136,17 @@ __global__ void __launch_bounds__(256) Qwen4Sm75SmallMultiLinearKernel(
     }
 }
 
-template <typename InT, typename OutT, bool FullTile, bool GdnConv = false>
+struct Sm70Fp8Projection {
+    const uint8_t *codes;
+    const float *scales;
+    bool tiled;
+};
+
+template <typename InT, typename OutT, bool FullTile, bool GdnConv = false, typename Weight = const half *>
 __global__ __launch_bounds__(128, 8)
 void Qwen4Sm70MultiLinear4Kernel(
         const InT * __restrict__ input,
-        const half * __restrict__ w0, const half * __restrict__ w1,
-        const half * __restrict__ w2, const half * __restrict__ w3,
+        Weight w0, Weight w1, Weight w2, Weight w3,
         OutT * __restrict__ o0, OutT * __restrict__ o1,
         OutT * __restrict__ o2, OutT * __restrict__ o3,
         int c1, int c2, int c3,
@@ -8119,7 +8170,7 @@ void Qwen4Sm70MultiLinear4Kernel(
     const int rLane = (lane & 3) | ((lane & 16) >> 2);
 
     const int globalColBase = blockIdx.x * 8;
-    const half * __restrict__ wBase = w0;
+    Weight wBase = w0;
     OutT * __restrict__ outPtr = o0;
     int localColBase = globalColBase;
     int outWidth = n0;
@@ -8131,41 +8182,75 @@ void Qwen4Sm70MultiLinear4Kernel(
         wBase = w1; outPtr = o1; localColBase = globalColBase - c1; outWidth = n1;
     }
 
-    const half * __restrict__ wRow = wBase + size_t(localColBase + rLane) * K;
     const bool validRow = (rLane < rows);
     const InT * __restrict__ xRow = validRow ? (input + size_t(rLane) * K) : nullptr;
-
-    const int totalSteps = K >> 5;
-    const int perWarp = totalSteps >> 2;
-    const int rem = totalSteps & 3;
-    const int sBegin = kWarp * perWarp + (kWarp < rem ? kWarp : rem);
-    const int sEnd = sBegin + perWarp + (kWarp < rem ? 1 : 0);
-
     float acc[8] = {};
-    int s = sBegin;
-    constexpr int unrollPairs = FullTile ? 4 : 1;
-#pragma unroll unrollPairs
-    for (; s + 1 < sEnd; s += 2) {
-        const int kOff0 = (s << 5) + (qp << 3);
-        const uint4 wv0 = loadWeight(reinterpret_cast<const uint4 *>(wRow + kOff0));
-        const uint4 wv1 = loadWeight(reinterpret_cast<const uint4 *>(wRow + kOff0 + 32));
-        uint4 a0 = make_uint4(0, 0, 0, 0), a1 = make_uint4(0, 0, 0, 0);
-        if (validRow) {
-            a0 = MultiLinLoadA8(xRow + kOff0);
-            a1 = MultiLinLoadA8(xRow + kOff0 + 32);
+    if constexpr (std::is_same_v<Weight, Sm70Fp8Projection>) {
+        // Each warp covers four independent K blocks. Keep the four
+        // quad-pairs on the same output tile and reduce them below.
+        const auto *w = wBase.codes + localColBase * 2048;
+        const auto *packed = reinterpret_cast<const uint4 *>(w) + tid;
+        const int start = kWarp * 512 + qp * 8;
+        const auto *x = validRow ? xRow + start : nullptr;
+        const float4 sc = __ldg(reinterpret_cast<const float4 *>(wBase.scales) +
+                                (localColBase / 128) * 4 + kWarp);
+        const float factors[] = {sc.x, sc.y, sc.z, sc.w};
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            float partial[8] = {};
+#pragma unroll
+            for (int slice = 0; slice < 2; ++slice) {
+                const int step = g * 2 + slice;
+                const int off = step * 64;
+                uint4 b;
+                if (wBase.tiled) {
+                    b = LoadGlobalCsU4(packed + step * 128);
+                } else {
+                    const auto *p = reinterpret_cast<const uint2 *>(w + rLane * 2048 + start + off);
+                    const uint2 lo = __ldcs(p), hi = __ldcs(p + 4);
+                    b = make_uint4(lo.x, lo.y, hi.x, hi.y);
+                }
+                const uint4 a0 = validRow ? MultiLinLoadA8(x + off) : uint4{};
+                const uint4 a1 = validRow ? MultiLinLoadA8(x + off + 32) : uint4{};
+                Sm70AccumulateFp8(partial, a0, make_uint2(b.x, b.y));
+                Sm70AccumulateFp8(partial, a1, make_uint2(b.z, b.w));
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[i] = fmaf(partial[i], factors[g] * 256.f, acc[i]);
         }
-        fp16_mma884::Mma884(acc, a0.x, a0.y, wv0.x, wv0.y);
-        fp16_mma884::Mma884(acc, a0.z, a0.w, wv0.z, wv0.w);
-        fp16_mma884::Mma884(acc, a1.x, a1.y, wv1.x, wv1.y);
-        fp16_mma884::Mma884(acc, a1.z, a1.w, wv1.z, wv1.w);
-    }
-    for (; s < sEnd; ++s) {
-        const int kOff = (s << 5) + (qp << 3);
-        const uint4 wv = loadWeight(reinterpret_cast<const uint4 *>(wRow + kOff));
-        uint4 a = make_uint4(0, 0, 0, 0);
-        if (validRow) a = MultiLinLoadA8(xRow + kOff);
-        fp16_mma884::Mma884(acc, a.x, a.y, wv.x, wv.y);
-        fp16_mma884::Mma884(acc, a.z, a.w, wv.z, wv.w);
+    } else {
+        const half * __restrict__ wRow = wBase + size_t(localColBase + rLane) * K;
+        const int totalSteps = K >> 5;
+        const int perWarp = totalSteps >> 2;
+        const int rem = totalSteps & 3;
+        const int sBegin = kWarp * perWarp + (kWarp < rem ? kWarp : rem);
+        const int sEnd = sBegin + perWarp + (kWarp < rem ? 1 : 0);
+
+        int s = sBegin;
+        constexpr int unrollPairs = FullTile ? 4 : 1;
+#pragma unroll unrollPairs
+        for (; s + 1 < sEnd; s += 2) {
+            const int kOff0 = (s << 5) + (qp << 3);
+            const uint4 wv0 = loadWeight(reinterpret_cast<const uint4 *>(wRow + kOff0));
+            const uint4 wv1 = loadWeight(reinterpret_cast<const uint4 *>(wRow + kOff0 + 32));
+            uint4 a0 = make_uint4(0, 0, 0, 0), a1 = make_uint4(0, 0, 0, 0);
+            if (validRow) {
+                a0 = MultiLinLoadA8(xRow + kOff0);
+                a1 = MultiLinLoadA8(xRow + kOff0 + 32);
+            }
+            fp16_mma884::Mma884(acc, a0.x, a0.y, wv0.x, wv0.y);
+            fp16_mma884::Mma884(acc, a0.z, a0.w, wv0.z, wv0.w);
+            fp16_mma884::Mma884(acc, a1.x, a1.y, wv1.x, wv1.y);
+            fp16_mma884::Mma884(acc, a1.z, a1.w, wv1.z, wv1.w);
+        }
+        for (; s < sEnd; ++s) {
+            const int kOff = (s << 5) + (qp << 3);
+            const uint4 wv = loadWeight(reinterpret_cast<const uint4 *>(wRow + kOff));
+            uint4 a = make_uint4(0, 0, 0, 0);
+            if (validRow) a = MultiLinLoadA8(xRow + kOff);
+            fp16_mma884::Mma884(acc, a.x, a.y, wv.x, wv.y);
+            fp16_mma884::Mma884(acc, a.z, a.w, wv.z, wv.w);
+        }
     }
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -9238,9 +9323,9 @@ bool TryFusedDecodeProjections(
         int count, const void *convSpec, const float *convWeight, int width) {
     if (convSpec && (!convWeight || width != 8 || count != 4 || (uintptr_t(convWeight) & 15))) return false;
     if (!weights || !outputs || count < 2 || count > 4) return false;
-    const bool fp8Qsa = !convSpec && count == 4 && weights[0] && weights[0]->dataType == FP8_E4M3;
+    const bool fp8Group = !convSpec && count == 4 && weights[0] && weights[0]->dataType == FP8_E4M3;
     const int arch = FastllmCudaRuntimeArch();
-    if (!fp8Qsa && !DecodeFusion::Current().hasLocalKernels()) return false;
+    if (!fp8Group && !DecodeFusion::Current().hasLocalKernels()) return false;
     const bool ple = !convSpec && count == 2 && input.dataType == FLOAT32 &&
         arch == 89 && input.dims == std::vector<int>({1, 8, 2048});
     if (input.dataDevice != CUDA || (!ple && input.dataType != FLOAT16) || !input.cudaData ||
@@ -9254,7 +9339,8 @@ bool TryFusedDecodeProjections(
     const uint64_t totalElems = input.Count(0);
     const uint64_t rows64 = totalElems / K;
     if (rows64 == 0 || totalElems != rows64 * K || (convSpec && rows64 % width != 0)) return false;
-    if (fp8Qsa) {
+    const bool sm70Fp8 = fp8Group && arch == 70 && K == 2048 && rows64 <= 8;
+    if (fp8Group && !sm70Fp8) {
         if (rows64 > 32) return false;
         // Projection helpers lazily bind the weight scales to this device.
         Data *matrices[4];
@@ -9265,20 +9351,33 @@ bool TryFusedDecodeProjections(
     const int rows = int(rows64);
     const int device = input.dataDeviceIds.empty() ? FastllmCudaGetDevice() : input.dataDeviceIds[0];
 
+    FastllmVoltaTaggedPeerTransport peers{};
+    const bool prepareLocal = sm70Fp8 && FastllmCudaGraphPreparationActive() &&
+                              !FastllmGetVoltaTaggedPeerTransport(device, peers);
+    Sm70Fp8Projection fp8Weights[4]{};
     const half *wPtrs[4] = {nullptr, nullptr, nullptr, nullptr};
     int widths[4] = {0, 0, 0, 0};
     int colOffsets[5] = {0, 0, 0, 0, 0};
     int colOffset = 0;
     for (int i = 0; i < count; ++i) {
         const Data *w = weights[i];
-        if (!w || !outputs[i] || w->dataDevice != CUDA || w->dataType != FLOAT16 ||
+        if (!w || !outputs[i] || w->dataDevice != CUDA || w->dataType != (sm70Fp8 ? FP8_E4M3 : FLOAT16) ||
             !w->cudaData || w->multiDeviceData || w->dims.size() != 2 ||
             w->dims[1] != K || w->dims[0] <= 0 || (w->dims[0] % 8) != 0 ||
             (reinterpret_cast<uintptr_t>(w->cudaData) & 15) != 0 ||
             (!w->dataDeviceIds.empty() && w->dataDeviceIds[0] != device)) {
             return false;
         }
-        wPtrs[i] = static_cast<const half *>(w->cudaData);
+        if (sm70Fp8) {
+            if (prepareLocal) PrepareSm70Projection(*w, device, K);
+            const bool tiled = FastllmCudaIsTiledProjection(*w);
+            if (!tiled && !fp8_fused::ValidBlock128Fp8RowMajor(*w, device, K, w->dims[0])) return false;
+            const auto *scales = FastllmCudaBlockFp8Scales(const_cast<Data &>(*w));
+            if (!scales) return false;
+            fp8Weights[i] = {static_cast<const uint8_t *>(w->cudaData), scales, tiled};
+        } else {
+            wPtrs[i] = static_cast<const half *>(w->cudaData);
+        }
         widths[i] = w->dims[0];
         colOffsets[i] = colOffset;
         colOffset += w->dims[0];
@@ -9346,20 +9445,23 @@ bool TryFusedDecodeProjections(
         }
         return cudaGetLastError() == cudaSuccess;
     }
-    auto launch = [&](auto full, auto conv) {
+    auto launch = [&](auto full, auto conv, const auto &matrices) {
         Qwen4Sm70MultiLinear4Kernel<half, half, decltype(full)::value, decltype(conv)::value>
             <<<totalTiles8, 128, 0, cudaStreamPerThread>>>(
             static_cast<const half *>(input.cudaData),
-            wPtrs[0], wPtrs[1], wPtrs[2], wPtrs[3],
+            matrices[0], matrices[1], matrices[2], matrices[3],
             oPtrs[0], oPtrs[1], oPtrs[2], oPtrs[3],
             colOffsets[1], colOffsets[2], colOffsets[3],
             widths[0], widths[1], widths[2], widths[3],
             rows, K, convWeight,
             static_cast<const Sm70BatchConv1DItem *>(convSpec));
     };
-    if (convSpec) launch(std::true_type{}, std::true_type{});
-    else if (rows == 8 && K == 2048 && FastllmCudaRuntimeArch() == 75) launch(std::true_type{}, std::false_type{});
-    else launch(std::false_type{}, std::false_type{});
+    if (sm70Fp8) {
+        if (rows == 8) launch(std::true_type{}, std::false_type{}, fp8Weights);
+        else launch(std::false_type{}, std::false_type{}, fp8Weights);
+    } else if (convSpec) launch(std::true_type{}, std::true_type{}, wPtrs);
+    else if (rows == 8 && K == 2048 && arch == 75) launch(std::true_type{}, std::false_type{}, wPtrs);
+    else launch(std::false_type{}, std::false_type{}, wPtrs);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -13920,11 +14022,16 @@ void PreparePeerProjectionWeights(
         const Data *const *weights,
         int count) {
     if (!weights || count < 1 || count > 4) return;
+    const bool volta = FastllmCudaRuntimeArch() == 70;
     for (int i = 0; i < count; ++i) {
         const auto *w = weights[i];
         if (w && w->dataType == FP8_E4M3 && w->dataDevice == CUDA && w->cudaData &&
-            w->dataDeviceIds == std::vector<int>{deviceId} && !w->scales.empty())
+            w->dataDeviceIds == std::vector<int>{deviceId} && !w->scales.empty()) {
+            if (volta && Sm70PeerLayouts(deviceId)) {
+                if (count == 4) PrepareSm70Projection(*w, deviceId, 2048);
+            }
             FastllmCudaBlockFp8Scales(const_cast<Data &>(*w));
+        }
     }
 }
 
