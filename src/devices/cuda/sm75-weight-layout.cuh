@@ -8,7 +8,7 @@ namespace fastllm::sm75 {
 
 // Only metadata lives here. CUDA addresses can be recycled across model loads.
 // Retire the entry together with the owning allocation, including on device moves.
-enum class Layout { Plain, Dense, HcDown, HcUp, ExpertGateUp, ExpertDown };
+enum class Layout { Plain, Dense, HcDown, HcUp, ExpertGateUp, ExpertDown, Fp8Projection };
 struct LayoutRegistry {
     std::mutex mutex;
     std::unordered_map<const void *, Layout> packed;

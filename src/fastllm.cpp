@@ -74,9 +74,22 @@ namespace py = pybind11;
 #endif
 
 namespace fastllm {
-    static inline void RestoreCudaHead(Data &tensor) {
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+    static inline void ReleaseCudaWeightLayout(Data &tensor) {
+        if (!tensor.isModelWeight || !tensor.cudaData || tensor.isFake || tensor.cudaDataBorrowed) return;
+        if (tensor.dataType == FLOAT16 || tensor.dataType == DATA_GGUF_FORMAT) {
+            FastllmCudaReleasePackedHalfWeights(&tensor);
+        } else if (tensor.dataType == FP8_E4M3 && tensor.IsRepacked) {
+            FastllmCudaReleaseTiledProjection(tensor, false);
+        }
+    }
+#endif
+
+    static inline void RestoreCudaWeight(Data &tensor) {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         if (tensor.cudaHeadStorage && !tensor.isFake) qwen4::RestoreCompactHead(tensor);
+        if (tensor.dataType == FP8_E4M3 && tensor.IsRepacked && !tensor.isFake && !tensor.cudaDataBorrowed)
+            FastllmCudaReleaseTiledProjection(tensor, true);
 #endif
     }
 
@@ -1231,6 +1244,8 @@ namespace fastllm {
         }
         AssertInFastLLM(!ori.cudaNativeNvfp4Layout, "Native NVFP4 weight views require restoring the source layout first.");
 #if defined(USE_CUDA) && !defined(USE_ROCM)
+        AssertInFastLLM(!ori.IsRepacked || !FastllmCudaIsTiledProjection(ori),
+                        "Packed FP8 projection views require a canonical copy.");
         this->cudaHeadStorage.reset();
         if (ori.cudaHeadStorage || (ori.isModelWeight && ori.dataType == FLOAT16 && ori.dataDevice == CUDA))
             qwen4::ShareHeadStorage(ori, *this);
@@ -1275,8 +1290,7 @@ namespace fastllm {
 #ifdef FASTLLM_ENABLE_CUTLASS_MXFP8_SM120
         FastllmCudaReleaseMxfp8CutlassCache(this);
 #endif
-        if (isModelWeight && (dataType == FLOAT16 || dataType == DATA_GGUF_FORMAT) && cudaData && !isFake && !cudaDataBorrowed)
-            FastllmCudaReleasePackedHalfWeights(this);
+        ReleaseCudaWeightLayout(*this);
         if (!this->isFake && this->extraCudaData.size() >= 7)
             FastllmCudaReleaseBFloat16FP8Auxiliary(*this);
         RetireCudaNvfp4ExpertTable(*this);
@@ -1401,8 +1415,14 @@ namespace fastllm {
 #ifndef USE_ROCM
             if (ori.cudaHeadStorage && qwen4::IsCompactHead(ori)) {
                 qwen4::CopyCompactHead(ori, this->cudaData);
-            } else if ((ori.dataType == DATA_GGUF_FORMAT || (ori.dataType == FLOAT16 && ori.isModelWeight)) &&
+            } else if ((ori.dataType == DATA_GGUF_FORMAT || (ori.dataType == FLOAT16 && ori.isModelWeight) ||
+                        (ori.dataType == FP8_E4M3 && ori.IsRepacked)) &&
                        FastllmCudaUnpackWeight(ori, this->cudaData)) {
+                if (ori.dataType == FP8_E4M3) {
+                    blockM = ori.blockM;
+                    blockK = ori.blockK;
+                    scales = ori.scales;
+                }
                 this->IsRepacked = false;
                 this->cudaNativeNvfp4Layout = false;
                 return;
@@ -2190,7 +2210,7 @@ namespace fastllm {
     }
 
     void Data::Resize(const std::vector<int> &dims) {
-        if (cudaHeadStorage && this->dims != dims) RestoreCudaHead(*this);
+        if ((cudaHeadStorage || IsRepacked) && this->dims != dims) RestoreCudaWeight(*this);
 #ifdef USE_CUDA
         if (this->cudaNativeNvfp4Layout && this->dims != dims) FastllmCudaRestoreNativeNvfp4(*this);
 #endif
@@ -2262,7 +2282,7 @@ namespace fastllm {
     }
 
     void Data::Reshape(const std::vector<int> &dims) {
-        if (cudaHeadStorage && this->dims != dims) RestoreCudaHead(*this);
+        if ((cudaHeadStorage || IsRepacked) && this->dims != dims) RestoreCudaWeight(*this);
         if (this->dims == dims) {
             return;
         }
@@ -2500,8 +2520,7 @@ namespace fastllm {
 #ifdef FASTLLM_ENABLE_CUTLASS_MXFP8_SM120
         FastllmCudaReleaseMxfp8CutlassCache(this);
 #endif
-        if (isModelWeight && (dataType == FLOAT16 || dataType == DATA_GGUF_FORMAT) && cudaData && !isFake && !cudaDataBorrowed)
-            FastllmCudaReleasePackedHalfWeights(this);
+        ReleaseCudaWeightLayout(*this);
         if (!this->isFake && this->extraCudaData.size() >= 7)
             FastllmCudaReleaseBFloat16FP8Auxiliary(*this);
         RetireCudaNvfp4ExpertTable(*this);
@@ -2601,7 +2620,7 @@ namespace fastllm {
     }
 
     void Data::Expansion(const std::vector<int> &dims) {
-        RestoreCudaHead(*this);
+        RestoreCudaWeight(*this);
 #ifdef USE_CUDA
         if (this->cudaNativeNvfp4Layout) FastllmCudaRestoreNativeNvfp4(*this);
 #endif
@@ -2732,8 +2751,7 @@ namespace fastllm {
 #ifdef FASTLLM_ENABLE_CUTLASS_MXFP8_SM120
         FastllmCudaReleaseMxfp8CutlassCache(this);
 #endif
-        if (isModelWeight && (dataType == FLOAT16 || dataType == DATA_GGUF_FORMAT) && cudaData && !isFake && !cudaDataBorrowed)
-            FastllmCudaReleasePackedHalfWeights(this);
+        ReleaseCudaWeightLayout(*this);
         if (!this->isFake && this->extraCudaData.size() >= 7)
             FastllmCudaReleaseBFloat16FP8Auxiliary(*this);
         RetireCudaNvfp4ExpertTable(*this);
@@ -3119,11 +3137,10 @@ namespace fastllm {
 #ifdef FASTLLM_ENABLE_CUTLASS_MXFP8_SM120
         FastllmCudaReleaseMxfp8CutlassCache(this);
 #endif
-        if (isModelWeight && (dataType == FLOAT16 || dataType == DATA_GGUF_FORMAT) && cudaData && !isFake && !cudaDataBorrowed)
-            FastllmCudaReleasePackedHalfWeights(this);
+        RestoreCudaWeight(*this);
+        ReleaseCudaWeightLayout(*this);
         if (!this->isFake && this->extraCudaData.size() >= 7)
             FastllmCudaReleaseBFloat16FP8Auxiliary(*this);
-        RestoreCudaHead(*this);
         this->cudaHeadStorage.reset();
         RetireCudaNvfp4ExpertTable(*this);
 #endif
@@ -3284,7 +3301,7 @@ namespace fastllm {
     void Data::ToCudaTemporary(const std::vector <int> &deviceIds, bool copyData, void *stream) { 
 #ifdef USE_CUDA
         AssertInFastLLM(deviceIds.size() <= 0, "ToCudaTemporary Error: can't set deviceids\n");
-        RestoreCudaHead(*this);
+        RestoreCudaWeight(*this);
         this->dataDevice = DataDevice::CUDA;
         size_t bytes = this->GetBytes();
 
@@ -3354,7 +3371,7 @@ namespace fastllm {
     void Data::FreeCudaTemporary(const std::vector <int> &deviceIds, bool copyData) {
 #ifdef USE_CUDA
         AssertInFastLLM(deviceIds.size() <= 0, "ToCudaTemporary Error: can't set deviceids\n");
-        RestoreCudaHead(*this);
+        RestoreCudaWeight(*this);
         this->dataDevice = DataDevice::CPU;
         size_t bytes = this->GetBytes();
 

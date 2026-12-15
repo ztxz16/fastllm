@@ -4,9 +4,9 @@
 #include "linear/packed-half-weights.h"
 #include "models/qwen4-hc-repack-sm75.cuh"
 #include "moe/fastllm-moe-gguf-soa-layout.cuh"
-#include "sm75-weight-layout.cuh"
+#include "linear/qwen4-projection-sm70.cuh"
 
-// Inverse of the in-place SM75 layouts. Restore the original quantized bits,
+// Inverse of the in-place CUDA weight layouts. Restore the original quantized bits,
 // including scale metadata, without dequantizing or rounding through FP16.
 namespace fastllm_gguf_soa_sm75 {
 
@@ -156,6 +156,13 @@ bool FastllmCudaUnpackWeight(const fastllm::Data &weight, void *destination) {
         const int count = gate ? 2 * moe::kDFf * moe::kNbGU : moe::kDModel * moe::kNbDown;
         if (!bytes || bytes != count * moe::SoaMoeBlockBytes(type) || (!gate && type == moe::kTypeIQ1M))
             throw std::runtime_error("Invalid SM75 expert weight");
+    } else if (layout == Layout::Fp8Projection) {
+        if (weight.dataType != fastllm::FP8_E4M3 || weight.dims.size() != 2 ||
+            (weight.dims[1] != 1024 && weight.dims[1] != 2048 && weight.dims[1] != 4096) ||
+            weight.dims[0] % 128 ||
+            bytes != size_t(weight.dims[0]) * weight.dims[1])
+            throw std::runtime_error("Invalid SM70 FP8 projection shape");
+        tileBytes = 128u * weight.dims[1];
     } else if (weight.dataType == fastllm::DATA_GGUF_FORMAT) {
         if (type != GGML_TYPE_Q8_0 || bytes != hc::HcQ8Bytes)
             throw std::runtime_error("Invalid SM75 Q8 HC weight");
@@ -165,10 +172,10 @@ bool FastllmCudaUnpackWeight(const fastllm::Data &weight, void *destination) {
 
     auto check = [](cudaError_t status) {
         if (status != cudaSuccess)
-            throw std::runtime_error(std::string("SM75 weight transfer failed: ") + cudaGetErrorString(status));
+            throw std::runtime_error(std::string("CUDA weight transfer failed: ") + cudaGetErrorString(status));
     };
     const int device = GetPointerDeviceId(weight.cudaData);
-    if (device < 0) throw std::runtime_error("Cannot determine SM75 weight device");
+    if (device < 0) throw std::runtime_error("Cannot determine CUDA weight device");
     fastllm::CudaDeviceScope scope({device});
     cudaStream_t stream = cudaStreamPerThread;
     cudaStreamCaptureStatus capture;
@@ -206,6 +213,8 @@ bool FastllmCudaUnpackWeight(const fastllm::Data &weight, void *destination) {
                 case moe::kTypeQ4K: moe::LaunchRestoreExpert<moe::kTypeQ4K>(gate, src, dst, stream); break;
                 default: throw std::runtime_error("Unknown SM75 expert layout");
             }
+        } else if (layout == Layout::Fp8Projection) {
+            hc::ReorderProjection<false>(src, dst, len, weight.dims[1], stream);
         } else if (weight.dataType == fastllm::DATA_GGUF_FORMAT) {
             hc::LaunchSm75HcQ8Unpack(layout == Layout::HcUp, src, dst, false, stream);
         } else {
