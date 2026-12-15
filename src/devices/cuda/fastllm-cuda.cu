@@ -6549,6 +6549,15 @@ retryPoolAllocation:
                 }
             }
         }
+        // During Volta prefill, a smaller GDN temporary can otherwise occupy
+        // the only block large enough for the next expert projection until
+        // its release event completes. Try the stream-ordered arena first.
+        const bool eager = !useAnyFittingPooledBuffer && !fastllmCudaGraphWorkspaceReserving &&
+                           !FastllmCudaGraphMemoryPoolActive();
+        if (selId >= 0 && eager && size <= bigBuffers[selId].size / 2 &&
+            FastllmCudaRuntimeArch() == 70) {
+            if (void *slice = fastllm::TryAllocatePrefillTemporary(id, size)) return allocationSucceeded(slice);
+        }
         if (selId != -1) {
             bigBuffers[selId].busy = true;
             FastllmCudaGraphPoolAfterAllocLocked(
@@ -6598,7 +6607,7 @@ retryPoolAllocation:
             FastllmCudaSetThreadError();
             return nullptr;
         }
-        if (!sharingScratch && !frozen && !fastllmCudaGraphWorkspaceReserving && !FastllmCudaGraphMemoryPoolActive()) {
+        if (eager) {
             if (void *slice = fastllm::TryAllocatePrefillTemporary(id, size)) return allocationSucceeded(slice);
         }
         state = FastllmCudaCheckedMallocRaw(&ret, size, __FILE__, __LINE__);

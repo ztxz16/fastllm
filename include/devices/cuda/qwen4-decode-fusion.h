@@ -36,7 +36,7 @@ public:
     bool peerPrepack(int rows, int hidden) const {
         return peerTransport() && rows > 0 && rows <= 8 && hidden == 2048;
     }
-    bool privateGraphTemps() const { return arch == 89 || arch == 120; }
+    bool privateGraphTemps() const { return arch == 70 || arch == 89 || arch == 120; }
     bool fusedDraftGraph(int rows, int heads, int kvHeads, int convKernel) const {
         return arch == 89 && rows == 8 && heads == 16 && kvHeads == 2 && convKernel == 2;
     }
