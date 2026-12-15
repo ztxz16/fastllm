@@ -7794,7 +7794,7 @@ static bool Qwen4RunProjectedMix(const fastllm::Data *scales, const fastllm::Dat
         fastllm::Data &output, int groups) {
     if (upWeight.dataDevice == fastllm::DataDevice::CUDA && upWeight.dataType == fastllm::DataType::FLOAT16 &&
         upWeight.cudaData && upWeight.dataDeviceIds.size() == 1 &&
-        fastllm::qwen4::GetSm75HcFp16Kind(upWeight.cudaData, upWeight.dataDeviceIds[0]) != fastllm::qwen4::Sm75HcFp16Kind::None) {
+        fastllm::qwen4::GetSm75HcKind(upWeight.cudaData, upWeight.dataDeviceIds[0]) != fastllm::qwen4::Sm75HcKind::None) {
         fastllm::Data unpackedUp;
         if (!fastllm::qwen4::UnpackSm75HcFp16Weight(upWeight, unpackedUp, upWeight.dataDeviceIds[0], cudaStreamPerThread)) {
             return false;
@@ -8300,7 +8300,7 @@ static bool Qwen4HyperProjectReference(
         fastllm::Data &injection, int groups) {
     if (downWeight.dataDevice == fastllm::DataDevice::CUDA && downWeight.dataType == fastllm::DataType::FLOAT16 &&
         downWeight.cudaData && downWeight.dataDeviceIds.size() == 1 &&
-        fastllm::qwen4::GetSm75HcFp16Kind(downWeight.cudaData, downWeight.dataDeviceIds[0]) != fastllm::qwen4::Sm75HcFp16Kind::None) {
+        fastllm::qwen4::GetSm75HcKind(downWeight.cudaData, downWeight.dataDeviceIds[0]) != fastllm::qwen4::Sm75HcKind::None) {
         fastllm::Data unpackedDown;
         if (!fastllm::qwen4::UnpackSm75HcFp16Weight(downWeight, unpackedDown, downWeight.dataDeviceIds[0], cudaStreamPerThread)) {
             return false;
@@ -9132,7 +9132,7 @@ bool FastllmCudaQwen4HyperProject(const fastllm::Data &input,fastllm::Data &down
     using namespace fastllm;
     if (downWeight.dataDevice == CUDA && downWeight.dataType == FLOAT16 &&
         downWeight.cudaData && downWeight.dataDeviceIds.size() == 1 &&
-        qwen4::GetSm75HcFp16Kind(downWeight.cudaData, downWeight.dataDeviceIds[0]) != qwen4::Sm75HcFp16Kind::None) {
+        qwen4::GetSm75HcKind(downWeight.cudaData, downWeight.dataDeviceIds[0]) != qwen4::Sm75HcKind::None) {
         Data unpackedDown;
         if (!qwen4::UnpackSm75HcFp16Weight(downWeight, unpackedDown, downWeight.dataDeviceIds[0], cudaStreamPerThread)) {
             return false;

@@ -2,8 +2,10 @@
 #include "fastllm.h"
 #include "parallel/prefill_combine.h"
 struct FastllmCudaQwen4QSARequest;
+namespace fastllm { struct ReadGGUFTask; }
 
 namespace fastllm::qwen4 {
+void SelectPackedHyperWeights(const std::map<std::string, int> &devices, std::vector<ReadGGUFTask> &tasks);
 // Select once per decode batch. The graph cache and all three reduction
 // sites must agree, including on TP worker threads.
 class Sm75ReductionScope {

@@ -156,7 +156,10 @@ bool FastllmCudaUnpackWeight(const fastllm::Data &weight, void *destination) {
         const int count = gate ? 2 * moe::kDFf * moe::kNbGU : moe::kDModel * moe::kNbDown;
         if (!bytes || bytes != count * moe::SoaMoeBlockBytes(type) || (!gate && type == moe::kTypeIQ1M))
             throw std::runtime_error("Invalid SM75 expert weight");
-    } else if (bytes != 256u * 8192 * sizeof(half)) {
+    } else if (weight.dataType == fastllm::DATA_GGUF_FORMAT) {
+        if (type != GGML_TYPE_Q8_0 || bytes != hc::HcQ8Bytes)
+            throw std::runtime_error("Invalid SM75 Q8 HC weight");
+    } else if (weight.dataType != fastllm::FLOAT16 || bytes != hc::HcElements * sizeof(half)) {
         throw std::runtime_error("Invalid SM75 HC weight");
     }
 
@@ -203,9 +206,11 @@ bool FastllmCudaUnpackWeight(const fastllm::Data &weight, void *destination) {
                 case moe::kTypeQ4K: moe::LaunchRestoreExpert<moe::kTypeQ4K>(gate, src, dst, stream); break;
                 default: throw std::runtime_error("Unknown SM75 expert layout");
             }
+        } else if (weight.dataType == fastllm::DATA_GGUF_FORMAT) {
+            hc::LaunchSm75HcQ8Unpack(layout == Layout::HcUp, src, dst, false, stream);
         } else {
-            hc::LaunchSm75HcUnpack(layout == Layout::HcDown ? hc::Sm75HcFp16Kind::Down256x8192
-                                                           : hc::Sm75HcFp16Kind::Up8192x256, src, dst, stream);
+            hc::LaunchSm75HcUnpack(layout == Layout::HcDown ? hc::Sm75HcKind::Down256x8192
+                                                           : hc::Sm75HcKind::Up8192x256, src, dst, stream);
         }
         check(cudaGetLastError());
         if (!destination) check(cudaMemcpyAsync(src, dst, len, cudaMemcpyDeviceToDevice, stream));

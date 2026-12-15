@@ -87,6 +87,7 @@
 #ifdef USE_CUDA
 #include "devices/cuda/fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-moe-policy.h"
+#include "devices/cuda/qwen4-fusion-backend.h"
 #include "devices/cuda/fastllm-nvfp4-prefill.h"
 #include "devices/cuda/fastllm-moe-exchange.h"
 #include "devices/multicuda/fastllm-multicuda.cuh"
@@ -4570,6 +4571,11 @@ namespace fastllm {
                 AssertInFastLLM(hasInput, "Embedded Qwen4 MTP GGUF is missing its input projection.");
             }
             PrepareQwen4GGUFTasks(params, readGGUFTasks);
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            if (!isBasalt && params["qwen4exp.hyper_connection.count"].int_value() == 4 &&
+                !IsThreadTensorParallelLoadEnabled())
+                qwen4::SelectPackedHyperWeights(model->deviceMap, readGGUFTasks);
+#endif
         }
         if (inkling) {
             inkling->PrepareGGUF(readGGUFTasks);

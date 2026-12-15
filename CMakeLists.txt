@@ -1912,6 +1912,12 @@ if (UNIT_TEST)
             fastllm_add_checked_test(qwen4_draft_vocab qwen4_gguf_test
                 "PASS: draft vocabulary format=" 60 --draft-vocab)
             set_tests_properties(qwen4_draft_vocab PROPERTIES LABELS "cuda;gguf" RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
+            if (NOT CUDA_NO_TENSOR_CORE)
+                fastllm_add_checked_test(qwen4_sm75_hc qwen4_gguf_test
+                    "PASS: SM75 GGUF Q8 HC" 60 --sm75-hc)
+                set_tests_properties(qwen4_sm75_hc PROPERTIES LABELS "cuda;gguf" RUN_SERIAL TRUE
+                    SKIP_RETURN_CODE 77 ENVIRONMENT "FASTLLM_SM75_STRICT_REDUCTION=1")
+            endif()
             fastllm_add_checked_test(qwen4_remote_moe qwen4_gguf_test
                 "PASS: Qwen4 remote GPU-plan graph" 120 --remote-moe)
             set_tests_properties(qwen4_remote_moe PROPERTIES LABELS "cuda;hybrid;multi-gpu" RUN_SERIAL TRUE SKIP_RETURN_CODE 77)

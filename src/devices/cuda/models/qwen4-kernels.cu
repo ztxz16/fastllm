@@ -2,6 +2,9 @@
 #include "fastllm-cuda.cuh"
 #include "../moe/fastllm-moe-gguf-reduce.cuh"
 #include "qwen4-kernel-image.cuh"
+#ifndef USE_ROCM
+#include "qwen4-hc-repack-sm75.cuh"
+#endif
 #include "devices/cuda/fastllm-splitk-workspace.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "devices/cuda/qwen4-fusion-kernels.h"
@@ -7753,6 +7756,7 @@ namespace {
 #include "qwen4-sparse-prefill.cuh"
 #include "qwen4-sparse-prefill-bulk.cuh"
 #include "qwen4-sparse-prefill-sm75.cuh"
+#include "qwen4-hc-prefill-sm75.cuh"
 #include "qwen4-gated-sparse-prefill.cuh"
 #endif
 
@@ -9205,6 +9209,37 @@ bool TryFactoredNorm(const Data &input, const Data &block, const Data &injection
     else launch(static_cast<const __nv_bfloat16 *>(block.cudaData));
     AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen HC prefill normalization failed.");
     return true;
+}
+
+// Called after RunHyperMix has checked the shapes, layouts and output aliases.
+bool TrySm75UpMix(const Data &residual, const Data &scales, const Data &weight,
+                  const Data &lowRank, const Data &up, Data &mixed) {
+#if !defined(CUDA_NO_TENSOR_CORE)
+    const int rows = scales.dims[0];
+    if (rows < 512 || rows % 512 || mixed.dataType != FLOAT16 ||
+        lowRank.dims.back() != 256 || residual.dims.back() != 8192 ||
+        (uintptr_t(residual.cudaData) | uintptr_t(weight.cudaData) | uintptr_t(lowRank.cudaData) |
+         uintptr_t(up.cudaData) | uintptr_t(mixed.cudaData)) % 16 ||
+        FastllmCudaRuntimeArch() != 75 ||
+        GetSm75HcKind(up.cudaData, FastllmCudaGetDevice()) != Sm75HcKind::Up8192x256 ||
+        !(up.dataType == DATA_GGUF_FORMAT ? Qwen4HasKernelImage<qwen4_sm75::UpMix<true>, 75>()
+                                          : Qwen4HasKernelImage<qwen4_sm75::UpMix<false>, 75>())) return false;
+    bool arithmetic;
+    const float *table = Qwen4PromotedSigmoidTable(&arithmetic);
+    if (!table || !arithmetic) return false;
+    auto launch = [&](auto q8) {
+        qwen4_sm75::UpMix<decltype(q8)::value><<<dim3(64, rows / 64), 128, 0, cudaStreamPerThread>>>(
+            static_cast<const uint4 *>(lowRank.cudaData), static_cast<const uint4 *>(up.cudaData),
+            static_cast<const float4 *>(residual.cudaData), static_cast<const float *>(scales.cudaData),
+            static_cast<const float4 *>(weight.cudaData), table, static_cast<ushort4 *>(mixed.cudaData));
+    };
+    if (up.dataType == DATA_GGUF_FORMAT) launch(std::true_type{});
+    else launch(std::false_type{});
+    AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen HC up projection and mix failed.");
+    return true;
+#else
+    return false;
+#endif
 }
 
 bool FinishFactoredMix(const Data &residual, const Data &scales, const Data &weight, const Data &logits,

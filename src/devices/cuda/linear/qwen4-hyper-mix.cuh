@@ -7,10 +7,14 @@ static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data
                  const Data *scales, const Data *affine) {
     const int arch = FastllmCudaRuntimeArch();
     const auto &devices = normalized.dataDeviceIds;
+    const bool packedUp = up.dataType == DATA_GGUF_FORMAT && up.ggmlType == GGML_TYPE_Q8_0 &&
+        arch == 75 && scales && up.dataDevice == CUDA && up.dataDeviceIds == devices &&
+        !up.multiDeviceData && GetSm75HcKind(up.cudaData, FastllmCudaGetDevice()) == Sm75HcKind::Up8192x256;
     if (devices.size() != 1 || devices.front() != FastllmCudaGetDevice() ||
         (mixedType != FLOAT32 && mixedType != FLOAT16) || groups <= 0 || !DenseOn(normalized, devices) || normalized.dataType != FLOAT32 ||
-        !DenseOn(down, devices) || !DenseOn(inject, devices) || !DenseOn(up, devices) ||
-        down.dataType != FLOAT16 || inject.dataType != FLOAT16 || up.dataType != FLOAT16 ||
+        !DenseOn(down, devices) || !DenseOn(inject, devices) ||
+        down.dataType != FLOAT16 || inject.dataType != FLOAT16 ||
+        (!packedUp && (up.dataType != FLOAT16 || !DenseOn(up, devices))) ||
         down.dims.size() != 2 || (arch != 60 && arch < 70)) return false;
     const int width = normalized.dims.back(), rank = down.dims[0];
     const uint64_t count = normalized.Count(0) / width;
@@ -38,7 +42,8 @@ static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data
     // Let a configured kernel policy evaluate its FP32 projection candidates.
     if (!halfNormalized && kernels::Enabled()) return false;
     const uint64_t tcMaxN = (arch == 75) ? 32ULL : (uint64_t)HyperProjectTcMaxN();
-    if (count <= tcMaxN && !(arch == 70 && halfNormalized && count >= 8)) {
+    // Exactly 32 factored rows must consume the RMS scales in the GEMM path.
+    if (count <= tcMaxN && !(arch == 75 && scales) && !(arch == 70 && halfNormalized && count >= 8)) {
         const bool tcReady = arch >= 75 && count >= 2 && (width & 7) == 0 && (rank & 7) == 0 &&
                              ((rank + 15) / 16 + (groups + 15) / 16) <= 64;
         if (scales || count == 0 || groups != 4 ||
@@ -77,8 +82,19 @@ static bool RunHyperMix(const Data &normalized, const Data *halfNormalized, Data
     allocate(mixed, mixedType, dims);
     Data lowRank;
     allocate(lowRank, FLOAT16, {rows, rank});
-    HyperProjectCase operation{&source, &down, &inject, &lowRank, &injection, groups, false};
+    // Overlap independent projections without padding the 256-column GEMM.
+    const bool parallel = arch == 75 && scales && rows >= 512 && width == 8192 && rank == 256;
+    HyperProjectCase operation{&source, &down, &inject, &lowRank, &injection, groups, parallel};
     AssertInFastLLM(RunHyperProject(&operation, 3), "Qwen HC down/injection projection failed.");
+    if (arch == 75 && scales && TrySm75UpMix(normalized, *scales, *affine, lowRank, up, mixed))
+        return true;
+    if (packedUp) {
+        Data scratch;
+        auto *u = HyperPrefillWeight(up, scratch, devices.front());
+        AssertInFastLLM(u && Qwen4RunProjectedMix(scales, affine, normalized, lowRank, *u, mixed, groups),
+                        "Qwen HC Q8 up projection fallback failed.");
+        return true;
+    }
     // Preserve the down projection's split-K reduction. Tile only the up
     // projection and consume each FP16 tile while it is resident in L2.
     if (arch == 89 && scales && rows == 2048 && width == 8192 && rank == 256) {
@@ -118,24 +134,31 @@ bool TryHyperMix(bool independentDecode, const Data &normalized, const Data *hal
 
 bool TryFactoredHyperMix(const Data &residual, const Data &projection, const Data &scales, const Data &affine,
                          Data &down, Data &inject, Data &up, int groups, Data &mixed, Data &injection, DataType mixedType) {
-    Data wd, wu;
+    if (down.dataType == DATA_GGUF_FORMAT && up.dataType == DATA_GGUF_FORMAT &&
+        down.ggmlType == GGML_TYPE_Q8_0 && up.ggmlType == GGML_TYPE_Q8_0 &&
+        inject.dataType == FLOAT16 && FastllmCudaRuntimeArch() == 75) {
+        const int device = FastllmCudaGetDevice();
+        Data wd, wu;
+        auto *d = HyperPrefillWeight(down, wd, device);
+        auto *u = GetSm75HcKind(up.cudaData, device) == Sm75HcKind::Up8192x256
+            ? &up : HyperPrefillWeight(up, wu, device);
+        // A factored norm contains scales, not a dense activation. Neither the
+        // scales nor the repacked weights can be used by generic GGUF Linear.
+        AssertInFastLLM(d && u && RunHyperMix(residual, &projection, *d, inject, *u, groups, mixedType,
+                                             mixed, injection, &scales, &affine),
+                        "Qwen HC Q8 factored projection failed.");
+        return true;
+    }
+    Data wd;
     Data *dPtr = &down;
-    Data *uPtr = &up;
     if (down.dataDevice == CUDA && down.dataType == FLOAT16 && down.cudaData && down.dataDeviceIds.size() == 1) {
         const int dev = down.dataDeviceIds[0];
-        if (GetSm75HcFp16Kind(down.cudaData, dev) != Sm75HcFp16Kind::None) {
+        if (GetSm75HcKind(down.cudaData, dev) != Sm75HcKind::None) {
             if (!UnpackSm75HcFp16Weight(down, wd, dev, cudaStreamPerThread)) return false;
             dPtr = &wd;
         }
     }
-    if (up.dataDevice == CUDA && up.dataType == FLOAT16 && up.cudaData && up.dataDeviceIds.size() == 1) {
-        const int dev = up.dataDeviceIds[0];
-        if (GetSm75HcFp16Kind(up.cudaData, dev) != Sm75HcFp16Kind::None) {
-            if (!UnpackSm75HcFp16Weight(up, wu, dev, cudaStreamPerThread)) return false;
-            uPtr = &wu;
-        }
-    }
-    return RunHyperMix(residual, &projection, *dPtr, inject, *uPtr, groups, mixedType, mixed, injection, &scales, &affine);
+    return RunHyperMix(residual, &projection, *dPtr, inject, up, groups, mixedType, mixed, injection, &scales, &affine);
 }
 }
 #endif

@@ -1344,7 +1344,7 @@ Data *HyperPrefillWeight(Data &w, Data &scratch, int device) {
     if (w.dataDevice != CUDA || !w.cudaData || w.dataDeviceIds.size() != 1 ||
         w.dataDeviceIds[0] != device) return nullptr;
     if (w.dataType == FLOAT16) {
-        if (GetSm75HcFp16Kind(w.cudaData, device) != Sm75HcFp16Kind::None) {
+        if (GetSm75HcKind(w.cudaData, device) != Sm75HcKind::None) {
             return UnpackSm75HcFp16Weight(w, scratch, device, cudaStreamPerThread) ? &scratch : nullptr;
         }
         return &w;
@@ -1360,8 +1360,13 @@ Data *HyperPrefillWeight(Data &w, Data &scratch, int device) {
     if (w.dataType != DATA_GGUF_FORMAT || w.ggmlType != GGML_TYPE_Q8_0 || w.dims.size() != 2 ||
         w.dims[0] <= 0 || w.dims[1] <= 0 || w.dims[1] % 32 ||
         !PrepareOutput(scratch, FLOAT16, w.dims, device)) return nullptr;
-    ggml_get_to_fp16_cuda(GGML_TYPE_Q8_0)(w.cudaData, (half *)scratch.cudaData,
-                                            w.dims[0], w.dims[1], cudaStreamPerThread);
+    const auto kind = GetSm75HcKind(w.cudaData, device);
+    if (kind != Sm75HcKind::None) {
+        LaunchSm75HcQ8Unpack(kind == Sm75HcKind::Up8192x256, w.cudaData, scratch.cudaData, true, cudaStreamPerThread);
+    } else {
+        ggml_get_to_fp16_cuda(GGML_TYPE_Q8_0)(w.cudaData, (half *)scratch.cudaData,
+                                             w.dims[0], w.dims[1], cudaStreamPerThread);
+    }
     checkCudaErrors("HC Q8 prefill weights", cudaGetLastError());
     return &scratch;
 #endif
@@ -1435,15 +1440,24 @@ static bool TryBlockFp8HyperMix(const Data &x, Data &down, Data &up, Data *injec
 
 bool TryPackedHyperMix(const Data &x, Data &down, Data &up, Data *inject, int groups,
                        DataType type, Data &mixed, Data *injection) {
+    // Unfused SM75 calls still need floating-point activations. Never pass
+    // the in-place HC layout to generic GGUF Linear (which quantizes x).
+    const bool q8 = down.dataType == DATA_GGUF_FORMAT && up.dataType == DATA_GGUF_FORMAT &&
+        down.ggmlType == GGML_TYPE_Q8_0 && up.ggmlType == GGML_TYPE_Q8_0 &&
+        inject && inject->dataType == FLOAT16 && injection && FastllmCudaRuntimeArch() == 75;
     if (x.dataDevice == CUDA && x.dataDeviceIds.size() == 1 &&
-        down.dataType == FLOAT16 && up.dataType == FLOAT16) {
+        (q8 || (down.dataType == FLOAT16 && up.dataType == FLOAT16))) {
         const int dev = x.dataDeviceIds[0];
-        if (GetSm75HcFp16Kind(down.cudaData, dev) != Sm75HcFp16Kind::None ||
-            GetSm75HcFp16Kind(up.cudaData, dev) != Sm75HcFp16Kind::None) {
+        if (q8 || GetSm75HcKind(down.cudaData, dev) != Sm75HcKind::None ||
+            GetSm75HcKind(up.cudaData, dev) != Sm75HcKind::None) {
             CudaDeviceScope guard(x.dataDeviceIds);
+            if (q8) {
+                for (Data *w : {&down, &up, inject}) w->ToDevice(CUDA, x.dataDeviceIds);
+            }
             Data wd, wu;
             auto *d = HyperPrefillWeight(down, wd, dev);
             auto *u = HyperPrefillWeight(up, wu, dev);
+            if (q8) AssertInFastLLM(d && u, "Cannot expand Q8 HC weights for the floating-point fallback.");
             if (!d || !u) return false;
             Data &xMut = const_cast<Data &>(x);
             Data bias;

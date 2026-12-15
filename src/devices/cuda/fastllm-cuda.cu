@@ -22,6 +22,9 @@
 #include "devices/cuda/fastllm-cuda-decode-dense.h"
 #endif
 #include "devices/cuda/fastllm-cuda-graph-workspace.h"
+#if !defined(USE_ROCM) && CUDART_VERSION >= 11030
+#include "moe/fastllm-moe-gguf-reduce.cuh"
+#endif
 #include "devices/cuda/fastllm-cuda-event.h"
 #include "devices/cuda/fastllm-cuda-gdn.h"
 #include "fastllm-cuda-rope.cuh"
@@ -32645,13 +32648,27 @@ extern "C" bool FastllmCudaGraphCompose(const void *const *children, int count,
     cudaGraphExec_t exec = nullptr;
     cudaGraphNode_t previous = nullptr;
     cudaError_t result = cudaGraphCreate(&graph, 0);
+    auto child = [&](int i) { return reinterpret_cast<cudaGraph_t>(const_cast<void *>(children[i])); };
+#if !defined(USE_ROCM) && CUDART_VERSION >= 11030
+    cudaGraph_t experts = nullptr, tail = nullptr;
+    if (result == cudaSuccess && count == 3 && FastllmCudaRuntimeArch() == 75)
+        fastllm_moe_soa_sm75::FuseDraftBoundary(child(1), child(2), experts, tail);
+#endif
     for (int i = 0; i < count && result == cudaSuccess; ++i) {
         cudaGraphNode_t next = nullptr;
+        cudaGraph_t part = child(i);
+#if !defined(USE_ROCM) && CUDART_VERSION >= 11030
+        if (experts && i == 1) part = experts;
+        if (tail && i == 2) part = tail;
+#endif
         result = cudaGraphAddChildGraphNode(&next, graph,
-            previous ? &previous : nullptr, previous ? 1 : 0,
-            reinterpret_cast<cudaGraph_t>(const_cast<void *>(children[i])));
+            previous ? &previous : nullptr, previous ? 1 : 0, part);
         previous = next;
     }
+#if !defined(USE_ROCM) && CUDART_VERSION >= 11030
+    if (experts) cudaGraphDestroy(experts);
+    if (tail) cudaGraphDestroy(tail);
+#endif
     if (result == cudaSuccess) result = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
     if (result != cudaSuccess) {
         if (exec) cudaGraphExecDestroy(exec);

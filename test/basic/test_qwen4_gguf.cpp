@@ -14,6 +14,7 @@
 #include "devices/cuda/fastllm-cuda-mtp.cuh"
 #include "devices/cuda/fastllm-cuda-graph-workspace.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
+#include "devices/cuda/qwen4-decode-fusion.h"
 #endif
 
 #include <algorithm>
@@ -24,6 +25,10 @@
 #include <iostream>
 #include <stdexcept>
 #include <unistd.h>
+
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+namespace fastllm { void Float32ToFloat16(float *, uint16_t *, int); }
+#endif
 
 using namespace fastllm;
 using Json = json11::Json;
@@ -356,6 +361,113 @@ void TestBasaltImport(const std::string &directory) {
 }
 
 #if defined(USE_CUDA) && !defined(USE_ROCM)
+int TestSm75Hc() {
+    using namespace fastllm::qwen4;
+    using Rule = GGUFWeightReplaceRule;
+    if (FastllmCudaGetDeviceCount() < 1) return 77;
+    FastllmCudaSetDevice(0);
+    if (FastllmCudaRuntimeArch() != 75 || !DecodeFusion::Current().hasLocalKernels()) return 77;
+    static_cast<Executor *>(GetExecutor())->SetFirstDevice("cuda");
+    std::vector<ReadGGUFTask> tasks;
+    auto add = [&](const char *suffix, int rows, int cols) {
+        auto name = std::string("model.language_model.layers.0.attn_hyper_connection.") + suffix;
+        ggml_tensor t{};
+        t.type = GGML_TYPE_Q8_0;
+        t.dims = {rows, cols};
+        tasks.emplace_back(name, nullptr, t, "", 0, Rule::GGUFWeightReplaceForceFP16);
+    };
+    add("input_mix_weight_down.weight", 256, 8192);
+    add("input_mix_weight_up.weight", 8192, 256);
+    SelectPackedHyperWeights({{"cuda:0", 1}}, tasks);
+    Check(tasks[0].replaceType == Rule::GGUFWeightReplaceForceFP16, "unpaired Q8 HC import");
+    add("block_inject_weight.weight", 4, 8192);
+    SelectPackedHyperWeights({{"cuda:0", 1}, {"cuda:1", 1}}, tasks);
+    Check(tasks[0].replaceType == Rule::GGUFWeightReplaceForceFP16, "multi-device Q8 HC import");
+    SelectPackedHyperWeights({{"cuda:0", 1}}, tasks);
+    Check(tasks[0].replaceType == Rule::GGUFWeightReplaceDirect &&
+          tasks[1].replaceType == Rule::GGUFWeightReplaceDirect &&
+          tasks[2].replaceType == Rule::GGUFWeightReplaceForceFP16, "Q8 HC import policy");
+
+    auto fill = [](Data &out, int rows, int cols, float base, DataType type) {
+        std::vector<float> a(rows * cols);
+        for (int i = 0; i < rows * cols; ++i) a[i] = base + 0.5f * std::sin(i * 0.19f);
+        Data f(FLOAT32, {rows, cols}, a);
+        f.ToDevice(CUDA, std::vector<int>{0});
+        ToDataType(f, out, type);
+    };
+    Data down, up, qd, qu, inject, norm;
+    auto pair = [&](int index, Data &q, Data &fp) {
+        q.dataType = DATA_GGUF_FORMAT;
+        q.ggmlType = GGML_TYPE_Q8_0;
+        q.Resize(tasks[index].tensor.dims);
+        q.Allocate(false);
+        auto *blocks = reinterpret_cast<block_q8_0 *>(q.cpuData);
+        const int elements = q.dims[0] * q.dims[1];
+        Check(q.GetBytes() == elements / 32 * sizeof(block_q8_0), "Q8 HC fixture size");
+        for (int i = 0; i < elements / 32; ++i) {
+            blocks[i].d = float_to_half((i % 97 + 1) * 0.000002f);
+            for (int k = 0; k < 32; ++k) blocks[i].qs[k] = (i * 31 + k * 17) % 256 - 128;
+        }
+        Bytes bytes(q.cpuData, q.cpuData + q.GetBytes());
+        std::vector<float> values(elements);
+        dequantize_row_q8_0(blocks, values.data(), values.size());
+        // Use the same rounding as the GGUF ForceFP16 import path.
+        fp.dataType = FLOAT16;
+        fp.Resize(q.dims);
+        fp.Allocate(false);
+        Float32ToFloat16(values.data(), reinterpret_cast<uint16_t *>(fp.cpuData), elements);
+        for (Data *w : {&q, &fp}) {
+            w->name = tasks[index].name;
+            w->weightType = WeightType::LINEAR;
+            w->isModelWeight = w->isGGUFData = true;
+            w->ToDevice(CUDA, std::vector<int>{0});
+        }
+        return bytes;
+    };
+    const auto db = pair(0, qd, down), ub = pair(1, qu, up);
+    fill(norm, 1, 8192, 1, FLOAT32);
+    fill(inject, 4, 8192, 0, FLOAT16);
+    Sm75ReductionScope ordered(true);
+    Check(Sm75ReductionScope::Ordered(), "Q8 HC test requires ordered reduction");
+    DirectVerifyWeights verify(true);
+    auto compare = [](Data (&v)[2]) {
+        v[0].ToDevice(CPU);
+        v[1].ToDevice(CPU);
+        Check(v[0].dims == v[1].dims && v[0].GetBytes() == v[1].GetBytes() &&
+              !memcmp(v[0].cpuData, v[1].cpuData, v[0].GetBytes()), "ordered Q8 HC differs from FP16 expansion");
+    };
+    for (int rows : {1, 4, 6, 8}) {
+        Data x, block, prev, r[2], m[2], inj[2];
+        fill(x, rows, 8192, 0, FLOAT32);
+        fill(block, rows, 2048, 0.1f, rows == 1 ? FLOAT16 : FLOAT32);
+        fill(prev, rows, 4, 0.7f, FLOAT32);
+        for (int i : {0, 1})
+            Check(TryFusedDecodeHyperMix(x, &block, nullptr, &prev, norm, i ? qd : down, i ? qu : up,
+                                        &inject, &r[i], m[i], &inj[i], FLOAT16, 4, 1e-6f, 0), "HC fusion missed");
+        compare(r);
+        compare(m);
+        compare(inj);
+    }
+    for (int rows : {32, 512}) {
+        Data x, block, prev, residual, scales, proj, m[2], inj[2];
+        fill(x, rows, 8192, 0, FLOAT32);
+        fill(block, rows, 2048, 0.2f, FLOAT16);
+        fill(prev, rows, 4, 0.6f, FLOAT32);
+        Check(TryFactoredNorm(x, block, prev, norm, 4, 1e-6f, residual, scales, proj), "HC prefill norm missed");
+        for (int i : {0, 1})
+            Check(TryFactoredHyperMix(residual, proj, scales, norm, i ? qd : down, inject, i ? qu : up,
+                                      4, m[i], inj[i], FLOAT16), "HC prefill mix missed");
+        compare(m);
+        compare(inj);
+    }
+    qd.ToDevice(CPU);
+    qu.ToDevice(CPU);
+    Check(!memcmp(qd.cpuData, db.data(), db.size()) && !memcmp(qu.cpuData, ub.data(), ub.size()),
+          "HC repack changed Q8 bytes");
+    puts("PASS: SM75 GGUF Q8 HC import, fused decode, prefill and byte-exact restore");
+    return 0;
+}
+
 void TestPackedHyperMix(const std::string &path) {
     auto model = ReadBasaltModel(path, true);
     std::ifstream io(path, std::ios::binary);
@@ -1944,6 +2056,7 @@ int main(int argc, char **argv) {
         if (argc == 3 && std::string(argv[1]) == "--basalt-hc") {
             TestPackedHyperMix(argv[2]); return 0;
         }
+        if (argc == 2 && std::string(argv[1]) == "--sm75-hc") return TestSm75Hc();
 #endif
         if (argc == 2 && std::string(argv[1]) == "--basalt") {
             Fixture fixture;

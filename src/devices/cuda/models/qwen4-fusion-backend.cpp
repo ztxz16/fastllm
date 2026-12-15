@@ -26,6 +26,8 @@
 #include "devices/cuda/fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-device-scope.h"
 #include "utils/kernel_registry.h"
+#include "gguf.h"
+#include "executor.h"
 #include "utils.h"
 #include <climits>
 
@@ -42,6 +44,50 @@ bool SupportsGdnConvPrefill(int sequence) {
     const int arch = FastllmCudaRuntimeArch();
     // Only the SM75 partial-tile recurrence has been validated.
     return arch >= 70 && (sequence % 64 == 0 || arch == 75);
+}
+
+void SelectPackedHyperWeights(const std::map<std::string, int> &devices, std::vector<ReadGGUFTask> &tasks) {
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+    if (devices.size() > 1) return;
+    std::string name;
+    if (devices.empty()) {
+        auto *executor = static_cast<Executor *>(GetExecutor());
+        if (!executor) return;
+        name = executor->GetFirstDeviceType();
+    } else {
+        name = devices.begin()->first;
+    }
+    if (name != "cuda" && name.compare(0, 5, "cuda:") != 0) return;
+    std::map<int, int> ratios;
+    const auto ids = ParseDeviceIds(name, "cuda", ratios);
+    if (ids.size() > 1 || (!ids.empty() && (ids.front() < 0 || ids.front() >= FastllmCudaGetDeviceCount()))) return;
+    CudaDeviceScope guard(ids);
+    if (FastllmCudaRuntimeArch() != 75 || !DecodeFusion::Current().hasLocalKernels()) return;
+
+    // Only pair matching backbone matrices. Keep the small four-row injection
+    // in FP16 for the existing residual path, even when split from down_inject.
+    using Rule = GGUFWeightReplaceRule;
+    const std::string layers = "model.language_model.layers.";
+    const std::string downSuffix = "input_mix_weight_down.weight";
+    std::map<std::string, ReadGGUFTask *> weights;
+    for (auto &t : tasks) {
+        if (t.replaceType == Rule::GGUFWeightReplaceForceFP16 &&
+            t.name.compare(0, layers.size(), layers) == 0 &&
+            t.name.find("_hyper_connection.") != std::string::npos)
+            weights.emplace(t.name, &t);
+    }
+    for (auto &[key, down] : weights) {
+        if (!StringEndWith(key, downSuffix) || down->tensor.type != GGML_TYPE_Q8_0 ||
+            down->tensor.dims != std::vector<int>{256, 8192}) continue;
+        const auto base = key.substr(0, key.size() - downSuffix.size());
+        auto up = weights.find(base + "input_mix_weight_up.weight");
+        auto inject = weights.find(base + "block_inject_weight.weight");
+        if (up != weights.end() && up->second->tensor.type == GGML_TYPE_Q8_0 &&
+            up->second->tensor.dims == std::vector<int>{8192, 256} &&
+            inject != weights.end() && inject->second->tensor.dims == std::vector<int>{4, 8192})
+            down->replaceType = up->second->replaceType = Rule::GGUFWeightReplaceDirect;
+    }
+#endif
 }
 
 bool CanFuseHyperPrefill(const Data &input, int groups) {
@@ -630,9 +676,10 @@ int HyperProjectTcMaxN() {
 }
 
 bool UseHyperProjectionStorage(const Data &input, const Data &down, const Data &inject, uint64_t rows, bool independent) {
-    if (input.dataDevice != CUDA || input.dataType != FLOAT32 ||
-        down.dataType != FLOAT16 || inject.dataType != FLOAT16) return false;
+    if (input.dataDevice != CUDA || input.dataType != FLOAT32 || inject.dataType != FLOAT16) return false;
     const int arch = FastllmCudaRuntimeArch();
+    if (down.dataType != FLOAT16 && !(arch == 75 && down.dataType == DATA_GGUF_FORMAT &&
+                                     down.ggmlType == GGML_TYPE_Q8_0)) return false;
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
     if (arch >= 80 && rows >= 2 && rows <= uint64_t(HyperProjectTcMaxN())) return true;
 #endif
@@ -674,7 +721,8 @@ bool TryHyperRead(const Data &input, const Data *block, const Data *previousInje
         !input.dims.empty() && input.dims.back() == 8192 &&
         ((block && referenceMode && (down.isGGUFData || down.dataType == FP8_E4M3) &&
           input.Count(0) / 8192 <= 64 && FastllmCudaRuntimeArch() == 120) ||
-         (down.isGGUFData && down.dataType == FLOAT16 && FastllmCudaRuntimeArch() == 75 &&
+         (down.isGGUFData && (down.dataType == FLOAT16 ||
+          (down.dataType == DATA_GGUF_FORMAT && down.ggmlType == GGML_TYPE_Q8_0)) && FastllmCudaRuntimeArch() == 75 &&
           input.Count(0) >= 8192 && input.Count(0) <= 8 * 8192))) {
         CudaDeviceScope guard(input.dataDeviceIds);
         DirectVerifyWeights direct(true);

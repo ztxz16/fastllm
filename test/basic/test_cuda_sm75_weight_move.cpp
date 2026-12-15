@@ -189,11 +189,12 @@ static void TestExperts(int type) {
     checkOutput();
 }
 
-static void TestHyperConnection() {
+static void TestHyperConnection(int type) {
     Data down, up;
-    const auto d = MakeWeight(down, GGML_TYPE_F16, 256, 8192);
-    const auto u = MakeWeight(up, GGML_TYPE_F16, 8192, 256);
-    Require(qwen4::TryEnsureSm75HcFp16Repacked(down, up, 0, cudaStreamPerThread), "HC dispatch");
+    const auto d = MakeWeight(down, type, 256, 8192);
+    const auto u = MakeWeight(up, type, 8192, 256);
+    Require(qwen4::EnsureSm75HcPacked(down, up, 0, cudaStreamPerThread), "HC dispatch");
+    Require(qwen4::EnsureSm75HcPacked(down, up, 0, cudaStreamPerThread), "HC repeated dispatch");
     CheckCopy(down, d);
     CheckCopy(up, u);
     CheckMove(up, u);
@@ -210,6 +211,7 @@ int main() {
                   GGML_TYPE_IQ2_S, GGML_TYPE_IQ1_M, GGML_TYPE_Q4_K}) TestExperts(t);
     TestSharedProjection(FLOAT16);
     TestSharedProjection(BFLOAT16);
-    TestHyperConnection();
+    TestHyperConnection(GGML_TYPE_F16);
+    TestHyperConnection(GGML_TYPE_Q8_0);
     std::cout << "SM75 packed weight transfer tests passed" << std::endl;
 }
