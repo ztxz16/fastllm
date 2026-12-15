@@ -175,7 +175,8 @@ static void DecodeProjections(int rows) {
 // Exercise the production packer with BF16-grid halves, signed zero,
 // subnormals and a few exact escapes. Include a small final vocabulary tile.
 static void CompactHeadLifecycle() {
-    if (FastllmCudaRuntimeArch() != 89 || !qwen4::DecodeFusion::Current().hasLocalKernels()) return;
+    const int arch = FastllmCudaRuntimeArch();
+    if ((arch != 89 && arch != 70) || !qwen4::DecodeFusion::Current().hasLocalKernels()) return;
     constexpr int vocab = 15360, width = 2048, rows = 8;
     Data w(FLOAT16, {vocab, width}), x(FLOAT32, {1, rows, width});
     w.isModelWeight = true;
