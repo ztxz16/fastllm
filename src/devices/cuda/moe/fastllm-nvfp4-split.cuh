@@ -72,6 +72,7 @@ __global__ void PlanNVFP4Split(NVFP4SplitBox *box, NVFP4SplitStep *step,
         int layers, const int32_t *homes, int *candidates, int32_t *routeSlots,
         int32_t *missExperts, int32_t *missSlots, int32_t *missCount) {
     static_assert(kMaxTopK <= 32, "routing mask fits in one warp");
+    cache.RefreshSpan();
     __shared__ int count, needLRU, routes[kMaxTopK], hostSlots[kMaxTopK];
     __shared__ NVFP4Reuse::Mask recent[kMaxTopK];
     __shared__ unsigned cpuMask;
@@ -654,10 +655,11 @@ struct NVFP4Split {
         const auto span = cache.layerSlots.empty() ? fastllm::cuda::CacheSlotSpan{0, cache.slots} :
             cache.layerSlots[table];
         const int layers = int(group.tableKeys.size());
-        const bool selective = history && span.count >= 2 * topk;
+        const bool selective = history && cache.MinimumSlots(table) >= 2 * topk;
         const fastllm::cuda::ExpertCacheView metadata{
             cache.keyToSlot, cache.slotKeys, cache.lastUsed, cache.step,
-            cache.hitCount, cache.totalMissCount, cache.slots, cache.mappedKeyToSlot, span.begin, span.count};
+            cache.hitCount, cache.totalMissCount, cache.slots, cache.mappedKeyToSlot, span.begin, span.count,
+            cache.LiveSpan(table)};
         auto plan = [&](auto block) {
             constexpr int threads = decltype(block)::value;
             PlanNVFP4Split<T, threads><<<1, threads ? threads : 256, 0, stream>>>(
@@ -667,7 +669,7 @@ struct NVFP4Split {
                 cache.routeSlots, cache.missExperts, cache.missSlots, cache.missCount);
         };
         if (!selective) plan(std::integral_constant<int, 0>{});
-        else if (span.count <= 128 * 16) plan(std::integral_constant<int, 128>{});
+        else if (!metadata.liveSlots && span.count <= 128 * 16) plan(std::integral_constant<int, 128>{});
         else plan(std::integral_constant<int, 256>{});
         if (cudaGetLastError() != cudaSuccess) return false;
         if (selective) {

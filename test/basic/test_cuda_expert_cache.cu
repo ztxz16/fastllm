@@ -205,9 +205,47 @@ static void TestLargeAdmission() {
     std::puts("PASS 5745-slot selective admission");
 }
 
+// Capture once at the fixed capacity. A different format partition grows,
+// moving our first slot, then KV reclaims the tail on the next replay.
+static void TestElasticReplay() {
+    Buffer<int> map(4), owner(4096), input(2), routes(2), experts(2), slots(2), missing(1), bounds(2);
+    Buffer<unsigned long long> ages(4096), tick(1), hits(1), misses(1);
+    tick.clear(); hits.clear(); misses.clear();
+    input.put({1, 2});
+    fastllm::cuda::ExpertCacheView cache{map.data, owner.data, ages.data, tick.data,
+        hits.data, misses.data, 8, nullptr, 4, 4, bounds.data};
+    cudaStream_t stream;
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    Check(cudaStreamCreate(&stream));
+    Check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    if (!fastllm::cuda::EnsureExpertCache<16>(cache, input.data, 0, 4, 2, routes.data,
+            experts.data, slots.data, missing.data, 128, stream))
+        throw std::runtime_error("elastic dispatch failed");
+    Check(cudaStreamEndCapture(stream, &graph));
+    Check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    for (auto range : {std::pair<int,int>{4,8}, {20,4096}, {20,22}, {20,4096}}) {
+        bounds.put({range.first, range.second});
+        map.clear(-1); owner.clear(-1);
+        std::vector<unsigned long long> prior(4096, 1);
+        prior[range.second - 1] = prior[range.second - 2] = 0;
+        ages.put(prior);
+        Check(cudaGraphLaunch(exec, stream));
+        Check(cudaStreamSynchronize(stream));
+        auto selected = routes.get();
+        std::sort(selected.begin(), selected.end());
+        if (selected != std::vector<int>{range.second - 2, range.second - 1})
+            throw std::runtime_error("captured LRU used a stale slot range");
+    }
+    Check(cudaGraphExecDestroy(exec));
+    Check(cudaGraphDestroy(graph));
+    Check(cudaStreamDestroy(stream));
+}
+
 int main(int argc,char **argv) {
     try {
         if (argc < 3) {
+            TestElasticReplay();
             TestScratch<16>(); TestScratch<0>();
             TestLargeAdmission<0>(); TestLargeAdmission<512>();
         }

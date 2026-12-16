@@ -859,6 +859,18 @@ namespace fastllm {
             // IDs, references and copy-on-write operations as the primary cache.
             std::unique_ptr<Data> auxiliaryPages;
 
+            // A paged allocation may have a second virtual mapping into a
+            // host-backed expert cache. Free IDs stay visible to admission.
+            // The owner must revoke the overlap before publishing an ID.
+            struct PageLoan {
+                virtual ~PageLoan() = default;
+                virtual void Reclaim(int firstPage) = 0;
+                virtual void Relend(int freePrefix) = 0;
+            };
+            std::shared_ptr<PageLoan> pageLoan;
+            void AllocatePages();
+            void RelendFreePages();
+
             int FreePageCount() const { return (int)freePages.size() + (int)triePages.size(); }
 
             // 每个页面的使用时间戳

@@ -6069,7 +6069,7 @@ namespace fastllm {
         // Resize manager: [maxPages, pageLen, numHeads, headDim]
         ((Data*)manager)->Resize({maxPages, pageLen, numHeads, headDim});
         if (!metadataOnlyMultiCudaRoot) {
-            ((Data*)manager)->Allocate();
+            manager->AllocatePages();
         }
 
         // 初始化 pageLen 和 unusedPageIndex
@@ -6360,8 +6360,29 @@ namespace fastllm {
         return defaultNgramDevice;
     }
 
+    void PagedCacheManager::AllocatePages() {
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (!cudaData && dataDevice == CUDA && directMemory && !isLinearAttention &&
+            GetMoeCudaCacheBytes() && FastllmCudaAllocateMoePages(*this)) return;
+#endif
+        Allocate();
+    }
+
+    void PagedCacheManager::RelendFreePages() {
+        if (!pageLoan) return;
+        std::lock_guard<std::mutex> guard(pageIndexLocker);
+        int first = 0;
+        while (first < maxPages && freePageFlags[first]) ++first;
+        // Pages are returned in request order. Restore high-ID-first reuse
+        // before lending the low prefix again, including after a long prompt.
+        if (!std::is_sorted(freePages.begin(), freePages.end()))
+            std::sort(freePages.begin(), freePages.end());
+        pageLoan->Relend(first);
+    }
+
     void PagedCacheManager::SetMaxPages(int maxPages) {
         std::lock_guard<std::mutex> guard(pageIndexLocker);
+        if (pageLoan) pageLoan->Reclaim(0);
         if (trieRoot) EvictTrieSubtree(trieRoot);
         this->maxPages = maxPages;
         freePages.clear(); triePages.clear();
@@ -6481,17 +6502,20 @@ namespace fastllm {
     int PagedCacheManager::GetUnusedPageIndex(bool pick) {
         std::lock_guard<std::mutex> guard(pageIndexLocker);
         PrepareFreePages(1);
+        if (!pick && pageLoan) pageLoan->Reclaim(freePages.back());
         return pick ? TakeFreePageLocked() : freePages.back();
     }
 
     int PagedCacheManager::TakeFreePageLocked() {
         const int pageIndex = freePages.back();
-        freePages.pop_back();
+        if (pageLoan) pageLoan->Reclaim(pageIndex);
         ClaimFreePageLocked(pageIndex);
+        freePages.pop_back();
         return pageIndex;
     }
 
     void PagedCacheManager::ClaimFreePageLocked(int pageIndex) {
+        // The caller already reclaimed this page or its entire contiguous run.
         freePageFlags[pageIndex] = 0;
         pageRefCount[pageIndex] = 1;
         prefixCheckpoints.erase(pageIndex);
@@ -6527,16 +6551,20 @@ namespace fastllm {
         if (!pages.empty() || count <= 0) return false;
         std::lock_guard<std::mutex> guard(pageIndexLocker);
         if (size_t(count) + size_t(std::max(0, spare)) > freePages.size()) return false;
-        // Ordinary appends pop from the back. Prefer low page IDs for long-lived runs.
+        // Ordinary appends pop from the back. With elastic experts the low
+        // IDs are loaned, so place snapshots beside the most recent KV.
         int run = 0;
-        for (int end = 0; end < maxPages; ++end) {
+        for (int i = 0; i < maxPages; ++i) {
+            const int end = pageLoan ? maxPages - 1 - i : i;
             run = freePageFlags[end] ? run + 1 : 0;
             if (run != count) continue;
-            const int start = end + 1 - count;
+            const int start = pageLoan ? end : end + 1 - count;
+            const int stop = start + count;
+            if (pageLoan) pageLoan->Reclaim(start);
             pages.reserve(count);
             freePages.erase(std::remove_if(freePages.begin(), freePages.end(),
-                [=](int id) { return id >= start && id <= end; }), freePages.end());
-            for (int id = start; id <= end; ++id) {
+                [=](int id) { return id >= start && id < stop; }), freePages.end());
+            for (int id = start; id < stop; ++id) {
                 ClaimFreePageLocked(id);
                 pages.push_back(id);
             }
@@ -6563,6 +6591,7 @@ namespace fastllm {
         PrepareFreePages(count);
         pages.clear();
         for (int i = 0; i < count; ++i) pages.push_back(freePages[freePages.size() - 1 - i]);
+        if (pageLoan && count) pageLoan->Reclaim(*std::min_element(pages.begin(), pages.end()));
     }
 
     bool PagedCacheManager::IsCachedPage(int pageIndex, long long generation) {
@@ -6629,6 +6658,7 @@ namespace fastllm {
         std::lock_guard<std::mutex> guard(pageIndexLocker);
         bool rebuildFree = false;
         for (int pid : pageIds) {
+            if (pageLoan && freePageFlags[pid]) pageLoan->Reclaim(pid);
             // Already referenced pages cannot be in either unused-page pool.
             if (++pageRefCount[pid] > 1) {
                 if (pageRefCount[pid] == 2) ++sharedPageCount;
@@ -6679,6 +6709,7 @@ namespace fastllm {
         for (int i = 0; i < count; ++i) {
             uint64_t hash = hashes[i];
             int pid = pages[i];
+            if (pageLoan && freePageFlags[pid]) pageLoan->Reclaim(pid);
             auto *previous = pageToTrieNode[pid];
             if (previous && previous->parent == cur && previous->edgeHash == hash &&
                 previous->timestamp == pageTimestamp[pid]) {

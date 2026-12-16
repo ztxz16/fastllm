@@ -444,7 +444,7 @@ class HybridAutoTest(unittest.TestCase):
             self.assertEqual(model.hybrid_auto_plan, {"moe_cuda_cache": GiB, "cuda_slab": 64})
             runtime.set_cuda_slab.assert_called_once_with(64)
 
-    def test_qwen4_cache_growth_respects_explicit_limits(self):
+    def test_host_expert_cache_growth_respects_explicit_limits(self):
         g, c, gpu, ram = fixture()
         g.family, g.experts = "qwen4", 256
         gpu[1]["free"] -= 2 * GiB
@@ -455,8 +455,9 @@ class HybridAutoTest(unittest.TestCase):
             a.moe_cuda_cache = limit
             return auto.plan(a, g, c, mode, {0: 1, 1: 1}, gpu, ram, per_device_cache=True)
 
-        for mode in ("pp", "tp"):
-            with self.subTest(mode=mode):
+        for family, mode in (("qwen4", "pp"), ("qwen4", "tp"), ("qwen3_moe", "pp")):
+            with self.subTest(mode=mode, family=family):
+                g.family = family
                 p = plan(mode, "auto")
                 self.assertEqual(p[key], {0: 2 * GiB, 1: GiB})
                 self.assertEqual(p["total_tokens"], 4096)

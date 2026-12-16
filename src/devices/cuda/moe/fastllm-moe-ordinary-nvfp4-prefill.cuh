@@ -665,7 +665,7 @@ static bool RunOrdinaryNVFP4Prefill(OffloadGroup &group, DeviceCache &cache, int
         if (numColdGpu > 0) {
             std::unordered_set<int> selectedGpuSet;
             const int numLayers = std::max(1, int(group.tableKeys.size()));
-            const int admitCap = isVerify ? 0 : std::max(16, (cache.slots / numLayers) + 4);
+            const int admitCap = isVerify ? 0 : std::max(16, (cache.LiveCount() / numLayers) + 4);
             const int admitBegin = std::max(split, mCold - admitCap);
             for (int idx = admitBegin; idx < mCold; ++idx) selectedGpuSet.insert(activeCold[idx] + 1);
             FastllmCudaMoePrefillPlan admissionPlan;

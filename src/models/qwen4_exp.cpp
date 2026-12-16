@@ -14021,7 +14021,7 @@ namespace fastllm {
                                            : PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE;
                     manager->pageLen = pageLen;
                     tensor.Resize(dimensions);
-                    tensor.Allocate();
+                    manager->AllocatePages();
                     manager->SetMaxPages(pages);
                     if (!linear && component == 0 && pagedIndex) {
                         auto &aux = manager->auxiliaryPages;

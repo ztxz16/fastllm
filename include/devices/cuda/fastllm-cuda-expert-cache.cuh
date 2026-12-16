@@ -24,6 +24,15 @@ struct ExpertCacheView {
     int32_t *hostKeyToSlot = nullptr;
     // Zero count selects the entire cache (legacy callers).
     int slotBegin = 0, slotCount = 0;
+    // Replay reads the current [begin,end) for this table. Binding the
+    // elastic tail can change the slot IDs of later format partitions.
+    const int *liveSlots = nullptr;
+    __device__ void RefreshSpan() {
+        if (liveSlots) {
+            slotBegin = liveSlots[0];
+            slotCount = liveSlots[1] - slotBegin;
+        }
+    }
 };
 
 namespace expert_cache_detail {
@@ -83,6 +92,7 @@ __device__ __forceinline__ void LruEnsureBlock(
     __shared__ unsigned long long tick;
     __shared__ Candidate warps[Threads / 32];
     const int tid = threadIdx.x;
+    cache.RefreshSpan();
     const int end = cache.slotBegin + (cache.slotCount ? cache.slotCount : cache.slots);
     if (tid == 0) {
         tick = *cache.step + 1;
@@ -244,7 +254,7 @@ inline void Launch(ExpertCacheView cache, const int32_t *indices,
                    int keyBase, int numExperts, int queries,
                    int32_t *routes, int32_t *experts, int32_t *slots,
                    int32_t *missing, cudaStream_t stream) {
-    if ((cache.slotCount ? cache.slotCount : cache.slots) <= Threads * 16)
+    if (!cache.liveSlots && (cache.slotCount ? cache.slotCount : cache.slots) <= Threads * 16)
         LruEnsureKernel<Threads, 16, MaxQueries><<<1, Threads, 0, stream>>>(
             cache, indices, keyBase, numExperts, queries, routes, experts, slots, missing, AlwaysAdmit{});
     else

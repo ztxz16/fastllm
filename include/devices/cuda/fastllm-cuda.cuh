@@ -2391,6 +2391,9 @@ inline bool FastllmCudaMoePackedFp8Candidate(const std::vector<fastllm::Data *> 
 }
 
 // Startup only, once warmup users have quiesced and before serving graphs.
+bool FastllmCudaAllocateMoePages(fastllm::PagedCacheManager &pool);
+void FastllmCudaShareMoePages(const fastllm::WeightMap &weights,
+                             const std::vector<fastllm::PagedCacheManager *> &pools);
 void FastllmCudaGrowMoeCache(const std::vector<std::vector<fastllm::Data *>> &weights,
                             int device, uint64_t extraBytes, uint64_t headroom);
 bool FastllmCudaMoeCacheRequested();

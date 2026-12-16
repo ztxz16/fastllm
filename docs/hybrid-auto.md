@@ -118,6 +118,9 @@ CUDA/NUMA 混推在有专家显存缓存时，默认让 prefill 和 decode 复�
 原生格式的缓存已有 decode 历史时，prefill 保留已有记录、decode 热度和更新周期，只按当前路由热度填充空槽。已满缓存的替换交给后续 decode 观察决定，避免长提示词覆盖 decode 工作集、导致 prefill 提升却生成变慢。冷缓存仍可按原有 prefill 热度策略装入专家；GGUF 保留原有阶段策略。
 
 支持现有共享 NUMA 缓存注册的标准 FP8（block128/per-channel）、NVFP4（float-scale/planar/compact）、DeepSeek-V4.1 FP8 block128/NVFP4 block32，以及 GLM-5.3 原生 FP8 block128/compact NVFP4。GGUF 保留原有 grouped prefill 路径。没有可用缓存或布局不受支持时，继续执行原有主存路径。
+在支持 CUDA VMM 的 Linux 设备上，自动分配的部分专家缓存可以临时使用同卡常驻分页 KV 池的空闲页。启动日志中的 `Elastic KV` 会显示扩容前后的容量。上下文增长时，KV 会先收回所需页。下一次预填充可重新借用空闲页，仍有引用或保留前缀的页会继续留给 KV。显式指定固定专家缓存大小、独占专家交换或流式 KVMem 时不启用借页。
+
+TP 下按专家组判断能否借页。比如 Qwen4 NVFP4 使用两个独立的专家分片时，两张卡都可以借用本卡的 KV 页。多卡共用同一专家组时，仍使用常规专家缓存。日志中的 `MoE cache after warmup` 只表示利用预热后剩余的显存扩容，确认借页请查看每张卡的 `Elastic KV` 日志。
 
 调度器根据整层 CPU/GPU 并行执行的实测耗时调整分流；原生 DeepSeek-V4.1 和 GLM-5.3 也使用这一反馈路径。原生逐专家路径中，低路由量的已驻留专家仍可分配到 CPU，避免缓存命中引入过多小算子开销；分配到 GPU 的已驻留专家使用拥有其记录的设备。显式 `FT_EXPERT_LIMIT` 固定 CPU/GPU 分流阈值，但不固定多个 GPU 之间的专家分配；后者仍可依据实测耗时调整，BF16 分组归约不保证跨次逐位一致。辅助 GPU 可以读取已有缓存，写入仍遵循原有 owner/admission 规则。
 

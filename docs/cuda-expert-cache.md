@@ -12,6 +12,19 @@ with `--moe_cuda_cache auto` and `--moe_cpu_cache auto`. Numeric defaults and
 the native cache APIs retain their existing behavior.
 Use `--auto` to also select devices, TP/PP, resident experts, chunk size and threads.
 
+On Linux with CUDA VMM, an automatically sized partial cache with a single GPU
+owner can borrow unused blocks from persistent paged KV pools. The startup
+message `Elastic KV` reports the available capacity. The cache gives blocks
+back before KV writes and can borrow free blocks again at the next prefill.
+Live prefixes remain protected. Fixed budgets, exclusive exchange and
+streaming KVMem do not enable borrowing.
+
+With TP, ownership is checked per expert group. For example, Qwen4 NVFP4
+can split the experts between two independent ranks, each borrowing from
+its local KV pools. Ranks sharing an expert group retain their regular
+cache. A `MoE cache after warmup` message only reports startup growth.
+Check for `Elastic KV` on each device to confirm borrowing.
+
 Use `--moe_cuda_cache 5g` (alias `--moe-cuda-cache`) with CUDA compute and
 host/NUMA experts, or call `ftllm.llm.set_moe_cuda_cache(5 << 30)` before model
 loading. Zero disables the cache by default. The budget covers expert records

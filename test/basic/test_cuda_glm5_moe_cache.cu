@@ -1,4 +1,5 @@
 #include "fastllm.h"
+#include "moe_cache_config.h"
 #include "utils/hybrid_moe.h"
 #include "executor.h"
 #include "utils.h"
@@ -404,7 +405,8 @@ int main(int argc, char **argv) {
         constexpr int hidden = 512, inter = 256, experts = 24, tables = 2, topk = 6;
         const int nodes = GetNumaConfig()->numaCnt;
         Require(inter % (128 * nodes) == 0, "test requires 1 or 2 NUMA nodes");
-        std::vector<std::unique_ptr<Data>> owned;
+        const bool elastic = option("--elastic");
+        WeightMap owned;
         std::vector<void *> shards;
         std::vector<Data *> weights[tables];
         std::vector<std::vector<float>> dense[tables];
@@ -416,7 +418,8 @@ int main(int argc, char **argv) {
             for (int e = 0; e < experts; ++e)
                 for (int part = 0; part < 2; ++part) {
                     const int rows = part ? hidden : inter * 2, cols = part ? inter : hidden;
-                    auto w = std::make_unique<Data>(fp8 ? FP8_E4M3_BLOCK_128 : NVFP4_BLOCK_16_E4M3_PACKED);
+                    auto *w = &owned.weight.try_emplace(std::to_string(owned.weight.size()),
+                        fp8 ? FP8_E4M3_BLOCK_128 : NVFP4_BLOCK_16_E4M3_PACKED).first->second;
                     w->Resize({rows, cols});
                     w->blockK = 1;
                     w->blockM = fp8 ? 128 : 16;
@@ -475,8 +478,7 @@ int main(int argc, char **argv) {
                     }
                     w->isPinned = !unbound;
                     w->isModelWeight = true;
-                    weights[t][2 * (e + 1) + part] = w.get();
-                    owned.push_back(std::move(w));
+                    weights[t][2 * (e + 1) + part] = w;
                 }
             layers[t] = {weights[t].data(), (int)weights[t].size(), false, 10.0f, true};
         }
@@ -488,6 +490,7 @@ int main(int argc, char **argv) {
         SetMoeCudaCacheBytes(record * 16);
         Require(!FastllmCudaPrepareMoeCache(layers, tables), "unowned NUMA cache accepted");
         if (noCache) SetMoeCudaCacheBytes(0);
+        if (elastic) SetMoeCudaCacheReserve(0, 0);
         Require(PrepareCache(layers, tables, noCache), "GLM cache preparation failed");
         Require(FastllmCudaCanRunMoeHybrid(weights[0].data(), weights[0].size()), "GLM hybrid unavailable");
         Require(!FastllmCudaCanRunMoeCache(weights[0].data(), weights[0].size()), "generic math accepted GLM");
@@ -517,7 +520,41 @@ int main(int argc, char **argv) {
                 "decode cache preparation after verify failed");
         }
         bool sawCpu = false, sawResident = false, sawStaged = false;
+        PagedCacheManager pool;
+        std::vector<int> pages;
+        std::vector<uint8_t> kv;
+        if (elastic) {
+            pool.dataType = FLOAT16;
+            pool.UpdateUnitSize();
+            pool.directMemory = true;
+            pool.ToDevice(DataDevice::CUDA, {0}, false);
+            pool.Resize({16, 128, 16, 256});
+            pool.AllocatePages();
+            pool.SetMaxPages(16);
+            kv.resize(pool.GetBytes(), 0x5a);
+            if (!pool.pageLoan) std::puts("Elastic KV skipped: CUDA VMM unavailable");
+        }
         for (int pass = 0; pass < 24; ++pass) {
+            if (pool.pageLoan && (pass == 2 || pass == 8 || pass == 14 || pass == 20)) {
+                if (pass == 2) {
+                    FastllmCudaShareMoePages(owned, {&pool});
+                } else if (pass == 14) {
+                    pool.ReleasePageIndices(pages);
+                    pages.clear();
+                    pool.RelendFreePages();
+                } else {
+                    pool.ExtendPageIndices(pages, pool.maxPages);
+                    Check(cudaMemset(pool.cudaData, 0x5a, kv.size()));
+                }
+                uint64_t stats[5] = {};
+                Require(fastllm_moe_cuda_cache_stats(0, stats, false) &&
+                    (pages.empty() ? stats[3] > 16 : stats[3] == 16), "incorrect elastic slot count");
+            }
+            if (!pages.empty() && (pass == 13 || pass == 23)) {
+                Check(cudaMemcpy(kv.data(), pool.cudaData, kv.size(), cudaMemcpyDeviceToHost));
+                Require(std::all_of(kv.begin(), kv.end(), [](uint8_t b) { return b == 0x5a; }),
+                        "expert admission overwrote live KV data");
+            }
             const int t = pass % tables;
             std::vector<float> x(hidden), route(topk), expected(hidden, 0), perExpert(topk * hidden);
             std::vector<__nv_bfloat16> bx(hidden), actual(hidden);
@@ -660,7 +697,7 @@ int main(int argc, char **argv) {
                                "frequency did not exercise CPU, streamed and resident experts");
         FastllmCudaReleaseMoeCache(weights[0].data(), weights[0].size());
         ClearNumasMoeRuntimeCache();
-        if (!unbound) for (auto &w : owned) w->numasData.clear();
+        if (!unbound) for (auto &w : owned.weight) w.second.numasData.clear();
         for (void *p : shards) Check(cudaFreeHost(p));
         std::printf("GLM %s cache: CPU/mixed/GPU, oracle, fallback, eviction and device transitions passed.\n",
                     fp8 ? "FP8" : "compact NVFP4");

@@ -29,6 +29,26 @@
 
 namespace fastllm {
     namespace {
+        // Only model-owned, persistent pools can outlive graph capture.
+        static std::vector<PagedCacheManager *> ExpertPagePools(basellm &model) {
+            std::vector<PagedCacheManager *> pools;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+            if (GetMoeCudaCacheBytes() && !model.kvMemConfig.enabled) {
+                std::unordered_set<PagedCacheManager *> seen;
+                for (int layer = 0; layer < model.block_cnt; ++layer)
+                    for (bool key : {true, false})
+                        for (auto ref : model.GetPagedKVCacheManagers(layer, key))
+                            if (ref.second && ref.second->pageLoan && seen.insert(ref.second).second)
+                                pools.push_back(ref.second);
+            }
+#endif
+            return pools;
+        }
+
+        static void RelendExpertPages(basellm &model) {
+            for (auto *pool : ExpertPagePools(model)) pool->RelendFreePages();
+        }
+
         // Only the single-request forward splits a long text input into chunks.
         // A restored prefix already owns a request slot and can enter the decode
         // pass with many prompt tokens still to consume.
@@ -3055,6 +3075,7 @@ namespace fastllm {
                 }
                 dictLocker.unlock();
                 forwardLocker.lock();
+                if (ids.size() > handles.size()) RelendExpertPages(*model);
 #ifdef USE_CUDA
                 // FastllmCudaClearBigBuffer();
 #endif
@@ -4491,6 +4512,7 @@ namespace fastllm {
                             dictLocker.unlock();
                             forwardLocker.lock();
                             if (trace) trace->Mark("forward_lock_ms");
+                            if (prefillTokens) RelendExpertPages(*model);
 #ifdef USE_CUDA
                             if (model->RetainCudaWorkspace()) {
                                 FastllmCudaTrimBigBuffer();
@@ -5759,6 +5781,10 @@ namespace fastllm {
                 finishCudaWarmup();
                 if (!unwinding) {
                     model->ValidateContextCapacity();
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+                    auto pools = ExpertPagePools(*model);
+                    if (!pools.empty()) FastllmCudaShareMoePages(model->weight, pools);
+#endif
                     ReportModelLoadProgress("warmup", 1, 1);
                 }
             }

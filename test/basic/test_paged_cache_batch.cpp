@@ -99,6 +99,44 @@ static void Case(int managers,int threads,bool diagnostics) {
     a.caches.clear();b.caches.clear(); // Previously released Data must not release twice.
     Equal(a,b);
 }
+static void ElasticPageOwnership() {
+    struct Probe : PagedCacheManager::PageLoan {
+        int prefix = 0;
+        void Reclaim(int first) override { prefix = std::min(prefix, first); }
+        void Relend(int pages) override { prefix = pages; }
+    };
+    PagedCacheManager pool;
+    auto probe = std::make_shared<Probe>();
+    pool.pageLoan = probe;
+    pool.pageLen = 4;
+    pool.SetMaxPages(8);
+    pool.RelendFreePages();
+    Require(probe->prefix == 8, "initial loan is incomplete");
+    std::vector<int> pages;
+    pool.PreviewUnusedPageIndices(3, pages);
+    Require(probe->prefix == 5 && pool.FreePageCount() == 8, "preview overlaps loan");
+    pages.clear();
+    pool.ExtendPageIndices(pages, 8);
+    Require(probe->prefix == 0, "full context overlaps expert cache");
+    pool.ReleasePageIndices(pages);
+    pool.RelendFreePages();
+    Require(probe->prefix == 8 && pool.GetUnusedPageIndex(false) == 7 && probe->prefix == 7,
+            "short request immediately revoked restored loan");
+    pages.clear();
+    Require(pool.TryTakeFreePageRun(pages, 3, 0) && pages == std::vector<int>({5,6,7}) &&
+            probe->prefix == 5, "contiguous allocation overlaps loan");
+    pool.RecordPrefix({1,2,3}, pages);
+    pool.ReleasePageIndices(pages);
+    pool.RelendFreePages();
+    Require(probe->prefix == 5, "lent a reusable trie page");
+    pages.clear();
+    Require(pool.TryExtendFreePages(pages, 5, 0) && probe->prefix == 0, "lookahead overlaps loan");
+    pool.ReleasePageIndices(pages);
+    pool.RelendFreePages();
+    pool.SetMaxPages(4);
+    Require(probe->prefix == 0, "pool reset left an outstanding loan");
+}
+
 static void LookaheadPages() {
     PagedCacheManager pool;
     pool.pageLen = 4; pool.SetMaxPages(8);
@@ -146,6 +184,7 @@ static void LookaheadPages() {
 int main() {
     try {
         SetThreads(1);
+        ElasticPageOwnership();
         LookaheadPages();
         for(int threads:{1,2,4,8,16})Case(16,threads,true);
         Case(1,8,false);Case(4,8,false);

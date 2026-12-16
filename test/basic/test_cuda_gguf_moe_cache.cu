@@ -2,6 +2,7 @@
 #include "utils/host_nvfp4.h"
 #include "utils/hybrid_moe.h"
 #include "fastllm.h"
+#include "moe_cache_config.h"
 #include "fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-gguf-projections.h"
 #include "devices/cuda/fastllm-cuda-moe-policy.h"
@@ -39,6 +40,17 @@ static void Require(bool ok, const char *why) { if (!ok) throw std::runtime_erro
 static void Cuda(cudaError_t e) { if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e)); }
 template<class T> static T Cast(float f) { return T(f); }
 static void Gpu(fastllm::Data &d) { d.dataDevice = fastllm::CUDA; d.dataDeviceIds = {0}; d.Allocate(false); }
+
+static void AllocateExpertPages(fastllm::PagedCacheManager &pool) {
+    fastllm::SetMoeCudaCacheReserve(0, 0);
+    pool.dataType = fastllm::FLOAT16;
+    pool.UpdateUnitSize();
+    pool.directMemory = true;
+    pool.ToDevice(fastllm::CUDA, {0}, false);
+    pool.Resize({16, 128, 16, 256});
+    pool.AllocatePages();
+    pool.SetMaxPages(16);
+}
 
 static std::unique_ptr<fastllm::Data> Weight(ggml_type type, int rows, int cols, int seed,
                                              bool ordinaryGGUF = false, float blockScale = 0) {
@@ -223,8 +235,9 @@ template<class T> static void CheckReference(ggml_type type, fastllm::DataType d
         }
 }
 
-template<class T> static void Run(ggml_type type, fastllm::DataType dtype, int batch = 1, bool compact = false) {
-    const int hidden = 256, inter = 256, experts = 24, topk = 10;
+template<class T> static void Run(ggml_type type, fastllm::DataType dtype, int batch = 1,
+                                  bool compact = false, bool elastic = false) {
+    const int hidden = 256, inter = 256, experts = elastic ? 128 : 24, topk = 10;
     std::vector<std::unique_ptr<fastllm::Data>> owned;
     std::vector<fastllm::Data *> tables[2];
     std::vector<std::vector<float>> decoded[2];
@@ -244,6 +257,16 @@ template<class T> static void Run(ggml_type type, fastllm::DataType dtype, int b
         layers[layer] = {tables[layer].data(), int(tables[layer].size())};
     }
     fastllm::SetMoeCudaCacheBytes((compact ? 32 : 16) * stride);
+    fastllm::WeightMap model;
+    fastllm::PagedCacheManager pool;
+    std::vector<int> pages;
+    if (elastic) {
+        AllocateExpertPages(pool);
+        auto &key = model.weight["gate"];
+        key.FakeFrom(*tables[0][2], 0);
+        key.Resize(tables[0][2]->dims);
+        tables[0][2] = &key;
+    }
     if (type == GGML_TYPE_F32) {
         tables[0][2]->isGGUFData = false;
         Require(!FastllmCudaPrepareMoeCache(layers, 2), "unmarked native floating expert admitted as GGUF");
@@ -272,7 +295,24 @@ template<class T> static void Run(ggml_type type, fastllm::DataType dtype, int b
         Require(FastllmCudaMergeMOECache(input, gate, output, tables[layer].data(), tables[layer].size(),
             static_cast<int32_t *>(ids.cudaData), static_cast<float *>(scores.cudaData), topk), "GGUF compute failed");
     };
-    for (int pass = 0; pass < 9; ++pass) {
+    uint64_t fixed = 0;
+    for (int pass = 0; pass < (elastic ? 12 : 9); ++pass) {
+        // Both graphs have already captured the original partitions.
+        // Replay them after moving partition 1, reclaiming, and lending again.
+        if (pool.pageLoan && pass >= 6 && pass % 2 == 0) {
+            if (pass == 6) FastllmCudaShareMoePages(model, {&pool});
+            if (pass == 8) {
+                pool.ExtendPageIndices(pages, 16);
+                Cuda(cudaMemset(pool.cudaData, 0x5a, pool.GetBytes()));
+            }
+            if (pass == 10) {
+                pool.ReleasePageIndices(pages);
+                pages.clear();
+                pool.RelendFreePages();
+            }
+            Require(fastllm_moe_cuda_cache_stats(0, stats, false) &&
+                (pages.empty() ? stats[3] > fixed : stats[3] == fixed), "mixed GGUF slot bounds");
+        }
         const int layer = pass < 2 ? 0 : pass % 2;
         std::vector<int32_t> routes(batch * topk);
         for (int r = 0; r < batch; ++r) for (int k = 0; k < topk; ++k)
@@ -295,7 +335,8 @@ template<class T> static void Run(ggml_type type, fastllm::DataType dtype, int b
         if (pass < 2 && batch == 1) {
             Require(fastllm_moe_cuda_cache_stats(0, stats, false), "stats snapshot failed");
             Require(stats[0] == uint64_t(pass * topk) && stats[1] == topk, "cold/hot counter mismatch");
-            if (compact) Require(stats[2] <= stride * 32 && stats[3] > 32 && stats[4] == 48,
+            fixed = stats[3];
+            if (compact) Require(stats[2] <= stride * 32 && stats[3] > 32 && stats[4] == 2 * experts,
                 "compact cache failed to hold more experts in the budget");
             else Require(stats[2] == stride * 16 && stats[3] == 16 && stats[4] == 48, "cache allocation counters mismatch");
         }
@@ -2895,6 +2936,7 @@ int main(int argc, char **argv) {
         if (argc > 1 && std::strcmp(argv[1], "--compact") == 0) {
             Run<float>(GGML_TYPE_IQ3_S, fastllm::FLOAT32, 1, true);
             Run<half>(GGML_TYPE_IQ4_XS, fastllm::FLOAT16, 4, true);
+            Run<float>(GGML_TYPE_IQ3_S, fastllm::FLOAT32, 1, true, true);
             std::puts("PASS: compact heterogeneous GGUF cache and graph replay"); return 0;
         }
         bool tpOnly = argc > 1 && std::strcmp(argv[1], "--tp-shards") == 0;
