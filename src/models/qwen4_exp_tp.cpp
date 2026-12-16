@@ -1645,23 +1645,29 @@ namespace fastllm {
             // Fresh TP requests can reuse storage without reusing contents.
             // Host experts cannot enter a whole CUDA graph, but their KV and
             // pinned QSA buffers have the same reusable lifetime.
-            const bool reuseMtpGraphs = Qwen4MtpDraftsPerStep() > 0 &&
-                GetFastllmEnv().cudaGraph &&
-                !autoWarmupRunning.load() && maxBatch == 1 &&
-                !GetKVCacheInCPU() && !saveHistoryChat && !PrefixCacheEnabled() &&
-                !hasMultimodalInput && generationConfig.IsSimpleGreedy() &&
-                generationConfig.input_token_length >= indexerBudget &&
-                std::all_of(tp.ranks.begin(), tp.ranks.end(),
-                    [](const auto &rank) { return rank->servingCache != nullptr; });
-            const bool reusable = !(kvMemConfig.enabled && maxBatch > 1) &&
-                ((Qwen4MtpDraftsPerStep() == 0 && !tp.hasDFlash) || reuseMtpGraphs) &&
-                batch == 1 && (GetFastllmEnv().cudaGraph || tp.hybrid.hostMoe) &&
+            const bool cudaGraph = GetFastllmEnv().cudaGraph;
+            const bool fresh = batch == 1 && (cudaGraph || tp.hybrid.hostMoe) &&
                 Qwen4TpDecodeFitsCapacityClass(generationConfig, indexerBudget) &&
                 std::all_of(pastKeyValues.begin(), pastKeyValues.end(),
                             [](const std::pair<Data, Data> &kv) {
                                 return kv.first.dims.empty() && kv.second.dims.empty();
                             });
-            if (!reusable || tp.caches.size() > 1) {
+            const bool serving = fresh && maxBatch == 1 && !autoWarmupRunning.load() &&
+                !hasMultimodalInput && !GetKVCacheInCPU() && generationConfig.input_token_length >= indexerBudget;
+            const bool mtp = Qwen4MtpDraftsPerStep() > 0;
+            const bool reuseMtpGraphs = mtp && serving && cudaGraph &&
+                !saveHistoryChat && !PrefixCacheEnabled() && generationConfig.IsSimpleGreedy() &&
+                std::all_of(tp.ranks.begin(), tp.ranks.end(),
+                    [](const auto &rank) { return rank->servingCache != nullptr; });
+            const bool reusable = reuseMtpGraphs ||
+                (fresh && !mtp && !tp.hasDFlash && !(kvMemConfig.enabled && maxBatch > 1));
+            // Choose one layout before any worker enters a collective. A graph
+            // captured with a page table cannot replay against a refill table.
+            const int resident = serving && generationConfig.causalServingCache && tp.caches.size() == 1
+                ? ResidentKvTokens(kvMemTokens) : 0;
+            const bool layoutChanged = kvMemConfig.enabled && tp.idleCache &&
+                Qwen4IsPagedKV(tp.idleCache->ranks[0][kvCacheId].first) != (resident > 0);
+            if (!reusable || tp.caches.size() > 1 || layoutChanged) {
                 tp.ReleaseCache(nullptr, tp.idleCache);
             } else if (tp.idleCache && !tp.idleCache->startupReserved) {
                 // Keep reuse within a capacity class. A much shorter request
@@ -1683,10 +1689,24 @@ namespace fastllm {
             } else {
                 entry = std::make_unique<ThreadTpState::RequestCache>();
                 entry->ownsRankZero = reusable;
-                entry->reuseMtpGraphs = reusable && reuseMtpGraphs;
+                entry->reuseMtpGraphs = reuseMtpGraphs;
                 entry->ranks.resize(tp.devices.size());
                 for (size_t r = reusable ? 0 : 1; r < tp.devices.size(); ++r) {
                     entry->ranks[r].resize(block_cnt);
+                }
+                // Bind the scheduler-owned rank last. On allocation failure
+                // discard only the fresh rank-local tables, never their KV payload.
+                if (resident) {
+                    for (size_t r = tp.ranks.size(); r-- > 0;) {
+                        auto &local = r == 0 && !entry->ownsRankZero ? pastKeyValues : entry->ranks[r];
+                        if (tp.ranks[r]->BindResidentPages(local, tp.devices[r], resident)) continue;
+                        for (size_t i = r + 1; i < tp.ranks.size(); ++i) {
+                            Qwen4CudaDeviceGuard guard({tp.devices[i]});
+                            entry->ranks[i].clear();
+                            entry->ranks[i].resize(block_cnt);
+                        }
+                        break;
+                    }
                 }
             }
         }

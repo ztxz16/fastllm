@@ -456,6 +456,8 @@ namespace fastllm {
         }
         ServingCache *RequestAdmissionCache() const;
         int KvMemLookahead() const;
+        int ResidentKvTokens(int requestTokens) const;
+        bool BindResidentPages(std::vector<std::pair<Data, Data>> &cache, int device, int resident) const;
         bool SupportsPagedQsaIndex(int page) const {
             return indexerCompressRatio == 4 && page % 4 == 0 && indexerKvHeads == 1 &&
                    indexerHeadDim == 128 && rotary_dim == 64;

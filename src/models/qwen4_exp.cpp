@@ -1414,7 +1414,6 @@ namespace fastllm {
         std::vector<int> devices;
         bool failed = false;
 #ifdef USE_CUDA
-        void BindResidentPages(const Qwen4ExpModel &model, int page, int resident);
         void *asyncReadyEvent = nullptr;
         int asyncReadyDevice = -1;
         bool asyncReadyPending = false;
@@ -10022,12 +10021,19 @@ namespace fastllm {
     }
 
 #ifdef USE_CUDA
+    // SetMaxPages allocates a trie even for a request that never caches prefixes.
+    struct Qwen4PagePool final : PagedCacheManager {
+        ~Qwen4PagePool() {
+            if (trieRoot) EvictTrieSubtree(trieRoot);
+        }
+    };
+
     // A bounded request that cannot evict a page can use the ordinary
     // device-only KV layout for its entire lifetime. The slot owns the page
     // tables and index. Only the payload aliases the retained hot allocation.
     static bool Qwen4BindResidentPlane(Data &tensor, const std::shared_ptr<Qwen4KvMem> &storage,
                                        bool value, int pages, int page, int ratio, int indexDim, DataType type) {
-        auto pool = std::make_shared<PagedCacheManager>();
+        auto pool = std::make_shared<Qwen4PagePool>();
         pool->type = PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE;
         pool->pageLen = page;
         pool->dataType = type;
@@ -10054,31 +10060,51 @@ namespace fastllm {
         return true;
     }
 
-    void Qwen4ExpModel::DecodeServingSlot::BindResidentPages(
-            const Qwen4ExpModel &model, int page, int resident) {
-        if (devices.size() != 1) return;
-        Qwen4CudaDeviceGuard guard(devices);
-        const auto &stores = model.servingCache->kvMemStorage;
+    int Qwen4ExpModel::ResidentKvTokens(int requestTokens) const {
+        if (!kvMemConfig.enabled || requestTokens <= 0 || maxBatch != 1) return 0;
+        const int page = std::max(1, GetPageLen());
+        const int resident = std::min(kvMemConfig.residentTokens, kvMemConfig.maxTokens) / page * page;
+        if (!SupportsPagedQsaIndex(page) || resident < indexerBudget ||
+            int64_t(requestTokens) + KvMemLookahead() > resident) return 0;
+
+        // The reservation and draft lookahead are shared. Each rank owns its KV payload.
+        auto ready = [](const Qwen4ExpModel &model) {
+            return model.executionMode == ExecutionMode::Gpu && model.deviceMap.size() == 1 &&
+                   model.servingCache && !model.servingCache->kvMemStorage.empty();
+        };
+        if (!threadTpState) return ready(*this) ? resident : 0;
+        const auto &ranks = threadTpState->ranks;
+        for (const auto &rank : ranks)
+            if (!ready(*rank)) return 0;
+        return ranks.empty() ? 0 : resident;
+    }
+
+    bool Qwen4ExpModel::BindResidentPages(std::vector<std::pair<Data, Data>> &cache,
+                                          int device, int resident) const {
+        Qwen4CudaDeviceGuard guard({device});
+        const auto &stores = servingCache->kvMemStorage;
+        const int page = std::max(1, GetPageLen());
         const int pages = resident / page;
-        const int ratio = model.indexerCompressRatio, dim = model.indexerHeadDim;
+        const int ratio = indexerCompressRatio, dim = indexerHeadDim;
         const int64_t bytes = stores.size() * (size_t(resident / ratio) * dim * sizeof(float) +
                                                 2 * size_t(pages) * sizeof(int));
-        if (bytes > Qwen4KvAvailableBytes(devices.front())) return;
-        for (int layer = 0; layer < model.block_cnt; ++layer) {
-            if (model.IsLinearAttentionLayer(layer)) continue;
+        if (bytes > Qwen4KvAvailableBytes(device)) return false;
+        for (int layer = 0; layer < block_cnt; ++layer) {
+            if (IsLinearAttentionLayer(layer)) continue;
             auto it = stores.find(layer);
             auto storage = it == stores.end() ? nullptr : std::dynamic_pointer_cast<Qwen4KvMem>(it->second);
             auto &kv = cache[layer];
             if (storage && storage->resident >= resident &&
-                Qwen4BindResidentPlane(kv.first, storage, false, pages, page, ratio, dim, model.kvCacheDataType) &&
-                Qwen4BindResidentPlane(kv.second, storage, true, pages, page, ratio, dim, model.kvCacheDataType)) continue;
+                Qwen4BindResidentPlane(kv.first, storage, false, pages, page, ratio, dim, kvCacheDataType) &&
+                Qwen4BindResidentPlane(kv.second, storage, true, pages, page, ratio, dim, kvCacheDataType)) continue;
             // The graph must see just one layout, even if allocation failed halfway through.
             for (auto &pair : cache) {
                 if (Qwen4IsPagedKV(pair.first)) Qwen4ResetCacheTensor(pair.first, false);
                 if (Qwen4IsPagedKV(pair.second)) Qwen4ResetCacheTensor(pair.second, false);
             }
-            return;
+            return false;
         }
+        return true;
     }
 #endif
 
@@ -10101,17 +10127,12 @@ namespace fastllm {
         if (reusable) {
             auto &slot = decodeServingSlots[&cache.front().first];
             if (!slot) {
-                const int page = std::max(1, GetPageLen());
-                const int resident = std::min(kvMemConfig.residentTokens, kvMemConfig.maxTokens) / page * page;
-                const bool hot = kvMemConfig.enabled && kvMemTokens > 0 && maxBatch == 1 &&
-                    int64_t(kvMemTokens) + KvMemLookahead() <= resident && resident >= indexerBudget &&
-                    SupportsPagedQsaIndex(page) && executionMode == ExecutionMode::Gpu &&
-                    deviceMap.size() == 1 && !servingCache->kvMemStorage.empty();
+                const int resident = ResidentKvTokens(kvMemTokens);
                 // Direct graphs capture refill tables, paged graphs capture a
                 // different layout. Retire the old slot before changing modes.
                 if (kvMemConfig.enabled && maxBatch == 1 && !idleDecodeServingSlots.empty() &&
-                    Qwen4IsPagedKV(idleDecodeServingSlots.front()->cache[kvCacheId].first) != hot) {
-                    if (hot) {
+                    Qwen4IsPagedKV(idleDecodeServingSlots.front()->cache[kvCacheId].first) != (resident > 0)) {
+                    if (resident) {
                         std::lock_guard<std::mutex> guard(stateMutex);
                         RecycleQsaHostMirrors(&idleDecodeServingSlots.front()->cache.front().first);
                     }
@@ -10134,7 +10155,8 @@ namespace fastllm {
                             if (pool) devices.insert(pool->dataDeviceIds.front());
                     if (servingCache->mtp.first) devices.insert(servingCache->mtp.first->dataDeviceIds.front());
                     slot->devices.assign(devices.begin(), devices.end());
-                    if (hot) slot->BindResidentPages(*this, page, resident);
+                    if (resident && slot->devices.size() == 1)
+                        BindResidentPages(slot->cache, slot->devices.front(), resident);
                 }
                 Qwen4CudaDeviceGuard deviceGuard;
                 for (int device : slot->devices) { FastllmCudaSetDevice(device); if (reused) ForceDeviceSync(); }
@@ -14103,7 +14125,7 @@ namespace fastllm {
                 for (int component = 0; component < 2; ++component) {
                     const Shape &shape = component == 0 ? source.first : source.second;
                     auto &manager = component == 0 ? destination.first : destination.second;
-                    manager = std::make_shared<PagedCacheManager>();
+                    manager = std::make_shared<Qwen4PagePool>();
                     Data &tensor = *manager;
                     tensor.dataType = shape.type;
                     tensor.UpdateUnitSize();
