@@ -435,6 +435,7 @@ struct DeviceCache {
     int activeSlots = 0;
     int LiveCount() const { return elastic ? activeSlots : slots; }
     uint64_t activeBytes = 0;
+    uint64_t LiveBytes() const { return elastic ? activeBytes : recordBytes; }
     uint64_t reserveBytes = 0;
     // Graphs and FP8 views retain pointers into these tables. Their pitch
     // remains fixed even when a later mapping makes more slots usable.
@@ -469,6 +470,9 @@ struct DeviceCache {
     std::vector<int32_t> epKeySlots, epSlotKeys;
     std::vector<fastllm::MoeFrequencyPolicy::Admission> epPending;
     int prefillOwnerRank = 0, prefillOwnerCount = 1;
+    int OwnedExperts(int experts) const {
+        return (experts + prefillOwnerCount - 1 - prefillOwnerRank) / prefillOwnerCount;
+    }
     uint64_t uploadedExpertBytes = 0;
     fastllm::Data prefillChanges;
     uint64_t prefillStats[8]{};
@@ -1585,8 +1589,7 @@ fastllm::cuda::CacheSlotPlan PlanExpertSlots(const OffloadGroup &group, const De
     strides.reserve(group.tableKeys.size());
     for (size_t layer = 0; layer < group.tableKeys.size(); ++layer)
         strides.push_back(group.LayerLayout(layer).recordStride);
-    const int owned = (group.layout.experts + cache.prefillOwnerCount - 1 -
-                       cache.prefillOwnerRank) / cache.prefillOwnerCount;
+    const int owned = cache.OwnedExperts(group.layout.experts);
     if (!group.expertDevices.empty())
         return fastllm::cuda::PlanCacheSlots(strides, owned, budget, minimumSlots);
     return fastllm::cuda::PlanDeviceCacheSlots(strides, group.cacheDevices, device, owned, budget, minimumSlots);
@@ -3930,16 +3933,13 @@ static void PrepareFrequencyPolicy(OffloadGroup *group, DeviceCache *cache) {
 
 
 namespace {
-// Both KV loans and prefill workspace reuse require a single owner and
-// serialized access. Independent TP ranks can each satisfy these checks.
+// Only host-backed, whole experts can be evicted independently on each GPU.
 bool CanShareExpertStorage(const OffloadGroup &group) {
-    return !group.exchange && !group.fullyResident && !group.tensorParallelRequested &&
-           group.expertDevices.empty();
+    return !group.exchange && !group.fullyResident && !group.tensorParallelRequested;
 }
 
-bool HasExclusiveCacheAccess(const OffloadGroup &group, const DeviceCache &cache) {
-    return group.deviceCaches.size() == 1 && cache.prefillOwnerCount == 1 &&
-           !cache.frequencyActive && cache.prefillWorkspace.expired() && cache.mappedKeyToSlot;
+bool CacheStorageAvailable(const DeviceCache &cache) {
+    return !cache.frequencyActive && cache.prefillWorkspace.expired() && cache.mappedKeyToSlot;
 }
 
 __global__ void InvalidateWorkspaceSlots(int first, int count, int *slotKeys,
@@ -3975,11 +3975,13 @@ std::shared_ptr<fastllm::CudaWorkspace> FastllmCudaBorrowMoeWorkspace(
         fastllm::Data **weights, int weightsBatch, size_t bytes) {
     if (!bytes || FastllmCudaGraphIsCapturingFast()) return {};
     auto *group = FindHybridGroup(weights, weightsBatch);
-    if (!group || !CanShareExpertStorage(*group)) return {};
+    if (!group || !CanShareExpertStorage(*group) || !group->expertDevices.empty()) return {};
     auto *cache = GetDeviceCache(*group);
     if (!cache) return {};
     std::lock_guard<std::mutex> lock(group->mutex);
-    if (!HasExclusiveCacheAccess(*group, *cache) || cache->slots < 2 * kMaxTopK) return {};
+    // Prefill scratch can outlive the launch. Keep its single-owner contract.
+    if (group->deviceCaches.size() != 1 || cache->prefillOwnerCount != 1 ||
+        !CacheStorageAvailable(*cache) || cache->slots < 2 * kMaxTopK) return {};
     bytes = (bytes + 255) / 256 * 256;
     // Prefer a contiguous tail from the largest format partition. Splitting a
     // small loan proportionally can leave no region large enough for an MMQ
@@ -7256,7 +7258,7 @@ extern "C" bool fastllm_moe_cuda_cache_stats(int device, uint64_t *values, bool 
         ok &= cudaMemcpy(counts, cache.hitCount, sizeof(counts[0]), cudaMemcpyDeviceToHost) == cudaSuccess;
         ok &= cudaMemcpy(counts + 1, cache.totalMissCount, sizeof(counts[1]), cudaMemcpyDeviceToHost) == cudaSuccess;
         values[0] += counts[0]; values[1] += counts[1];
-        values[2] += cache.elastic ? cache.activeBytes : cache.recordBytes;
+        values[2] += cache.LiveBytes();
         values[3] += cache.LiveCount(); values[4] += group->totalRecords;
         if (reset) {
             ok &= cudaMemset(cache.hitCount, 0, sizeof(counts[0])) == cudaSuccess;
@@ -7281,10 +7283,10 @@ extern "C" bool fastllm_moe_cuda_cache_ep_stats(int device, uint64_t *values) {
         if (found == group->deviceCaches.end() || !found->second) continue;
         const auto &cache = *found->second;
         values[0] = std::max(values[0], uint64_t(group->expertDevices.size()));
-        values[1] += cache.slots;
+        values[1] += cache.LiveCount();
         if (cache.frequency) for (size_t key = 0; key < group->totalRecords; ++key)
             values[2] += cache.frequency->Slot(key) >= 0;
-        values[3] += cache.recordBytes;
+        values[3] += cache.LiveBytes();
         values[4] += cache.cooperativeStats[6];
         values[5] += cache.uploadedExpertBytes;
     }

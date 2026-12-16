@@ -41,12 +41,12 @@ static void Cuda(cudaError_t e) { if (e != cudaSuccess) throw std::runtime_error
 template<class T> static T Cast(float f) { return T(f); }
 static void Gpu(fastllm::Data &d) { d.dataDevice = fastllm::CUDA; d.dataDeviceIds = {0}; d.Allocate(false); }
 
-static void AllocateExpertPages(fastllm::PagedCacheManager &pool) {
-    fastllm::SetMoeCudaCacheReserve(0, 0);
+static void AllocateExpertPages(fastllm::PagedCacheManager &pool, int device = 0) {
+    fastllm::SetMoeCudaCacheReserve(device, 0);
     pool.dataType = fastllm::FLOAT16;
     pool.UpdateUnitSize();
     pool.directMemory = true;
-    pool.ToDevice(fastllm::CUDA, {0}, false);
+    pool.ToDevice(fastllm::CUDA, {device}, false);
     pool.Resize({16, 128, 16, 256});
     pool.AllocatePages();
     pool.SetMaxPages(16);
@@ -1873,9 +1873,11 @@ static void RunSharedGGUFRecords() {
 
 static void RunHybrid(ggml_type format, int rows, bool single = false, bool frequency = false,
                       fastllm::DataType inputType = fastllm::FLOAT32, bool noCache = false,
-                      bool large = false, bool verifyDynamic = false, bool stableWidth = false) {
+                      bool large = false, bool verifyDynamic = false, bool stableWidth = false,
+                      bool elastic = false) {
     using namespace fastllm;
-    constexpr int experts = 24, topk = 7, steps = 18;
+    constexpr int topk = 7, steps = 18;
+    const int experts = elastic ? 49 : 24;
     int hidden = 256;
     const int ranks = single ? 1 : 2;
     uint64_t frequencyHits = 0, frequencyMisses = 0;
@@ -1910,6 +1912,19 @@ static void RunHybrid(ggml_type format, int rows, bool single = false, bool freq
         if (noCache) oracleLayers[layer] = {oracleTables[layer].data(), int(oracleTables[layer].size())};
     }
     SetMoeCudaCacheBytes(16 * ((stride + 127) / 128 * 128));
+    WeightMap model;
+    PagedCacheManager pools[2];
+    std::vector<int> pages[2];
+    if (elastic) {
+        auto &key = model.weight["gate"];
+        key.CopyFrom(*tables[0][2]);
+        tables[0][2] = &key;
+        for (int rank = 0; rank < ranks; ++rank) {
+            Cuda(cudaSetDevice(rank));
+            AllocateExpertPages(pools[rank], rank);
+        }
+        Cuda(cudaSetDevice(0));
+    }
     uint64_t oracleStats[5]{};
     if (noCache) {
         Require(FastllmCudaPrepareMoeCache(oracleLayers, 2, {}), "zero-cache GPU reference preparation failed");
@@ -1941,6 +1956,34 @@ static void RunHybrid(ggml_type format, int rows, bool single = false, bool freq
         serial(cpu.size()), gpu(rows * hidden), actual[2]{std::vector<float>(rows * hidden), std::vector<float>(rows * hidden)};
     std::vector<int32_t> route(rows * topk), mask(rows * topk, -1);
     for (int step = 0; step < steps; ++step) {
+        if (elastic && pools[0].pageLoan && pools[1].pageLoan && step >= 4 && step % 2 == 0) {
+            // Wait until both ranks have established their ownership. Reclaim
+            // and restore one side at a time between complete two-layer passes.
+            if (step == 4) FastllmCudaShareMoePages(model, {&pools[1], &pools[0], &pools[1]});
+            for (int rank = 0; rank < ranks; ++rank) {
+                Cuda(cudaSetDevice(rank));
+                auto &pool = pools[rank];
+                if (step == 6 + 2 * rank) {
+                    pool.ExtendPageIndices(pages[rank], pool.maxPages);
+                    Cuda(cudaMemset(pool.cudaData, 0x5a + rank, pool.GetBytes()));
+                } else if (step == 10 + 2 * rank) {
+                    std::vector<uint8_t> kv(pool.GetBytes());
+                    Cuda(cudaMemcpy(kv.data(), pool.cudaData, kv.size(), cudaMemcpyDeviceToHost));
+                    Require(std::all_of(kv.begin(), kv.end(), [rank](uint8_t x) { return x == 0x5a + rank; }),
+                            "rank overwrote active KV pages");
+                    pool.ReleasePageIndices(pages[rank]);
+                    pages[rank].clear();
+                    pool.RelendFreePages();
+                }
+                // Two layers, 25 even and 24 odd experts. The local cache
+                // must never claim payload for experts on its peer.
+                uint64_t stats[5]{};
+                const int expected = pages[rank].empty() ? 2 * (25 - rank) : 16;
+                Require(fastllm_moe_cuda_cache_stats(rank, stats, false) && stats[3] == expected,
+                        "incorrect rank-local elastic cache capacity");
+            }
+            Cuda(cudaSetDevice(0));
+        }
         const int layer = step % 2;
         auto &table = tables[layer];
         hidden = table[2]->dims[1];
@@ -2894,6 +2937,7 @@ int main(int argc, char **argv) {
         if (argc > 1 && std::strcmp(argv[1], "--parallel-dynamic") == 0) {
             if (count < 2) { std::puts("FASTLLM_TEST_SKIP_NO_DEVICE: requires two GPUs"); return 0; }
             fastllm::SetThreads(4);
+            RunHybrid(GGML_TYPE_IQ3_S, 3, false, false, fastllm::FLOAT16, false, false, true, true, true);
             for (int rows : {1, 2, 3, 4, 5, FASTLLM_CUDA_MOE_CACHE_MAX_BATCH}) {
                 RunHybrid(GGML_TYPE_IQ3_S, rows, false, false, fastllm::FLOAT32, false, false, true);
                 RunHybrid(GGML_TYPE_IQ3_S, rows, false, false, fastllm::FLOAT16, true, true, true);

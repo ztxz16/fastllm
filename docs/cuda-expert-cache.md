@@ -17,18 +17,20 @@ build. Both projections must use the same weight type. The indexed CUDA kernels
 read the original 16-bit rows, including interleaved gate/up rows, directly
 from the resident records. The KV data type is independent of the expert type.
 
-On Linux with CUDA VMM, an automatically sized partial cache with a single GPU
-owner can borrow unused blocks from persistent paged KV pools. The startup
+On Linux with CUDA VMM, an automatically sized partial expert cache can
+borrow unused blocks from persistent paged KV pools on the same GPU. The startup
 message `Elastic KV` reports the available capacity. The cache gives blocks
 back before KV writes and can borrow free blocks again at the next prefill.
 Live prefixes remain protected. Fixed budgets, exclusive exchange and
 streaming KVMem do not enable borrowing.
 
-With TP, ownership is checked per expert group. For example, Qwen4 NVFP4
-can split the experts between two independent ranks, each borrowing from
-its local KV pools. Ranks sharing an expert group retain their regular
-cache. A `MoE cache after warmup` message only reports startup growth.
-Check for `Elastic KV` on each device to confirm borrowing.
+With TP, each GPU can borrow independently for GGUF, NVFP4, FP8, FP16 and
+BF16 experts. This works for separate expert groups and for a shared group
+that assigns whole experts to individual GPUs. Growth stops once a GPU can
+hold all its assigned experts. Shared groups without a partition and groups
+that split individual experts across GPUs keep their regular cache.
+The `MoE cache after warmup` message only reports startup growth. Check
+for `Elastic KV` on each device to confirm borrowing.
 
 Use `--moe_cuda_cache 5g` (alias `--moe-cuda-cache`) with CUDA compute and
 host/NUMA experts, or call `ftllm.llm.set_moe_cuda_cache(5 << 30)` before model
