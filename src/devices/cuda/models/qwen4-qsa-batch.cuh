@@ -168,6 +168,15 @@ __device__ float Max(float x) {
     return x;
 }
 
+// One lane per scale block. StoreBlock also updates the resident copy, if any.
+__device__ __forceinline__ void StoreFp4KV(const Request &r, int h, int pos, int dim,
+                                            const float *key, const half *value) {
+    for (int col = 16 * threadIdx.x; col < dim; col += 16 * blockDim.x) {
+        r.address.StoreBlock(false, r.key, h, pos, r.keyStride, col, key + col);
+        r.address.StoreBlock(true, r.value, h, pos, r.valueStride, col, value + col);
+    }
+}
+
 // Read strided projection fields directly, normalize/rotate Q, K and index Q,
 // and publish K/V in each request's cache. No Split/Permute/Pack copies.
 template<bool Index, class Batch, typename T = half>
@@ -246,10 +255,7 @@ __global__ void Prepare(Batch batch, Geometry g, QsaInvFreq freqs, const T *qgat
         if (r.address.fp4Blocks) {
             if constexpr (std::is_same_v<T, half>) {
                 __syncthreads();
-                for (int col = 16 * tid; col < dim; col += 16 * blockDim.x) {
-                    r.address.StoreBlock(false, r.key, h, cachePos, r.keyStride, col, values + col);
-                    r.address.StoreBlock(true, r.value, h, cachePos, r.valueStride, col, vSrc + col);
-                }
+                StoreFp4KV(r, h, cachePos, dim, values, vSrc);
             }
             return;
         }
@@ -313,7 +319,8 @@ __device__ __forceinline__ void Prepare256Tile(
         }
     } else {
         const int cachePos = r.meta[0] + token;
-        const Vec2 v2 = reinterpret_cast<const Vec2 *>(value + (uint64_t(row) * g.keyHeads + h) * 256)[tid];
+        const T *vSrc = value + (uint64_t(row) * g.keyHeads + h) * 256;
+        const Vec2 v2 = reinterpret_cast<const Vec2 *>(vSrc)[tid];
         T *rKey = reinterpret_cast<T *>(r.key);
         T *rVal = reinterpret_cast<T *>(r.value);
         if (r.address.fp4Blocks) {
@@ -323,10 +330,15 @@ __device__ __forceinline__ void Prepare256Tile(
                     float si, co;
                     sincosf(angle, &si, &co);
                     const float a = values[tid], b = values[tid + halfRot];
-                    values[tid] = a * co - b * si;
-                    values[tid + halfRot] = a * si + b * co;
+                    // Match the FP16 RoPE result before either FP4 writer quantizes it.
+                    values[tid] = E::ToFloat(E::FromFloat(a * co - b * si));
+                    values[tid + halfRot] = E::ToFloat(E::FromFloat(a * si + b * co));
                 }
                 __syncthreads();
+                if (r.address.residentSlots) {
+                    StoreFp4KV(r, h, cachePos, 256, values, vSrc);
+                    return;
+                }
                 const half2 k2 = __floats2half2_rn(values[2 * tid], values[2 * tid + 1]);
                 r.address.StoreFp4Vector<2>(r.key, r.address.Offset(false, h, cachePos, r.keyStride) + tid * 2,
                                            reinterpret_cast<const half *>(&k2));
@@ -3271,8 +3283,12 @@ static bool Qwen4ValidBatchKV(const FastllmCudaQwen4QSARequest &request, fastllm
                               int heads, int dim, const OnDevice &onDevice, std::set<const void *> &owners, bool tiered = false) {
     using namespace fastllm;
     if (type != FLOAT16 && type != BFLOAT16 && !Qwen4IsQuantizedKV(type)) return false;
+    const auto *storage = Qwen4GetKvMem(*request.key);
+    if (bool(storage) != tiered || request.key->kvMemCache != request.value->kvMemCache) return false;
+    if (storage && (request.key->cudaData != storage->deviceKey || request.value->cudaData != storage->deviceValue))
+        return false;
     for (const Data *kv : {request.key, request.value}) {
-        if (!onDevice(*kv, type) || bool(Qwen4GetKvMem(*kv)) != tiered || kv->dims.size() != 3 ||
+        if (!onDevice(*kv, type) || kv->dims.size() != 3 ||
             kv->dims[0] != heads || kv->dims[1] < 0 || kv->dims[2] != dim ||
             kv->strides.size() != 3 || kv->strides[1] != dim || kv->strides[2] != 1 ||
             kv->strides[0] < uint64_t(kv->dims[1]) * dim || !owners.insert(kv->cudaData).second)
@@ -3493,9 +3509,7 @@ bool FastllmCudaQwen4QSABatchGraph(
         indexQueryNorm.Count(0) != indexDim || indexKeyNorm.Count(0) != indexDim) return false;
     std::vector<Requests> packs;
     const bool tiered = requests.front().key && Qwen4GetKvMem(*requests.front().key);
-    if (tiered && (pagedBatchMeta || FastllmCudaRuntimeArch() != 75 || headDim != 256 ||
-                   heads != 8 * keyHeads ||
-                   (requests.front().key->dataType != FP8_E4M3 && requests.front().key->dataType != FLOAT16))) return false;
+    if (tiered && (pagedBatchMeta || actType != FLOAT16)) return false;
     int rows = 0, capacity = 0, cacheLayouts = 0, maxPageLength = 0, maxRequestRows = 0;
     std::set<const void*> owners, pagedBlockOwners;
     for (const auto &r : requests) {
@@ -3565,7 +3579,7 @@ bool FastllmCudaQwen4QSABatchGraph(
         pagedBatchMeta->Count(0) < uint64_t(rows) * FastllmQwen4PagedDecodeMeta::batchStride)) return false;
     const int width = budget + ratio - 1;
     const auto kvType = requests.front().key->dataType;
-    const bool allowTC = !tiered && !pagedDecode && SupportsSparseDecodeMma(headDim, width) &&
+    const bool allowTC = !pagedDecode && SupportsSparseDecodeMma(headDim, width) &&
         (reinterpret_cast<uintptr_t>(queryGate.cudaData) % 16 == 0) &&
         std::all_of(requests.begin(), requests.end(), [](const auto &r) {
             return (reinterpret_cast<uintptr_t>(Qwen4CachePayload(*r.key)) % 16 == 0) &&
@@ -3574,7 +3588,12 @@ bool FastllmCudaQwen4QSABatchGraph(
         });
     if (actType == BFLOAT16 && kvType != BFLOAT16) return false;
     if (actType == FLOAT16 && kvType == BFLOAT16) return false;
-    const bool tune = actType == FLOAT16 && kvType == FLOAT16 && kernels::Enabled();
+    // Only MMA and the dedicated tiered SIMT kernels resolve resident slots.
+    // Reject unsupported layouts before mutating the index tail or the KV.
+    const bool tieredSimt = tiered && !allowTC;
+    if (tieredSimt && (FastllmCudaRuntimeArch() != 75 || headDim != 256 || heads != 8 * keyHeads ||
+                       (kvType != FP8_E4M3 && kvType != FLOAT16))) return false;
+    const bool tune = !tiered && actType == FLOAT16 && kvType == FLOAT16 && kernels::Enabled();
     const int splits = QsaScratchSplits(width, heads / keyHeads, kvType, allowTC && !tune);
     Data query(actType,{rows,heads,headDim}), indexQuery(actType,{rows,indexHeads,indexDim}),
         indices(INT32,{rows,pagedDecode ? budget/ratio+1 : width}), scratch(FLOAT32,{rows,splits,heads,headDim+2});
@@ -3610,7 +3629,7 @@ bool FastllmCudaQwen4QSABatchGraph(
     const QsaInvFreq invFreqs = MakeQsaInvFreq(rotaryDim, theta);
     // The block capacity is part of the direct graph signature. Require the
     // entire reservation to fit, so replay cannot cross into sparse selection.
-    if (tiered && kvType == FLOAT16 && requests.size() == 1 && rows == 8 &&
+    if (tieredSimt && kvType == FLOAT16 && requests.size() == 1 && rows == 8 &&
         keyHeads == 1 && indexDim == 128 && ratio == 4 && rotaryDim <= 128 &&
         budget <= 2048 && capacity <= budget / ratio &&
         qwen4::QsaFitsIndexBudget(requests.front().key->dims[1], rows, budget) &&
@@ -3637,7 +3656,7 @@ bool FastllmCudaQwen4QSABatchGraph(
     auto prepare = [&](const auto &batches) {
         PrepareQsaRequests(batches, requests, g, invFreqs, queryGate, key, value, indexProjection,
             queryNorm, keyNorm, indexQueryNorm, indexKeyNorm, query, indexQuery, indices,
-            pagedBatchMeta, capacity, maxRequestRows, !tiered);
+            pagedBatchMeta, capacity, maxRequestRows, !tieredSimt);
     };
     if (decode.empty()) prepare(packs); else prepare(decode);
     if (pagedDecode) {
@@ -3672,6 +3691,8 @@ bool FastllmCudaQwen4QSABatchGraph(
                 static_cast<const int32_t *>(r.meta->cudaData), r.rows);
             start += r.rows;
         }
+    }
+    if (tieredSimt) {
         if (kvType == FLOAT16)
             LaunchAttention<256, 8, 64, SimtKernel::TieredHalf>(operation);
         else
