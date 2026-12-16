@@ -101,13 +101,17 @@ static void Case(int managers,int threads,bool diagnostics) {
 }
 static void ElasticPageOwnership() {
     struct Probe : PagedCacheManager::PageLoan {
-        int prefix = 0;
-        void Reclaim(int first) override { prefix = std::min(prefix, first); }
+        int prefix = 0, reclaims = 0, last = -1;
+        void Reclaim(int first) override {
+            ++reclaims;
+            last = first;
+            prefix = std::min(prefix, first);
+        }
         void Relend(int pages) override { prefix = pages; }
     };
     PagedCacheManager pool;
-    auto probe = std::make_shared<Probe>();
-    pool.pageLoan = probe;
+    pool.pageLoan = std::make_unique<Probe>();
+    auto *probe = static_cast<Probe *>(pool.pageLoan.get());
     pool.pageLen = 4;
     pool.SetMaxPages(8);
     pool.RelendFreePages();
@@ -116,8 +120,15 @@ static void ElasticPageOwnership() {
     pool.PreviewUnusedPageIndices(3, pages);
     Require(probe->prefix == 5 && pool.FreePageCount() == 8, "preview overlaps loan");
     pages.clear();
+    probe->reclaims = 0;
     pool.ExtendPageIndices(pages, 8);
-    Require(probe->prefix == 0, "full context overlaps expert cache");
+    Require(probe->prefix == 0 && probe->reclaims == 1, "expected one reclaim for full context");
+    // Before the next prefill, the free list can be in release order.
+    pool.ReleasePageIndices({6, 1, 7});
+    std::vector<int> reused;
+    pool.ExtendPageIndices(reused, 3);
+    Require(reused == std::vector<int>({7, 1, 6}) && probe->reclaims == 2 && probe->last == 1,
+            "batch must reclaim the lowest ID without changing reuse order");
     pool.ReleasePageIndices(pages);
     pool.RelendFreePages();
     Require(probe->prefix == 8 && pool.GetUnusedPageIndex(false) == 7 && probe->prefix == 7,
@@ -130,7 +141,9 @@ static void ElasticPageOwnership() {
     pool.RelendFreePages();
     Require(probe->prefix == 5, "lent a reusable trie page");
     pages.clear();
-    Require(pool.TryExtendFreePages(pages, 5, 0) && probe->prefix == 0, "lookahead overlaps loan");
+    probe->reclaims = 0;
+    Require(pool.TryExtendFreePages(pages, 5, 0) && probe->prefix == 0 && probe->reclaims == 1,
+            "lookahead should reclaim its pages together");
     pool.ReleasePageIndices(pages);
     pool.RelendFreePages();
     pool.SetMaxPages(4);

@@ -6368,16 +6368,18 @@ namespace fastllm {
         Allocate();
     }
 
+    int PagedCacheManager::FreePagePrefixLocked() const {
+        return std::find(freePageFlags.begin(), freePageFlags.end(), 0) - freePageFlags.begin();
+    }
+
     void PagedCacheManager::RelendFreePages() {
         if (!pageLoan) return;
         std::lock_guard<std::mutex> guard(pageIndexLocker);
-        int first = 0;
-        while (first < maxPages && freePageFlags[first]) ++first;
         // Pages are returned in request order. Restore high-ID-first reuse
         // before lending the low prefix again, including after a long prompt.
         if (!std::is_sorted(freePages.begin(), freePages.end()))
             std::sort(freePages.begin(), freePages.end());
-        pageLoan->Relend(first);
+        pageLoan->Relend(FreePagePrefixLocked());
     }
 
     void PagedCacheManager::SetMaxPages(int maxPages) {
@@ -6502,20 +6504,17 @@ namespace fastllm {
     int PagedCacheManager::GetUnusedPageIndex(bool pick) {
         std::lock_guard<std::mutex> guard(pageIndexLocker);
         PrepareFreePages(1);
-        if (!pick && pageLoan) pageLoan->Reclaim(freePages.back());
-        return pick ? TakeFreePageLocked() : freePages.back();
-    }
-
-    int PagedCacheManager::TakeFreePageLocked() {
         const int pageIndex = freePages.back();
         if (pageLoan) pageLoan->Reclaim(pageIndex);
-        ClaimFreePageLocked(pageIndex);
-        freePages.pop_back();
+        if (pick) {
+            ClaimFreePageLocked(pageIndex);
+            freePages.pop_back();
+        }
         return pageIndex;
     }
 
     void PagedCacheManager::ClaimFreePageLocked(int pageIndex) {
-        // The caller already reclaimed this page or its entire contiguous run.
+        // The caller has reclaimed this page or the batch containing it.
         freePageFlags[pageIndex] = 0;
         pageRefCount[pageIndex] = 1;
         prefixCheckpoints.erase(pageIndex);
@@ -6528,11 +6527,23 @@ namespace fastllm {
         std::lock_guard<std::mutex> guard(pageIndexLocker);
         if (total - int(pages.size()) > FreePageCount())
             throw std::length_error("Insufficient free KV pages.");
+        ExtendPageIndicesLocked(pages, total);
+    }
+
+    void PagedCacheManager::ExtendPageIndicesLocked(std::vector<int> &pages, int total) {
         // Evict only when the next scalar allocation would. Pre-evicting the
         // entire suffix would reverse the order of recycled physical pages.
         while (int(pages.size()) < total) {
             if (freePages.empty()) PrepareFreePages(1);
-            pages.push_back(TakeFreePageLocked());
+            const size_t count = std::min(freePages.size(), size_t(total) - pages.size());
+            // A single fence covers the whole batch, even after out-of-order releases.
+            if (pageLoan) pageLoan->Reclaim(*std::min_element(freePages.end() - count, freePages.end()));
+            for (size_t i = 0; i < count; ++i) {
+                const int page = freePages.back();
+                ClaimFreePageLocked(page);
+                freePages.pop_back();
+                pages.push_back(page);
+            }
         }
     }
 
@@ -6543,7 +6554,7 @@ namespace fastllm {
         pages.reserve(total);
         std::lock_guard<std::mutex> guard(pageIndexLocker);
         if (size_t(total) - pages.size() + size_t(std::max(0, spare)) > freePages.size()) return false;
-        while (int(pages.size()) < total) pages.push_back(TakeFreePageLocked());
+        ExtendPageIndicesLocked(pages, total);
         return true;
     }
 
@@ -6591,7 +6602,7 @@ namespace fastllm {
         PrepareFreePages(count);
         pages.clear();
         for (int i = 0; i < count; ++i) pages.push_back(freePages[freePages.size() - 1 - i]);
-        if (pageLoan && count) pageLoan->Reclaim(*std::min_element(pages.begin(), pages.end()));
+        if (pageLoan && !pages.empty()) pageLoan->Reclaim(*std::min_element(pages.begin(), pages.end()));
     }
 
     bool PagedCacheManager::IsCachedPage(int pageIndex, long long generation) {

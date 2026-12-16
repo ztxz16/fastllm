@@ -99,7 +99,7 @@ bool FastllmCudaAllocateMoePages(fastllm::PagedCacheManager &pool) {
     if (pool.dims[0] <= 0 || bytes < 2 * kKvBlock || bytes % pool.dims[0] ||
         !fastllm::GetMoeCudaCacheReserve(device, reserve) || fastllm::HasCudaReservation(device) ||
         cudaGetDevice(&current) != cudaSuccess || current != device) return false;
-    auto loan = std::make_shared<ExpertPageLoan>();
+    auto loan = std::make_unique<ExpertPageLoan>();
     auto ptr = loan->storage.Init(device, bytes, bytes, kKvBlock);
     if (!ptr) return false;
     FastllmCudaMemset0(ptr, bytes);
@@ -133,9 +133,7 @@ void BindExpertPages(OffloadGroup &group, DeviceCache &cache, const ExpertPagePo
     for (auto [pool, loan] : pools) {
         if (pool->dataDeviceIds.front() != cache.device || !loan->owner.expired() ||
             pool->maxPages != pool->dims[0]) continue;
-        int first = 0;
-        while (first < pool->maxPages && pool->freePageFlags[first]) ++first;
-        const size_t available = size_t(first) * loan->pageBytes;
+        const size_t available = size_t(pool->FreePagePrefixLocked()) * loan->pageBytes;
         const size_t block = loan->blockBytes;
         // Leave at least one full block of headroom per pool for KV.
         if (available < 2 * block) continue;

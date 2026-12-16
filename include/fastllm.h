@@ -867,9 +867,11 @@ namespace fastllm {
                 virtual void Reclaim(int firstPage) = 0;
                 virtual void Relend(int freePrefix) = 0;
             };
-            std::shared_ptr<PageLoan> pageLoan;
+            std::unique_ptr<PageLoan> pageLoan;
             void AllocatePages();
             void RelendFreePages();
+            // Caller holds pageIndexLocker. Cached trie pages are not lendable.
+            int FreePagePrefixLocked() const;
 
             int FreePageCount() const { return (int)freePages.size() + (int)triePages.size(); }
 
@@ -947,7 +949,7 @@ namespace fastllm {
             void ReleasePageIndexLocked(int pageIndex);
             void PrepareFreePages(int count);
             void ClaimFreePageLocked(int pageIndex);
-            int TakeFreePageLocked();
+            void ExtendPageIndicesLocked(std::vector<int> &pages, int total);
             uint64_t pressureEvictedPages = 0;
     };
 
