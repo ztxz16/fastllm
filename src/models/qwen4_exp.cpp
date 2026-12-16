@@ -14517,8 +14517,11 @@ namespace fastllm {
             // Throwaway tuning runs never serve another request. Pin the
             // full logical backing only once, for the final retained cache.
             if (kvMemConfig.enabled && pass != WarmupPass::Retain && !threadTpState) {
+                // An accepted suffix can leave KV ahead of the token returned
+                // by Forward. The draft needs its own lookahead on top of that.
+                const int64_t end = int64_t(length) + decodeSteps + (decodeSteps ? KvMemLookahead() : 0);
                 std::lock_guard<std::mutex> guard(stateMutex);
-                requestStates[&cache.front().first].kvMemTokens = length + decodeSteps;
+                requestStates[&cache.front().first].kvMemTokens = int(std::min<int64_t>(end, kvMemConfig.maxTokens));
             }
             if (pass == WarmupPass::Sample) {
                 config.do_sample = true;
