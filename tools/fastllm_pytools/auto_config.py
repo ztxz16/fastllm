@@ -856,6 +856,7 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
     choices = []
     rejection = "no supported CUDA topology"
     requested_pool = _requested_qsa_pool(base, model)
+    paged_dflash = bool(model.dflash and not requested_pool)
     grow_qsa = requested_pool and args.max_context_length <= 0 and args.tokens <= 0
     auto_qsa_batch = (grow_qsa and model.dflash and args.max_batch <= 0 and
                       "gpu_mem_ratio" not in explicit)
@@ -992,18 +993,20 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
                                     variant.tokens = window * batch
                                 try:
                                     p = solve(variant)
-                                    break
                                 except ValueError as error:
                                     rejection = str(error)
-                            else:
-                                continue
-                            # Under hybrid memory pressure, CPU embedding frees
-                            # space for chunk/cache; full GPU keeps normal mode.
-                            low_preference = int(variant.low_gpu_mem) * (
-                                1 if p["resident_layers"] < model.layers else -1)
-                            if native_candidate and dynamic_pool:
-                                p["planning_tokens"] = p["total_tokens"]
-                            planned.append((p, variant, low_preference))
+                                    continue
+                                # Under hybrid memory pressure, CPU embedding frees
+                                # space for chunk/cache; full GPU keeps normal mode.
+                                hybrid = p["resident_layers"] < model.layers
+                                low_preference = int(variant.low_gpu_mem) * (1 if hybrid else -1)
+                                if native_candidate and dynamic_pool:
+                                    p["planning_tokens"] = p["total_tokens"]
+                                planned.append((p, variant, low_preference))
+                                # Keep the hybrid fallback while trying smaller implicit
+                                # DFlash batches that may still fit entirely on CUDA.
+                                if not (paged_dflash and hybrid and template.moe_device_layers == "auto"):
+                                    break
                         if not planned:
                             raise ValueError(rejection)
                         if native_hybrid_embedding and len(planned) > 1:
@@ -1041,9 +1044,12 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
                                               gain >= memory.GiB // 2)))
                                 planned = [item for item in planned if not item[1].low_gpu_mem or
                                            relieves_pressure(item[0])]
-                        result, prepared, _ = max(planned, key=lambda item: (
-                            bool(requested_pool and item[0]["resident_layers"] == model.layers),
-                            item[0]["max_batch"], rank(item[0])[0], item[2], rank(item[0])[1:]))
+                        def variant_rank(item):
+                            plan, _, low_preference = item
+                            priority, *placement = rank(plan)
+                            resident_first = bool(requested_pool or model.dflash) and plan["resident_layers"] == model.layers
+                            return resident_first, plan["max_batch"], priority, low_preference, *placement
+                        result, prepared, _ = max(planned, key=variant_rank)
                         if (auto_qsa_batch and mode == "tp" and result["resident_layers"] == model.layers
                                 and result["max_batch"] > 1 and result["gpu_mem_ratio"] > .95):
                             # Keep the chunk and leave room for late graph captures.
@@ -1087,7 +1093,7 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
     if not choices:
         raise ValueError("--auto could not find a safe configuration: " + rejection)
     eligible = choices
-    if resident_window or auto_qsa_batch:
+    if resident_window or auto_qsa_batch or paged_dflash:
         eligible = [item for item in eligible if item[2]["resident_layers"] == model.layers] or eligible
     if model.dflash:
         largest_batch = max(item[2]["max_batch"] for item in eligible)
@@ -1106,7 +1112,9 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
             eligible = [item for item in eligible if item[2]["resident_layers"] == model.layers and
                         item[2]["max_batch"] >= largest_batch and
                         (item[2]["mode"] == "tp" or len(item[2]["gpu_budget_bytes"]) == 1)]
-        else:
+        elif not paged_dflash or resident_tp:
+            # DFlash excludes multi-stage PP. For elastic experts, compare
+            # single-card and TP plans instead of discarding TP up front.
             eligible = [item for item in eligible if item[2]["mode"] == "pp"] or eligible
     if (model.family == "qwen4" and base.moe_device_layers == "auto" and
             base.moe_cuda_cache == "auto" and eligible[0][2]["moe_device"] != "disk"):

@@ -16,6 +16,7 @@ import re
 import struct
 
 from . import gguf_metadata as gguf
+from .util import _fastllm_env_flag_enabled
 from .weight_formats import Tensor, normalize_checkpoint
 
 GiB = 1 << 30
@@ -348,7 +349,7 @@ class Geometry:
     experts: int
     topk: int
     intermediate: int
-    kv: list                 # bytes/token/layer; conservatively replicated under TP
+    kv: list                 # bytes/token/layer before TP partitioning, including the index
     state: list              # recurrent or fixed-window state bytes/layer/request
     score_divisor: int
     activation_width: int
@@ -369,6 +370,7 @@ class Geometry:
     gdn_verify_row_bytes: int = 0
     qsa_budget: int = 0
     fp8_projection_savings: int = 0
+    paged_qsa: bool = False
 
 
 def geometry(metadata, kv_dtype, mtp, dspark=0):
@@ -599,6 +601,12 @@ def geometry(metadata, kv_dtype, mtp, dspark=0):
     if family == "qwen4":
         result.tp_kv_heads = heads
         result.qsa_budget = qsa_budget
+        # Match Qwen4ExpModel::SupportsPagedQsaIndex. Page alignment and
+        # warmup depend on the serving options, not on the checkpoint.
+        rotary = (int(metadata.get(arch + ".rope.dimension_count", dim // 4)) if arch else
+                  int(dim * float(config.get("partial_rotary_factor", .25)) + 1e-5))
+        result.paged_qsa = (bool(streamed_kv) and idxdim == 128 and rotary == 64 and
+                            int(config.get("indexer_kv_heads", 1)) == 1)
         result.prefill_retained_width = hidden * int(get("hc_count", "hyper_connection.count", 4)) * 8
         # Qwen4ExpModel records rank-one updates and convolution/gate data.
         # Allow both deferred update slots, per linear layer and verifier row.
@@ -1349,7 +1357,6 @@ def _v41_runtime_bytes(args, model, mode, mapping, resident, context, batch, chu
     r = model.runtime
     if not r or args.atype not in ("auto", "bfloat16"):
         return result
-    from .util import _fastllm_env_flag_enabled
     graphs = (_fastllm_env_flag_enabled("FASTLLM_CUDA_GRAPH") if "FASTLLM_CUDA_GRAPH" in os.environ
               else bool(getattr(args, "auto", False)))
     # These existing modes disable capture, not persistent eager workspace.
@@ -1563,7 +1570,6 @@ def _standard_full_graph_bytes(args, model, mode, mapping, resident, experts, ba
     eager prefill and decode rings; max(prefill, decode) cannot cover it.
     """
     result = {name: dict.fromkeys(mapping, 0) for name in ("graphs", "staging")}
-    from .util import _fastllm_env_flag_enabled
     if (model.family != "qwen4" or mode != "pp" or resident >= model.layers or
             args.moe_cuda_cache == 0 or os.environ.get("FASTLLM_QWEN38_HYBRID_GRAPH") != "1" or
             ("FASTLLM_CUDA_GRAPH" in os.environ and not _fastllm_env_flag_enabled("FASTLLM_CUDA_GRAPH")) or
@@ -1607,6 +1613,19 @@ def _standard_full_graph_bytes(args, model, mode, mapping, resident, experts, ba
     return result
 
 
+def _qwen_paged_tp_kv(model, tokens, page, batch, speculative, shards):
+    """Per-layer CUDA bytes on one attention rank, matching ReserveServingCache."""
+    # Requests have private tail pages. Each rank stores a complete index
+    # and two page tables per slot, even when KV heads are partitioned.
+    pages = (tokens + batch * (speculative + page - 1)) // page
+    rows = pages * page
+    tables = rows * math.ceil(2 * batch * 4 / page)
+    # Two uncompressed FP32 tails, each with three position coordinates per key.
+    tails = batch * 2 * model.score_divisor * (128 + 3) * 4
+    return [rows * (raw // shards + kv - raw) + tables + tails if raw else 0
+            for kv, raw in zip(model.kv, model.streamed_kv)]
+
+
 def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_gpu=False,
          kv_resident=0, explicit_kvmem=False, per_device_cache=False, implicit_embedding_bytes=0,
          hybrid_cpu_embedding=False, disk_experts=False):
@@ -1628,9 +1647,18 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
     page = args.page_size if args.page_size > 0 else 128
     streaming = bool(kv_resident)
     speculative = max(args.mtp, getattr(args, "dspark", 0), model.dflash.verify - 1 if model.dflash else 0)
+    ranks = len(mapping) if mode == "tp" else 1
+    kv_shards = min(ranks, model.tp_kv_heads or 1)
+    paged_qsa = (model.paged_qsa and not streaming and page % model.score_divisor == 0 and
+                 getattr(args, "attn_dp_size", 1) == 1 and not _fastllm_env_flag_enabled("FASTLLM_SKIP_WARMUP"))
     if not streaming:
         tokens = math.ceil(tokens / page) * page
-    kv_host_bytes = 0
+    paged_tp_kv = (_qwen_paged_tp_kv(model, tokens, page, batch, speculative, kv_shards)
+                   if paged_qsa and ranks > 1 else None)
+    if streaming or paged_tp_kv is not None:
+        # Each rank needs complete FP32 index keys and positions during unpaged prefill.
+        index_sizes = [kv - raw for kv, raw in zip(model.kv, model.streamed_kv) if raw]
+        mirror_row_bytes = ranks * sum(size * model.score_divisor + 4 for size in index_sizes)
     if streaming:
         if (model.family != "qwen4" or not model.streamed_kv or args.atype != "float16" or
                 not context <= args.tokens <= context * batch or
@@ -1644,17 +1672,12 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
         resident_total = min(logical, batch * kv_resident)
         layer_bytes = max(model.streamed_kv)
         target_bytes = sum(model.streamed_kv[:model.layers])
-        ranks = len(mapping) if mode == "tp" else 1
-        kv_shards = min(ranks, model.tp_kv_heads or 1)
         head_copies = ranks // kv_shards
         kv_host_bytes = math.ceil(logical * (target_bytes + layer_bytes) * head_copies / MiB) * MiB
         page_metadata = (3 * (logical // 4) + 2 * (resident_total // 4) + 3 * batch) * 4 + 16 * batch
-        # The fallback mirror keeps FP32 keys and positions on every rank.
         # ReserveForPrefill rounds each request to 4096 rows.
-        index_sizes = [kv - raw for kv, raw in zip(model.kv, model.streamed_kv) if raw]
-        index_row = sum(size * model.score_divisor + 4 for size in index_sizes)
         mirror_rows = (tokens + batch * (speculative + 4095)) // 4096 * 4096
-        mirror_bytes = ranks * mirror_rows * index_row
+        mirror_bytes = mirror_rows * mirror_row_bytes
         # Long requests can spill the FP32 index to host for every KV dtype.
         # The optional GPU allocation is checked against free VRAM at runtime.
         index_rows = logical
@@ -1702,18 +1725,25 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
         if host_layers > model.layers:
             raise ValueError("Hybrid auto: moe_device_layers exceeds model depth")
         residents = [0 if host_layers < 0 else model.layers - host_layers]
+    cache_auto = args.moe_cuda_cache == "auto"
     if model.dflash:
         # Qwen4 can verify DFlash2 with CUDA attention and NUMA experts.
         # Multi-stage PP cannot guarantee that all capture layers are local.
-        hybrid_dflash = (explicit_kvmem and args.moe_device == "numa" and
-                         os.environ.get("FASTLLM_EXECUTION_MODE") != "gpu")
+        ep = getattr(args, "ep", None) or os.environ.get("FASTLLM_EP") or 1
+        execution = os.environ.get("FASTLLM_EXECUTION_MODE", "auto")
+        elastic = paged_qsa and cache_auto and args.atype == "float16"
+        hybrid_dflash = ((explicit_kvmem or elastic) and args.moe_device == "numa" and
+                         str(ep) == "1" and execution != "gpu")
         if mode != "tp" and len(mapping) > 1:
             raise ValueError("Qwen4 DFlash2 requires one GPU or tensor parallel GPUs")
-        if not hybrid_dflash and (model.layers not in residents or (streaming and not explicit_kvmem)):
-            raise ValueError("Qwen4 DFlash2 requires a fully CUDA-resident target on one GPU or tensor parallel GPUs")
-        if not hybrid_dflash:
+        if execution == "hybrid":
+            residents = [n for n in residents if n < model.layers]
+            if not hybrid_dflash or not residents:
+                raise ValueError("Qwen4 DFlash2 hybrid execution requires NUMA experts and KVMem or an automatic paged cache")
+        elif not hybrid_dflash:
+            if model.layers not in residents or (streaming and not explicit_kvmem):
+                raise ValueError("Qwen4 DFlash2 requires a fully CUDA-resident target on one GPU or tensor parallel GPUs")
             residents = [model.layers]
-    cache_auto = args.moe_cuda_cache == "auto"
     cpu_auto = args.moe_cpu_cache == "auto"
     selected, selected_score = None, None
     resident_shortfall = None
@@ -1727,6 +1757,14 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
         prefill_rows = (chunk + (1 if args.mtp else 0)) * prefill_batch
         decode_rows = batch * max(speculative + 1, model.dspark_block_size)
         rows = max(prefill_rows, decode_rows)
+        if streaming:
+            host_kv = kv_host_bytes + mirror_bytes
+        elif paged_tp_kv is not None:
+            # Prefix snapshots share serving pages. Bound only the warmup
+            # mirror, including ReserveForPrefill's 8192-row growth allowance.
+            host_kv = math.ceil((chunk + 8192) / 4096) * 4096 * mirror_row_bytes
+        else:
+            host_kv = tokens * sum(model.kv)  # request mirrors / saved prefix
         for resident in residents:
             canonical_gguf = model.disk_prefill.get("canonical_gguf", False)
             # A larger automatic chunk must not leave the streamed grouped
@@ -1861,6 +1899,8 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                         if explicit_kvmem:
                             # Each verifier row scores every compressed block.
                             kv_bytes += logical * (speculative + 1) * 4 // model.score_divisor
+                    elif paged_tp_kv is not None:
+                        kv_bytes = paged_tp_kv[layer]
                     capacity_kv[d] += kv_bytes
                     dense_bytes = dense[layer]
                     if model.family == "qwen35" and mode == "tp" and layer < model.layers:
@@ -2000,6 +2040,9 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
             # The scalar ceiling also enables registration; allocation uses the
             # individual budgets. Explicit caches and TP retain uniform budgets.
             cuda_cache = max(cache.values())
+            if model.dflash and not streaming and host_experts and not cuda_cache:
+                # An elastic expert cache needs enough space for its initial records.
+                continue
             # One streamed load group, host input/output staging and tokenizer.
             staging = max(largest, max(experts, default=0))
             if (host_experts and args.moe_device != "disk" and not snapshot and
@@ -2014,7 +2057,8 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                           "FASTLLM_DSV41_DUMP_DIR" not in os.environ and
                           os.environ.get("FASTLLM_DSV41_REFERENCE_MATH", "0") in ("", "0"))
             host_workspace = max(staging, workspace_before_loan) if early_cuda else staging + workspace_before_loan
-            host_required = host + host_workspace + GiB + len(mapping) * disk_staging + sum(runtime["host_graphs"].values())
+            host_required = (host + host_workspace + host_kv + GiB + len(mapping) * disk_staging +
+                             sum(runtime["host_graphs"].values()))
             if model.dflash:
                 host_required += model.dflash.weights
             if args.moe_device == "disk":
@@ -2025,10 +2069,6 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                 # experts. Only bounded transport staging is duplicated.
                 if snapshot or (cuda_cache > 0 and args.moe_device == "cpu" and not shared_host):
                     host_required += host_experts
-            if streaming:
-                host_required += kv_host_bytes + mirror_bytes
-            else:
-                host_required += tokens * sum(model.kv)  # request mirrors / saved prefix
             cpu_cache = 0 if args.moe_device != "disk" else (
                 max(0, min(host_experts - eager_host_experts, host_limit - host_required)) if cpu_auto else args.moe_cpu_cache)
             cpu_cache = cpu_cache // MiB * MiB if cpu_auto else cpu_cache
@@ -2068,10 +2108,11 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                     d: gpu[d]["free"] - gpu_limit[d] for d in mapping if cache[d] > 0}
             if independent and host_experts:
                 candidate["moe_cuda_cache_per_device"] = cache
+            if paged_tp_kv is not None or model.family == "deepseek_v41":
+                candidate["kv_capacity_bytes_per_device"] = capacity_kv
             if model.family == "deepseek_v41":
                 candidate["runtime_bytes_per_device"] = runtime
                 candidate["kv_logical_bytes_per_device"] = logical_kv
-                candidate["kv_capacity_bytes_per_device"] = capacity_kv
                 candidate["kv_reallocation_bytes_per_device"] = reallocation
             if any(size for devices in standard_graph.values() for size in devices.values()):
                 candidate["runtime_bytes_per_device"] = runtime
@@ -2107,6 +2148,9 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
             f"{resource} needs {required / MiB:.1f} MiB, budget {budget / MiB:.1f} MiB "
             f"(short by {math.ceil((required - budget) / MiB)} MiB); {hint}")
     if model.dflash:
+        if hybrid_dflash:
+            raise ValueError("Qwen4 DFlash2: no target, draft and NUMA expert placement fits the GPU and host "
+                             "budgets; reduce context, batch or chunk, or check explicit memory limits")
         raise ValueError("Qwen4 DFlash2: the resident target, draft and request workspace exceed the memory budget; "
                          "reduce the explicit context, batch or chunk, or add GPU capacity")
     if full_draft:
@@ -2119,8 +2163,6 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
 def validate_options(args, model=None, *, explicit_kvmem=False):
     _qwen_q8_rules(args)
     mode = os.environ.get("FASTLLM_EXECUTION_MODE", "auto")
-    if model and model.dflash and mode not in ("auto", "gpu") and not (explicit_kvmem and mode == "hybrid"):
-        raise ValueError("Qwen4 DFlash2 auto placement requires GPU execution or KVMem with NUMA experts")
     if str(args.moe_device).lower() not in ("cpu", "numa", "disk") or (
             mode not in ("auto", "hybrid") and not (model and model.dflash and mode == "gpu")):
         raise ValueError("Hybrid auto requires CUDA + --moe_device cpu/numa/disk in auto/hybrid execution mode")

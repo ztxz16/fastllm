@@ -69,7 +69,7 @@ class AutoConfigTest(unittest.TestCase):
                 patch.object(memory, 'geometry', return_value=self.g), self.assertRaisesRegex(ValueError, 'capture'):
             memory.model_inputs(args)
 
-    def test_dflash_auto_requires_resident_gpu_and_respects_explicit_limits(self):
+    def test_dflash_without_paged_qsa_requires_resident_gpu_and_respects_explicit_limits(self):
         self.g.dflash = memory.DFlashBudget(128 << 20, 8, 8, 2, 2, 16, 128, 128)
         self.costs = ([2 * GiB] * 4, *self.costs[1:])
         args = self.args('--speculative_algorithm', 'dflash', '--draft', 'draft')
@@ -84,6 +84,48 @@ class AutoConfigTest(unittest.TestCase):
                          '--moe_device_layers', '1')
         with self.assertRaisesRegex(ValueError, 'fully CUDA-resident'):
             self.resolve(args)
+
+    def test_dflash_elastic_auto_preserves_prefix_and_prefers_tp_over_single_card(self):
+        self.kvmem_dflash_fixture()
+        self.g.paged_qsa = True
+        self.g.experts = 256
+        self.g.kv, self.g.streamed_kv = [1152] * 4, [1024] * 4
+        self.costs = ([4 * GiB] * 4, *self.costs[1:])
+        self.gpu = {d: dict(total=8 * GiB, free=8 * GiB) for d in (0, 1)}
+        options = ('--draft', 'draft', '--speculative_algorithm', 'dflash', '--max_batch', '1',
+                   '--tokens', '524288', '--max_context_length', '524288', '--prefix_cache', 'true',
+                   '--kv_cache_dtype', 'fp8_e4m3', '--chunked_prefill_size', '1024')
+        args = self.args(*options)
+        plan = self.resolve(args)
+        self.assertEqual((plan['mode'], plan['resident_layers'], args.moe_device), ('tp', 0, 'numa'))
+        self.assertEqual((args.tokens, args.max_context_length, args.prefix_cache), (524288, 524288, 'true'))
+        self.assertIsNone(args.kvmem)
+        self.assertGreater(args.moe_cuda_cache, 0)
+        self.assertEqual(set(plan['moe_cuda_cache_growth_reserve']), {0, 1})
+        for d, size in plan['gpu_estimated_bytes'].items():
+            self.assertLessEqual(size, plan['gpu_budget_bytes'][d])
+        self.assertLessEqual(plan['host_estimated_bytes'], plan['host_budget_bytes'])
+        for flags in (('--moe_device_layers', '0'), ('--moe_cuda_cache', '0'), ('--ep', '2'),
+                      ('--attn-dp-size', '2'), ('--auto_host_memory_limit', '1g')):
+            with self.subTest(flags=flags), self.assertRaises(ValueError):
+                self.resolve(self.args(*options, '--tp', '2', *flags))
+        single = self.resolve(self.args(*options, '--tp', 'off'))
+        self.assertEqual(len(single['gpu_budget_bytes']), 1)
+
+    def test_dflash_auto_keeps_smaller_resident_batch_before_elastic_fallback(self):
+        self.kvmem_dflash_fixture()
+        self.g.paged_qsa = True
+        self.g.experts = 256
+        self.g.state = [32 << 20] * 4
+        self.costs = ([1536 << 20] * 4, *self.costs[1:])
+        self.gpu = {d: dict(total=6 * GiB, free=6 * GiB) for d in (0, 1)}
+        options = ('--draft', 'draft', '--speculative_algorithm', 'dflash', '--tp', '2',
+                   '--tokens', '16384', '--chunked_prefill_size', '256')
+        plan = self.resolve(self.args(*options))
+        self.assertEqual((plan['resident_layers'], plan['max_batch']), (4, 1))
+        explicit = self.resolve(self.args(*options, '--max_batch', '4'))
+        self.assertEqual(explicit['max_batch'], 4)
+        self.assertLess(explicit['resident_layers'], self.g.layers)
 
     def test_dflash_tp_budgets_rank_local_state_and_respects_host_embedding(self):
         self.g.dflash = memory.DFlashBudget(128 << 20, 8, 8, 2, 2, 16, 128, 128)

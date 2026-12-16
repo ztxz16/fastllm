@@ -2077,6 +2077,41 @@ class HybridAutoTest(unittest.TestCase):
                         {"compress_ratios": [0, 0, 0, 8]}):
             self.assertEqual(auto.geometry({**md, **changes}, "float16", 0).streamed_kv, [])
 
+    @patch.dict(os.environ, {}, clear=True)
+    def test_qwen_paged_tp_partitions_heads_and_replicates_index_and_metadata(self):
+        md = dict(model_type="qwen4_exp", num_hidden_layers=4, max_position_embeddings=1048576,
+                  hidden_size=2048, num_experts=256, num_experts_per_tok=8, moe_intermediate_size=512,
+                  num_key_value_heads=2, head_dim=256)
+        _, costs, _, ram = fixture()
+        gpu = {d: dict(total=24 * GiB, free=24 * GiB) for d in range(4)}
+        a = args(tokens=524288, page_size=128, moe_device_layers=0, moe_cuda_cache=0)
+        for dtype, raw in [("float16", 2048), ("fp8_e4m3", 1024), ("fp4", 576)]:
+            g = auto.geometry(md, dtype, 0)
+            a.kv_cache_dtype = dtype
+            for ranks in (2, 4):
+                p = auto.plan(a, g, costs, "tp", dict.fromkeys(range(ranks), 1), gpu, ram, allow_full_gpu=True)
+                # Two KV heads: four ranks duplicate each head twice. The index
+                # and per-page metadata remain on every rank in both layouts.
+                expected = a.tokens * (raw // 2 + 128 + 1) + 2 * 4 * 131 * 4
+                self.assertEqual(p["kv_capacity_bytes_per_device"], dict.fromkeys(range(ranks), expected))
+        for override in (dict(partial_rotary_factor=.5), dict(indexer_head_dim=64)):
+            self.assertFalse(auto.geometry({**md, **override}, "float16", 0).paged_qsa)
+        # Four independent tails, each with seven provisional rows, can use
+        # four more pages than the aligned token pool alone.
+        a.kv_cache_dtype = "fp8_e4m3"
+        a.max_batch = 4
+        g = auto.geometry(md, a.kv_cache_dtype, 0)
+        g.dflash = auto.DFlashBudget(128 << 20, 8, 8, 2, 2, 16, 128, 128)
+        p = auto.plan(a, g, costs, "tp", {0: 1, 1: 1}, gpu, ram, allow_full_gpu=True)
+        expected = (a.tokens + 4 * a.page_size) * (1024 // 2 + 128 + 1) + 4 * 2 * 4 * 131 * 4
+        self.assertEqual(p["kv_capacity_bytes_per_device"], {0: expected, 1: expected})
+        with patch.dict(os.environ, FASTLLM_SKIP_WARMUP="1"):
+            fallback = auto.plan(a, g, costs, "tp", {0: 1, 1: 1}, gpu, ram, allow_full_gpu=True)
+            self.assertNotIn("kv_capacity_bytes_per_device", fallback)
+            mirror = 2 * 12288 * 129 * 4  # two ranks, warmup rounded to three 4096-row blocks
+            self.assertEqual(fallback["host_estimated_bytes"] - p["host_estimated_bytes"],
+                             a.tokens * sum(g.kv) - mirror)
+
     def test_streaming_counts_tiered_index_draft_host_budget_and_staging(self):
         g, costs, gpu, ram = fixture()
         g.family, g.context = "qwen4", 131072
