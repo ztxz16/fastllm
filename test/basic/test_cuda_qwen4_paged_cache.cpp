@@ -820,6 +820,95 @@ struct Qwen4PrefixCacheTestAccess {
         peer.get();
     }
 
+    static void TestTieredPrefix(int device, DataType type, int batch) {
+        Qwen4ExpModel model;
+        model.block_cnt = 1;
+        model.linearLayers = {false};
+        model.maxBatch = batch;
+        model.kvCacheDataType = type;
+        model.head_dim = model.indexerHeadDim = 128;
+        model.indexerKvHeads = 1;
+        model.indexerCompressRatio = 4;
+        model.servingCache = std::make_shared<Qwen4ExpModel::ServingCache>();
+        auto &cfg = model.kvMemConfig;
+        cfg.enabled = true;
+        cfg.maxTokens = 65536;
+        cfg.residentTokens = 4;
+        Check(model.SupportsKvMemPrefixCache() && !model.SupportsSharedPagedKVPool() &&
+              model.DeferHistoryCacheRestore(), "tiered prefix must stay request-local until admission");
+
+        constexpr int rows = 12, width = 128;
+        auto backing = std::make_shared<Qwen4KvMem>(cfg, type, 1, width, device);
+        std::vector<std::pair<Data, Data>> original(1), target(1);
+        auto &kv = original.front();
+        backing->Attach(kv.first, kv.second, backing);
+        const size_t bytes = GetDataBytes(type, rows, width);
+        std::memset(backing->hostKey, 17, bytes);
+        std::memset(backing->hostValue, 43, bytes);
+        Check(backing->StagePrefix(backing->deviceKey, backing->deviceValue, cfg.residentTokens),
+              "tiered prefix staging failed");
+        Qwen4ResizeKVCache(kv.first, rows);
+        Qwen4ResizeKVCache(kv.second, rows);
+
+        Qwen4ExpModel::RequestState state;
+        state.causalServingCache = true;
+        state.processedTokens.resize(rows, 11);
+        auto &idx = state.indexerBlockKeyTensors[0];
+        idx = Qwen4KvMem::CreateIndex(device, rows / 4, width);
+        idx->Resize({rows / 4, width});
+        std::vector<float> index(rows / 4 * width, 17.f), raw(rows * width, 3.f), pos(rows, 4.f);
+        std::memcpy(Qwen4KvMem::HostIndex(*idx), index.data(), idx->GetBytes());
+        auto mirror = model.GetQsaHostMirror(state, 0);
+        // Speculation can have materialized a group past the committed boundary.
+        auto extended = raw, extendedPos = pos;
+        extended.resize((rows + 4) * width, 5.f);
+        extendedPos.resize(rows + 4, 6.f);
+        mirror->Prepare(extended, extendedPos, rows + 4, width);
+        model.MaybeRecordPrefixSnapshot(original, state, rows + 1);
+        Check(model.prefixSnapshots.size() == 1, "missing tiered checkpoint");
+        auto snapshot = model.prefixSnapshots.front();
+        Check(snapshot->tiered && snapshot->layers.front().first.dims.empty(),
+              "tiered checkpoint tried to copy a dense tensor");
+        if (batch > 1) {
+            std::memset(backing->hostKey, 0, bytes);
+            std::memset(backing->hostValue, 0, bytes);
+            std::memset(Qwen4KvMem::HostIndex(*idx), 0, idx->GetBytes());
+            mirror->Rollback(0);
+        }
+        Check(model.RestorePrefixSnapshot(target, GenerationConfig(), snapshot, 32769),
+              "failed to restore tiered prefix across index growth");
+        auto *copy = Qwen4GetKvMem(target.front().first);
+        Check(copy && (copy == backing.get()) == (batch == 1) &&
+              copy == Qwen4GetKvMem(target.front().second), "incorrect writable tier ownership");
+        auto filled = [](void *p, size_t n, uint8_t value) {
+            auto *b = static_cast<uint8_t *>(p);
+            return std::all_of(b, b + n, [value](uint8_t v) { return v == value; });
+        };
+        Check(filled(copy->hostKey, bytes, 17) && filled(copy->hostValue, bytes, 43),
+              "restoring the prefix lost packed host rows");
+        std::vector<uint8_t> hot(GetDataBytes(type, cfg.residentTokens, width));
+        FastllmCudaCopyFromDeviceToHost(hot.data(), copy->deviceValue, hot.size());
+        Check(filled(hot.data(), hot.size(), 43), "restored resident pages differ from host rows");
+        auto &restored = model.requestStates.at(&target.front().first);
+        auto &blocks = *restored.indexerBlockKeyTensors.at(0);
+        std::vector<float> saved(index.size()), keys, positions;
+        if (void *host = Qwen4KvMem::HostIndex(blocks)) std::memcpy(saved.data(), host, blocks.GetBytes());
+        else FastllmCudaCopyFromDeviceToHost(saved.data(), blocks.cudaData, blocks.GetBytes());
+        restored.indexerHostMirrorTransfers.at(0)->Materialize(keys, positions);
+        Check(saved == index && keys == raw && positions == pos, "tiered QSA checkpoint changed");
+        model.RetireKvMemSuffix(rows - 1);
+        Check(model.prefixSnapshots.empty() == (batch == 1), "incorrect suffix invalidation on rewind");
+        if (batch > 1) {
+            std::memset(copy->hostValue, 0, bytes);
+            std::vector<std::pair<Data, Data>> other(1);
+            Check(model.RestorePrefixSnapshot(other, GenerationConfig(), snapshot, rows),
+                  "failed to fork a second request");
+            auto *fork = Qwen4GetKvMem(other.front().first);
+            Check(fork && fork != copy && filled(fork->hostValue, bytes, 43),
+                  "sibling request inherited writes to a private KV cache");
+        }
+    }
+
     static void TestPools(int device) {
         Qwen4ExpModel model;
         model.block_cnt = 2;
@@ -953,6 +1042,9 @@ int main() {
             Qwen4PrefixCacheTestAccess::TestTightAutoCapacity(device);
             Qwen4PrefixCacheTestAccess::TestPagedAdmission(device);
             Qwen4PrefixCacheTestAccess::TestPools(device);
+            for (DataType type : {FLOAT16, FP8_E4M3, FP4_E2M1})
+                for (int batch : {1, 2})
+                    Qwen4PrefixCacheTestAccess::TestTieredPrefix(device, type, batch);
         }
         if (devices.size() >= 2) Qwen4PrefixCacheTestAccess::TestPeerPressure();
         std::cout << "ALL_PASS\n";

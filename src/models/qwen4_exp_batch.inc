@@ -3831,7 +3831,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
 #endif
         } else {
             const int length = mtp.targetCheckpoint.keyLengths[kvCacheId] + committed;
-            const bool due = r.outputEnd || (r.config->causalServingCache &&
+            const bool due = r.outputEnd || (!kvMemConfig.enabled && r.config->causalServingCache &&
                 length - r.state->lastPrefixSnapshotLen >= RecurrentPrefixInterval(GetPageLen()) && CanRecordPrefixSnapshot());
             // Only a common boundary can change the TP draft collective sequence.
             const bool save = ThreadTpAllTrue(due);

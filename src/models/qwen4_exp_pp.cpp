@@ -67,7 +67,7 @@ namespace fastllm {
         }
 
         const bool savePrompt = generationConfig.causalServingCache && PrefixCacheEnabled() &&
-            !autoWarmupRunning.load() && !kvMemConfig.enabled &&
+            !autoWarmupRunning.load() &&
             inputIds.dims[1] == generationConfig.input_token_length;
         const int sequence = inputIds.dims[1] - int(savePrompt);
         const int chunks = 1 + (sequence - 1) / chunkSize;

@@ -1888,7 +1888,7 @@ namespace fastllm {
         // Admission of another request takes priority over an idle graph.
         // Retaining a completed long-context slot during a peer's prefill
         // would otherwise pin its large KV and graph allocations unnecessarily.
-        bool reusable = completed && tp.caches.size() == 1 &&
+        bool reusable = completed && tp.caches.size() == 1 && !(kvMemConfig.enabled && PrefixCacheEnabled()) &&
             cache->ownsRankZero && !cache->failed;
         for (size_t r = 0; reusable && !cache->reuseMtpGraphs && !tp.hybrid.hostMoe && r < tp.ranks.size(); ++r) {
             const auto &graphs = tp.ranks[r]->decodeCudaGraphStates;

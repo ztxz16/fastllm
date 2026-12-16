@@ -332,7 +332,7 @@ namespace fastllm {
                 }
             }
         }
-        if (!mirror) mirror = std::make_shared<QsaHostMirrorTransfer>();
+        if (!mirror) mirror = std::make_shared<QsaHostMirrorTransfer>(kvMemConfig.enabled);
         return mirror;
     }
 
@@ -727,7 +727,7 @@ namespace fastllm {
                 indexerHeadDim % 4 == 0 && currentKeysFloat.dataDeviceIds.size() == 1 &&
                 !FastllmCudaGraphIsCapturingFast()) {
                 if (indexTokens > Qwen4KvMem::deviceIndexTokens) {
-                    const int blocks = (indexTokens + KvMemLookahead() + ratio - 1) / ratio;
+                    const int blocks = (KvMemPrefixCapacity(indexTokens) + KvMemLookahead() + ratio - 1) / ratio;
                     if (!blockCache || !sameDevice(*blockCache) || !blockCache->cudaData ||
                         Qwen4AxisCapacity(*blockCache, 0) < blocks) {
                         // Warmup plans the whole logical window before serving allocations exist.
@@ -1776,6 +1776,9 @@ namespace fastllm {
             pastValue.UpdateUnitSize();
         }
         if (kvMemConfig.enabled && previousLength == 0 && !Qwen4IsPagedKV(pastKey)) {
+            // Invalidate at the first write, including requests that bypass
+            // text prefix lookup (e.g. images) and failed restores.
+            if (stateLayer == kvCacheId) RetireKvMemSuffix(0);
             const bool requestOwned = maxBatch > 1 || autoWarmupRunning.load();
             PrepareQsaKvMemCache(stateLayer, key, keyCacheDesc.dims[0],
                                  requestOwned ? state.kvMemTokens : 0, pastKey, pastValue);

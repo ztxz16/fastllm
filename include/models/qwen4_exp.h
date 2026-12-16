@@ -60,6 +60,10 @@ namespace fastllm {
         ExecutionMode GetExecutionMode() const { return executionMode; }
         void ConfigureKvMem(const KvMemConfig &config) override;
         bool SupportsKvMemBatch() const override { return SupportsKvMem() && maxBatch > 1; }
+        bool SupportsKvMemPrefixCache() const override { return true; }
+        // KVMem has request-local refill tables, not a shared paged KV pool.
+        bool SupportsSharedPagedKVPool() const override { return false; }
+        bool DeferHistoryCacheRestore() const override { return kvMemConfig.enabled; }
         bool SupportsKvMem() const override { return executionMode == ExecutionMode::Gpu || executionMode == ExecutionMode::Hybrid; }
         void ValidateKvMemModel(const KvMemConfig &config) const override;
 
@@ -167,6 +171,7 @@ namespace fastllm {
         friend struct Qwen4MtpSamplingTestAccess;
         friend struct Qwen4GGUFTestAccess;
         struct PrefixSnapshot;
+        struct KvMemPrefix;
         struct DecodeCudaGraphState;
         struct DecodeGraphExecution;
         struct DecodeGraphPolicy { bool hybridDense = false; bool eligible = false; };
@@ -457,6 +462,7 @@ namespace fastllm {
         bool UsesNativeMtpServingGraphs() const;
         ServingCache *RequestAdmissionCache() const;
         int KvMemLookahead() const;
+        int KvMemPrefixCapacity(int tokens) const;
         int ResidentKvTokens(int requestTokens) const;
         bool BindResidentPages(std::vector<std::pair<Data, Data>> &cache, int device, int resident) const;
         bool SupportsPagedQsaIndex(int page) const {
@@ -610,6 +616,7 @@ namespace fastllm {
         };
 
         struct PrefixSnapshot {
+            std::shared_ptr<KvMemPrefix> tiered;
             enum class Priority { Intermediate, PreviousPrompt, AlternateBranch, LatestPrompt };
             Priority priority = Priority::Intermediate;
             // Several clients can finish at the same physical checkpoint.
@@ -1226,6 +1233,7 @@ namespace fastllm {
             ResponseContext *context,
             const std::shared_ptr<PrefixSnapshot> &snapshot);
         bool CanRecordPrefixSnapshot() const;
+        void RetireKvMemSuffix(int length);
         bool ShouldRecordPrefixSnapshot(
             const std::vector<std::pair<Data, Data>> &pastKeyValues,
             const RequestState &state, int &cachedLen, int promptLength = 0, bool outputEnd = false) const;
@@ -1250,7 +1258,7 @@ namespace fastllm {
         bool RestorePrefixSnapshot(
             std::vector<std::pair<Data, Data>> &pastKeyValues,
             const GenerationConfig &generationConfig,
-            const std::shared_ptr<PrefixSnapshot> &snapshot);
+            const std::shared_ptr<PrefixSnapshot> &snapshot, int reservation = 0);
 
         void DumpTensorIfRequested(const std::string &name, const Data &data) const;
 

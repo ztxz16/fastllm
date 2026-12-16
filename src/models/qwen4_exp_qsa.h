@@ -24,6 +24,11 @@ namespace fastllm {
 
     struct Qwen4QsaMirrorCompletion;
     struct Qwen4ExpModel::QsaHostMirrorTransfer {
+      private:
+        const bool tiered;
+
+      public:
+        explicit QsaHostMirrorTransfer(bool tiered = false) : tiered(tiered) {}
 #ifdef USE_CUDA
         ~QsaHostMirrorTransfer();
         // Graph outputs stay alive through this scope. Fuse their small host
@@ -47,7 +52,10 @@ namespace fastllm {
 
         void ReserveForPrefill(int promptRows, int outputLimit, int rowWidth);
 
-        void Materialize(std::vector<float> &rawKeys, std::vector<float> &positions);
+        void Materialize(std::vector<float> &rawKeys, std::vector<float> &positions, int rows = -1);
+        bool Covers(int rows, int width) const {
+            return rows >= 0 && committedRows >= rows && (!rows || headDim == width);
+        }
 
         bool CanReuse(int maxRows) const { return rowCapacity > 0 && rowCapacity <= maxRows; }
 

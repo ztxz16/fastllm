@@ -150,6 +150,13 @@ namespace fastllm {
         return std::shared_ptr<Data>(backing, &view);
     }
 
+    void *Qwen4KvMem::HostIndex(const Data &index) {
+        if (!index.cudaDataBorrowed) return nullptr;
+        cudaPointerAttributes attributes{};
+        Qwen4KvMemCheck(cudaPointerGetAttributes(&attributes, index.cudaData));
+        return attributes.hostPointer;
+    }
+
     void Qwen4KvMem::StageIndex(const Data &index, void *destination) {
         const size_t bytes = index.GetBytes();
         if (!bytes || bytes % sizeof(uint4) || !index.cudaData || !destination ||

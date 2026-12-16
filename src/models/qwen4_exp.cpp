@@ -444,17 +444,18 @@ namespace fastllm {
         }
 
         void Qwen4ExpModel::QsaHostMirrorTransfer::Materialize(std::vector<float> &rawKeys,
-                         std::vector<float> &positions) {
+                         std::vector<float> &positions, int rows) {
             Synchronize();
-            if (committedRows == 0) {
+            rows = rows < 0 ? committedRows : std::min(rows, committedRows);
+            if (rows == 0) {
                 rawKeys.clear();
                 positions.clear();
                 return;
             }
             rawKeys.assign(rawStorage,
-                           rawStorage + (size_t)committedRows * headDim);
+                           rawStorage + (size_t)rows * headDim);
             positions.assign(positionStorage,
-                             positionStorage + committedRows);
+                             positionStorage + rows);
         }
 
         void Qwen4ExpModel::QsaHostMirrorTransfer::MarkDeviceSynchronized() {
@@ -567,12 +568,13 @@ namespace fastllm {
                 return;
             }
             Synchronize();
-            // Prefill reserves its prompt and bounded decode headroom. Keep
-            // short requests small; later appends retain geometric growth.
+            // Preserve geometric growth for dense requests. Doubling a long
+            // KVMem mirror can pin another full context on the host.
             int grownRows = std::max(requiredRows, 4096);
             if (rowCapacity > 0) {
+                const int growth = tiered ? std::min(rowCapacity, Qwen4KvMem::deviceIndexTokens) : rowCapacity;
                 grownRows = (int)std::min<int64_t>(std::numeric_limits<int>::max(),
-                    std::max<int64_t>(grownRows, (int64_t)rowCapacity * 2));
+                    std::max<int64_t>(grownRows, (int64_t)rowCapacity + growth));
             }
             float *newRaw = reinterpret_cast<float *>(
                 FastllmCudaHostMalloc(
@@ -2032,7 +2034,8 @@ namespace fastllm {
 #endif
                 auto &cache = rank == 0 ? context->pastKeyValues : entry->ranks[rank];
                 restored = tp.ranks[rank]->RestorePrefixSnapshot(
-                    cache, context->generationConfig, snapshot->ranks[rank]);
+                    cache, context->generationConfig, snapshot->ranks[rank],
+                    kvMemConfig.enabled ? KVReservationTokens(*context, kvMemConfig.maxTokens) : 0);
 #ifdef USE_CUDA
                 // Rank workers run on different per-thread streams.
                 FastllmCudaSyncCurrentThreadStream();
@@ -5755,7 +5758,7 @@ namespace fastllm {
         }
 
         uint64_t Qwen4SnapshotKVBytes(const Data &data, bool deferredTable = false) {
-            if (data.dims.empty()) return 0;
+            if (data.dims.empty() || data.kvMemCache) return 0;
             if (Qwen4IsPagedKV(data)) {
                 // The fixed KV pool owns the payload. A snapshot copies page IDs
                 // and, for a standalone CUDA cache, owns its device page table.
@@ -5779,8 +5782,7 @@ namespace fastllm {
                 destination = Data();
                 return allowEmpty;
             }
-            // Generic tensor copies cannot interpret tiered storage. Prefix
-            // reuse is disabled for KVMem, like the generic KVMem backend.
+            // Tiered KV is checkpointed by KvMemPrefix, never as a dense tensor.
             if (source.kvMemCache) return false;
             if (Qwen4IsPagedKV(source)) {
                 Qwen4SharePagedCache(source, destination, !deferredTable);
@@ -5894,6 +5896,171 @@ namespace fastllm {
 
     }
 
+#ifdef USE_CUDA
+    // Keep headroom across nearby agent turns without reserving the whole
+    // logical context for a short request. One quantum is 4 MiB of QSA index.
+    int Qwen4ExpModel::KvMemPrefixCapacity(int tokens) const {
+        constexpr int quantum = Qwen4KvMem::deviceIndexTokens;
+        if (maxBatch != 1 || tokens <= quantum || !PrefixCacheEnabled()) return tokens;
+        return std::min(kvMemConfig.maxTokens, Qwen4RoundUpCacheCapacity(tokens, quantum));
+    }
+
+    // Dense cache copies cannot describe KVMem: cudaData contains only the
+    // resident slots. A single serving lane can rewind its original backing.
+    // Concurrent lanes instead fork from an immutable, budgeted host copy.
+    struct Qwen4ExpModel::KvMemPrefix {
+        struct Layer {
+            int id, device, heads;
+            std::shared_ptr<Qwen4KvMem> backing;
+            std::shared_ptr<Data> index;
+            std::shared_ptr<QsaHostMirrorTransfer> mirror;
+            std::vector<uint8_t> planes;
+            std::vector<float> blocks, raw, positions;
+        };
+        std::vector<Layer> layers;
+        uint64_t bytes = 0;
+
+        bool Save(Qwen4ExpModel &model, const std::vector<std::pair<Data, Data>> &kv,
+                  const RequestState &state, int length, uint64_t limit) {
+            const int width = model.indexerHeadDim, ratio = model.indexerCompressRatio;
+            const bool inplace = model.maxBatch == 1;
+            auto add = [&](int id, const Data &key, const Data &value, const RequestState &s, int rows) {
+                auto storage = std::dynamic_pointer_cast<Qwen4KvMem>(key.kvMemCache);
+                if (!storage || value.kvMemCache != storage || key.dataDeviceIds.size() != 1 ||
+                    key.dataType != model.kvCacheDataType || storage->dim != model.head_dim ||
+                    key.dims.size() != 3 || key.dims[1] != rows || key.dims != value.dims) return false;
+                const int count = rows / ratio, complete = count * ratio;
+                auto idx = s.indexerBlockKeyTensors.find(id);
+                auto mirror = s.indexerHostMirrorTransfers.find(id);
+                Layer &layer = layers.emplace_back();
+                layer.id = id;
+                layer.heads = storage->heads;
+                layer.device = key.dataDeviceIds.front();
+                layer.backing = std::move(storage);
+                if (idx != s.indexerBlockKeyTensors.end()) layer.index = idx->second;
+                if (mirror != s.indexerHostMirrorTransfers.end()) layer.mirror = mirror->second;
+                if (count && (!layer.index || !layer.index->cudaData || layer.index->dataType != FLOAT32 ||
+                              layer.index->dims != std::vector<int>{count, width} ||
+                              !layer.mirror || !layer.mirror->Covers(complete, width))) return false;
+                if (!inplace) {
+                    bytes += 2 * size_t(rows) * GetDataBytes(key.dataType, layer.heads, model.head_dim);
+                    bytes += (size_t(complete) * (width + 1) + size_t(count) * width) * sizeof(float);
+                }
+                return bytes <= limit;
+            };
+            for (int i = 0; i < model.block_cnt; ++i)
+                if (!model.IsLinearAttentionLayer(i) && !add(i, kv[i].first, kv[i].second, state, length))
+                    return false;
+            if (state.mtpState && !state.mtpState->key.dims.empty() && length > 1 &&
+                !add(model.block_cnt, state.mtpState->key, state.mtpState->value,
+                     state.mtpState->attentionState, length - 1)) return false;
+            if (inplace) return true;
+
+            // Validate the complete checkpoint against the per-rank limit
+            // before allocating any host copies. Never copy a resident slot.
+            for (auto &layer : layers) {
+                const int rows = length - (layer.id == model.block_cnt);
+                Qwen4CudaDeviceGuard guard({layer.device});
+                FastllmCudaSyncCurrentThreadStream();
+                const size_t plane = size_t(rows) * GetDataBytes(model.kvCacheDataType, layer.heads, model.head_dim);
+                layer.planes.resize(2 * plane);
+                std::memcpy(layer.planes.data(), layer.backing->hostKey, plane);
+                std::memcpy(layer.planes.data() + plane, layer.backing->hostValue, plane);
+                if (rows >= ratio) {
+                    layer.blocks.resize(size_t(rows / ratio) * width);
+                    const size_t size = layer.blocks.size() * sizeof(float);
+                    if (auto *host = Qwen4KvMem::HostIndex(*layer.index))
+                        std::memcpy(layer.blocks.data(), host, size);
+                    else
+                        FastllmCudaCopyFromDeviceToHost(layer.blocks.data(), layer.index->cudaData, size);
+                    layer.mirror->Materialize(layer.raw, layer.positions, (rows / ratio) * ratio);
+                }
+                layer.backing.reset();
+                layer.mirror.reset();
+                layer.index.reset();
+            }
+            return true;
+        }
+
+        bool Restore(Qwen4ExpModel &model, std::vector<std::pair<Data, Data>> &kv,
+                     RequestState &state, int length, int reservation) const {
+            if (!model.kvMemConfig.enabled || reservation < length) return false;
+            const int width = model.indexerHeadDim, ratio = model.indexerCompressRatio;
+            state.kvMemTokens = reservation;
+            if (state.mtpState) state.mtpState->attentionState.kvMemTokens = reservation;
+            for (const auto &layer : layers) {
+                const bool draft = layer.id == model.block_cnt;
+                if (draft && !state.mtpState) return false;
+                auto &s = draft ? state.mtpState->attentionState : state;
+                auto &key = draft ? state.mtpState->key : kv[layer.id].first;
+                auto &value = draft ? state.mtpState->value : kv[layer.id].second;
+                const int rows = length - draft, count = rows / ratio;
+                Qwen4CudaDeviceGuard guard({layer.device});
+                auto &index = s.indexerBlockKeyTensors[layer.id];
+                auto &mirror = s.indexerHostMirrorTransfers[layer.id];
+                if (layer.backing) {
+                    if (model.maxBatch != 1 || layer.backing->capacity < reservation + model.KvMemLookahead() ||
+                        (count && (!layer.mirror->Covers(count * ratio, width) ||
+                                   layer.index->dims.size() != 2 || layer.index->dims[0] < count))) return false;
+                    layer.backing->Attach(key, value, layer.backing);
+                    index = layer.index;
+                    if (index) index->Resize({count, width});
+                    // Never grow a mapped host allocation through Data::Expansion.
+                    // The restored request can cross a device/host threshold.
+                    const int blocks = (model.KvMemPrefixCapacity(reservation) + model.KvMemLookahead() + ratio - 1) / ratio;
+                    if (reservation > Qwen4KvMem::deviceIndexTokens &&
+                        (!index || Qwen4AxisCapacity(*index, 0) < blocks)) {
+                        auto grown = Qwen4KvMem::CreateIndex(layer.device, blocks, width, true, model.prefillReservation);
+                        if (count) {
+                            Qwen4KvMem::StageIndex(*index, grown->cudaData);
+                            FastllmCudaSyncCurrentThreadStream();
+                        }
+                        grown->Resize({count, width});
+                        index = std::move(grown);
+                    }
+                    mirror = layer.mirror;
+                    if (mirror) mirror->Rollback(count * ratio);
+                } else {
+                    KvMemConfig config = model.kvMemConfig;
+                    config.maxTokens = reservation + model.KvMemLookahead();
+                    auto storage = std::make_shared<Qwen4KvMem>(config, model.kvCacheDataType,
+                                                               layer.heads, model.head_dim, layer.device);
+                    storage->Attach(key, value, storage);
+                    const auto plane = layer.planes.size() / 2;
+                    std::memcpy(storage->hostKey, layer.planes.data(), plane);
+                    std::memcpy(storage->hostValue, layer.planes.data() + plane, plane);
+                    if (!storage->StagePrefix(storage->deviceKey, storage->deviceValue,
+                                              std::min(rows, storage->resident))) return false;
+                    index = Qwen4KvMem::CreateIndex(layer.device, (config.maxTokens + ratio - 1) / ratio,
+                                                     width, true, model.prefillReservation);
+                    index->Resize({count, width});
+                    if (count) {
+                        const size_t size = layer.blocks.size() * sizeof(float);
+                        if (auto *host = Qwen4KvMem::HostIndex(*index))
+                            std::memcpy(host, layer.blocks.data(), size);
+                        else
+                            FastllmCudaCopyFromHostToDevice(index->cudaData, const_cast<float *>(layer.blocks.data()), size);
+                        model.GetQsaHostMirror(s, layer.id)->Prepare(layer.raw, layer.positions, count * ratio, width);
+                    }
+                    FastllmCudaSyncCurrentThreadStream();
+                }
+                Qwen4ResizeKVCache(key, rows);
+                Qwen4ResizeKVCache(value, rows);
+            }
+            return true;
+        }
+    };
+#endif
+
+    // Each rank owns its backing. On rewind, discard just the checkpoints
+    // whose rows the next append can overwrite. Private copies stay valid.
+    void Qwen4ExpModel::RetireKvMemSuffix(int length) {
+        if (!kvMemConfig.enabled || maxBatch != 1) return;
+        std::lock_guard<std::mutex> guard(prefixCacheMutex);
+        prefixSnapshots.erase(std::remove_if(prefixSnapshots.begin(), prefixSnapshots.end(),
+            [length](const auto &s) { return s->tiered && s->cachedLen > length; }), prefixSnapshots.end());
+    }
+
     bool Qwen4ExpModel::CanCloneMtpPrefixState(
             const MtpRuntimeState &source, int cachedLen) const {
         if (threadTpRank > 0 && threadTpOwner && threadTpOwner->hasDFlash)
@@ -5922,7 +6089,10 @@ namespace fastllm {
     std::shared_ptr<Qwen4ExpModel::MtpRuntimeState>
     Qwen4ExpModel::CloneMtpPrefixState(
             const MtpRuntimeState &source, int cachedLen) const {
-        if (!CanCloneMtpPrefixState(source, cachedLen)) {
+        // The live MTP boundary is validated before saving. A tiered snapshot
+        // stores the draft KV separately from its recurrent state.
+        const bool tiered = kvMemConfig.enabled;
+        if (!tiered && !CanCloneMtpPrefixState(source, cachedLen)) {
             return nullptr;
         }
 
@@ -5941,10 +6111,10 @@ namespace fastllm {
             }
             return cloned;
         }
-        if (!Qwen4CopyCompactCacheTensor(
+        if (!tiered && (!Qwen4CopyCompactCacheTensor(
                 source.key, cloned->key, true) ||
             !Qwen4CopyCompactCacheTensor(
-                source.value, cloned->value, true)) {
+                source.value, cloned->value, true))) {
             return nullptr;
         }
         cloned->deferredTargetHidden.CopyFrom(
@@ -5972,7 +6142,7 @@ namespace fastllm {
             !Qwen4CopyCompactQsaTensorMap(
                 sourceAttention.indexerTailPositionTensors,
                 clonedAttention.indexerTailPositionTensors) ||
-            (!paged && !Qwen4CopyCompactQsaTensorMap(
+            (!paged && !tiered && !Qwen4CopyCompactQsaTensorMap(
                 sourceAttention.indexerBlockKeyTensors,
                 clonedAttention.indexerBlockKeyTensors))) {
             return nullptr;
@@ -7250,15 +7420,11 @@ namespace fastllm {
             state.indexerPositions[layer].clear();
             state.indexerBlockKeys[layer].clear();
 #ifdef USE_CUDA
-            std::shared_ptr<QsaHostMirrorTransfer> &transfer =
-                state.indexerHostMirrorTransfers[layer];
             if (blockCache && Qwen4IsPagedIndex(*blockCache)) {
                 state.geometricCacheGrowthReadyLayers.insert(layer);
                 continue;
             }
-            if (transfer == nullptr) {
-                transfer = std::make_shared<QsaHostMirrorTransfer>();
-            }
+            auto &transfer = GetQsaHostMirror(state, layer);
             transfer->Rollback(previousLength - oldTail, &qsaMirrorBatch);
             if (newBlocks > 0) {
                 int queuedRows = previousLength - oldTail;
@@ -8723,7 +8889,7 @@ namespace fastllm {
     }
 
     bool Qwen4ExpModel::CanRecordPrefixSnapshot() const {
-        return !kvMemConfig.enabled && !autoWarmupRunning.load() &&
+        return !autoWarmupRunning.load() &&
             !(servingCache && servingCache->preCapturingRows) && PrefixCacheEnabled();
     }
 
@@ -8758,6 +8924,10 @@ namespace fastllm {
         if (cachedLen <= 0 || cachedLen < state.mediaEnd || (state.hasMultimodalInput && state.prefixImages.empty()) ||
             (int)pastKeyValues.size() < block_cnt || !CanRecordPrefixSnapshot()) return false;
         const int delta = cachedLen - state.lastPrefixSnapshotLen;
+        // Streaming checkpoints retain the two agent turn boundaries. Avoid
+        // walking a multi-gigabyte history at every intermediate chunk.
+        if (kvMemConfig.enabled && (!state.causalServingCache || !servingCache || state.hasMultimodalInput ||
+            (!outputEnd && !Qwen4PromptEndpoint(cachedLen, promptLength)))) return false;
         if (delta == 1 && cachedLen == promptLength && state.prefixPromptLength == promptLength) return false;
         if (delta < RecurrentPrefixInterval(GetPageLen()) &&
             !(delta > 0 && (outputEnd || Qwen4PromptEndpoint(cachedLen, promptLength))) &&
@@ -8804,7 +8974,8 @@ namespace fastllm {
         if (update.existing) return true;
         using Priority = PrefixSnapshot::Priority;
         const auto &next = *update.snapshot;
-        const size_t maxRecords = RecurrentPrefixMaxRecords(maxBatch);
+        size_t maxRecords = RecurrentPrefixMaxRecords(maxBatch);
+        if (kvMemConfig.enabled) maxRecords = std::min(maxRecords, size_t(2) * std::max(1, maxBatch));
         const int maxPerRequest = RecurrentPrefixMaxPerRequest();
         const uint64_t byteLimit = Qwen4PrefixSnapshotByteLimit(threadTpOwner ? threadTpOwner->devices.size() : 1);
         size_t count = prefixSnapshots.size() + 1;
@@ -9003,7 +9174,7 @@ namespace fastllm {
         const auto &pleHistory = state.pleConvHistoryTensors[state.pleConvHistoryIndex];
         for (int layer = 0; layer < this->block_cnt; layer++) {
             const auto index = state.indexerBlockKeyTensors.find(layer);
-            if (!this->IsLinearAttentionLayer(layer) &&
+            if (!kvMemConfig.enabled && !this->IsLinearAttentionLayer(layer) &&
                 (index == state.indexerBlockKeyTensors.end() || !index->second || !Qwen4IsPagedIndex(*index->second))) {
                 MaterializeQsaHostHistory(layer, cachedLen, state);
             }
@@ -9059,7 +9230,7 @@ namespace fastllm {
             const auto qsa = qsaSource(layer);
             if (qsa.valid) {
                 tensorBytes += (uint64_t)tailCount * (indexerHeadDim + positionDims) * sizeof(float);
-                if (!qsa.pagedIndex)
+                if (!qsa.pagedIndex && !kvMemConfig.enabled)
                     tensorBytes += (uint64_t)blockCount * indexerHeadDim * sizeof(float);
                 continue;
             }
@@ -9093,7 +9264,7 @@ namespace fastllm {
             const auto &mtpBlocks = state.mtpState->attentionState.indexerBlockKeyTensors;
             const auto index = mtpBlocks.find(block_cnt);
             const bool pagedIndex = index != mtpBlocks.end() && index->second && Qwen4IsPagedIndex(*index->second);
-            if (!pagedIndex && !dflash && !(threadTpOwner && threadTpOwner->hasDFlash)) {
+            if (!kvMemConfig.enabled && !pagedIndex && !dflash && !(threadTpOwner && threadTpOwner->hasDFlash)) {
                 MaterializeQsaHostHistory(this->block_cnt, std::max(0, cachedLen - 1),
                                           state.mtpState->attentionState);
             }
@@ -9110,7 +9281,7 @@ namespace fastllm {
                 mtpAttention.indexerTailKeyTensors);
             tensorBytes += Qwen4RuntimeTensorMapBytes(
                 mtpAttention.indexerTailPositionTensors);
-            if (!pagedIndex)
+            if (!pagedIndex && !kvMemConfig.enabled)
                 tensorBytes += Qwen4RuntimeTensorMapBytes(mtpBlocks);
             stateBytes += Qwen4FloatVectorMapBytes(
                 mtpAttention.indexerRawKeys);
@@ -9139,6 +9310,14 @@ namespace fastllm {
         }
 
         std::shared_ptr<PrefixSnapshot> snapshot(new PrefixSnapshot());
+#ifdef USE_CUDA
+        if (kvMemConfig.enabled) {
+            snapshot->tiered = std::make_shared<KvMemPrefix>();
+            if (!snapshot->tiered->Save(*this, pastKeyValues, state, cachedLen, maxSnapshotBytes - snapshotBytes))
+                return;
+            stateBytes += snapshot->tiered->bytes;
+        }
+#endif
         snapshot->cachedLen = cachedLen;
         snapshot->requestId = state.prefixRequestId;
         snapshot->tensorBytes = tensorBytes;
@@ -9198,8 +9377,9 @@ namespace fastllm {
                 pastKeyValues[layer].second.dataDevice;
             layerSnapshot.secondDeviceIds =
                 pastKeyValues[layer].second.dataDeviceIds;
-            if (!copyTensor(pastKeyValues[layer].first, layerSnapshot.first) ||
-                !copyTensor(pastKeyValues[layer].second, layerSnapshot.second)) {
+            if ((layerSnapshot.linear || !snapshot->tiered) &&
+                (!copyTensor(pastKeyValues[layer].first, layerSnapshot.first) ||
+                 !copyTensor(pastKeyValues[layer].second, layerSnapshot.second))) {
                 return;
             }
             if (layerSnapshot.linear) {
@@ -9217,7 +9397,7 @@ namespace fastllm {
                   !Qwen4CopyCompactQsaTensor(
                       *qsa.tailPositions,
                       layerSnapshot.qsaTailPositions))) ||
-                (blockCount > 0 && !qsa.pagedIndex &&
+                (blockCount > 0 && !qsa.pagedIndex && !snapshot->tiered &&
                  !Qwen4CopyCompactQsaTensor(
                      *qsa.blocks,
                      layerSnapshot.qsaBlockKeys))) {
@@ -9302,17 +9482,19 @@ namespace fastllm {
         }
         if (threadTpState) return RestoreThreadTpPrefixSnapshot(context, snapshot);
         return RestorePrefixSnapshot(context->pastKeyValues,
-                                     context->generationConfig, snapshot);
+                                     context->generationConfig, snapshot,
+                                     kvMemConfig.enabled ? KVReservationTokens(*context, kvMemConfig.maxTokens) : 0);
     }
 
     bool Qwen4ExpModel::RestorePrefixSnapshot(
             std::vector<std::pair<Data, Data>> &pastKeyValues,
             const GenerationConfig &generationConfig,
-            const std::shared_ptr<PrefixSnapshot> &snapshot) {
+            const std::shared_ptr<PrefixSnapshot> &snapshot, int requestTokens) {
 #ifdef USE_CUDA
         CudaPrefillReservationScope reservation(&prefillReservation);
 #endif
         if (snapshot == nullptr ||
+            bool(snapshot->tiered) != kvMemConfig.enabled ||
             snapshot->cachedLen <= 0 ||
             (int)snapshot->layers.size() < this->block_cnt ||
             (int)pastKeyValues.size() < this->block_cnt ||
@@ -9333,8 +9515,8 @@ namespace fastllm {
         }
         for (int layer = 0; layer < this->block_cnt; layer++) {
             const PrefixLayerSnapshot &layerSnapshot = snapshot->layers[layer];
-            if (layerSnapshot.first.dims.empty() ||
-                layerSnapshot.second.dims.empty() ||
+            if (((layerSnapshot.linear || !snapshot->tiered) &&
+                 (layerSnapshot.first.dims.empty() || layerSnapshot.second.dims.empty())) ||
                 layerSnapshot.linear !=
                     this->IsLinearAttentionLayer(layer)) {
                 return false;
@@ -9350,7 +9532,7 @@ namespace fastllm {
                                             this->indexerHeadDim}) ||
                       layerSnapshot.qsaTailPositions.dims != (snapshot->state.UsesMediaPositions()
                           ? std::vector<int>{tailCount, 3} : std::vector<int>{tailCount}))) ||
-                    (blockCount > 0 && !layerSnapshot.pagedIndex &&
+                    (blockCount > 0 && !layerSnapshot.pagedIndex && !snapshot->tiered &&
                      layerSnapshot.qsaBlockKeys.dims !=
                          std::vector<int>({blockCount,
                                            this->indexerHeadDim}))) {
@@ -9434,6 +9616,7 @@ namespace fastllm {
 
         for (int layer = 0; layer < this->block_cnt; layer++) {
             const PrefixLayerSnapshot &layerSnapshot = snapshot->layers[layer];
+            if (snapshot->tiered && !layerSnapshot.linear) continue;
             if (!restoreTensor(
                     layerSnapshot.first,
                     pastKeyValues[layer].first,
@@ -9462,6 +9645,13 @@ namespace fastllm {
                 return false;
             }
         }
+#ifdef USE_CUDA
+        if (snapshot->tiered) {
+            if (!snapshot->tiered->Restore(*this, pastKeyValues, restored, snapshot->cachedLen, requestTokens))
+                return false;
+            RetireKvMemSuffix(snapshot->cachedLen);
+        }
+#endif
         restored.mtpDisabled = !restored.mtpState;
         restored.borrowedPrefixSnapshot = snapshot;
         for (int layer = 0; layer < this->block_cnt; layer++) {
@@ -10063,7 +10253,7 @@ namespace fastllm {
     }
 
     int Qwen4ExpModel::ResidentKvTokens(int requestTokens) const {
-        if (!kvMemConfig.enabled || requestTokens <= 0 || maxBatch != 1) return 0;
+        if (!kvMemConfig.enabled || requestTokens <= 0 || maxBatch != 1 || PrefixCacheEnabled()) return 0;
         const int page = std::max(1, GetPageLen());
         const int resident = std::min(kvMemConfig.residentTokens, kvMemConfig.maxTokens) / page * page;
         if (!SupportsPagedQsaIndex(page) || resident < indexerBudget ||
@@ -11865,27 +12055,14 @@ namespace fastllm {
                 Qwen4DetachBorrowedCudaTensor(
                     pastKeyValues[layer].second);
             }
-            for (auto &item :
-                 requestState->indexerTailKeyTensors) {
-                if (item.second != nullptr) {
-                    Qwen4DetachBorrowedCudaTensor(
-                        *item.second, false);
-                }
-            }
-            for (auto &item :
-                 requestState->indexerTailPositionTensors) {
-                if (item.second != nullptr) {
-                    Qwen4DetachBorrowedCudaTensor(
-                        *item.second, false);
-                }
-            }
-            for (auto &item :
-                 requestState->indexerBlockKeyTensors) {
-                if (item.second != nullptr) {
-                    Qwen4DetachBorrowedCudaTensor(
-                        *item.second, false);
-                }
-            }
+            auto detach = [](auto &tensors) {
+                for (auto &item : tensors)
+                    if (item.second) Qwen4DetachBorrowedCudaTensor(*item.second, false);
+            };
+            detach(requestState->indexerTailKeyTensors);
+            detach(requestState->indexerTailPositionTensors);
+            // A mapped KVMem index is already writable by its owning lane.
+            if (!kvMemConfig.enabled) detach(requestState->indexerBlockKeyTensors);
 #endif
             requestState->borrowedPrefixSnapshot.reset();
         }
@@ -12667,8 +12844,9 @@ namespace fastllm {
                     // Verification appends a full block before rejected rows are
                     // rolled back, including at the last logical context boundary.
                     const int lookahead = kvMemConfig.enabled ? KvMemLookahead() : 0;
+                    const int reserve = kvMemConfig.enabled ? KvMemPrefixCapacity(prompt) : prompt;
                     GetQsaHostMirror(*requestState, layer)->ReserveForPrefill(
-                        prompt + lookahead, generationConfig.output_token_limit, indexerHeadDim);
+                        reserve + lookahead, reserve > prompt ? 1 : generationConfig.output_token_limit, indexerHeadDim);
                     if (kvMemConfig.enabled && servingCache && attentionInput.dataDeviceIds.size() == 1 &&
                         !FastllmCudaGraphIsCapturingFast())
                         ReserveKvMemPrefill(attentionInput.dataDeviceIds.front(), prompt);
@@ -13292,6 +13470,7 @@ namespace fastllm {
                 std::lock_guard<std::mutex> guard(stateMutex);
                 auto &state = requestStates[&context->pastKeyValues.front().first];
                 state.cacheOwner = &context->pastKeyValues;
+                if (kvMemConfig.enabled) state.kvMemTokens = KVReservationTokens(*context, kvMemConfig.maxTokens);
                 state.prefixSessionKey = context->requestMetadata.sessionKey;
                 state.prefixImages = context->prefixImages;
                 if (threadTpState && !state.prefixImages.empty()) {
@@ -13440,7 +13619,8 @@ namespace fastllm {
     }
 
     void Qwen4ExpModel::OnResponseContextFinished(ResponseContext *context) {
-        if ((!kvMemConfig.enabled && !SupportsKVReplay()) || maxBatch <= 1 || !context || !context->isEnding) return;
+        if (!context || !context->isEnding) return;
+        if (kvMemConfig.enabled ? (maxBatch <= 1 && !PrefixCacheEnabled()) : !SupportsKVReplay()) return;
         {
             std::lock_guard<std::mutex> guard(stateMutex);
             auto *cache = RequestAdmissionCache();

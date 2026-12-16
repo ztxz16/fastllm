@@ -20,6 +20,8 @@ public:
     static std::shared_ptr<Data> CreateIndex(int device, int blocks, int dim, bool preferDevice = false,
                                              const std::shared_ptr<CudaWorkspace> &workspace = {});
     static void StageIndex(const Data &index, void *destination);
+    // Borrow the host alias of a mapped index for an exact checkpoint copy.
+    static void *HostIndex(const Data &index);
     Qwen4KvMem(const KvMemConfig &config, DataType type, int heads, int dim, int device);
     ~Qwen4KvMem() override;
     Qwen4KvMem(const Qwen4KvMem &) = delete;
