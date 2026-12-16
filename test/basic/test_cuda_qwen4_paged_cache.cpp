@@ -246,17 +246,20 @@ void TestPagedIndex(int device) {
 void TestTiledSelection(int device) {
     constexpr int chunk = 8192, context = 1 << 20;
     const auto bound = qwen4::QsaPrefillWorkspaceBound(chunk, context, 2048, 4);
-    Check(qwen4::QsaScoreTileRows(chunk, context / 4) == 20 &&
+    constexpr int64_t scoreBytes = int64_t(qwen4::QsaScoreTileElements) * sizeof(float);
+    Check(qwen4::QsaScoreTileRows(chunk, context / 4) == qwen4::QsaScoreTileElements / (context / 4) &&
           bound == qwen4::QsaPrefillWorkspaceBound(chunk, 2 * context, 2048, 4) &&
-          bound == (36LL << 20) + int64_t(chunk) * 2051 * sizeof(int32_t),
+          bound == scoreBytes + int64_t(chunk) * (512 + 2051) * sizeof(int32_t),
           "long context was charged for all query rows of QSA scores");
     constexpr int longChunk = 32768;
     Check(qwen4::QsaPrefillWorkspaceBound(longChunk, context, 2048, 4, true) ==
-          (20LL << 20) + int64_t(longChunk) * (512 + 2051) * sizeof(int32_t),
+          scoreBytes + int64_t(longChunk) * (512 + 2051) * sizeof(int32_t),
           "sharded QSA did not reserve the gathered block IDs for every query row");
     Check(qwen4::QsaPrefillWorkspaceBound(chunk, 2048, 2048, 4) == 0,
           "dense short context was charged for QSA selection");
-    Check(qwen4::QsaPrefillWorkspaceBound(1, 16 * context, 2048, 4) >= (16LL << 20),
+    constexpr int wideBlocks = qwen4::QsaScoreTileElements + 1;
+    Check(qwen4::QsaPrefillWorkspaceBound(1, 4 * wideBlocks, 2048, 4) ==
+          int64_t(wideBlocks) * sizeof(float) + (512 + 2051) * sizeof(int32_t),
           "a single score row wider than one tile was underbudgeted");
     constexpr int blocks = 2048, ratio = 4, rows = 1027, dim = 16, budget = 32;
     constexpr int length = blocks * ratio, firstPos = length - rows, width = budget + ratio - 1;
