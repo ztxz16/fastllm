@@ -6759,7 +6759,14 @@ void ReleaseCudaNvfp4ExpertTables(const Data *weight, int device) {
 
 void ReleaseCudaIndexedMoeWeights(Data **weights) {
     auto key = std::make_pair(FastllmCudaGetDevice(), (const void *)weights[2]);
-    if (weights[2]->dataType == FP8_E4M3 || weights[2]->dataType == FP8_E4M3_MARLIN) {
+    if (weights[2]->dataType == FP8_E4M3_BLOCK_128) {
+        std::lock_guard<std::mutex> guard(fastllmMoeFp8Block128ExpertTablesMutex);
+        auto it = fastllmMoeFp8Block128ExpertTables.find(key);
+        if (it == fastllmMoeFp8Block128ExpertTables.end()) return;
+        FastllmCudaFree(it->second.gateWeights);
+        FastllmCudaFree(it->second.downWeights);
+        fastllmMoeFp8Block128ExpertTables.erase(it);
+    } else if (weights[2]->dataType == FP8_E4M3 || weights[2]->dataType == FP8_E4M3_MARLIN) {
         std::lock_guard<std::mutex> guard(fastllmMoeFp8ExpertTablesMutex);
         auto it = fastllmMoeFp8ExpertTables.find(key);
         if (it == fastllmMoeFp8ExpertTables.end()) return;

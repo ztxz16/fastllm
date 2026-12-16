@@ -997,7 +997,6 @@ std::shared_ptr<ResidentLayer> GetResidentLayer(fastllm::Data **weights, int cou
         ? layer->hidden % 32 || layer->inter % 32
         : !FastllmCudaMoeGGUFCacheSupported(layer->gateType, layer->hidden) ||
           !FastllmCudaMoeGGUFCacheSupported(layer->downType, layer->inter))) return {};
-    std::vector<const uint8_t *> pointers(2*layer->experts, nullptr);
     layer->hostPointers.assign(2*layer->experts, nullptr);
     bool aligned16 = true;
     for (int e = 0; e < layer->experts; ++e) {
@@ -1026,13 +1025,22 @@ std::shared_ptr<ResidentLayer> GetResidentLayer(fastllm::Data **weights, int cou
 #endif
             auto *ptr = static_cast<uint8_t *>(weight->cudaData);
             if ((reinterpret_cast<uintptr_t>(ptr) & 15) != 0) aligned16 = false;
-            pointers[2*e+part] = ptr;
             layer->hostPointers[2*e+part] = ptr;
             layer->sources.push_back(weight);
         }
     }
     layer->soaAligned = !native && aligned16;
-    const size_t bytes = pointers.size()*sizeof(pointers[0]);
+#if !defined(USE_ROCM)
+    // A local EP shard may have fewer experts than the SM75 queue.
+    // Only pad the pointer table, never the weight payload.
+    if (layer->soaAligned && layer->experts < fastllm_moe_soa_sm75::kMaxExperts &&
+        gate0->cudaDataBorrowed && FastllmCudaRuntimeArch() == 75 &&
+        layer->hidden == 2048 && layer->inter == 512) {
+        layer->hostPointers.resize(2 * fastllm_moe_soa_sm75::kMaxExperts, nullptr);
+    }
+#endif
+    const auto &pointers = layer->hostPointers;
+    const size_t bytes = pointers.size() * sizeof(pointers[0]);
     if (cudaMalloc(&layer->table, bytes) != cudaSuccess) { cudaGetLastError(); return {}; }
     // Complete the one-time upload before publishing it to another stream.
     if (cudaMemcpy(layer->table, pointers.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) return {};
@@ -1706,7 +1714,8 @@ static bool TryEnsureResidentSoa(ResidentLayer &layer, int topk, cudaStream_t st
     if (layer.soaRepacked.load(std::memory_order_acquire)) return topk == 8;
     if (topk != 8 || FastllmCudaRuntimeArch() != 75 ||
         fastllm::FastllmCudaGetLinearExactBatchThreshold() != 0 ||
-        !layer.soaAligned || layer.hidden != 2048 || layer.inter != 512 || layer.experts != 256 ||
+        !layer.soaAligned || layer.hidden != 2048 || layer.inter != 512 ||
+        layer.hostPointers.size() != 2 * fastllm_moe_soa_sm75::kMaxExperts ||
         !fastllm_moe_soa_sm75::IsSoaMoePair(layer.gateType, layer.downType) ||
         fastllm_moe_soa_sm75::GetSmCount() < 8 ||
         !Qwen4HasKernelImage<KBatchPrepareSoaKernel<float, true>, 75>() ||
@@ -1752,7 +1761,8 @@ static bool RunSoaResidentChunks(const fastllm::Data &input, fastllm::Data &outp
                                  const ResidentLayer &layer, const int32_t *indices, const float *scores,
                                  int topk, int device, const float *shared = nullptr, int region = -1) {
     using fastllm_gguf_moe::AllocateTensor;
-    if (topk != 8 || layer.hidden != 2048 || layer.inter != 512 || layer.experts != 256) return false;
+    if (topk != 8 || layer.hidden != 2048 || layer.inter != 512 ||
+        layer.hostPointers.size() != 2 * fastllm_moe_soa_sm75::kMaxExperts) return false;
     const int rows = input.dims[0];
     const int maxChunk = std::min(rows, 8);
     const size_t qBytes = Align16(Q8Bytes(maxChunk, 2048));
@@ -2134,6 +2144,17 @@ bool fastllm::TryGgufExpertsWithShared(const Data &input, const Data &index, con
         static_cast<const float *>(score.cudaData), index.dims[1], device, static_cast<const float *>(shared.cudaData), region);
 }
 
+bool FastllmCudaPrepareResidentGGUF(fastllm::Data **table, int count, int topk) {
+    auto layer = GetResidentLayer(table, count, FastllmCudaGetDevice());
+    if (!layer) return false;
+#ifndef USE_ROCM
+    // Finish any optional in-place packing before a graph can record
+    // canonical addresses. Other architectures use their normal layout.
+    TryEnsureResidentSoa(*layer, topk, cudaStreamPerThread);
+#endif
+    return true;
+}
+
 bool FastllmCudaMergeMOEGGUFResidentIndexed(
         const fastllm::Data &input, fastllm::Data &gate,
         fastllm::Data &workspace, fastllm::Data &output,
@@ -2158,7 +2179,7 @@ bool FastllmCudaMergeMOEGGUFResidentIndexed(
             (IsSoaMoeDownType(layer->gateType) ||
              (layer->gateType == kTypeIQ1M && input.dataType == fastllm::FLOAT16))) {
             const size_t bytes = FastllmCudaMoeGGUFGroupedWorkspaceBytes(
-                layer->gateType, layer->downType, rows, layer->hidden, layer->inter, layer->experts, topk);
+                layer->gateType, layer->downType, rows, layer->hidden, layer->inter, kMaxExperts, topk);
             if (bytes && bytes <= size_t(INT32_MAX)) {
                 AllocateTensor(output, input.dataType, {rows, layer->hidden}, device);
                 // Attention has finished on this stream. Reuse its idle arena instead of

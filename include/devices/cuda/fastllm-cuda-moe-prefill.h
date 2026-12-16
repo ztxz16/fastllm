@@ -14,6 +14,28 @@ bool FastllmCudaSm70HybridPrefill(const fastllm::Data &input, const fastllm::Dat
         const fastllm::Data &score, fastllm::Data &output, const uint8_t *const *records,
         int experts, int inter, size_t downOffset, size_t scalesOffset);
 
+bool FastllmCudaPrepareResidentGGUF(fastllm::Data **table, int count, int topk);
+
+// Only for serialized forwards, after all KV pages for this step have been
+// reserved. Returned tables borrow cache slots until the next page claim.
+// Include the generation in any graph which captures those addresses.
+struct FastllmCudaResidentExperts {
+    std::vector<std::vector<fastllm::Data *> *> layers;
+    uint64_t generation = 0;
+};
+// Tune the fallback before a resident kernel may change the record layout.
+void FastllmCudaWarmupElasticMoe(std::vector<std::vector<fastllm::Data *>> &layers,
+                               int count, int topk, int maxRows);
+// Retire any in-place resident layout before returning to the hybrid kernels.
+void FastllmCudaRestoreHybridExperts(const std::vector<std::vector<fastllm::Data *>> &layers, int count);
+bool FastllmCudaResidentExpertsReady(const std::vector<std::vector<fastllm::Data *>> &layers, int count);
+bool FastllmCudaGetResidentExperts(std::vector<std::vector<fastllm::Data *>> &layers,
+                                  int count, int topk, FastllmCudaResidentExperts &result,
+                                  int rank = 0, int world = 1);
+// Map global top-k IDs into a rank's dense expert table after selection.
+void FastllmCudaLocalizeExpertRoutes(fastllm::Data &indices, fastllm::Data &scores,
+                                     int rank, int world);
+
 // A serialized eager prefill may temporarily borrow empty/evictable cache
 // payload slots. Addresses and graph mapping tables remain stable. Call only
 // between complete decode steps; release all scratch before the next decode.

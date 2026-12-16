@@ -39,6 +39,7 @@
 #include "devices/moe_frequency_policy.h"
 #include "devices/cuda/fastllm-cuda-moe-policy.h"
 #include "devices/cuda/fastllm-cuda-moe-prefill.h"
+#include "devices/cuda/fastllm-cuda-moe-activation.h"
 #include "devices/cuda/qwen4-fusion-kernels.h"
 #include "devices/cuda/cudaworkspace.h"
 #ifdef USE_NUMAS
@@ -433,6 +434,9 @@ struct DeviceCache {
         return elastic && span.count ? activeEnds.at(span.begin) : span.begin + span.count;
     }
     int activeSlots = 0;
+    // A full loan is revocable. Keep the replacement policy and graph
+    // metadata alive even when every expert fits right now.
+    bool NeedsReplacement(size_t records) const { return elastic || size_t(slots) < records; }
     int LiveCount() const { return elastic ? activeSlots : slots; }
     uint64_t activeBytes = 0;
     uint64_t LiveBytes() const { return elastic ? activeBytes : recordBytes; }
@@ -564,10 +568,18 @@ void CopyRawHostExpert(const OffloadGroup &group, int table, int expert,
                       uint8_t *destination, cudaStream_t stream) {
     const auto &l=group.LayerLayout(table);
     const size_t key=(size_t(table)*l.experts+expert)*2;
+    const bool compact = !group.compactHostWeights.empty();
+    const auto &weights = compact ? group.compactHostWeights : group.rawHostWeights;
     checkCudaErrors("Opaque expert gate upload",fastllm::cuda::UploadImmutableHostWeight(
-        destination,group.rawHostWeights[key]->cpuData,l.gateBytes,false,stream));
+        destination,weights[key]->cpuData,l.gateBytes,false,stream));
     checkCudaErrors("Opaque expert down upload",fastllm::cuda::UploadImmutableHostWeight(
-        destination+l.downOffset,group.rawHostWeights[key+1]->cpuData,l.downBytes,false,stream));
+        destination+l.downOffset,weights[key+1]->cpuData,l.downBytes,false,stream));
+    if (compact) {
+        checkCudaErrors("Compact expert gate scales", cudaMemcpyAsync(destination + l.scalesOffset,
+            weights[key]->scales.data(), l.gateScaleBytes, cudaMemcpyHostToDevice, stream));
+        checkCudaErrors("Compact expert down scales", cudaMemcpyAsync(destination + l.scalesOffset + l.gateScaleBytes,
+            weights[key+1]->scales.data(), l.downScaleBytes, cudaMemcpyHostToDevice, stream));
+    }
 }
 bool PrepareCacheInput(const OffloadLayout &layout, const fastllm::Data &input, fastllm::Data &output) {
     if (layout.weightType==fastllm::EXL3) {
@@ -1747,7 +1759,10 @@ DeviceCache *GetDeviceCache(OffloadGroup &group, bool waitForAdmission = true) {
         !cache.borrowedRecords && !group.fullyResident && group.budgetFraction == 1.0 &&
         fastllm::GetMoeCudaCacheReserve(device, cache.reserveBytes)) {
         auto storage = std::make_unique<fastllm::cuda::MoeCacheStorage>();
-        cache.records = storage->Init(device, cache.recordBytes, group.totalRecords * group.layout.recordStride);
+        // The last KV block can extend past the last record. Reserve only
+        // virtual address space for its tail, never another physical block.
+        cache.records = storage->Init(device, cache.recordBytes,
+            group.totalRecords * group.layout.recordStride + fastllm::cuda::MoeCacheStorage::kvBlockBytes);
         if (cache.records) {
             cache.storage = std::move(storage);
             cache.metadataSlots = int(group.totalRecords);
@@ -3905,10 +3920,12 @@ static void PrepareFrequencyPolicy(OffloadGroup *group, DeviceCache *cache) {
             if (cache->layerSlots[layer].count == 0)
                 for (int e = 0; e < group->layout.experts; ++e)
                     cache->frequency->SetCandidateEligible(layer * group->layout.experts + e, false);
-        if (!group->expertDevices.empty()) {
-            for (int key = 0; key < int(group->totalRecords); ++key)
-                cache->frequency->SetCandidateEligible(key,
-                    (key % group->layout.experts) % cache->prefillOwnerCount == cache->prefillOwnerRank);
+        if (!group->expertDevices.empty() || (cache->elastic && cache->prefillOwnerCount > 1)) {
+            for (int key = 0; key < int(group->totalRecords); ++key) {
+                const int expert = key % group->layout.experts;
+                if (expert % cache->prefillOwnerCount != cache->prefillOwnerRank)
+                    cache->frequency->SetCandidateEligible(key, false);
+            }
         }
         std::fprintf(stderr, "[Fastllm] MoE global frequency cuda:%d: half-life %.3g, interval %d, "
             "max replacements %d, max bytes %llu, min heat %.3g, margin %.3g, factor %.3g, "
@@ -3955,6 +3972,10 @@ __global__ void InvalidateWorkspaceSlots(int first, int count, int *slotKeys,
 }
 }
 
+static int UploadCacheAdmissions(OffloadGroup &group, DeviceCache &cache,
+        const std::vector<fastllm::MoeFrequencyPolicy::Admission> &admissions,
+        const fastllm::MoeFrequencyPolicy::RuntimeBudget *budget);
+
 #include "fastllm-moe-elastic.cuh"
 
 std::shared_ptr<fastllm::CudaWorkspace> FastllmCudaGetMoeWorkspace(const fastllm::Data *gate) {
@@ -3981,7 +4002,8 @@ std::shared_ptr<fastllm::CudaWorkspace> FastllmCudaBorrowMoeWorkspace(
     std::lock_guard<std::mutex> lock(group->mutex);
     // Prefill scratch can outlive the launch. Keep its single-owner contract.
     if (group->deviceCaches.size() != 1 || cache->prefillOwnerCount != 1 ||
-        !CacheStorageAvailable(*cache) || cache->slots < 2 * kMaxTopK) return {};
+        !CacheStorageAvailable(*cache) || (cache->elastic && cache->LiveCount() == int(group->totalRecords)) ||
+        cache->slots < 2 * kMaxTopK) return {};
     bytes = (bytes + 255) / 256 * 256;
     // Prefer a contiguous tail from the largest format partition. Splitting a
     // small loan proportionally can leave no region large enough for an MMQ
@@ -5056,7 +5078,7 @@ bool FastllmCudaMergeMOEExpertParallel(FastllmCudaMoeExpertParallel &state, int 
     const bool batchGGUF = layout.weightType == DATA_GGUF_FORMAT;
     const bool batchExperts = batchGGUF || scoredBatch || batchFp8;
     auto *frequency = scoredBatch && work.cache->frequencyActive ? work.cache->frequency.get() : nullptr;
-    if (!scoredBatch && work.cache && work.cache->slots < int(work.group->totalRecords)) {
+    if (!scoredBatch && work.cache && work.cache->NeedsReplacement(work.group->totalRecords)) {
         // A repeated/earlier table also closes a partial forward (for example,
         // a caller exercising only a subset of registered layers).
         if (work.cache->frequencyActive && work.table <= work.frequencyTable) {
@@ -5706,6 +5728,7 @@ static void *BeginMoeDecodeGroup(fastllm::Data **weights, int weightsBatch, int 
     if (devices) FastllmCudaPrepareMoeExpertCache(weights, weightsBatch, *devices);
     auto *cache = GetDeviceCache(*group, false);
     if (!cache) return nullptr;
+    if (cache->elastic && cache->elastic->generation) return nullptr;
     fastllm::AssertInFastLLM(cache->prefillWorkspace.expired(), "MoE decode started before prefill workspace was returned");
     const bool cooperativeFrequency = group->layout.deepSeekV41 &&
         group->layout.weightType == fastllm::DATA_GGUF_FORMAT && devices && devices->size() > 1;
@@ -5749,7 +5772,7 @@ static void *BeginMoeDecodeGroup(fastllm::Data **weights, int weightsBatch, int 
     const bool frequencyScope = v41FrequencyScope || (!group->layout.deepSeekV41 && !group->layout.glm5) ||
         (group->layout.glm5 && (NativeSharedRecords(*group) ||
          group->layout.weightType == fastllm::DATA_GGUF_FORMAT));
-    if (frequencyScope && (v41FrequencyScope || cache->slots < int(group->totalRecords) ||
+    if (frequencyScope && (v41FrequencyScope || cache->NeedsReplacement(group->totalRecords) ||
         (group->layout.glm5 && group->layout.weightType == fastllm::DATA_GGUF_FORMAT))) {
         PrepareFrequencyPolicy(group, cache);
         cache->frequency->BeginStep();
@@ -5815,11 +5838,18 @@ static int EndMoeFrequencyStep(DeviceCache &cache) {
             4*largest*budget->uploadUsPerByte);
         budget->maxBytes=uint64_t(cache.frequencyCreditUs/budget->uploadUsPerByte);
     }
-    const auto admissions = cache.frequency->EndStep(budget);
+    return UploadCacheAdmissions(group, cache, cache.frequency->EndStep(budget), budget);
+}
+
+static int UploadCacheAdmissions(OffloadGroup &group, DeviceCache &cache,
+        const std::vector<fastllm::MoeFrequencyPolicy::Admission> &admissions,
+        const fastllm::MoeFrequencyPolicy::RuntimeBudget *budget) {
     if (admissions.empty()) return 0;
     int previousDevice = -1;
     checkCudaErrors("MoE admission device", cudaGetDevice(&previousDevice));
     checkCudaErrors("MoE admission device", cudaSetDevice(cache.device));
+    if (!cache.admissionDone)
+        checkCudaErrors("MoE admission fence", cudaEventCreateWithFlags(&cache.admissionDone, cudaEventDisableTiming));
     // Payload readers are ordered below; metadata and upload scratch also
     // need the preceding admission batch to finish before host-side reuse.
     if (!cache.epPending.empty()) FinishEpAdmissions(cache, true);
@@ -5920,7 +5950,7 @@ static int EndMoeFrequencyStep(DeviceCache &cache) {
         const auto &layout = group.LayerLayout(table);
         auto *destination = cache.records + (cache.hostSlotOffsets.empty() ?
             size_t(a.slot) * layout.recordStride : cache.hostSlotOffsets[a.slot]);
-        if (!group.rawHostWeights.empty()) {
+        if (!group.rawHostWeights.empty() || !group.compactHostWeights.empty()) {
             CopyRawHostExpert(group,table,expert,destination,stream);
         } else if (NativeGlmGGUFRecords(group) || NativeStandardGGUFRecords(group)) {
             CopyNativeGGUFExpert(group, table, expert, destination, stream);
@@ -6110,6 +6140,33 @@ static void WarmupMxfp4KernelPlan(const OffloadLayout &layout,DeviceCache &cache
 }
 
 #include "fastllm-moe-native-mailbox.cuh"
+
+void FastllmCudaWarmupElasticMoe(std::vector<std::vector<fastllm::Data *>> &layers,
+                               int count, int topk, int maxRows) {
+#if defined(USE_NUMAS) && !defined(USE_ROCM) && CUDART_VERSION >= 11070
+    if (!fastllm::kernels::Enabled() || topk < 1 || topk > kMaxTopK || maxRows < 1 ||
+        FastllmCudaGraphIsCapturing() || FastllmCudaGraphMemoryPoolActive()) return;
+    auto *group = FirstHostGroup(layers, count);
+    if (!group || group->layout.weightType != fastllm::DATA_GGUF_FORMAT) return;
+    std::lock_guard<std::mutex> guard(group->mutex);
+    const auto found = group->deviceCaches.find(FastllmCudaGetDevice());
+    if (found == group->deviceCaches.end() || !found->second) return;
+    auto &cache = *found->second;
+    if (!cache.elastic || cache.elastic->generation || !cache.elastic->complete) return;
+    // The fallback can be first exercised many tokens into a live request.
+    // Prepare each distinct GGUF signature once while all records are valid.
+    for (int rows = 1; rows <= std::min(maxRows, FASTLLM_CUDA_MOE_CACHE_MAX_BATCH); ++rows) {
+        NativeMoeMailbox::Layer scratch;
+        for (int table = 0; table < int(group->tableKeys.size()); ++table) {
+            const auto &layout = group->LayerLayout(table);
+            if (!scratch.compute && !scratch.Init(layout, topk, cache.device, rows)) return;
+            if (layout.hidden != scratch.hidden || layout.inter != scratch.compute->gate.dims.back()) continue;
+            scratch.table = table;
+            NativeMoeMailbox::WarmupGGUF(*group, cache, scratch, layout, false);
+        }
+    }
+#endif
+}
 
 void FastllmCudaWaitMoeDecodeCpu(void *state) {
 #ifdef USE_NUMAS
@@ -7311,11 +7368,18 @@ extern "C" bool fastllm_moe_cuda_cache_prefill_stats(int device, uint64_t *value
     return ok;
 }
 
-__global__ void FastllmFilterExpertParallelRoutesKernel(int32_t *ids, int count, int rank, int worldSize) {
+__global__ void FastllmFilterExpertParallelRoutesKernel(int32_t *ids, float *scores, int count, int rank, int worldSize) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) {
         int e = ids[i];
-        ids[i] = (e >= 0 && (e % worldSize) == rank) ? (e / worldSize) : -1;
+        if (e >= 0 && e % worldSize == rank) {
+            ids[i] = e / worldSize;
+        } else {
+            // Resident kernels can gather unconditionally. Supply a valid
+            // index and zero contribution without renormalizing local scores.
+            ids[i] = scores ? 0 : -1;
+            if (scores) scores[i] = 0.0f;
+        }
     }
 }
 
@@ -7324,8 +7388,19 @@ extern "C" void FastllmCudaFilterExpertParallelRoutes(int32_t *ids, int count, i
     const int threads = 256;
     const int blocks = (count + threads - 1) / threads;
     FastllmFilterExpertParallelRoutesKernel<<<blocks, threads, 0, cudaStreamPerThread>>>(
-        ids, count, rank, worldSize);
+        ids, nullptr, count, rank, worldSize);
     checkCudaErrors("FastllmCudaFilterExpertParallelRoutes", cudaGetLastError());
+}
+
+void FastllmCudaLocalizeExpertRoutes(fastllm::Data &indices, fastllm::Data &scores, int rank, int world) {
+    fastllm::AssertInFastLLM(indices.dataType == fastllm::INT32 && scores.dataType == fastllm::FLOAT32 &&
+        indices.cudaData && scores.cudaData && scores.Count(0) == indices.Count(0),
+        "Invalid CUDA expert-parallel routing tensors.");
+    const int n = int(indices.Count(0));
+    if (!n) return;
+    FastllmFilterExpertParallelRoutesKernel<<<(n + 255) / 256, 256, 0, cudaStreamPerThread>>>(
+        static_cast<int32_t *>(indices.cudaData), static_cast<float *>(scores.cudaData), n, rank, world);
+    checkCudaErrors("FastllmCudaLocalizeExpertRoutes", cudaGetLastError());
 }
 
 void *FastllmCudaNativeMoeGraphOwner(fastllm::Data **weights, int weightsBatch, int rows) {

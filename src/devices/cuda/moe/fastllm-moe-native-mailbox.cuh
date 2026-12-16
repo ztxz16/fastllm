@@ -979,12 +979,16 @@ struct NativeMoeMailbox {
         w.pointers = {input.cudaData, index.cudaData, score.cudaData, output.cudaData};
         return true;
     }
-    void WarmupGGUF(Layer &w,const OffloadLayout &layout) {
+    static void WarmupGGUF(OffloadGroup &group, DeviceCache &cache, Layer &w,
+                           const OffloadLayout &layout, bool nativeGraph) {
         if (!w.standard || layout.weightType!=fastllm::DATA_GGUF_FORMAT || w.rows<1) return;
         FastllmCudaMoeGGUFCacheView view{cache.records,w.slots,layout.recordStride,layout.downOffset,
             layout.gateGgmlType,layout.downGgmlType,w.hidden,layout.inter,
             w.compute->ggufWorkspace[0].cudaData,size_t(w.compute->ggufWorkspace[0].GetBytes()),cache.slotOffsets};
-        SetStandardGGUFLayout(group,w.table,view);view.exactSubwarp=group.qwen38FlashNext && w.rows>1;
+        SetStandardGGUFLayout(group,w.table,view);
+        // Only native mailbox graphs set exactSubwarp. Ordinary cache
+        // execution has a distinct signature even on the same layers.
+        view.exactSubwarp = nativeGraph && group.qwen38FlashNext && w.rows > 1;
         auto &input=w.compute->quantized;
         if (!FastllmCudaMoeGGUFCacheNeedsPreparation(input,view,w.topk)) return;
         // Benchmark only committed records of this layer: mixed-format GGUF
@@ -1048,7 +1052,7 @@ struct NativeMoeMailbox {
         if (cudaGetDeviceProperties(&prop, cache.device) != cudaSuccess) return nullptr;
         if (layout.weightType == fastllm::NVFP4_BLOCK_32_E8M0) (void)Mxfp4BatchMmaSupported();
         WarmupMxfp4KernelPlan(layout,cache,w.rows,topk);
-        WarmupGGUF(w,layout);
+        WarmupGGUF(group, cache, w, layout, true);
         const auto launch = fastllm::cuda::RecordCopyConfiguration(layout.recordStride, kMaxTopK, prop);
         if (layout.weightType==fastllm::EXL3) {
             if (!PrepareCacheInput(layout,input,w.compute->quantized)) return nullptr;

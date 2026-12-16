@@ -19,6 +19,210 @@ struct ElasticExpertCache {
     ElasticExpertCache(OffloadGroup &group, DeviceCache &cache)
         : group(group), cache(cache), fixedBytes(cache.recordBytes) {}
 
+    // The model's CPU tensors stay untouched. Only the complete-cache
+    // view may use a resident backend's in-place layout.
+    using Table = std::vector<fastllm::Data *>;
+    uint64_t generation = 0;
+    std::vector<Table> tables;
+    std::vector<std::unique_ptr<fastllm::Data>> views;
+    std::vector<ggml_tensor> descriptors;
+    bool complete = false;
+
+    bool SupportsResidentView() const {
+        const auto &layout = group.layout;
+        if (group.tensorParallelRequested || !group.expertDevices.empty() ||
+            layout.deepSeekV41 || layout.glm5 || layout.swigluLimit != 0 ||
+            cache.OwnedExperts(layout.experts) == 0 ||
+            size_t(cache.LiveCount()) < group.tableKeys.size() * cache.OwnedExperts(layout.experts)) return false;
+        // Only layouts with a lossless inverse to ordinary GPU weights.
+        return layout.weightType == fastllm::DATA_GGUF_FORMAT ||
+               layout.weightType == fastllm::FP8_E4M3_BLOCK_128 ||
+               layout.weightType == fastllm::FP8_E4M3 ||
+               layout.weightType == fastllm::NVFP4_BLOCK_16_E4M3;
+    }
+
+    ~ElasticExpertCache() { ClearViews(); }
+
+    void ClearViews() {
+        generation = 0;
+        for (auto &table : tables) {
+            if (table.size() <= 2 || !table[2]) continue;
+            const auto type = table[2]->dataType;
+            if (type == fastllm::FP8_E4M3 || type == fastllm::FP8_E4M3_BLOCK_128 || type == fastllm::FP8_E4M3_MARLIN)
+                fastllm::ReleaseCudaIndexedMoeWeights(table.data());
+        }
+        tables.clear();
+        views.clear();
+        descriptors.clear();
+    }
+
+    void RetireViews() {
+        if (tables.empty()) return;
+        ClearViews();
+        // Some GPU kernels transform weights in place. Restore only live
+        // slots, once on the full -> partial transition. Original NUMA
+        // buffers are authoritative and no second GPU model is retained.
+        std::vector<fastllm::MoeFrequencyPolicy::Admission> restore;
+        for (int key = 0; key < int(group.totalRecords); ++key) {
+            const int slot = cache.hostKeyToSlot[key];
+            if (slot >= 0 && slot < cache.LiveEnd(cache.layerSlots[key / group.layout.experts]))
+                restore.push_back({key, slot});
+        }
+        if (!restore.empty()) {
+            UploadCacheAdmissions(group, cache, restore, nullptr);
+            checkCudaErrors("elastic expert restore", cudaEventSynchronize(cache.admissionDone));
+        }
+        cache.frequencyResidencyDirty = true;
+    }
+
+    bool BindViews(const std::vector<Table *> &sources, int topk) {
+        if (generation) return true;
+        if (!complete || !CacheStorageAvailable(cache)) return false;
+        // While a peer was short on slots the ordinary shared-table
+        // prefill path could evict some of this rank's experts. Reconcile
+        // once on re-entry, before changing any record layout in place.
+        if (cache.prefillOwnerCount > 1) {
+            WaitCacheAdmission(cache);
+            checkCudaErrors("resident expert re-entry", cudaStreamSynchronize(cudaStreamPerThread));
+            FillCompleteRank();
+            if (!complete) return false;
+        }
+        const bool native = NativeStandardGGUFRecords(group);
+        if (native) {
+            auto &tmp = cache.frequencyUpload;
+            if (tmp.expansionBytes < group.layout.recordStride) {
+                tmp.dataType = fastllm::INT8;
+                tmp.Resize({int(group.layout.recordStride)});
+                tmp.ToDevice(fastllm::CUDA, {cache.device}, false);
+                tmp.Allocate(false);
+            }
+        }
+        tables.resize(sources.size());
+        if (group.layout.weightType == fastllm::DATA_GGUF_FORMAT)
+            descriptors.resize(2 * sources.size());
+        const auto stream = cudaStreamPerThread;
+        for (int t = 0; t < int(sources.size()); ++t) {
+            const auto &l = group.LayerLayout(t);
+            auto &table = tables[t];
+            // Shared TP tables use global keys in the cache, but only the
+            // local expert pairs are exposed to ordinary GPU kernels.
+            table.resize(2 * (cache.OwnedExperts(l.experts) + 1));
+            for (int e = cache.prefillOwnerRank; e < l.experts; e += cache.prefillOwnerCount) {
+                const int slot = cache.hostKeyToSlot[t*l.experts + e];
+                if (slot < 0 || slot >= cache.slots) { complete = false; RetireViews(); return false; }
+                auto *record = cache.records + cache.hostSlotOffsets[slot];
+                if (native) {
+                    auto *raw = static_cast<uint8_t *>(cache.frequencyUpload.cudaData);
+                    checkCudaErrors("elastic packed source", cudaMemcpyAsync(raw, record,
+                        l.recordStride, cudaMemcpyDeviceToDevice, stream));
+                    checkCudaErrors("elastic canonical expert", fastllm_gguf_restore::CopyRecords(
+                        group.ggufSources[t], nullptr, record, stream, nullptr, nullptr, nullptr,
+                        nullptr, 0, nullptr, -1, raw));
+                }
+                for (int part = 0; part < 2; ++part) {
+                    const int at = 2*(e+1) + part;
+                    const auto &src = *(*sources[t])[at];
+                    const bool gguf = l.weightType == fastllm::DATA_GGUF_FORMAT;
+                    auto v = std::make_unique<fastllm::Data>(gguf ? src.dataType : l.weightType);
+                    v->isModelWeight = true;
+                    v->dataDevice = fastllm::CUDA;
+                    v->dataDeviceIds = {cache.device};
+                    v->cudaData = record + (part ? l.downOffset : 0);
+                    v->cudaDataBorrowed = true;
+                    v->blockK = part ? l.downBlockK : l.gateBlockK;
+                    v->blockM = part ? l.downBlockM : l.gateBlockM;
+                    if (v->dataType == fastllm::DATA_GGUF_FORMAT) {
+                        v->isGGUFData = true;
+                        v->ggmlType = part ? l.downGgmlType : l.gateGgmlType;
+                        v->ggmlTensor = &descriptors[2*t + part];
+                        v->disableGGUFRepack = true;
+                        v->forceGGUFFp32Dequant = src.forceGGUFFp32Dequant;
+                    }
+                    v->Resize(src.dims);
+                    v->expansionSize = v->Count(0);
+                    v->expansionBytes = part ? l.downBytes : l.gateBytes;
+                    const size_t scales = part ? l.downScaleBytes : l.gateScaleBytes;
+                    const size_t scaleOffset = part ? l.gateScaleBytes : 0;
+                    if (scales && group.hostRecords) {
+                        const uint8_t *host = group.hostRecords + group.layerHostOffsets[t];
+                        if (group.sharedLayout.shards) {
+                            host += e * group.sharedLayout.auxiliaryBytes;
+                            if (l.weightType == fastllm::NVFP4_BLOCK_16_E4M3)
+                                host += group.sharedLayout.auxiliary[2].sourceOffset;
+                        } else {
+                            host += e * l.recordStride + l.scalesOffset;
+                        }
+                        v->scales.resize(scales / sizeof(float));
+                        std::memcpy(v->scales.data(), host + scaleOffset, scales);
+                    } else if (scales) {
+                        v->scales = src.scales;
+                    }
+                    if (l.weightType == fastllm::FP8_E4M3)
+                        v->extraCudaData = {record + l.scalesOffset + scaleOffset, nullptr};
+                    if (v->GetBytes() != v->expansionBytes) { RetireViews(); return false; }
+                    table[2 * (e / cache.prefillOwnerCount + 1) + part] = v.get();
+                    views.push_back(std::move(v));
+                }
+            }
+            if (table[2]->dataType == fastllm::DATA_GGUF_FORMAT &&
+                !FastllmCudaPrepareResidentGGUF(table.data(), table.size(), topk)) {
+                RetireViews();
+                return false;
+            }
+        }
+        checkCudaErrors("elastic resident views", cudaStreamSynchronize(stream));
+        static std::atomic<uint64_t> serial{0};
+        generation = ++serial;
+        std::fprintf(stderr, "[Fastllm] Elastic KV cuda:%d: %zu resident expert tables, %d slots.\n",
+                     cache.device, tables.size(), cache.slots);
+        return true;
+    }
+
+    // Seed only a complete rank. Partial caches must still choose their
+    // residents by demand. Preserve all hits when pages are lent again.
+    void FillCompleteRank() {
+        complete = false;
+        if (!SupportsResidentView() || !CacheStorageAvailable(cache) || cache.LiveCount() != cache.slots) return;
+        const int experts = group.layout.experts;
+        std::vector<bool> used(cache.slots);
+        for (size_t key = 0; key < group.totalRecords; ++key) {
+            const int slot = cache.hostKeyToSlot[key];
+            if (slot < 0) continue;
+            // Warmup may admit experts before EP ownership is known. The
+            // assignment restarts at each layer even for uneven shards.
+            const auto span = cache.layerSlots[key / experts];
+            if ((key % experts) % cache.prefillOwnerCount != size_t(cache.prefillOwnerRank) ||
+                slot < span.begin || slot >= span.begin + span.count || used[slot]) {
+                ResetEpResidency(cache);
+                ResetWarmupSlots(cache, group.totalRecords, cache.slots);
+                cache.frequencyResidencyDirty = true;
+                std::fill(used.begin(), used.end(), false);
+                break;
+            }
+            used[slot] = true;
+        }
+        std::vector<fastllm::MoeFrequencyPolicy::Admission> pending;
+        std::map<int, int> cursor;
+        for (int table = 0; table < int(cache.layerSlots.size()); ++table) {
+            const auto span = cache.layerSlots[table];
+            if (!span.count) continue;
+            int &i = cursor[span.begin];
+            for (int e = cache.prefillOwnerRank; e < experts; e += cache.prefillOwnerCount) {
+                const int key = table * experts + e;
+                if (cache.hostKeyToSlot[key] >= 0) continue;
+                while (i < span.count && used[span.begin + i]) ++i;
+                if (i == span.count) return;
+                pending.push_back({key, span.begin + i++});
+            }
+        }
+        if (!pending.empty()) {
+            UploadCacheAdmissions(group, cache, pending, nullptr);
+            checkCudaErrors("elastic expert preload", cudaEventSynchronize(cache.admissionDone));
+            cache.frequencyResidencyDirty = true;
+        }
+        complete = true;
+    }
+
     void Resize(size_t next) {
         if (next == live) return;
         fastllm::CudaDeviceScope device(std::vector<int>{cache.device});
@@ -28,7 +232,8 @@ struct ElasticExpertCache {
         ResetEpResidency(cache);
         // The VMM allocation is rounded up. With no loan, respect the
         // original budget even if its alignment padding fits more records.
-        const size_t limit = next ? cache.storage->Committed() + next * roundBytes : fixedBytes;
+        const size_t limit = next ? std::min(cache.storage->Mapped(),
+            cache.storage->Committed() + next * roundBytes) : fixedBytes;
         cache.activeBytes = fixedBytes;
         cache.activeSlots = 0;
         for (const auto &p : parts) {
@@ -55,6 +260,10 @@ struct ElasticExpertCache {
             cache.activeBytes += (end - p.begin - p.minimum) * p.stride;
         }
         cache.PublishSpans();
+        if (next < live) {
+            complete = false;
+            RetireViews();
+        } else FillCompleteRank();
         live = next;
     }
 };
@@ -86,7 +295,7 @@ struct ExpertPageLoan final : fastllm::PagedCacheManager::PageLoan {
     }
 };
 
-constexpr size_t kKvBlock = size_t(8) << 20;
+constexpr size_t kKvBlock = ExpertStorage::kvBlockBytes;
 } // namespace
 
 bool FastllmCudaAllocateMoePages(fastllm::PagedCacheManager &pool) {
@@ -121,13 +330,30 @@ using ExpertPagePools = std::map<fastllm::PagedCacheManager *, ExpertPageLoan *>
 // layer ownership so that shrinking also works for mixed GGUF layouts.
 void BindExpertPages(OffloadGroup &group, DeviceCache &cache, const ExpertPagePools &pools) {
     if (!CacheStorageAvailable(cache) || !cache.ready || !cache.storage ||
-        cache.elastic || !cache.liveSpans || cache.slots + 1 >= cache.metadataSlots ||
+        cache.elastic || !cache.liveSpans ||
         cache.storage->Mapped() != cache.storage->Committed() ||
         cache.layerSlots.size() != group.tableKeys.size()) return;
-    // Only the rank that owns an expert can make use of its slot. Keep
-    // devices with a complete local cache out of the page-loan protocol.
+    // A rank may already fit all its experts after warmup. It still
+    // participates in the collective choice of resident vs hybrid MoE,
+    // even if only its peers need to borrow physical pages.
     const int owned = cache.OwnedExperts(group.layout.experts);
-    if (size_t(cache.slots) >= owned * group.tableKeys.size()) return;
+    if (!owned) return;
+    if (size_t(cache.slots) >= owned * group.tableKeys.size()) {
+        if (cache.prefillOwnerCount == 1) return;
+        fastllm::CudaDeviceScope device(std::vector<int>{cache.device});
+        auto state = std::make_shared<ElasticExpertCache>(group, cache);
+        checkCudaErrors("resident expert startup fence", cudaDeviceSynchronize());
+        state->FillCompleteRank();
+        if (!state->complete) return;
+        cache.activeSlots = cache.slots;
+        cache.activeBytes = cache.recordBytes;
+        cache.fixedLayerSlots = cache.layerSlots;
+        for (auto span : cache.layerSlots)
+            cache.activeEnds[span.begin] = span.begin + span.count;
+        cache.elastic = std::move(state);
+        return;
+    }
+    if (cache.slots >= cache.metadataSlots) return;
     std::vector<ExpertPageLoan *> loans;
     size_t rounds = SIZE_MAX;
     for (auto [pool, loan] : pools) {
@@ -171,22 +397,27 @@ void BindExpertPages(OffloadGroup &group, DeviceCache &cache, const ExpertPagePo
     for (auto *loan : loans) state->roundBytes += loan->blockBytes;
     rounds = std::min(rounds, 1 + (extra - 1) / state->roundBytes);
     auto &storage = *cache.storage;
-    rounds = std::min(rounds, storage.AliasCapacity() / state->roundBytes);
+    const size_t required = cache.recordBytes + extra;
     for (; state->rounds < rounds; ++state->rounds) {
         const size_t start = storage.Mapped();
-        for (auto *loan : loans)
-            if (!storage.Alias(loan->storage, state->rounds)) break;
+        // The final round can be shorter than the number of pools.
+        for (auto *loan : loans) {
+            if (!storage.Alias(loan->storage, state->rounds) || storage.Mapped() >= required) break;
+        }
+        if (storage.Mapped() >= required) {
+            ++state->rounds;
+            break;
+        }
         if (storage.Mapped() - start != state->roundBytes) {
             storage.RollbackAliases(start);
             break;
         }
     }
     if (!state->rounds) return;
-    const size_t limit = storage.Committed() + state->rounds * state->roundBytes;
+    const size_t limit = storage.Mapped();
     size_t used = cache.recordBytes;
     int slots = cache.slots;
-    // Stay on the partial-cache scheduler even when the entire model fits.
-    while (slots + 1 < cache.metadataSlots) {
+    while (slots < cache.metadataSlots) {
         PartitionPlan *best = nullptr;
         for (auto &[id, part] : plan) {
             if (part.offsets.size() >= size_t(part.records) || part.stride > limit - used) continue;
@@ -270,4 +501,84 @@ void FastllmCudaShareMoePages(const fastllm::WeightMap &weights,
             BindExpertPages(*group, *cache, unique);
         }
     }
+}
+
+namespace {
+OffloadGroup *FirstHostGroup(const std::vector<std::vector<fastllm::Data *>> &layers, int count) {
+    if (count < 1 || count > int(layers.size())) return nullptr;
+    for (int i = 0; i < count; ++i) {
+        const auto &layer = layers[i];
+        if (layer.size() < 4 || !layer[2]) return nullptr;
+        if (layer[2]->dataDevice != fastllm::CUDA)
+            return FindGroup(layer.data(), int(layer.size()));
+    }
+    return nullptr;
+}
+} // namespace
+
+bool FastllmCudaResidentExpertsReady(const std::vector<std::vector<fastllm::Data *>> &layers, int count) {
+    auto *group = FirstHostGroup(layers, count);
+    if (!group) return false;
+    std::lock_guard<std::mutex> guard(group->mutex);
+    auto found = group->deviceCaches.find(FastllmCudaGetDevice());
+    if (found == group->deviceCaches.end() || !found->second) return false;
+    const auto &state = found->second->elastic;
+    return state && state->complete;
+}
+
+void FastllmCudaRestoreHybridExperts(const std::vector<std::vector<fastllm::Data *>> &layers, int count) {
+    auto *group = FirstHostGroup(layers, count);
+    if (!group) return;
+    std::lock_guard<std::mutex> guard(group->mutex);
+    for (auto &entry : group->deviceCaches) {
+        auto &cache = entry.second;
+        if (cache && cache->elastic && cache->elastic->generation) {
+            fastllm::CudaDeviceScope guard(std::vector<int>{entry.first});
+            checkCudaErrors("elastic expert readers", cudaDeviceSynchronize());
+            cache->elastic->RetireViews();
+        }
+    }
+}
+
+bool FastllmCudaGetResidentExperts(std::vector<std::vector<fastllm::Data *>> &layers,
+                                  int count, int topk, FastllmCudaResidentExperts &result, int rank, int world) {
+    // A failed lookup must never leave a previous generation available to the caller.
+    result.generation = 0;
+    result.layers.clear();
+    if (count < 1 || count > int(layers.size()) || FastllmCudaGraphIsCapturingFast()) return false;
+    const int device = FastllmCudaGetDevice();
+    OffloadGroup *owner = nullptr;
+    std::vector<std::vector<fastllm::Data *> *> sources;
+    result.layers.resize(count);
+    {
+        std::lock_guard<std::mutex> lock(RegistryMutex());
+        for (int i = 0; i < count; ++i) {
+            auto &layer = layers[i];
+            if (layer.size() < 4 || !layer[2]) return false;
+            if (layer[2]->dataDevice == fastllm::CUDA) {
+                if (!layer[2]->cudaData || layer[2]->dataDeviceIds.size() != 1 ||
+                    layer[2]->dataDeviceIds[0] != device) return false;
+                result.layers[i] = &layer;
+                continue;
+            }
+            auto it = TableRegistry().find(layer[2]);
+            if (it == TableRegistry().end()) return false;
+            auto *group = it->second.group;
+            if (owner && owner != group) return false;
+            if (!owner) { owner = group; sources.resize(group->tableKeys.size()); }
+            if (layer.size() != 2 * size_t(group->layout.experts + 1)) return false;
+            sources[it->second.layer] = &layer;
+        }
+    }
+    if (!owner || std::find(sources.begin(), sources.end(), nullptr) != sources.end()) return false;
+    std::lock_guard<std::mutex> lock(owner->mutex);
+    auto it = owner->deviceCaches.find(device);
+    if (it == owner->deviceCaches.end() || !it->second || !it->second->elastic) return false;
+    auto &state = *it->second->elastic;
+    if (state.cache.prefillOwnerRank != rank || state.cache.prefillOwnerCount != world ||
+        !state.BindViews(sources, topk)) return false;
+    for (int t = 0; t < int(sources.size()); ++t)
+        result.layers[sources[t] - layers.data()] = &state.tables[t];
+    result.generation = state.generation;
+    return true;
 }

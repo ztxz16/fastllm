@@ -15,6 +15,7 @@ namespace fastllm::cuda {
 // Neither growth nor changing ownership moves a pointer held by a graph.
 class MoeCacheStorage {
 public:
+    static constexpr size_t kvBlockBytes = size_t(8) << 20;
     MoeCacheStorage() = default;
     MoeCacheStorage(const MoeCacheStorage &) = delete;
     MoeCacheStorage &operator=(const MoeCacheStorage &) = delete;
@@ -92,7 +93,6 @@ public:
         return reinterpret_cast<uint8_t *>(base);
     }
     size_t Committed() const { return initial + extension; }
-    size_t AliasCapacity() const { return reserved - Committed(); }
     size_t Mapped() const { return maps.empty() ? 0 : maps.back().offset + maps.back().bytes; }
     void RollbackAliases(size_t end) {
         while (!maps.empty() && !maps.back().handle && maps.back().offset >= end) {
@@ -121,7 +121,6 @@ public:
 public:
     uint8_t *Init(int, size_t, size_t, size_t = 0) { return nullptr; }
     size_t Committed() const { return 0; }
-    size_t AliasCapacity() const { return 0; }
     size_t Mapped() const { return 0; }
     void RollbackAliases(size_t) {}
     size_t BlockBytes() const { return 0; }
