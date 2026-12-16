@@ -157,6 +157,71 @@ struct Qwen4PrefixCacheTestAccess {
                model.TryRestoreHistoryCache(tokens, cached) && cached == n - 1 &&
                tokens == std::vector<int>{context.allTokens.back()};
     }
+
+    static bool TestDecodeBoundary() {
+        Qwen4ExpModel model;
+        Configure(model);
+        model.eos_token_id = 99;
+        model.kvCacheId = 0;
+        GenerationConfig config;
+        config.causalServingCache = true;
+        config.input_token_length = 17;
+        config.output_token_limit = 6;
+        config.stop_token_ids.insert(98);
+        Qwen4ExpModel::MtpRuntimeState mtp;
+        mtp.targetCheckpoint.keyLengths = {20};
+        // Four outputs are already visible. A full verification would overrun
+        // the output limit by two tokens. Stop IDs can end the round earlier.
+        mtp.proposals = {31, 32, 33};
+        std::vector<int> output;
+        const std::vector<int> verified{31, 32, 33, 34};
+        if (!model.FinishVerifiedOutput(config, mtp, verified, {}, output) ||
+            output != std::vector<int>{31, 32}) return false;
+        config.output_token_limit = 64;
+        if (model.FinishVerifiedOutput(config, mtp, {31, 35, 33, 34}, {}, output) ||
+            output != std::vector<int>{31, 35}) return false;
+        for (int stop : {98, 99}) {
+            if (!model.FinishVerifiedOutput(config, mtp, {31, stop, 33, 34}, {}, output) ||
+                output != std::vector<int>{31, stop}) return false;
+        }
+        // Non-greedy verification uses the rejection flags, not token equality.
+        config.top_k = 20;
+        if (model.FinishVerifiedOutput(config, mtp, {40, 41, 42, 43}, {1, 0, 0}, output) ||
+            output != std::vector<int>{31, 41}) return false;
+        config.output_token_limit = 6;
+        if (!model.FinishVerifiedOutput(config, mtp, verified, {1, 1, 1}, output) ||
+            output != std::vector<int>{31, 32}) return false;
+        config.causalServingCache = false;
+        if (model.FinishVerifiedOutput(config, mtp, verified, {1, 1, 1}, output) || output != verified) return false;
+
+        ResponseContext context;
+        context.Init(1, FLOAT32, FLOAT32);
+        Fill(model, context, 16, 11);
+        auto &state = model.requestStates[&context.pastKeyValues[0].first];
+        model.MaybeRecordPrefixSnapshot(context.pastKeyValues, state, 17);
+        Fill(model, context, 22, 11);
+        model.MaybeRecordPrefixSnapshot(context.pastKeyValues, state, 17);
+        if (model.prefixSnapshots.size() != 1) return false;
+        state.previousToken1 = 42;
+        state.prefillHintTokens = {1, 2};
+#ifdef USE_CUDA
+        state.deferredLinearUpdates[0].resize(1);
+#endif
+        model.MaybeRecordPrefixSnapshot(context.pastKeyValues, state, 17, true);
+        if (model.prefixSnapshots.size() != 2) return false;
+        const auto &saved = model.prefixSnapshots.back()->state;
+        if (saved.previousToken1 != 42 || !saved.prefillHintTokens.empty() ||
+            !saved.processedTokens.empty() || state.prefillHintTokens.size() != 2) return false;
+#ifdef USE_CUDA
+        if (!saved.deferredLinearUpdates[0].empty() || state.deferredLinearUpdates[0].size() != 1) return false;
+#endif
+        auto input = context.allTokens;
+        input.push_back(33);
+        int cached = 0;
+        return model.prefixSnapshots.front()->priority == Qwen4ExpModel::PrefixSnapshot::Priority::LatestPrompt &&
+            model.TryRestoreHistoryCache(input, cached) && cached == 22 && input == std::vector<int>{33};
+    }
+
     static bool TestPagedSnapshotBudget() {
         PagedCacheManager pool;
         const int length = 256, dim = 2048;
@@ -383,6 +448,8 @@ struct Qwen4PrefixCacheTestAccess {
         Qwen4ExpModel::RequestState state;
         state.hasMultimodalInput = true;
         state.mtpState = std::make_shared<Qwen4ExpModel::MtpRuntimeState>();
+        state.mtpState->hasDeferredTargetHidden = true;
+        state.mtpState->deferredPosition = {9, 9, 9};
         auto &draft = state.mtpState->attentionState;
         draft.hasMultimodalInput = true;
         const std::vector<float> triples{7, 7, 7, 8, 8, 8};
@@ -391,6 +458,7 @@ struct Qwen4PrefixCacheTestAccess {
                 std::make_shared<Data>(FLOAT32, std::vector<int>{2, 3}, triples);
         for (bool scalar : {true, false}) {
             Qwen4ExpModel::SetMediaDecodePositions(state, scalar);
+            if (state.mtpState->deferredPosition != std::vector<int>(scalar ? 1 : 3, 9)) return false;
             for (auto *owner : {&state, &draft}) {
                 const Data &tail = *owner->indexerTailPositionTensors.at(0);
                 const auto expected = scalar ? std::vector<float>{7, 8} : triples;
@@ -565,6 +633,7 @@ int main() {
           "GDN slot admission exceeded capacity or failed to reuse a released slot");
     check(Qwen4PrefixCacheTestAccess::TestPageLoans(), "KV page run leaked, overlapped or lost its reserve");
     check(Qwen4PrefixCacheTestAccess::TestExactPromptBoundary(), "exact prompt did not leave one logits token");
+    check(Qwen4PrefixCacheTestAccess::TestDecodeBoundary(), "decode endpoint or prompt snapshot was lost");
     check(Qwen4PrefixCacheTestAccess::TestPageAdmission(),
           "physical KV growth credits did not queue or release the waiting request");
     check(Qwen4PrefixCacheTestAccess::TestRankSnapshots(length),
