@@ -921,7 +921,10 @@ namespace fastllm {
                 appendSignature(history->cudaData, history->Count(0), requestState.pleConvHistoryIndex);
             }
         }
+        const auto *resident = Qwen4ResidentExperts::Get(this);
+        const uint64_t expertGeneration = resident ? resident->generation : 0;
         const bool resetGraph =
+            graphState->expertGeneration != expertGeneration ||
             graphState->device != device || workspaceShapeChanged ||
             graphState->hybridDenseMode != hybridDenseGraph ||
             graphState->graphStartLayer != graphStartLayer ||
@@ -941,6 +944,7 @@ namespace fastllm {
         graphState->startBeforeAttention = startBeforeAttention;
         graphState->linearCachePointers = linearCachePointers;
         graphState->wholeGraphMode = wholeGraphReady;
+        graphState->expertGeneration = expertGeneration;
         graphState->hybridDenseMode = hybridDenseGraph;
         graphState->fullCacheSignature = fullCacheSignature;
         if (!Qwen4PrepareDecodeGraphTensor(graphState->hiddenStates[0], hiddenStates, device) ||

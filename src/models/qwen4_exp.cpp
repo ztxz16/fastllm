@@ -1838,8 +1838,9 @@ namespace fastllm {
             hyperInput.dataDevice == DataDevice::CUDA && !hyperInput.multiDeviceData) {
             const int myDev = threadTpOwner->devices[threadTpRank];
             const int seq = inputIds.dims[1];
-            const bool parallelHistory = threadTpOwner->parallelPrefill &&
-                                         state.processedTokens.size() == state.parallelPlePrefillLength;
+            const bool parallel = threadTpOwner->parallelPrefill &&
+                (!threadTpOwner->hybrid.hostMoe || Qwen4ResidentExperts::Get(this));
+            const bool parallelHistory = parallel && state.processedTokens.size() == state.parallelPlePrefillLength;
             auto finishPrefill = [&](Data &embedding, const std::vector<int> &tokens, int p1, int p2) {
                 state.previousToken1 = p1;
                 state.previousToken2 = p2;
@@ -1850,7 +1851,7 @@ namespace fastllm {
             // Every rank tracks the full history. Partition the lookups by row,
             // then gather the decoded vectors before the PLE projection.
             const int tpWorld = ThreadTpWorldSize();
-            if (threadTpOwner->parallelPrefill && !pleDiskReader && seq >= 256 && seq % tpWorld == 0) {
+            if (parallel && !pleDiskReader && seq >= 256 && seq % tpWorld == 0) {
                 std::vector<int> extractedTokens;
                 const auto *tokens = PrefillHostTokens(inputIds, hostInputTokens, extractedTokens);
                 Data localEmbedding;
@@ -2169,7 +2170,8 @@ namespace fastllm {
         servingCache.reset();
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         auto releaseResidentFp8 = [](std::vector<Data *> &layer) {
-            if (layer.size() < 4 || !layer[2] || (layer[2]->dataType != FP8_E4M3 && layer[2]->dataType != FP8_E4M3_MARLIN) ||
+            if (layer.size() < 4 || !layer[2] || (layer[2]->dataType != FP8_E4M3 &&
+                    layer[2]->dataType != FP8_E4M3_BLOCK_128 && layer[2]->dataType != FP8_E4M3_MARLIN) ||
                 layer[2]->dataDevice != CUDA || layer[2]->dataDeviceIds.empty()) return;
             CudaDeviceScope device(layer[2]->dataDeviceIds);
             ReleaseCudaIndexedMoeWeights(layer.data());
@@ -7817,7 +7819,7 @@ namespace fastllm {
         // particular draft group is resident. Placement alone is not proof
         // that a full graph is supported by every participating rank.
         const bool gpuDraftPolicy = draftMoePlan.backend == ExecutionMode::Gpu &&
-            (threadTpRank < 0 || executionMode == ExecutionMode::Gpu);
+            (threadTpRank < 0 || Qwen4ResidentExperts::Mode(this) == ExecutionMode::Gpu);
         const auto draftPolicy = gpuDraftPolicy
             ? GpuDraftGraphPolicy(sequence) : HybridDraftGraphPolicy(sequence);
         const bool deviceDraftGraph = draftPolicy.device;
@@ -11200,6 +11202,7 @@ namespace fastllm {
     struct Qwen4ExpModel::ForwardWorkspace {
         Qwen4ExpModel &model;
         ExecutionMode graphMode;
+        Qwen4ResidentExperts residentExperts;
         int batch;
         const Data &inputIds;
         const Data &attentionMask;
@@ -11937,6 +11940,13 @@ namespace fastllm {
             requestState->mtpState->attentionState.causalServingCache = requestState->causalServingCache;
         if (!prefill) AcquireServingCache(pastKeyValues, *requestState, inputIds.dims[1], pages);
 #ifdef USE_CUDA
+#ifndef USE_ROCM
+        // Bind only after this forward owns all its KV pages. TP workers
+        // with different local placements must make the same decision.
+        if (f.graphMode == ExecutionMode::Hybrid && !pages && !prefill && attentionDpRank < 0 &&
+            ThreadTpAllTrue(CanBorrowResidentExperts()) && EnterResidentExperts(f.residentExperts))
+            f.graphMode = ExecutionMode::Gpu;
+#endif
         if (!servingCache && !verificationCapture && inputIds.dims[1] > 1) {
             Qwen4ReservePrefillPages(pastKeyValues, firstLayer, endLayer, inputIds.dims[1]);
         }
@@ -12209,7 +12219,7 @@ namespace fastllm {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         if (layer == 0 && this->pleLayer > 0 &&
             threadTpRank < 0 && verificationCapture == nullptr &&
-            executionMode == ExecutionMode::Gpu &&
+            f.graphMode == ExecutionMode::Gpu &&
             !FastllmCudaGraphIsCapturingFast() &&
             f.pleGraphEmbedding.dims.empty() && !f.pleAsyncPending &&
             hiddenStates->dataDevice == DataDevice::CUDA && !hiddenStates->multiDeviceData &&
@@ -12273,7 +12283,7 @@ namespace fastllm {
             bool pleAddedInplace = false;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
             if (threadTpRank < 0 && verificationCapture == nullptr &&
-                executionMode == ExecutionMode::Gpu &&
+                f.graphMode == ExecutionMode::Gpu &&
                 !FastllmCudaGraphIsCapturingFast() &&
                 hiddenStates->dataDevice == DataDevice::CUDA &&
                 hiddenStates->dataType == DataType::FLOAT32 &&
@@ -12416,8 +12426,7 @@ namespace fastllm {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
             const int tpWorld = ThreadTpWorldSize();
             if ((tpWorld == 2 || (tpWorld == 4 && threadTpOwner->parallelPrefill)) &&
-                !threadTpOwner->hybrid.hostMoe &&
-                executionMode == ExecutionMode::Gpu &&
+                f.graphMode == ExecutionMode::Gpu &&
                 !f.prefill && !verificationCapture && !f.allVerificationTokens &&
                 (!targetMultiHidden || (threadTpOwner->parallelPrefill && threadTpOwner->fusedMtp)) &&
                 !qwen4MtpDecodeEquivalentTarget && !qwen4IndependentDecode &&
@@ -12694,12 +12703,12 @@ namespace fastllm {
         const std::string mlpHyperPrefix =
             layerPrefix + "mlp_hyper_connection.";
         const DataType mlpPrefillType = ((dataType == FLOAT16 || dataType == BFLOAT16) &&
-            executionMode == ExecutionMode::Gpu && !qwen4MtpDecodeEquivalentTarget)
+            f.graphMode == ExecutionMode::Gpu && !qwen4MtpDecodeEquivalentTarget)
             ? dataType : DataType::FLOAT32;
         Data localMlpInput;
         if (f.hcSeqParallel) Qwen4PrefillTemporaries({&localMlpInput});
         Data &mlpMixDest = f.hcSeqParallel ? localMlpInput : f.layerData->mlpInput;
-        Data *mlpHalfDest = (!f.hcSeqParallel && dataType == FLOAT16 && executionMode == ExecutionMode::Gpu &&
+        Data *mlpHalfDest = (!f.hcSeqParallel && dataType == FLOAT16 && f.graphMode == ExecutionMode::Gpu &&
                              !qwen4MtpDecodeEquivalentTarget) ? &f.layerData->mlpHalfInput : nullptr;
         if (f.TryTiledFactoredHyperRead(attentionOutput, attentionInjection,
                 mlpHyperPrefix, mlpMixDest, f.mlpBlock->injection, mlpPrefillType,
@@ -13489,21 +13498,29 @@ namespace fastllm {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         if (threadTpRank >= 0) return;
         const bool stagedDecode = BatchGraph::StagedDecode(*this);
-        if ((executionMode != ExecutionMode::Gpu && !stagedDecode) || !GetFastllmEnv().cudaGraph ||
+        if (!GetFastllmEnv().cudaGraph ||
             GetKVCacheInCPU() || kvMemConfig.enabled || (dataType != DataType::FLOAT16 && dataType != DataType::BFLOAT16) ||
             !Qwen4CudaOnlyDeviceMap(deviceMap)) return;
 
         const bool isTp = threadTpState != nullptr;
-        if (isTp) {
-            if (threadTpState->ranks.empty() ||
-                threadTpState->hybrid.hostMoe || !threadTpState->ranks.front()->servingCache) return;
-        } else {
-            if (!servingCache) return;
-        }
+        const bool residentTp = isTp && threadTpState->hybrid.hostMoe;
+        if (residentTp) {
+            // Ordinary warmup runs before the KV loan. Only pre-capture
+            // after every rank has a complete cache and the same MTP mode.
+            if (maxBatch != 1 || threadTpState->hasDFlash || threadTpState->ranks.empty() ||
+                !Qwen4MtpDraftsPerStep() || dataType != FLOAT16) return;
+            for (auto &rank : threadTpState->ranks) {
+                if (!rank->CanBorrowResidentExperts()) return;
+                Qwen4CudaDeviceGuard guard({threadTpState->devices[rank->threadTpRank]});
+                if (!FastllmCudaResidentExpertsReady(rank->weights, block_cnt)) return;
+            }
+        } else if (executionMode != ExecutionMode::Gpu && !stagedDecode) return;
+        if (isTp ? (threadTpState->ranks.empty() || !threadTpState->ranks.front()->servingCache)
+                 : !servingCache) return;
         const bool hasDraft = isTp ? threadTpState->hasDFlash : bool(dflash);
         const int nativeDrafts = hasDraft ? 0 : Qwen4MtpDraftsPerStep();
         const auto *nativeOwner = isTp ? threadTpState->ranks.front().get() : this;
-        if (nativeDrafts && !nativeOwner->UsesNativeMtpServingGraphs()) return;
+        if (nativeDrafts && !residentTp && !nativeOwner->UsesNativeMtpServingGraphs()) return;
 
         constexpr int maxPrecap = 16;
         // Single-row Exchange already owns its expert slots. Leave headroom
@@ -14223,6 +14240,15 @@ namespace fastllm {
 #endif
     }
 
+    void Qwen4ExpModel::AppendAuxiliaryKVPagePools(std::vector<PagedCacheManager *> &pools) const {
+        if (threadTpState) {
+            for (const auto &rank : threadTpState->ranks) rank->AppendAuxiliaryKVPagePools(pools);
+        } else if (servingCache) {
+            if (servingCache->mtp.first) pools.push_back(servingCache->mtp.first.get());
+            if (servingCache->mtp.second) pools.push_back(servingCache->mtp.second.get());
+        }
+    }
+
     PagedCacheManager *Qwen4ExpModel::GetPagedKVCacheManager(int layer, bool isKey) const {
         if (threadTpState && !threadTpState->ranks.empty()) {
             return threadTpState->ranks[0]->GetPagedKVCacheManager(layer, isKey);
@@ -14244,6 +14270,62 @@ namespace fastllm {
             result.emplace_back(pool->dataDeviceIds.front(), pool);
         }
         return result;
+    }
+
+    bool Qwen4ExpModel::UsesNativeMtpServingGraphs() const {
+        return servingCache && !servingCache->nativeMtpVerifiers.empty() &&
+            Qwen4ResidentExperts::Mode(this) == ExecutionMode::Gpu;
+    }
+
+    void Qwen4ExpModel::OnExpertPagesShared() {
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (threadTpState) {
+            if (threadTpState->hybrid.hostMoe) PreCaptureServingGraphs();
+            return;
+        }
+        if (!CanBorrowResidentExperts() || maxBatch != 1) return;
+        Qwen4CudaDeviceGuard guard;
+        ApplyDeviceMap(deviceMap, 1, block_cnt);
+        if (!FastllmCudaResidentExpertsReady(weights, block_cnt)) return;
+        // Tune the partial-cache path on the original records before
+        // binding canonical GPU views. Neither operation touches requests.
+        FastllmCudaWarmupElasticMoe(weights, block_cnt, num_experts_per_tok, Qwen4MtpDraftsPerStep() + 1);
+        FastllmCudaResidentExperts views;
+        FastllmCudaGetResidentExperts(weights, block_cnt, num_experts_per_tok, views);
+#endif
+    }
+
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+    bool Qwen4ExpModel::EnterResidentExperts(Qwen4ResidentExperts &resident) {
+        ApplyDeviceMap(deviceMap, 1, block_cnt);
+        // Private EP tables are already striped. Shared tables retain
+        // global IDs and must match the rank that populated the cache.
+        const bool shared = threadTpRank >= 0 && hybridEpWorld <= 1;
+        // Avoid re-packing a full rank on every chunk while a peer has
+        // loaned pages reclaimed by KV. Vote before changing any layout.
+        const bool complete = threadTpRank < 0 || ThreadTpAllTrue(FastllmCudaResidentExpertsReady(weights, block_cnt));
+        const bool ready = complete && FastllmCudaGetResidentExperts(weights, block_cnt, num_experts_per_tok,
+            resident, shared ? threadTpRank : 0, shared ? ThreadTpWorldSize() : 1);
+        if (!complete || !ThreadTpAllTrue(ready)) {
+            FastllmCudaRestoreHybridExperts(weights, block_cnt);
+            return false;
+        }
+        resident.Enter(this);
+        return true;
+    }
+#endif
+
+    bool Qwen4ExpModel::CanBorrowResidentExperts() const {
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        return executionMode == ExecutionMode::Hybrid && servingCache && !threadTpState &&
+            (threadTpRank < 0 || (threadTpOwner && threadTpOwner->hybrid.hostMoe && !threadTpOwner->attentionDp2)) &&
+            attentionDpRank < 0 && deviceMap.size() == 1 &&
+            Qwen4CudaOnlyDeviceMap(deviceMap) && !GetKVCacheInCPU() && !kvMemConfig.enabled &&
+            stagedNVFP4Layers.empty() && FastllmCudaMoeCacheRequested() &&
+            (mtpMoeWeights.size() <= 2 || draftMoePlan.backend == ExecutionMode::Gpu);
+#else
+        return false;
+#endif
     }
 
     void Qwen4ExpModel::AcquireServingCache(
@@ -14310,7 +14392,14 @@ namespace fastllm {
         }
         state.servingCache = servingCache;
         Qwen4PagedAppendBatch single;
-        auto &pages = batch ? *batch : single;
+        PlanServingPages(batch ? *batch : single, cache, state, appendTokens);
+        if (!batch) CommitServingPages(single);
+#endif
+    }
+
+    void Qwen4ExpModel::PlanServingPages(Qwen4PagedAppendBatch &pages,
+            std::vector<std::pair<Data, Data>> &cache, RequestState &state, int appendTokens) const {
+#ifdef USE_CUDA
         for (auto &layer : cache) {
             pages.Add(layer.first, appendTokens);
             pages.Add(layer.second, appendTokens);
@@ -14320,7 +14409,6 @@ namespace fastllm {
             pages.Add(state.mtpState->key, count);
             pages.Add(state.mtpState->value, count);
         }
-        if (!batch) CommitServingPages(single);
 #endif
     }
 

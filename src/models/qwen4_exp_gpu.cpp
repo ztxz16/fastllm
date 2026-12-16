@@ -44,7 +44,14 @@ namespace fastllm {
 #endif
         const int deviceLayer = plan.deviceLayer;
         const std::string &mlp = plan.mlpPrefix;
-        auto &moeWeights = *plan.weights;
+        const auto *resident = Qwen4ResidentExperts::Get(this);
+        const bool gpuExecution = executionMode == ExecutionMode::Gpu || resident;
+        auto &moeWeights = resident && plan.weights != draftMoePlan.weights
+            ? *resident->layers[deviceLayer] : *plan.weights;
+        auto expertDevice = [&] {
+            return resident ? SelectDeviceFromMap(deviceMap, deviceLayer + 1, block_cnt)
+                            : SelectSpecialWeightDevice(mlp + "experts.0.gateup_proj.weight", deviceLayer);
+        };
         auto &moeBiass = *plan.bias;
         Data flattened;
         flattened.FakeFrom(input, 0);
@@ -55,12 +62,13 @@ namespace fastllm {
         Data &score = prepared ? prepared->score : localScore;
         Data &sharedOutput = prepared ? prepared->result.sharedOutput : localShared;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
+        const bool distributed = threadTpRank >= 0 && resident && &moeWeights != plan.weights;
         const bool gpuPrefill = !prepared && !qwen4MtpDecodeEquivalentTarget &&
-            executionMode == ExecutionMode::Gpu && flattened.dims.front() > 1;
-        const bool tpReduceBf16 = reduceOutput && threadTpRank >= 0 &&
-            !threadTpOwner->hybrid.hostMoe && input.dataType == FLOAT32 &&
+            gpuExecution && flattened.dims.front() > 1;
+        const bool gpuTp = threadTpRank >= 0 && (!threadTpOwner->hybrid.hostMoe || resident);
+        const bool tpReduceBf16 = reduceOutput && gpuTp && input.dataType == FLOAT32 &&
             qwen4::SupportsBFloat16Reduction();
-        const bool bf16Reduction = reduceOutput && threadTpRank >= 0 && !threadTpOwner->hybrid.hostMoe &&
+        const bool bf16Reduction = reduceOutput && gpuTp &&
             ((input.dataType == FLOAT32 && (qwen4IndependentDecode ? threadTpOwner->bf16MoeReduce :
                                             (qwen4MtpDecodeEquivalentTarget ? tpReduceBf16 :
                                              gpuPrefill && threadTpOwner->bf16PrefillMoeReduce))) ||
@@ -70,17 +78,17 @@ namespace fastllm {
         const auto fusion = qwen4::DecodeFusion::Current();
         const bool allowHalfOutput = plan.weights != draftMoePlan.weights && !bf16Reduction &&
             fusion.halfExpertOutput(dataType, input.dataType);
-        const bool fp16Reduction = allowHalfOutput && threadTpRank >= 0 && !threadTpOwner->hybrid.hostMoe &&
+        const bool fp16Reduction = allowHalfOutput && gpuTp &&
             (reduceOutput || fusion.peerTransport());
         // Resident packed 3D BF16 experts: vectorized GEMV for small decode (rows < 4)
         // and SM80+/SM120 BF16 Tensor Core grouped GEMM for batched decode & prefill,
         // with fused shared-expert epilogue and zero host synchronization.
-        if (!prepared && executionMode == ExecutionMode::Gpu && dataType == BFLOAT16 &&
+        if (!distributed && !prepared && gpuExecution && dataType == BFLOAT16 &&
             flattened.dataDevice == CUDA && flattened.cudaData &&
             flattened.dataDeviceIds.size() == 1) {
             const auto packedGateIt = weight.weight.find(mlp + "experts.gate_up_proj");
             const auto packedDownIt = weight.weight.find(mlp + "experts.down_proj");
-            const auto moeDevice0 = SelectSpecialWeightDevice(mlp + "experts.0.gateup_proj.weight", deviceLayer);
+            const auto moeDevice0 = expertDevice();
             const auto outDevice0 = SelectDeviceFromMap(deviceMap, deviceLayer + 1, block_cnt);
             if (moeDevice0 == outDevice0 &&
                 packedGateIt != weight.weight.end() && packedDownIt != weight.weight.end()) {
@@ -170,10 +178,10 @@ namespace fastllm {
         bool projectedShared = false;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         const bool localHalfOutput = allowHalfOutput && !reduceOutput && threadTpRank < 0;
-        if (!prepared && executionMode == ExecutionMode::Gpu &&
+        if (!distributed && !prepared && gpuExecution &&
             (fp16Reduction || localHalfOutput || (!bf16Reduction && !tpReduceBf16)) &&
             fusion.fusedMoe(dataType, flattened, threadTpRank < 0 && qwen4MtpDecodeEquivalentTarget)) {
-            const auto earlyMoeDevice = SelectSpecialWeightDevice(mlp + "experts.0.gateup_proj.weight", deviceLayer);
+            const auto earlyMoeDevice = expertDevice();
             const auto earlyOutDevice = SelectDeviceFromMap(deviceMap, deviceLayer + 1, block_cnt);
             if (earlyMoeDevice == earlyOutDevice) {
                 Data wAct, wMeta;
@@ -193,10 +201,10 @@ namespace fastllm {
                 }
             }
         }
-        if (!prepared && (!bf16Reduction || qwen4MtpDecodeEquivalentTarget) && !fp16Reduction &&
-            executionMode == ExecutionMode::Gpu &&
+        if (!distributed && !prepared && (!bf16Reduction || qwen4MtpDecodeEquivalentTarget) && !fp16Reduction &&
+            gpuExecution &&
             flattened.dims.size() == 2 && flattened.dims[0] >= 1 && flattened.dims[0] <= 64) {
-            const auto earlyMoeDevice = SelectSpecialWeightDevice(mlp + "experts.0.gateup_proj.weight", deviceLayer);
+            const auto earlyMoeDevice = expertDevice();
             const auto earlyOutDevice = SelectDeviceFromMap(deviceMap, deviceLayer + 1, block_cnt);
             if (earlyMoeDevice == earlyOutDevice &&
                 FastllmCudaCanTryNvfp4MoeAddShared(flattened, moeWeights.data(), (int)moeWeights.size())) {
@@ -286,10 +294,10 @@ namespace fastllm {
             flattenedHalf.Reshape({input.dims[0] * input.dims[1], input.dims.back()});
             halfView = &flattenedHalf;
         }
-        const auto preinitMoeDevice = SelectSpecialWeightDevice(mlp + "experts.0.gateup_proj.weight", deviceLayer);
+        const auto preinitMoeDevice = expertDevice();
         const auto preinitOutputDevice = SelectDeviceFromMap(deviceMap, deviceLayer + 1, block_cnt);
         Data *preinitSharedOut = nullptr;
-        if (!prepared && !qwen4MtpDecodeEquivalentTarget && executionMode == ExecutionMode::Gpu &&
+        if (!prepared && !qwen4MtpDecodeEquivalentTarget && gpuExecution &&
             preinitMoeDevice == preinitOutputDevice && !bf16Reduction && !fp16Reduction &&
             threadTpRank < 0 && fastllm::cuda::nvfp4_tma_moe::IsOptInW4A4Active() &&
             flattened.dims[0] >= 256 && num_experts_per_tok == 8 && flattened.dims[1] == 2048 &&
@@ -297,7 +305,7 @@ namespace fastllm {
             preinitSharedOut = &output;
         }
         qwen4::ResidentExpertPrefill expertPrefill;
-        if (!prepared && !qwen4MtpDecodeEquivalentTarget && executionMode == ExecutionMode::Gpu) {
+        if (!prepared && !qwen4MtpDecodeEquivalentTarget && gpuExecution) {
             projectedShared = expertPrefill.ProjectRouterAndShared(flattened, weight[mlp + "gate.weight"],
                 weight[mlp + "shared_expert.gateup_proj.weight"], weight[mlp + "shared_expert.down_proj.weight"],
                 weight[mlp + "shared_expert_gate.weight"], moeWeights, num_experts_per_tok, gpuPrefill,
@@ -352,7 +360,7 @@ namespace fastllm {
         Data sharedGateUp, sharedHidden, sharedGate;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         const bool deferSharedGate = !prepared && !projectedShared && threadTpRank < 0 &&
-            executionMode == ExecutionMode::Gpu && flattened.dataType == FLOAT16 && flattened.dims[0] >= 128;
+            gpuExecution && flattened.dataType == FLOAT16 && flattened.dims[0] >= 128;
 #else
         constexpr bool deferSharedGate = false;
 #endif
@@ -378,7 +386,20 @@ namespace fastllm {
         }
 #endif
         if (!prepared && !fusedRouted) SelectMoEExperts(routerLogits, index, score);
-        const auto moeDevice = SelectSpecialWeightDevice(mlp + "experts.0.gateup_proj.weight", deviceLayer);
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        // Shared experts and MTP stay tensor-parallel. Only the borrowed
+        // target tables are striped by global expert ID.
+        if (distributed) {
+            if (moeWeights[2]->dataType == DATA_GGUF_FORMAT) {
+                // GGUF grouped and indexed kernels skip negative routes.
+                FastllmCudaFilterExpertParallelRoutes(static_cast<int32_t *>(index.cudaData),
+                    int(index.Count(0)), threadTpRank, ThreadTpWorldSize());
+            } else {
+                FastllmCudaLocalizeExpertRoutes(index, score, threadTpRank, ThreadTpWorldSize());
+            }
+        }
+#endif
+        const auto moeDevice = expertDevice();
         const auto outputDevice = SelectDeviceFromMap(deviceMap, deviceLayer + 1, block_cnt);
         // Resident expert layers use the GPU plan even in a hybrid backbone.
         // Keep prepared routing tensors on the dense GPU: migrating them in
@@ -407,7 +428,7 @@ namespace fastllm {
 #endif
         const bool direct = moeDevice == outputDevice;
         Data transferredInput;
-        Data &expertInput = executionMode == ExecutionMode::Hybrid && !direct ? transferredInput : flattened;
+        Data &expertInput = !gpuExecution && !direct ? transferredInput : flattened;
         if (&expertInput != &flattened) {
             // A borrowed view has no allocation capacity, so ToDevice cannot
             // move it between PP stages. Own the input before the executor
@@ -436,7 +457,7 @@ namespace fastllm {
         // The fused partial-sum callback produces two halves, not arbitrary rank slices.
         const bool scatter = qwen4SpReduceScatter && fp16Reduction && input.dims[0] == 1 && ThreadTpWorldSize() == 2;
         if (direct && !prepared && !(qwen4IndependentDecode && bf16Reduction) && !qwen4MtpDecodeEquivalentTarget &&
-            executionMode == ExecutionMode::Gpu &&
+            gpuExecution &&
             expertPrefill.TryMerge(expertInput, index, score, sharedOutput, moeWeights,
                                    bf16Reduction ? BFLOAT16 : (fp16Reduction ? FLOAT16 : FLOAT32), output, w1, w2,
                                    scatter ? &combine : nullptr)) {
@@ -451,7 +472,7 @@ namespace fastllm {
             return;
         }
         expertPrefill.FinishShared(sharedOutput, preinitSharedOut);
-        if (direct && executionMode == ExecutionMode::Gpu && sharedOutput.dataType == FLOAT32 &&
+        if (direct && gpuExecution && sharedOutput.dataType == FLOAT32 &&
             (fp16Reduction || (!bf16Reduction && !tpReduceBf16))) {
             if (qwen4::TryDecodeExpertsWithShared(expertInput, index, score, sharedOutput,
                     output, w1, w2, w3, moeWeights, deviceLayer, fp16Reduction)) {
@@ -461,7 +482,7 @@ namespace fastllm {
                 return;
             }
         }
-        if (direct && !bf16Reduction && !fp16Reduction && executionMode == ExecutionMode::Gpu) {
+        if (direct && !bf16Reduction && !fp16Reduction && gpuExecution) {
             Data localAccum;
             Data &moeTarget = tpReduceBf16 ? localAccum : routedOutput;
             if (FastllmCudaTryBlock16MoeAddShared(expertInput, index, score, sharedOutput,
@@ -488,7 +509,7 @@ namespace fastllm {
 #endif
         if (!indexedDraft) {
             MergeMOE(expertInput, index, score, moeWeights, moeBiass, w1, w2, w3,
-                     temporaryInput, temporaryOutput, 1.0f, routedOutput, deviceLayer, executionMode == ExecutionMode::Gpu
+                     temporaryInput, temporaryOutput, 1.0f, routedOutput, deviceLayer, gpuExecution
                          ? MoeActivationPrecision::AllowQuantized : MoeActivationPrecision::Preserve);
         }
 #ifdef USE_CUDA

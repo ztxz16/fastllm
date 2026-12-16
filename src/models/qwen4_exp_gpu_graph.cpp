@@ -9,6 +9,7 @@
 #endif
 namespace fastllm {
     Qwen4ExpModel::DecodeGraphPolicy Qwen4ExpModel::GpuDecodeGraphPolicy() const {
+        if (Qwen4ResidentExperts::Get(this)) return {false, true};
         return {false, Qwen4CudaOnlyDeviceMap(moeDeviceMap) &&
                            Qwen4CudaOnlyDeviceMap(layeredMoeDeviceMap)};
     }

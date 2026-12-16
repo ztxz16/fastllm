@@ -726,6 +726,10 @@ namespace fastllm {
         virtual void TryRecordResponseContext(ResponseContext *context);
 
         virtual PagedCacheManager* GetPagedKVCacheManager(int layerIndex, bool isKey) const;
+        // Model-owned KV pools outside the target layers (e.g. speculative
+        // draft KV). Use only for page loans, never for prefix lookup.
+        virtual void AppendAuxiliaryKVPagePools(std::vector<PagedCacheManager *> &pools) const {}
+        virtual void OnExpertPagesShared() {}
         // Physical admission domain for one request. TP models share a domain;
         // attention DP models select the request's owning group.
         virtual PagedCacheManager *GetPagedKVCacheBudgetManager(const ResponseContext *) const {

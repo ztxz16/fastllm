@@ -24,7 +24,7 @@ struct Qwen4ExpModel::BatchGraph::DecodeEmbedding {
     bool Prepare(Qwen4ExpModel &model, const std::vector<ForwardState*> &frames) {
         const bool staged = frames.size() == 1 && !frames.front()->work->verificationCapture &&
             BatchGraph::StagedDecode(model);
-        const bool localHybrid = staged || (BatchGraph::LocalHybridTarget(model) &&
+        const bool localHybrid = staged || Qwen4ResidentExperts::Get(&model) || (BatchGraph::LocalHybridTarget(model) &&
             std::all_of(frames.begin(), frames.end(), [](auto *frame) { return frame->work->verificationCapture != nullptr; }));
         if (frames.empty() || (!localHybrid && model.executionMode != ExecutionMode::Gpu) ||
             model.threadTpState || GetKVCacheInCPU() ||

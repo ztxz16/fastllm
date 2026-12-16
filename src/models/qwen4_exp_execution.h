@@ -1,8 +1,28 @@
 #pragma once
 #include "qwen4_exp.h"
+#include "devices/cuda/fastllm-cuda-moe-prefill.h"
 namespace fastllm {
     inline constexpr int kQwen4DenseCacheMaxGrowth = 8192;
     inline const std::string kQwen4MtpExpertPrefix = "mtp.layers.0.mlp.experts.";
+    // A forward may borrow a full elastic cache without changing the model's
+    // configured placement or any concurrent worker's execution plan.
+    struct Qwen4ResidentExperts : FastllmCudaResidentExperts {
+        Qwen4ResidentExperts() = default;
+        Qwen4ResidentExperts(const Qwen4ResidentExperts &) = delete;
+        Qwen4ResidentExperts &operator=(const Qwen4ResidentExperts &) = delete;
+        const Qwen4ExpModel *owner = nullptr;
+        static inline thread_local const Qwen4ResidentExperts *active = nullptr;
+        static const Qwen4ResidentExperts *Get(const Qwen4ExpModel *model) {
+            return active && active->owner == model ? active : nullptr;
+        }
+        static ExecutionMode Mode(const Qwen4ExpModel *model) {
+            return Get(model) ? ExecutionMode::Gpu : model->GetExecutionMode();
+        }
+        void Enter(const Qwen4ExpModel *model) { owner = model; previous = active; active = this; }
+        ~Qwen4ResidentExperts() { if (owner) active = previous; }
+    private:
+        const Qwen4ResidentExperts *previous = nullptr;
+    };
     extern thread_local bool qwen4MtpDecodeEquivalentTarget;
     extern thread_local bool qwen4IndependentDecode;
     extern thread_local bool qwen4ThreadTpExecution;

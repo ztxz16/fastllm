@@ -39,6 +39,7 @@ namespace fastllm {
         std::vector<uint64_t> fullCacheSignature;
         bool wholeGraphMode = false;
         bool hybridDenseMode = false;
+        uint64_t expertGeneration = 0;
         struct HybridBoundary {
             Data input;
             Data injection;

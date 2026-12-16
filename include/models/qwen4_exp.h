@@ -41,6 +41,7 @@ namespace fastllm {
     class HybridMoeBatch;
     struct HybridMoeRemoteWorkspace;
     struct MoeExchangeLoad;
+    struct Qwen4ResidentExperts;
     struct Qwen4RuntimeTensorCopies;
     struct Qwen4RuntimeTensorTransfer;
     struct Qwen4TargetCommitPlan;
@@ -127,6 +128,8 @@ namespace fastllm {
         bool SupportsPrefillBatching() const override;
         void HintPrefillTokens(const Data *cacheKey, const Data &allInputIds, int chunkSize) override;
         PagedCacheManager *GetPagedKVCacheManager(int layerIndex, bool isKey) const override;
+        void AppendAuxiliaryKVPagePools(std::vector<PagedCacheManager *> &pools) const override;
+        void OnExpertPagesShared() override;
         std::vector<std::pair<int, PagedCacheManager *>> GetPagedKVCacheManagers(
                 int layerIndex, bool isKey) const override;
 
@@ -451,9 +454,7 @@ namespace fastllm {
         int64_t PagedIndexTokenLimit() const {
             return int64_t(max_positions) + (servingCache ? servingCache->verifyLookahead : 0);
         }
-        bool UsesNativeMtpServingGraphs() const {
-            return servingCache && !servingCache->nativeMtpVerifiers.empty();
-        }
+        bool UsesNativeMtpServingGraphs() const;
         ServingCache *RequestAdmissionCache() const;
         int KvMemLookahead() const;
         int ResidentKvTokens(int requestTokens) const;
@@ -465,6 +466,10 @@ namespace fastllm {
         int64_t KvMemPoolTokens(const KvMemConfig &config) const;
         uint64_t CheckKvMemBudget(const KvMemConfig &config) const;
         bool HasServingCapacity(const ServingCache &cache, const ResponseContext *candidate, int horizon) const;
+        bool CanBorrowResidentExperts() const;
+        bool EnterResidentExperts(Qwen4ResidentExperts &resident);
+        void PlanServingPages(Qwen4PagedAppendBatch &pages, std::vector<std::pair<Data, Data>> &cache,
+                              RequestState &state, int appendTokens) const;
         void CommitServingPages(Qwen4PagedAppendBatch &pages);
         std::shared_ptr<CudaWorkspace> prefillReservation;
         void ClearWarmupCache(std::vector<std::pair<Data, Data>> &cache);

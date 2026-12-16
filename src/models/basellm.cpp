@@ -34,12 +34,16 @@ namespace fastllm {
             std::vector<PagedCacheManager *> pools;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
             if (GetMoeCudaCacheBytes() && !model.kvMemConfig.enabled) {
+                std::vector<PagedCacheManager *> additional;
+                model.AppendAuxiliaryKVPagePools(additional);
                 std::unordered_set<PagedCacheManager *> seen;
+                auto add = [&](PagedCacheManager *pool) {
+                    if (pool && pool->pageLoan && seen.insert(pool).second) pools.push_back(pool);
+                };
+                for (auto *pool : additional) add(pool);
                 for (int layer = 0; layer < model.block_cnt; ++layer)
                     for (bool key : {true, false})
-                        for (auto ref : model.GetPagedKVCacheManagers(layer, key))
-                            if (ref.second && ref.second->pageLoan && seen.insert(ref.second).second)
-                                pools.push_back(ref.second);
+                        for (auto ref : model.GetPagedKVCacheManagers(layer, key)) add(ref.second);
             }
 #endif
             return pools;
@@ -5783,7 +5787,10 @@ namespace fastllm {
                     model->ValidateContextCapacity();
 #if defined(USE_CUDA) && !defined(USE_ROCM)
                     auto pools = ExpertPagePools(*model);
-                    if (!pools.empty()) FastllmCudaShareMoePages(model->weight, pools);
+                    if (!pools.empty()) {
+                        FastllmCudaShareMoePages(model->weight, pools);
+                        model->OnExpertPagesShared();
+                    }
 #endif
                     ReportModelLoadProgress("warmup", 1, 1);
                 }

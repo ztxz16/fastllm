@@ -3,17 +3,18 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
         const std::vector<ForwardState*> &frames, const std::vector<BatchedRequest*> &drafts,
         const std::vector<Data*> &hidden, int firstLayer, int endLayer, const Data *packedHidden,
         bool embedTokens, bool indirectVerify) {
+    const auto mode = Qwen4ResidentExperts::Mode(this);
     const bool dpVerify = attentionDpRank >= 0 && dflash && drafts.empty() && !frames.empty() &&
         std::all_of(frames.begin(), frames.end(), [](auto *frame) { return frame->work->verificationCapture != nullptr; });
     const bool hostTpVerify = indirectVerify && drafts.empty() && threadTpRank >= 0 &&
-        executionMode == ExecutionMode::Hybrid && BatchGraph::HostTpVerify(*this);
+        mode == ExecutionMode::Hybrid && BatchGraph::HostTpVerify(*this);
     if (!GetFastllmEnv().cudaGraph || GetKVCacheInCPU() || threadTpState || (attentionDpRank >= 0 && !dpVerify) ||
-        (threadTpRank >= 0 && executionMode != ExecutionMode::Gpu && !hostTpVerify && !(executionMode == ExecutionMode::Hybrid && hybridEpWorld > 1)) ||
-        (kvMemConfig.enabled && executionMode != ExecutionMode::Gpu) || !Qwen4CudaOnlyDeviceMap(deviceMap) || hidden.empty()) return false;
+        (threadTpRank >= 0 && mode != ExecutionMode::Gpu && !hostTpVerify && !(mode == ExecutionMode::Hybrid && hybridEpWorld > 1)) ||
+        (kvMemConfig.enabled && mode != ExecutionMode::Gpu) || !Qwen4CudaOnlyDeviceMap(deviceMap) || hidden.empty()) return false;
     const bool localHybridVerify = indirectVerify && drafts.empty() && BatchGraph::LocalHybridTarget(*this);
-    const bool fullHybridGraph = executionMode == ExecutionMode::Hybrid &&
+    const bool fullHybridGraph = mode == ExecutionMode::Hybrid &&
         ((threadTpRank >= 0 && hybridEpWorld > 1) || Qwen4HasExchangeExperts(weights) || localHybridVerify);
-    if (executionMode == ExecutionMode::Hybrid) {
+    if (mode == ExecutionMode::Hybrid) {
 #ifdef USE_ROCM
         // Batched hybrid graphs require the CUDA native expert child graph.
         return false;
@@ -66,7 +67,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
         // Batched QSA emits all causally visible positions while they fit in the
         // index budget, including each row of a speculative verifier.
         if (previous < indexerBudget) {
-            if ((executionMode != ExecutionMode::Gpu && !fullHybridGraph && !hostTpVerify) ||
+            if ((mode != ExecutionMode::Gpu && !fullHybridGraph && !hostTpVerify) ||
                 !qwen4::CanBatchQsa(part, dataType, indexerKvHeads, head_dim)) return false;
             if (!indirectVerify && (draft ||
                 (frames[i]->work->verificationCapture ? !hasDFlash : part.dims[1] != 1))) return false;
@@ -124,6 +125,10 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
     std::vector<uint64_t> signature;
     signature.reserve(160);
     signature = {uint64_t(device), uint64_t(count), uint64_t(draft), uint64_t(firstLayer), uint64_t(endLayer), uint64_t(embedTokens), uint64_t(packedVerify), uint64_t(indirectVerify)};
+    if (!draft) {
+        if (const auto *resident = Qwen4ResidentExperts::Get(this))
+            signature.push_back(resident->generation);
+    }
     std::vector<uint64_t> discardSig;
     discardSig.reserve(32);
     auto address = [&](const void *p) { signature.push_back(uint64_t(uintptr_t(p))); };
@@ -232,7 +237,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
             count, head_dim, int64_t(indexerBudget) + indexerCompressRatio - 1);
         bool pagedDecode = !draft && !capture && !indirectVerify && a.rows == 1 && !indexedDecode &&
             (hasShortContext || graph.decodeMeta.Count(0) == pagedWords) &&
-            (executionMode == ExecutionMode::Gpu || fullHybridGraph) &&
+            (mode == ExecutionMode::Gpu || fullHybridGraph) &&
             FastllmCudaFlashInferSupported();
         graph.verification.runtimeCheckpoint = capture ? capture->runtimeCheckpoint : nullptr;
         if (shareRecords && graph.verification.runtimeCheckpoint) {

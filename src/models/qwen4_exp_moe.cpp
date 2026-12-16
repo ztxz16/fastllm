@@ -46,7 +46,8 @@ namespace fastllm {
                                bool reduceOutput, PrefillStageContext *prefill,
                                MoEPrepared *prepared, const std::function<void()> &sharedGraph, HybridMoeBatch *batchWorkspace,
                                const Data *precomputedHalfInput) {
-        if (plan.backend == ExecutionMode::Gpu) {
+        if (plan.backend == ExecutionMode::Gpu ||
+            (plan.weights != draftMoePlan.weights && Qwen4ResidentExperts::Get(this))) {
             RunGpuMoE(plan, input, output, reduceOutput, prefill, prepared, sharedGraph, precomputedHalfInput);
         } else {
             RunHybridMoE(plan, input, output, reduceOutput, prefill, prepared, sharedGraph, batchWorkspace);
@@ -64,7 +65,7 @@ namespace fastllm {
                          this->norm_topk_prob, this->routed_scaling_factor, nullptr);
         }
 #ifdef USE_CUDA
-        if (hybridEpWorld > 1 && expertIndex.dataDevice == DataDevice::CUDA && expertIndex.cudaData) {
+        if (hybridEpWorld > 1 && !Qwen4ResidentExperts::Get(this) && expertIndex.dataDevice == DataDevice::CUDA && expertIndex.cudaData) {
             FastllmCudaFilterExpertParallelRoutes(
                 reinterpret_cast<int32_t *>(expertIndex.cudaData),
                 (int)expertIndex.Count(0), hybridEpRank, hybridEpWorld);

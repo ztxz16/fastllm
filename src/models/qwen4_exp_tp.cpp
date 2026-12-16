@@ -740,8 +740,11 @@ namespace fastllm {
         AssertInFastLLM(FastllmInitNccl(devices), "Qwen4 TP NCCL initialization failed.");
         bool canReduceBF16 = count == 2 || count == 4;
 #ifndef USE_ROCM
-        if (!tp.hybrid.hostMoe) qwen4::PrepareLargePeerReduction(devices);
-        const bool denseTp = !tp.hybrid.hostMoe && !tp.attentionDp2 && dataType == FLOAT16;
+        // Prepare capabilities once, then select them per forward. A
+        // cache-backed rank can lose all of these fast paths on a page claim.
+        const bool canReside = !tp.hybrid.hostMoe || (MoeCudaCacheRequested() && !kvMemConfig.enabled);
+        if (canReside) qwen4::PrepareLargePeerReduction(devices);
+        const bool denseTp = canReside && !tp.attentionDp2 && dataType == FLOAT16;
         tp.parallelPrefill = denseTp;
         tp.fusedMtp = denseTp && tp.mtpGpuExperts;
         tp.peerMtp = tp.fusedMtp;
@@ -1149,7 +1152,7 @@ namespace fastllm {
         local.Allocate(false);
         bool ok = false;
 #ifndef USE_ROCM
-        if (!threadTpOwner->hybrid.hostMoe &&
+        if ((!threadTpOwner->hybrid.hostMoe || Qwen4ResidentExperts::Get(this)) &&
             !(threadTpOwner->dpVerifyWave && FastllmCudaGraphIsCapturingFast())) {
             ok = tpSize == 4
                 ? FastllmTryTP4DirectP2PReduceScatter(data.cudaData, local.cudaData, (int)data.Count(0), data.dataType, device)
@@ -1207,7 +1210,7 @@ namespace fastllm {
         }
         bool ok = false;
 #ifndef USE_ROCM
-        if (!threadTpOwner->hybrid.hostMoe &&
+        if ((!threadTpOwner->hybrid.hostMoe || Qwen4ResidentExperts::Get(this)) &&
             !(threadTpOwner->dpVerifyWave && FastllmCudaGraphIsCapturingFast())) {
             ok = tpSize == 4
                 ? FastllmTryTP4DirectP2PAllGather(local.cudaData, full.cudaData, (int)local.Count(0), local.dataType, device)
@@ -1253,15 +1256,16 @@ namespace fastllm {
             return;
         }
         const int device = threadTpOwner->devices[threadTpRank];
+        const bool gpuOnly = !threadTpOwner->hybrid.hostMoe || Qwen4ResidentExperts::Get(this);
 #ifndef USE_ROCM
-        if (!threadTpOwner->hybrid.hostMoe &&
+        if (gpuOnly &&
             threadTpOwner->devices.size() == 2 &&
             FastllmTryTP2HostAllReduce(data.cudaData, data.cudaData, data.Count(0), data.dataType,
                                        device)) {
             return;
         }
         if ((qwen4IndependentDecode || qwen4MtpDecodeEquivalentTarget) &&
-            !threadTpOwner->hybrid.hostMoe &&
+            gpuOnly &&
             (threadTpOwner->devices.size() == 2 || threadTpOwner->devices.size() == 4) &&
             FastllmCudaGraphIsCapturingFast()) {
             // All ranks capture the same segment concurrently. Bind this
@@ -1271,15 +1275,15 @@ namespace fastllm {
             return;
         }
 #endif
-        if (!threadTpOwner->hybrid.hostMoe &&
+        if (gpuOnly &&
             FastllmTryTP2P2PAllReduce(data.cudaData, data.cudaData, data.Count(0), data.dataType,
                                       device)) {
             return;
         }
 #ifndef USE_ROCM
-        if (!threadTpOwner->hybrid.hostMoe && qwen4::TryLargePeerReduction(
+        if (gpuOnly && qwen4::TryLargePeerReduction(
                 data.cudaData, data.cudaData, data.Count(0), data.dataType, device)) return;
-        if (!threadTpOwner->hybrid.hostMoe && threadTpOwner->devices.size() == 2 &&
+        if (gpuOnly && threadTpOwner->devices.size() == 2 &&
             FastllmTryTP2DirectP2PAllReduce(data.cudaData, data.Count(0), data.dataType, device)) {
             return;
         }
