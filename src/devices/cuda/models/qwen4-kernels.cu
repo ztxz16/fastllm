@@ -14446,11 +14446,16 @@ void *FastllmCudaQwen4CreatePinnedPle(
     int prevDev = -1;
     cudaGetDevice(&prevDev);
     if (cudaSetDevice(device) != cudaSuccess) return nullptr;
-    cudaDeviceProp prop{};
-    if (cudaGetDeviceProperties(&prop, device) != cudaSuccess || !prop.canMapHostMemory) {
+    int canMapHostMemory = 0, readOnlySupported = 0;
+    if (cudaDeviceGetAttribute(&canMapHostMemory, cudaDevAttrCanMapHostMemory, device) != cudaSuccess ||
+        !canMapHostMemory ||
+        cudaDeviceGetAttribute(&readOnlySupported, cudaDevAttrHostRegisterReadOnlySupported, device) != cudaSuccess) {
+        cudaGetLastError();
         if (prevDev >= 0) cudaSetDevice(prevDev);
         return nullptr;
     }
+    // Mapped host memory and read-only registration are separate capabilities.
+    const unsigned registerFlags = cudaHostRegisterMapped | (readOnlySupported ? cudaHostRegisterReadOnly : 0u);
     auto *ctx = new FastllmQwen4PinnedPleContext();
     ctx->device = device;
     ctx->shardCount = shardCount;
@@ -14475,7 +14480,7 @@ void *FastllmCudaQwen4CreatePinnedPle(
     std::lock_guard<std::mutex> regLock(g_fastllmPinnedPleRegMutex);
     for (int i = 0; i < shardCount; ++i) {
         void *hPtr = const_cast<void *>(hostShards[i]);
-        cudaError_t rc = cudaHostRegister(hPtr, shardBytes[i], cudaHostRegisterMapped | cudaHostRegisterReadOnly);
+        cudaError_t rc = cudaHostRegister(hPtr, shardBytes[i], registerFlags);
         if (rc == cudaSuccess) {
             ctx->registeredHostPtrs.push_back(hPtr);
         } else if (rc == cudaErrorHostMemoryAlreadyRegistered) {
