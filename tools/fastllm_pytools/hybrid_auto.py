@@ -1655,24 +1655,27 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
         index_row = sum(size * model.score_divisor + 4 for size in index_sizes)
         mirror_rows = (tokens + batch * (speculative + 4095)) // 4096 * 4096
         mirror_bytes = ranks * mirror_rows * index_row
-        # Match Qwen4KvMem::stageTokens and deviceIndexTokens. A single
-        # prefill workspace is reused across layers and requests. Short
-        # requests keep their own GPU index, longer ones map a host index.
-        stage_rows, index_rows = request_capacity, logical
+        # Long requests can spill the FP32 index to host for every KV dtype.
+        # The optional GPU allocation is checked against free VRAM at runtime.
+        index_rows = logical
+        if context > 32768 and all(size % 4 == 0 for size in index_sizes):
+            index_rows = min(logical, batch * (32768 + speculative + 3))
+            mirror_bytes += ranks * logical * sum(index_sizes)
+        # Only FP16 and E4M3 can fall back to tiled staging. Budget the
+        # minimum here, as full-layer staging uses spare VRAM only.
+        stage_rows = request_capacity
         table_bytes = 0
         if args.kv_cache_dtype != "fp4":
             stage_rows = min(request_capacity, 131072)
             if request_capacity > stage_rows:
                 table_bytes = request_capacity * 4
-            if context > 32768 and all(size % 4 == 0 for size in index_sizes):
-                index_rows = min(logical, batch * (32768 + speculative + 3))
-                mirror_bytes += ranks * logical * sum(index_sizes)
         stage_bytes = stage_rows * layer_bytes // kv_shards + table_bytes
     ratio = float(args.gpu_mem_ratio)
     if not 0 < ratio <= 1:
         raise ValueError("Hybrid auto: gpu_mem_ratio must be in (0, 1]")
-    hybrid_ratio = (.95 if getattr(args, "auto", False) and model.family == "deepseek_v41" and
-                    "gpu_mem_ratio" not in getattr(args, "_auto_explicit", ()) else ratio)
+    automatic_ratio = "gpu_mem_ratio" not in getattr(args, "_auto_explicit", ())
+    hybrid_ratio = (.95 if automatic_ratio and getattr(args, "auto", False) and model.family == "deepseek_v41"
+                    else ratio)
     gpu_memory_limit = _memory_limit_bytes(
         getattr(args, "auto_gpu_memory_limit", None), "auto_gpu_memory_limit"
     )
@@ -1713,6 +1716,7 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
     cache_auto = args.moe_cuda_cache == "auto"
     cpu_auto = args.moe_cpu_cache == "auto"
     selected, selected_score = None, None
+    resident_shortfall = None
     gguf_mmq = all(gpu[d].get("capability", 0) >= 75 for d in mapping)
     native_mtp_tp = (model.family == "qwen4" and args.mtp > 0 and mode == "tp" and
                      args.moe_device_layers == 0)
@@ -1788,7 +1792,9 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                 for d in mapping:
                     used[d] += math.ceil(model.dflash.vocab * model.hidden / (len(mapping) if mode == "tp" and len(mapping) == 2 else 1))
             qwen_resident_tp = model.family == "qwen4" and mode == "tp" and resident == model.layers
-            if model.family == "qwen4" and mode == "pp" and len(mapping) == 1 and resident == model.layers:
+            qwen_resident_single = (model.family == "qwen4" and mode == "pp" and
+                                    len(mapping) == 1 and resident == model.layers)
+            if qwen_resident_single:
                 # Host experts and conversion scratch still need the fallback layout.
                 # Only credit the single-GPU target when its native kernels are available.
                 d = next(iter(mapping))
@@ -1905,18 +1911,19 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                     used[d] -= transport
             if host_experts == 0 and (not allow_full_gpu or (streaming and not explicit_kvmem)):
                 continue
-            # Only host-backed V4.1 candidates get the higher automatic ratio.
-            # Full GPU plans and explicit ratios retain their existing budget.
-            candidate_ratio = hybrid_ratio if host_experts else ratio
-            if (explicit_kvmem and qwen_resident_tp and
-                    "gpu_mem_ratio" not in getattr(args, "_auto_explicit", ())):
-                # Prefer full expert residency when it fits with the allocator
-                # guard intact. Preserve explicit ratios and hard byte caps.
-                for limit in (ratio, .95, .98):
-                    if all(used[d] <= gpu_budget(gpu[d], limit, gpu_memory_limit) for d in mapping):
-                        candidate_ratio = limit
-                        break
-            gpu_limit = {d: gpu_budget(gpu[d], candidate_ratio, gpu_memory_limit) for d in mapping}
+            # Preserve the allocator guard and hard byte caps. Only TP may
+            # use the last 98% fallback for full expert residency.
+            resident_dflash = explicit_kvmem and model.dflash and resident == model.layers
+            ratios = (hybrid_ratio if host_experts else ratio,)
+            if automatic_ratio and explicit_kvmem:
+                if qwen_resident_tp:
+                    ratios = (ratio, .95, .98)
+                elif qwen_resident_single and model.dflash:
+                    ratios = (ratio, .95)
+            for candidate_ratio in ratios:
+                gpu_limit = {d: gpu_budget(gpu[d], candidate_ratio, gpu_memory_limit) for d in mapping}
+                if all(used[d] <= gpu_limit[d] for d in mapping):
+                    break
             workspace_before_loan = workspace
             workspace_loan, shared_workspace = _prefill_cache_workspace(
                 args, model, rows, mode, mapping, resident)
@@ -1986,6 +1993,9 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                     if any(cache[d] < minimum for d in draft_devices):
                         continue
             if any(remaining[d] < cache[d] for d in mapping):
+                if resident_dflash:
+                    d = max(mapping, key=lambda d: cache[d] - remaining[d])
+                    resident_shortfall = (f"CUDA:{d}", used[d] + cache[d], gpu_limit[d], chunk)
                 continue
             # The scalar ceiling also enables registration; allocation uses the
             # individual budgets. Explicit caches and TP retain uniform budgets.
@@ -2023,6 +2033,8 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                 max(0, min(host_experts - eager_host_experts, host_limit - host_required)) if cpu_auto else args.moe_cpu_cache)
             cpu_cache = cpu_cache // MiB * MiB if cpu_auto else cpu_cache
             if host_required + cpu_cache > host_limit:
+                if resident_dflash:
+                    resident_shortfall = ("host RAM", host_required + cpu_cache, host_limit, chunk)
                 continue
             candidate = {"family": model.family, "mode": mode, "context_tokens": context,
                     "total_tokens": tokens, "max_batch": batch, "chunked_prefill_size": chunk,
@@ -2080,6 +2092,20 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
             return selected
     if selected is not None:
         return selected
+    if resident_shortfall:
+        resource, required, budget, chunk = resident_shortfall
+        if resource == "host RAM":
+            hint = "reduce --tokens and --max_context_length or check --auto_host_memory_limit"
+        elif budget == gpu_memory_limit:
+            hint = "check --auto_gpu_memory_limit or reduce --chunked_prefill_size"
+        elif not automatic_ratio and ratio < .95:
+            hint = "omit --gpu_mem_ratio to let --auto try 0.95 or reduce --chunked_prefill_size"
+        else:
+            hint = "free GPU memory or reduce --chunked_prefill_size" + (" or --max_batch" if batch > 1 else "")
+        raise ValueError(
+            f"Qwen4 DFlash2 + KVMem with all experts on GPU (batch={batch}, chunk={chunk}): "
+            f"{resource} needs {required / MiB:.1f} MiB, budget {budget / MiB:.1f} MiB "
+            f"(short by {math.ceil((required - budget) / MiB)} MiB); {hint}")
     if model.dflash:
         raise ValueError("Qwen4 DFlash2: the resident target, draft and request workspace exceed the memory budget; "
                          "reduce the explicit context, batch or chunk, or add GPU capacity")

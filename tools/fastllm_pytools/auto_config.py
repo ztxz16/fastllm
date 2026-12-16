@@ -1156,6 +1156,10 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
         result["context_tokens"] = chosen.max_context_length
         result["tokens"] = chosen.tokens = -1
         result.setdefault("notes", []).append("Qwen4 sizes the shared KV pool from measured free VRAM after warmup")
+    if "kvmem" in result and result["gpu_mem_ratio"] > chosen.gpu_mem_ratio:
+        result.setdefault("notes", []).append(
+            f"KVMem raised gpu_mem_ratio from {chosen.gpu_mem_ratio:.2f} to {result['gpu_mem_ratio']:.2f} "
+            "to keep all experts on GPU")
     chosen.gpu_mem_ratio = result["gpu_mem_ratio"]
     if "kvmem" in result:
         chosen.kvmem = json.dumps(result["kvmem"], sort_keys=True)

@@ -1193,15 +1193,48 @@ class AutoConfigTest(unittest.TestCase):
         self.resolve(c)
         self.assertEqual((c.max_context_length, c.tokens), (1048576, 1048576))
 
-    def kvmem_tp_fixture(self):
+    def kvmem_dflash_fixture(self):
         self.streaming_fixture()
         self.g.context = 1048576
         self.g.kv, self.g.streamed_kv = [2176] * 4, [2048] * 4
         self.g.dflash = memory.DFlashBudget(128 << 20, 8, 8, 2, 2, 16, 128, 128)
         self.g.tp_kv_heads, self.g.qsa_budget = 2, 2048
         self.g.activation_width, self.g.prefill_retained_width = 114688, 65536
+
+    def kvmem_tp_fixture(self):
+        self.kvmem_dflash_fixture()
         self.gpu = {d: dict(total=3700 << 20, free=3700 << 20) for d in (0, 1)}
         return ('--kvmem', '4096', '--draft', 'draft', '--speculative_algorithm', 'dflash')
+
+    def test_single_gpu_kvmem_dflash_residency_and_memory_limits(self):
+        self.kvmem_dflash_fixture()
+        self.gpu = {0: dict(total=16 * GiB, free=16 * GiB)}
+        self.hardware = {0: self.hardware[0][0]}, {}
+        options = ('--kvmem', '32768', '--draft', 'draft', '--speculative_algorithm', 'dflash',
+                   '--tokens', '524288', '--max_context_length', '524288', '--max_batch', '1',
+                   '--chunked_prefill_size', '8192', '--cuda_embedding')
+        roomy = self.resolve(self.args(*options))
+        self.assertEqual((roomy['gpu_mem_ratio'], roomy['resident_layers']), (.9, self.g.layers))
+
+        # More than 5% but less than 10% free after the full residency estimate.
+        self.gpu[0]['free'] = roomy['gpu_estimated_bytes'][0] + GiB
+        args = self.args(*options)
+        plan = self.resolve(args)
+        self.assertEqual((args.gpu_mem_ratio, plan['resident_layers']), (.95, self.g.layers))
+        self.assertEqual((args.tokens, args.max_context_length, args.chunked_prefill_size), (524288, 524288, 8192))
+        self.assertEqual(plan['kvmem']['resident_tokens'], 32768)
+        self.assertTrue(any('gpu_mem_ratio' in note for note in plan['notes']))
+
+        for flag, value, resource in (('--gpu_mem_ratio', '.9', 'CUDA:0'),
+                                      ('--auto_gpu_memory_limit', '1g', 'CUDA:0'),
+                                      ('--auto_host_memory_limit', '1g', 'host RAM')):
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, resource + '.*short by .* MiB.*' + flag):
+                self.resolve(self.args(*options, '--moe_device_layers', '0', flag, value))
+
+        # A single GPU must not use the TP-only 0.98 fallback.
+        self.gpu[0]['free'] = roomy['gpu_estimated_bytes'][0] + GiB // 2
+        with self.assertRaisesRegex(ValueError, 'CUDA:0.*short by'):
+            self.resolve(self.args(*options, '--moe_device_layers', '0'))
 
     def test_kvmem_tp_prefers_one_lane_only_under_pressure(self):
         options = self.kvmem_tp_fixture()
@@ -1274,6 +1307,18 @@ class AutoConfigTest(unittest.TestCase):
             self.assertEqual((a.max_batch, plan['resident_layers'], a.chunked_prefill_size), (4, 4, 1024))
             self.assertLess(a.tokens, self.g.context)
             self.assertLessEqual(plan['host_estimated_bytes'], plan['host_budget_bytes'])
+
+    def test_kvmem_fp4_budgets_host_index_and_full_layer_staging(self):
+        # Keep the mocked KV geometry fixed. Both formats allow the index
+        # to spill to host, only FP4 requires a full layer of staging.
+        options = self.kvmem_tp_fixture() + ('--tp', '2', '--max_batch', '4', '--tokens', '196608',
+                                            '--max_context_length', '196608', '--chunked_prefill_size', '1024')
+        fp4, fp16 = (self.resolve(self.args(*options, '--kv_cache_dtype', dtype))
+                     for dtype in ('fp4', 'float16'))
+        extra = fp4['workspace_bytes_per_device'] - fp16['workspace_bytes_per_device']
+        self.assertGreater(extra, 0)
+        self.assertEqual(fp4['host_estimated_bytes'] - fp16['host_estimated_bytes'], extra)
+        self.assertEqual(fp4['gpu_estimated_bytes'][0] - fp16['gpu_estimated_bytes'][0], extra)
 
     def test_explicit_kvmem_rejects_conflicts_and_keeps_limits(self):
         self.streaming_fixture()
