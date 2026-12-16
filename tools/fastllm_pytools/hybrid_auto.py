@@ -719,6 +719,22 @@ def _is_routed_expert(name):
     return "_exps." in name or bool(re.search(r"\.experts\.(?:\d+\.|(?:gate|up|down|gate_up)_proj)", name))
 
 
+def _shared_host_experts(args):
+    return args.moe_device == "numa" or (args.moe_device == "cpu" and getattr(args, "_host_moe_shared", False))
+
+
+def _validate_cached_expert(kind, dtype, family, shared_host):
+    if family in ("glm5", "deepseek_v41"):
+        if ((kind in ("U8", "I8") and dtype in ("auto", "nvfp4")) or
+                (kind in ("F8_E4M3", "F8_E4M3FN") and dtype in ("auto", "fp8_e4m3"))):
+            return
+        raise ValueError("Hybrid auto: this model's NUMA CUDA cache requires GGUF, native FP8 E4M3 or packed FP4 experts")
+    floating = dtype in ("float16", "bfloat16", "float32") or (
+        dtype == "auto" and kind in ("F16", "BF16", "F32"))
+    if floating and (dtype == "float32" or kind not in ("F16", "BF16") or not shared_host):
+        raise ValueError("Hybrid auto: floating CUDA expert cache requires native FP16 or BF16 weights and a shared host backend")
+
+
 def _packed_fp4_sizes(tensors, args, compact_savings=None):
     """Packed payload plus runtime scales/padding, without reading weight data.
 
@@ -954,6 +970,8 @@ def weight_costs(tensors, model, args):
     q8_sizes = _qwen_q8_weight_sizes(tensors, model, args)
     native_sizes = (_deepseek_v41_weight_sizes(tensors, args) if model.family == "deepseek_v41" else
                     _qwen35_weight_sizes(tensors, args) if model.family == "qwen35" else {})
+    auto_cache = args.moe_cuda_cache == "auto" and args.moe_device != "disk"
+    shared_host = _shared_host_experts(args)
     for tensor in tensors:
         name = tensor.name
         match = re.search(r"(?:^blk\.|(?:^|\.)layers\.)(\d+)\.", name)
@@ -1000,24 +1018,13 @@ def weight_costs(tensors, model, args):
             # NUMA Q5_K/Q6_K R4 cannot currently be restored by the cache;
             # the entire cache group takes its established host snapshot.
             snapshot = True
-        # HF stores routed matrices either per expert or stacked along an
-        # expert axis without a .weight suffix. Do not match auxiliary scales.
-        stacked = is_expert and not is_draft and name.endswith(
-            (".gate_up_proj", ".up_proj", ".gate_proj", ".down_proj"))
-        if (is_expert and (name.endswith(".weight") or stacked) and not tensor.preserve_source and
-                args.moe_cuda_cache == "auto" and args.moe_device != "disk"):
-            target = args.moe_dtype or args.dtype
-            if (model.family in ("glm5", "deepseek_v41") and
-                    not ((tensor.kind in ("U8", "I8") and target in ("auto", "nvfp4")) or
-                         (tensor.kind in ("F8_E4M3", "F8_E4M3FN") and target in ("auto", "fp8_e4m3")))):
-                raise ValueError("Hybrid auto: this model's NUMA CUDA cache requires GGUF, native FP8 E4M3 or packed FP4 experts")
-            floating = target in ("float16", "bfloat16", "float32") or (
-                target == "auto" and tensor.kind in ("F16", "BF16", "F32"))
-            if floating and (target == "float32" or tensor.kind not in ("F16", "BF16") or
-                             (args.moe_device == "cpu" and not getattr(args, "_host_moe_shared", False))):
-                raise ValueError("Hybrid auto: floating CUDA expert cache requires native FP16 or BF16 weights and a shared host backend")
         if not tensor.preserve_source:
             dtype = (args.moe_dtype or args.dtype) if is_expert or is_shared else args.dtype
+            if auto_cache and is_expert:
+                # Stacked HF experts omit the .weight suffix. Exclude auxiliary scales.
+                stacked = not is_draft and name.endswith((".gate_up_proj", ".up_proj", ".gate_proj", ".down_proj"))
+                if stacked or name.endswith(".weight"):
+                    _validate_cached_expert(tensor.kind, dtype, model.family, shared_host)
             if dtype not in ("auto", "float16", "bfloat16", "float32", "fp8_e4m3", "nvfp4"):
                 raise ValueError("Hybrid auto: unsupported HF target weight precision " + dtype)
             # Norms/scales retain source precision. Compressed FP8/NVFP4
@@ -1247,7 +1254,8 @@ def _workspace_bytes(args, model, rows, context, mode, resident, *, gguf_mmq=Tru
     resident_gguf = resident and all(layer in model.gguf_expert_bytes for layer in range(resident))
     canonical_gguf = phase.get("canonical_gguf", False)
     disk_streamed = _disk_v41_streamed_mmq(args, model, rows, topk)
-    reusable = (prefill and phase and (args.moe_device in ("disk", "numa") or getattr(args, "_host_moe_shared", False)) and (resident == 0 or resident_gguf) and mode == "pp" and
+    reusable = (prefill and phase and (args.moe_device == "disk" or _shared_host_experts(args)) and
+                (resident == 0 or resident_gguf) and mode == "pp" and
                 rows > phase["window"] and
                 (args.fast_prefill or (canonical_gguf and disk_streamed)) and
                 args.dtype == "auto" and args.moe_dtype in ("", "auto") and
@@ -1356,7 +1364,7 @@ def _v41_runtime_bytes(args, model, mode, mapping, resident, context, batch, chu
     disk_graphs = disk and model.disk_prefill.get("graph_experts", False)
     if disk and not disk_graphs:
         graphs = False
-    host = args.moe_device == "numa" or (args.moe_device == "cpu" and getattr(args, "_host_moe_shared", False))
+    host = _shared_host_experts(args)
     pure_gpu = mode == "pp" and os.environ.get("FASTLLM_DSV41_MOE_CACHE_MODE") == "gpu"
     drafts = max(0, getattr(args, "dspark", 0))
     topk = max(model.topk, args.moe_experts)
@@ -1560,7 +1568,7 @@ def _standard_full_graph_bytes(args, model, mode, mapping, resident, experts, ba
             args.moe_cuda_cache == 0 or os.environ.get("FASTLLM_QWEN38_HYBRID_GRAPH") != "1" or
             ("FASTLLM_CUDA_GRAPH" in os.environ and not _fastllm_env_flag_enabled("FASTLLM_CUDA_GRAPH")) or
             (len(mapping) > 1 and os.environ.get("FASTLLM_QWEN38_OWNED_PP") != "1") or
-            not (args.moe_device == "numa" or (args.moe_device == "cpu" and getattr(args, "_host_moe_shared", False)))):
+            not _shared_host_experts(args)):
         return result
     topk = max(model.topk, args.moe_experts)
     if not 0 < topk <= 16:
@@ -1604,6 +1612,7 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
          hybrid_cpu_embedding=False, disk_experts=False):
     """Deterministic capacity solver. Explicit fields are never overwritten."""
     experts, dense, common, host, largest, snapshot = costs
+    shared_host = _shared_host_experts(args)
     full_draft = getattr(args, "draft_gpu_resident", None) == 1
     if full_draft and (model.family != "deepseek_v41" or not model.dspark_block_size or mode not in ("pp", "tp")):
         raise ValueError("--draft-gpu-resident 1 requires DeepSeek-V4.1 DSpark on CUDA")
@@ -1715,8 +1724,6 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
         decode_rows = batch * max(speculative + 1, model.dspark_block_size)
         rows = max(prefill_rows, decode_rows)
         for resident in residents:
-            shared_host = args.moe_device == "numa" or (
-                args.moe_device == "cpu" and getattr(args, "_host_moe_shared", False))
             canonical_gguf = model.disk_prefill.get("canonical_gguf", False)
             # A larger automatic chunk must not leave the streamed grouped
             # MMQ path and spend its extra workspace at the expense of cache.
@@ -1960,8 +1967,7 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                     draft_reserve[device] = sum(experts[i] for i in draft_host) + record
                     if cache[device] < draft_reserve[device]:
                         continue
-            if (not full_draft and cache_auto and model.dspark_block_size and
-                    (args.moe_device == "numa" or (args.moe_device == "cpu" and getattr(args, "_host_moe_shared", False))) and
+            if (not full_draft and cache_auto and model.dspark_block_size and shared_host and
                     any(runtime["graphs"].values())):
                 draft_host = [i for i in range(model.layers, len(experts))
                               if expert_layer(i, model) >= resident]
@@ -2007,7 +2013,7 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                 host_required += host_experts
                 # Pageable NUMA experts share the same backing storage as pinned
                 # experts. Only bounded transport staging is duplicated.
-                if snapshot or (cuda_cache > 0 and args.moe_device == "cpu" and not getattr(args, "_host_moe_shared", False)):
+                if snapshot or (cuda_cache > 0 and args.moe_device == "cpu" and not shared_host):
                     host_required += host_experts
             if streaming:
                 host_required += kv_host_bytes + mirror_bytes
