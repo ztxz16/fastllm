@@ -1,3 +1,4 @@
+import atexit
 import ctypes
 import concurrent.futures
 import functools
@@ -1508,6 +1509,24 @@ def try_load_hf_tokenizer(path):
     ret = _attach_local_chat_template(ret, path)
     return ret
 
+# Native models must be destroyed before CUDA and C++ runtime teardown.
+# Keep only handles created here, never wrappers or a parent process's models.
+_owned_models = set()
+
+
+def _release_model(handle):
+    _owned_models.discard((os.getpid(), handle))
+    async_output.close_output_reader(fastllm_lib, handle)
+    fastllm_lib.release_memory(handle)
+
+
+@atexit.register
+def _release_remaining_models():
+    for pid, handle in tuple(_owned_models):
+        if pid == os.getpid():
+            _release_model(handle)
+
+
 class model:
     _released = False
 
@@ -1763,6 +1782,7 @@ class model:
             else:
                 print("path error: ", path)
                 exit(0)
+            _owned_models.add((os.getpid(), self.model))
         if config_base_path is not None:
             self.model_path = config_base_path
 
@@ -3670,9 +3690,10 @@ class model:
         async_output.check_output_available(fastllm_lib, self.model)
 
     def release_memory(self):
+        if self._released:
+            return
         self._released = True
-        async_output.close_output_reader(fastllm_lib, self.model)
-        fastllm_lib.release_memory(self.model)
+        _release_model(self.model)
     
     def configure_host_prefix_cache(self, size_bytes: int = 0, *, kv_bytes=None, swa_bytes=None):
         if __package__:

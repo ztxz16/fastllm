@@ -1,10 +1,12 @@
 import ctypes
 import json
+import os
 import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from pathlib import Path
+from unittest.mock import call, patch
 
 from test_qwen35_reasoning import FakeQwen35Model, RawRequest, completion, request
 from tools.fastllm_pytools.async_output import ModelOutputUnavailable
@@ -62,13 +64,36 @@ class ModelOutputAPITest(unittest.IsolatedAsyncioTestCase):
 
 
 class NativeOutputLifetimeTest(unittest.TestCase):
-    def test_release_wakes_blocked_output_reader(self):
+    @classmethod
+    def setUpClass(cls):
         package = Path(__file__).resolve().parents[2] / "tools/fastllm_pytools"
         if not any(p.suffix in (".so", ".dll", ".dylib") for p in package.glob("*fastllm_tools*")):
-            self.skipTest("FastLLM native library is not available")
-        from tools.fastllm_pytools import async_output, llm
-        lib = llm.fastllm_lib
-        self.assertTrue(async_output._configure(lib))
+            raise unittest.SkipTest("FastLLM native library is not available")
+        from tools.fastllm_pytools import llm
+        cls.llm = llm
+
+    def test_shutdown_releases_only_remaining_local_models(self):
+        llm = self.llm
+        with patch.object(llm, "_owned_models", set()), \
+             patch.object(llm, "fastllm_lib") as lib, \
+             patch.object(llm.async_output, "close_output_reader") as close:
+            lib.create_llm_model.side_effect = [0, 1]
+            lib.get_llm_context_config = None
+            first = llm.model(__file__)
+            llm.model(__file__)
+            llm.model("", id=2)
+            llm._owned_models.add((os.getpid() + 1, 3))
+            first.release_memory()
+            first.release_memory()
+            lib.release_memory.assert_called_once_with(0)
+            llm._release_remaining_models()
+            llm._release_remaining_models()
+            self.assertEqual(close.call_args_list, [call(lib, 0), call(lib, 1)])
+            self.assertEqual(lib.release_memory.call_args_list, [call(0), call(1)])
+
+    def test_release_wakes_blocked_output_reader(self):
+        lib = self.llm.fastllm_lib
+        self.assertTrue(self.llm.async_output._configure(lib))
         model = lib.create_empty_llm_model(b"llama")
         self.addCleanup(lib.release_memory, model)
         version = ctypes.c_uint64()
