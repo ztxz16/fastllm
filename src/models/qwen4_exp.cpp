@@ -10562,7 +10562,7 @@ namespace fastllm {
         }
     }
 
-#if defined(USE_CUDA) && !defined(USE_ROCM)
+#ifdef USE_CUDA
     static bool Qwen4NeedsOrderedDecode(const GenerationConfig &cfg) {
         return cfg.output_logits || !cfg.do_sample || cfg.top_k <= 1 || !(cfg.temperature > 0.f);
     }
@@ -14201,8 +14201,11 @@ namespace fastllm {
         // The two-rank peer sampler can stage host embedding rows in the
         // verifier and draft graphs without a device copy of the full table.
         const bool stagedTpMtp = threadTpState && threadTpState->peerMtp && threadTpState->devices.size() == 2;
+        // A single KVMem slot owns stable refill tables. Its target can share
+        // native verification scratch across widths, even when KV spills.
+        const bool stableKv = !tieredKv || (!threadTpState && linearSlots == 1);
         if (residentTopology && hasMtp && !dflash && !(threadTpState && threadTpState->hasDFlash) &&
-            executionMode == ExecutionMode::Gpu && dataType == FLOAT16 && !kvMemConfig.enabled &&
+            executionMode == ExecutionMode::Gpu && dataType == FLOAT16 && stableKv &&
             GetFastllmEnv().cudaGraph && (HasDeviceEmbedding() || stagedTpMtp)) {
             for (auto &target : targets) {
                 target.first->servingCache->nativeMtpVerifiers.resize(linearSlots);

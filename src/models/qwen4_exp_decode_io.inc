@@ -30,18 +30,19 @@ struct Qwen4ExpModel::BatchGraph::DecodeEmbedding {
             model.threadTpState || GetKVCacheInCPU() ||
             !GetFastllmEnv().cudaGraph || !model.HasDeviceEmbedding() ||
             Qwen4TensorDumpDirectory()) return false;
-        const bool verify = model.dflash || (model.threadTpOwner && model.threadTpOwner->hasDFlash) ||
-            model.UsesNativeMtpServingGraphs();
+        const bool nativeMtp = model.UsesNativeMtpServingGraphs();
+        const bool verify = model.dflash || (model.threadTpOwner && model.threadTpOwner->hasDFlash) || nativeMtp;
         for (auto *frame : frames) {
             const auto &f = *frame->work;
-            // Single-token embedding and sampling have no KV dependency.
-            // Keep proposal uploads on the existing tiered verifier path.
-            if (model.kvMemConfig.enabled && f.verificationCapture) return false;
             if (f.prefill || f.precomputedEmbedding || !f.hostInputTokens ||
                 f.inputIds.dims.size() != 2 || f.inputIds.dims[0] != 1 || f.inputIds.dims[1] < 1 ||
                 f.hostInputTokens->size() != size_t(f.inputIds.dims[1])) return false;
             // Both verifiers supply the anchor followed by proposals in target row order.
-            if (f.verificationCapture ? !verify : f.inputIds.dims[1] != 1) return false;
+            if (f.verificationCapture) {
+                if (!verify) return false;
+                // Preserve the existing KVMem path for ordered verification.
+                if (model.kvMemConfig.enabled && (!nativeMtp || Qwen4NeedsOrderedDecode(f.generationConfig))) return false;
+            } else if (f.inputIds.dims[1] != 1) return false;
         }
         ApplyDeviceMap(model.deviceMap, 1, model.block_cnt);
         const int device = FastllmCudaGetDevice();

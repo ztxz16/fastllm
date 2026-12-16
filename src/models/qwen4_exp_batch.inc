@@ -131,7 +131,8 @@ struct Qwen4ExpModel::RequestBatchState {
         return std::max<size_t>(64, size_t(std::max(1, capacity)) * 2);
     }
     std::shared_ptr<BatchGraph> &Select(int phase, const Key &key, int capacity,
-                                       const ServingCache *cache = nullptr, bool shortQsa = false) {
+                                       const ServingCache *cache = nullptr, bool shortQsa = false,
+                                       size_t tieredWidths = 0) {
         auto &variants = graphs[phase];
         const bool isIndirect = IsIndirect(key);
         size_t rows = 0;
@@ -141,9 +142,10 @@ struct Qwen4ExpModel::RequestBatchState {
             for (size_t i = 1; i < key.size(); i += 2) rows += key[i];
         }
         peakRows[phase] = std::max(peakRows[phase], rows);
-        if (isIndirect) {
-            // The retention bound counts shapes, not individual QSA layouts.
-            const size_t maxEntries = IndirectCapacity(capacity);
+        // Single-slot tiered MTP shares target scratch like a paged graph,
+        // but must keep the owner in the key for its captured refill tables.
+        if (isIndirect || tieredWidths > 0) {
+            const size_t maxEntries = isIndirect ? IndirectCapacity(capacity) : tieredWidths;
             if (!variants.count(key)) {
                 while (variants.size() >= maxEntries) {
                     auto oldest = variants.end();
@@ -837,13 +839,14 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
             return frame->work->inputIds.dims[1] == 1 && !frame->work->verificationCapture;
         });
     BatchGraph *lastGraph = nullptr;
+    const bool nativeMtp = UsesNativeMtpServingGraphs();
     const int uniformVerifyRows = frames.front()->work->inputIds.dims[1];
     const bool verifyShape = uniformVerifyRows >= 2 && qwen4MtpDecodeEquivalentTarget &&
-        uniformVerifyRows <= (UsesNativeMtpServingGraphs() ? 9 : 8);
+        uniformVerifyRows <= (nativeMtp ? 9 : 8);
     // TP with host embeddings and single-device Exchange can both stage the
     // residual before replay and bind request state independently of the graph.
     const bool stagedTpVerify = verifyShape && threadTpRank >= 0 && attentionDpRank < 0 &&
-        threadTpOwner && (threadTpOwner->hasDFlash || UsesNativeMtpServingGraphs()) && !decodeEmbedding.weight;
+        threadTpOwner && (threadTpOwner->hasDFlash || nativeMtp) && !decodeEmbedding.weight;
     const bool localHybridVerify = verifyShape && BatchGraph::LocalHybridTarget(*this);
     const bool stagedDecode = independentDecode && rows == 1 && BatchGraph::StagedDecode(*this);
     // Exchange also supports formats that cannot use the fused local MoE tail.
@@ -940,8 +943,10 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         };
         if (!stageIndirectVerify)
             for (auto *frame : frames) materializeRecurrent(*frame->work);
+        const size_t tieredWidths = stageIndirectVerify && kvMemConfig.enabled && nativeMtp
+            ? servingCache->verifyLookahead + 1 : 0;
         auto &ownedGraph = frames.front()->work->requestState->batchState->Select(
-            -1 - firstLayer, graphKey, maxBatch, servingCache.get(), shortQsa);
+            -1 - firstLayer, graphKey, maxBatch, servingCache.get(), shortQsa, tieredWidths);
         BatchGraph *graph = PrepareBatchGraph(ownedGraph, frames, {}, initial, firstLayer, endLayer, stageInput,
                 decodeEmbedding.weight != nullptr, stageIndirectVerify)
             ? ownedGraph.get() : nullptr;
@@ -1912,8 +1917,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         const bool carryMix = graph && attentionDpRank < 0 && layer + 1 != pleLayer &&
             !(layer + 1 == endLayer && endLayer < block_cnt);
         const bool deferMoeReduce = carryMix && flatWholeGraph && canPeerMix() &&
-            (!UsesNativeMtpServingGraphs() ||
-             fusion.deferMtpMoeReduce(weight[nextMixPrefix(layer) + "input_mix_weight_down.weight"].dataType));
+            (!nativeMtp || fusion.deferMtpMoeReduce(weight[nextMixPrefix(layer) + "input_mix_weight_down.weight"].dataType));
         const bool fuseLocalMoeTailHyperMix = carryMix && threadTpRank < 0 &&
             (flatWholeGraph || stagedDecode || (localHybridVerify && graph->indirectVerify)) && canLocalMix();
 #else
@@ -3941,7 +3945,8 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
     };
     auto &pool = *requests.front()->state->batchState;
     const int rowsPerRequest = draftRows(0);
-    bool indirect = UsesNativeMtpServingGraphs() &&
+    // The MTP layer always uses its own refill tables with KVMem.
+    bool indirect = UsesNativeMtpServingGraphs() && !kvMemConfig.enabled &&
         requests.size() <= size_t(qwen4::BatchQsaPackCapacity()) &&
         qwen4::CanBatchQsa(*hidden.front(), dataType, indexerKvHeads, head_dim);
     for (size_t i = 1; indirect && i < requests.size(); ++i) indirect = draftRows(i) == rowsPerRequest;
