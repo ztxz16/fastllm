@@ -117,7 +117,10 @@ CUDA/NUMA 混推在有专家显存缓存时，默认让 prefill 和 decode 复�
 
 原生格式的缓存已有 decode 历史时，prefill 保留已有记录、decode 热度和更新周期，只按当前路由热度填充空槽。已满缓存的替换交给后续 decode 观察决定，避免长提示词覆盖 decode 工作集、导致 prefill 提升却生成变慢。冷缓存仍可按原有 prefill 热度策略装入专家；GGUF 保留原有阶段策略。
 
-支持现有共享 NUMA 缓存注册的标准 FP8（block128/per-channel）、NVFP4（float-scale/planar/compact）、DeepSeek-V4.1 FP8 block128/NVFP4 block32，以及 GLM-5.3 原生 FP8 block128/compact NVFP4。GGUF 保留原有 grouped prefill 路径。没有可用缓存或布局不受支持时，继续执行原有主存路径。
+支持现有共享 NUMA 缓存注册的标准 FP16、BF16、FP8（block128/per-channel）、NVFP4（float-scale/planar/compact）、DeepSeek-V4.1 FP8 block128/NVFP4 block32，以及 GLM-5.3 原生 FP8 block128/compact NVFP4。GGUF 保留原有 grouped prefill 路径。没有可用缓存或布局不受支持时，继续执行原有主存路径。
+
+标准 MoE 的原生 FP16 和 BF16 专家可通过 `--auto` 或 `--moe_cuda_cache auto` 使用 GPU 缓存。需要启用 NUMA 的构建，支持 `--moe_device numa` 和共享主存后端的 `--moe_device cpu`。同一专家的 gate/up 和 down 权重须使用相同精度。HF 浮点专家沿用加载器的默认精度。例如 Qwen4-35B-A3B 的 BF16 权重默认按 FP16 加载，要保留 BF16 可指定 `--moe_dtype bfloat16`。KV 精度由 `--kv_cache_dtype` 单独控制。
+
 在支持 CUDA VMM 的 Linux 设备上，自动分配的部分专家缓存可以临时使用同卡常驻分页 KV 池的空闲页。启动日志中的 `Elastic KV` 会显示扩容前后的容量。上下文增长时，KV 会先收回所需页。下一次预填充可重新借用空闲页，仍有引用或保留前缀的页会继续留给 KV。显式指定固定专家缓存大小、独占专家交换或流式 KVMem 时不启用借页。
 
 TP 下按专家组判断能否借页。比如 Qwen4 NVFP4 使用两个独立的专家分片时，两张卡都可以借用本卡的 KV 页。多卡共用同一专家组时，仍使用常规专家缓存。日志中的 `MoE cache after warmup` 只表示利用预热后剩余的显存扩容，确认借页请查看每张卡的 `Elastic KV` 日志。

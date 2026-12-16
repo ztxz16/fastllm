@@ -173,13 +173,14 @@ struct OffloadLayout {
     size_t recordStride = 0;
 };
 
-bool IsFp16ProjectionPair(const OffloadLayout &layout) {
+bool Is16BitProjectionPair(const OffloadLayout &layout) {
     return layout.weightType == fastllm::DATA_GGUF_FORMAT &&
-           layout.gateGgmlType == GGML_TYPE_F16 && layout.downGgmlType == GGML_TYPE_F16;
+           layout.gateGgmlType == layout.downGgmlType &&
+           (layout.gateGgmlType == GGML_TYPE_F16 || layout.gateGgmlType == GGML_TYPE_BF16);
 }
 
 const char *FormatName(const OffloadLayout &layout) {
-    if (IsFp16ProjectionPair(layout)) return "FP16";
+    if (Is16BitProjectionPair(layout)) return layout.gateGgmlType == GGML_TYPE_F16 ? "FP16" : "BF16";
     const auto type = layout.weightType;
     if (type == fastllm::DataType::EXL3) return "EXL3";
     if (type == fastllm::DataType::DATA_GGUF_FORMAT) return "GGUF";
@@ -615,9 +616,9 @@ bool StandardNativeGGUFSupported(const OffloadGroup &group) {
     for (size_t i = 0; i < group.ggufSources.size(); ++i) {
         const auto &source = group.ggufSources[i];
         const auto &layout = group.LayerLayout(i);
-        // NUMA partitions ordinary FP16 by whole rows after interleaving gate/up.
+        // NUMA partitions FP16 and BF16 by whole rows after interleaving gate/up.
         // Concatenating the shards reproduces the GPU projection layout byte for byte.
-        if ((source.shards != 1 && !IsFp16ProjectionPair(layout)) || !packed(source.weights[0].type) || !packed(source.weights[1].type) ||
+        if ((source.shards != 1 && !Is16BitProjectionPair(layout)) || !packed(source.weights[0].type) || !packed(source.weights[1].type) ||
             !FastllmCudaMoeGGUFCacheNumaSupported(source.weights[0].type, source.weights[1].type,
                 layout.hidden, layout.inter, 1) ||
             !FastllmCudaMoeGGUFCacheNumaSupported(source.weights[0].type, source.weights[1].type,
@@ -989,16 +990,11 @@ bool BindNumaWeights(OffloadGroup &group, const std::vector<fastllm::Data *> &we
 int GGUFCacheType(const fastllm::Data *weight) {
     if (!weight) return -1;
     if (weight->dataType == fastllm::DataType::DATA_GGUF_FORMAT) return weight->ggmlType;
-    // Native half experts use the same indexed F16 row kernel as GGUF half rows.
+    // Native 16-bit experts use the matching GGUF row kernel without conversion.
     if (weight->dataType == fastllm::FLOAT16) return GGML_TYPE_F16;
-    // The GGUF loader exposes floating payloads as native Data. Preserve
-    // their source-format identity so mixed floating/quantized pairs still work.
-    if (!weight->isGGUFData) return -1;
-    switch (weight->dataType) {
-        case fastllm::DataType::FLOAT32: return GGML_TYPE_F32;
-        case fastllm::DataType::BFLOAT16: return GGML_TYPE_BF16;
-        default: return -1;
-    }
+    if (weight->dataType == fastllm::BFLOAT16) return GGML_TYPE_BF16;
+    if (weight->isGGUFData && weight->dataType == fastllm::FLOAT32) return GGML_TYPE_F32;
+    return -1;
 }
 
 bool CanShareGGUFWeights(const FastllmCudaMoeCacheLayer *layers, int count) {
@@ -1158,7 +1154,7 @@ bool ValidateV41CanonicalGGUFPair(fastllm::Data *gate, fastllm::Data *down,
 
 bool ValidateWeightPair(fastllm::Data *gate, fastllm::Data *down,
                         const OffloadLayout *expected,
-                        OffloadLayout &observed, bool exchangeValidated = false, bool shareNativeHalf = false) {
+                        OffloadLayout &observed, bool exchangeValidated = false, bool shareNative16 = false) {
     if (gate && gate->dataType==fastllm::EXL3) {
         if (!down || down->dataType!=fastllm::EXL3 || gate->isDiskWeight || down->isDiskWeight ||
             (!gate->cpuData && gate->numasData.empty()) || (!down->cpuData && down->numasData.empty()) ||
@@ -1179,18 +1175,18 @@ bool ValidateWeightPair(fastllm::Data *gate, fastllm::Data *down,
             expected->inter==observed.inter && expected->gateBlockK==observed.gateBlockK &&
             expected->downBlockK==observed.downBlockK && expected->recordStride==observed.recordStride);
     }
-    auto isUnmarkedHalf = [](const fastllm::Data *w) {
-        return w && w->dataType == fastllm::FLOAT16 && !w->isGGUFData;
+    auto isNative16 = [](const fastllm::Data *w) {
+        return w && !w->isGGUFData && (w->dataType == fastllm::FLOAT16 || w->dataType == fastllm::BFLOAT16);
     };
-    const bool nativeHalf = isUnmarkedHalf(gate) || isUnmarkedHalf(down);
-    if (nativeHalf && (!shareNativeHalf || !gate || !down ||
-        gate->dataType != fastllm::FLOAT16 || down->dataType != fastllm::FLOAT16)) return false;
+    const bool native16 = isNative16(gate) || isNative16(down);
+    if (native16 && (!shareNative16 || !gate || !down ||
+        gate->dataType != down->dataType || (exchangeValidated && gate->dataType != fastllm::FLOAT16))) return false;
     const int gateType = GGUFCacheType(gate), downType = GGUFCacheType(down);
     if (gateType >= 0 && downType >= 0) {
         if (gate->dataDevice != fastllm::DataDevice::CPU ||
             down->dataDevice != fastllm::DataDevice::CPU ||
-            (!gate->cpuData && !(nativeHalf && !gate->numasData.empty())) ||
-            (!down->cpuData && !(nativeHalf && !down->numasData.empty())) ||
+            (!gate->cpuData && !(native16 && !gate->numasData.empty())) ||
+            (!down->cpuData && !(native16 && !down->numasData.empty())) ||
             (gate->dataType == fastllm::DataType::DATA_GGUF_FORMAT && !gate->ggmlTensor) ||
             (down->dataType == fastllm::DataType::DATA_GGUF_FORMAT && !down->ggmlTensor) ||
             gate->IsRepacked || down->IsRepacked ||
@@ -2751,7 +2747,7 @@ static bool PrepareMoeCacheImpl(
                     layers[layer].weights[position + 1];
                 std::fprintf(stderr,
                     "[Fastllm] CUDA expert cache rejected layer %d expert %d: "
-                    "requires supported host-resident GGUF, FP16, NVFP4 or FP8 weights "
+                    "requires supported host-resident GGUF, FP16, BF16, NVFP4 or FP8 weights "
                     "with matching layer layouts (gate dtype=%d, down dtype=%d).\n",
                     layer, expert,
                     gate == nullptr ? -1 : static_cast<int>(gate->dataType),
@@ -2989,12 +2985,12 @@ static bool PrepareMoeCacheImpl(
 #endif
     }
 #endif
-    group->nativeStandardGGUF = (IsFp16ProjectionPair(layout) || group->qwen38FlashNext || (layout.standardFp8Graph &&
+    group->nativeStandardGGUF = (Is16BitProjectionPair(layout) || group->qwen38FlashNext || (layout.standardFp8Graph &&
         layout.weightType == fastllm::DATA_GGUF_FORMAT)) &&
         StandardNativeGGUFSupported(*group);
     if (group->nativeStandardGGUF)
         std::fprintf(stderr, "[Fastllm] %s expert cache retains native NUMA records.\n",
-                     IsFp16ProjectionPair(layout) ? "FP16" : "Standard GGUF");
+                     Is16BitProjectionPair(layout) ? FormatName(layout) : "Standard GGUF");
     OffloadGroup *rawGroup = group.get();
     for (int layer = 0; layer < layerCount; ++layer) {
         TableRegistry()[group->tableKeys[layer]] = {rawGroup, layer};
@@ -3290,9 +3286,9 @@ bool FastllmCudaGetMoePrefillResidents(fastllm::Data **weights, int experts,
     view.gateType = layout.gateGgmlType; view.downType = layout.downGgmlType;
     view.hidden = layout.hidden; view.inter = layout.inter;
     view.ownerRank = cache.prefillOwnerRank; view.ownerCount = cache.prefillOwnerCount;
-    const bool nativeFp16 = NativeStandardGGUFRecords(*group) && IsFp16ProjectionPair(layout);
-    view.nativeWeights = nativeFp16 || layout.weightType == fastllm::EXL3 || !group->rawHostWeights.empty() || NativeSharedRecords(*group) || NativeGlmGGUFRecords(*group);
-    view.sharedWeights = nativeFp16 || SharedMoePrefillSupported(*group);
+    const bool native16 = NativeStandardGGUFRecords(*group) && Is16BitProjectionPair(layout);
+    view.nativeWeights = native16 || layout.weightType == fastllm::EXL3 || !group->rawHostWeights.empty() || NativeSharedRecords(*group) || NativeGlmGGUFRecords(*group);
+    view.sharedWeights = native16 || SharedMoePrefillSupported(*group);
     view.nativeGlm = layout.glm5 && view.nativeWeights;
     view.nativeGGUF = view.nativeGlm || NativeStandardGGUFRecords(*group);
     const auto span = cache.layerSlots.empty() ?
@@ -4098,7 +4094,7 @@ void FastllmCudaPlanMoePrefill(fastllm::Data **weights, int experts,
     }
     auto &policy = *cache->frequency;
     const bool preserveDecode = (layout.weightType != fastllm::DATA_GGUF_FORMAT ||
-        IsFp16ProjectionPair(layout)) && policy.HasDecodeHistory();
+        Is16BitProjectionPair(layout)) && policy.HasDecodeHistory();
     policy.ObservePrefill(base, counts, rows, preserveDecode);
     std::vector<int> candidates;
     for (int e : selected) {

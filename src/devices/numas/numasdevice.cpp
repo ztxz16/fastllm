@@ -9053,7 +9053,8 @@ namespace fastllm {
         if (cpuElapsedUs) *cpuElapsedUs = 0;
         const int hidden = weights[2]->dims[1];
         const auto type = weights[2]->dataType;
-        if (rows > 1 && type == weights[3]->dataType && (type == DATA_GGUF_FORMAT || type == FLOAT16)) {
+        if (rows > 1 && type == weights[3]->dataType &&
+            (type == DATA_GGUF_FORMAT || type == FLOAT16 || type == BFLOAT16)) {
             NumasMoeGroupedExpertsBatch(input, output, rows, weights, indices, gpuIndices,
                                     topk, layer, submitGpu, cpuElapsedUs);
             return;

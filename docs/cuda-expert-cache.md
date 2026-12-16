@@ -12,6 +12,11 @@ with `--moe_cuda_cache auto` and `--moe_cpu_cache auto`. Numeric defaults and
 the native cache APIs retain their existing behavior.
 Use `--auto` to also select devices, TP/PP, resident experts, chunk size and threads.
 
+Standard MoE layers can cache native FP16 or BF16 experts with a NUMA-enabled
+build. Both projections must use the same weight type. The indexed CUDA kernels
+read the original 16-bit rows, including interleaved gate/up rows, directly
+from the resident records. The KV data type is independent of the expert type.
+
 On Linux with CUDA VMM, an automatically sized partial cache with a single GPU
 owner can borrow unused blocks from persistent paged KV pools. The startup
 message `Elastic KV` reports the available capacity. The cache gives blocks

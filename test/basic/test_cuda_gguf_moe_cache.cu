@@ -1620,31 +1620,37 @@ static void CheckTypedExchange(fastllm::DataType dtype, ggml_type gateType = GGM
 
 // Native safetensors carry no GGUF metadata. Check the same NUMA bytes as
 // indexed decode projections and as interleaved, directly reusable prefill rows.
-static void RunNativeHalfCache() {
+template <typename T>
+static void RunNativeHalfCache(fastllm::DataType dtype, ggml_type type) {
     using namespace fastllm;
-    constexpr int hidden = 256, inter = 128, experts = 24, topk = 4;
-    std::vector<std::unique_ptr<Data>> owned;
+    constexpr int hidden = 256, inter = 128, experts = 96, topk = 4;
+    WeightMap model;
     std::vector<Data *> weights(2 * (experts + 1));
     std::vector<std::vector<float>> reference;
     for (int expert = 0; expert < experts; ++expert) for (int part = 0; part < 2; ++part) {
         const int rows = part ? hidden : 2 * inter, cols = part ? inter : hidden;
-        auto weight = std::make_unique<Data>(FLOAT16, std::vector<int>{rows, cols});
-        weight->Allocate(false);
+        auto &weight = model.weight[std::to_string(2 * expert + part)];
+        weight.dataType = dtype;
+        weight.UpdateUnitSize();
+        weight.Resize({rows, cols});
+        weight.Allocate(false);
         reference.emplace_back(rows * cols);
         for (int i = 0; i < rows * cols; ++i) {
-            half value = __float2half(.04f * std::sin(float(11 * expert + i % cols + 3 * (i / cols))));
-            reinterpret_cast<half *>(weight->cpuData)[i] = value;
-            reference.back()[i] = __half2float(value);
+            T value = Cast<T>(.04f * std::sin(float(11 * expert + i % cols + 3 * (i / cols))));
+            reinterpret_cast<T *>(weight.cpuData)[i] = value;
+            reference.back()[i] = float(value);
         }
-        weights[(expert + 1) * 2 + part] = weight.get();
-        owned.push_back(std::move(weight));
+        weights[(expert + 1) * 2 + part] = &weight;
     }
     SetMoeCudaCacheBytes(16 * (weights[2]->GetBytes() + weights[3]->GetBytes()));
+    PagedCacheManager pool;
+    AllocateExpertPages(pool);
     FastllmCudaMoeCacheLayer layer{weights.data(), int(weights.size())};
+    Require(!FastllmCudaPrepareMoeCache(&layer, 1), "unregistered native expert accepted");
     Require(FastllmCudaPrepareMoeCache(&layer, 1, [&] {
         for (size_t i = 2; i < weights.size(); ++i)
             RegisterNumas(weights[i], i % 2 ? "linear" : "linearSwiglu");
-    }), "native FP16 cache preparation failed");
+    }), "native 16-bit cache preparation failed");
     for (int rows : {1, 8}) {
         Data input(FLOAT32, {rows, hidden}), ids(INT32, {rows, topk}), scores(FLOAT32, {rows, topk}), gate, output;
         Gpu(input); Gpu(ids); Gpu(scores);
@@ -1655,10 +1661,16 @@ static void RunNativeHalfCache() {
         Cuda(cudaMemcpy(input.cudaData, x.data(), x.size()*sizeof(float), cudaMemcpyHostToDevice));
         Cuda(cudaMemcpy(ids.cudaData, route.data(), route.size()*sizeof(int32_t), cudaMemcpyHostToDevice));
         Cuda(cudaMemcpy(scores.cudaData, score.data(), score.size()*sizeof(float), cudaMemcpyHostToDevice));
-        Require(FastllmCudaMergeMOECache(input, gate, output, weights.data(), int(weights.size()),
-            static_cast<int32_t *>(ids.cudaData), static_cast<float *>(scores.cudaData), topk), "native FP16 projection failed");
-        Cuda(cudaMemcpy(actual.data(), output.cudaData, actual.size()*sizeof(float), cudaMemcpyDeviceToHost));
-        CheckReference(GGML_TYPE_F16, FLOAT32, 0, rows, hidden, inter, topk, reference, x, score, route, actual, false, false);
+        auto launch = [&] {
+            Require(FastllmCudaMergeMOECache(input, gate, output, weights.data(), int(weights.size()),
+                static_cast<int32_t *>(ids.cudaData), static_cast<float *>(scores.cudaData), topk), "native projection failed");
+        };
+        auto check = [&] {
+            Cuda(cudaMemcpy(actual.data(), output.cudaData, actual.size()*sizeof(float), cudaMemcpyDeviceToHost));
+            CheckReference(type, FLOAT32, 0, rows, hidden, inter, topk, reference, x, score, route, actual, false, false);
+        };
+        launch();
+        check();
         if (rows > 1) {
             // Preserve CPU-owned route positions when requests share an expert.
             std::vector<int32_t> slots(route.size(), -1);
@@ -1671,20 +1683,57 @@ static void RunNativeHalfCache() {
                     route.data() + r * topk, slots.data() + r * topk, topk, 0);
             for (size_t i = 0; i < serial.size(); ++i)
                 Require(std::abs(grouped[i] - serial[i]) <= 1e-3f * std::max(1.f, std::abs(serial[i])),
-                        "FP16 CPU grouped routes differ from single-row decode");
+                        "native CPU grouped routes differ from single-row decode");
         }
         FastllmCudaMoePrefillResidents residents;
         Require(FastllmCudaGetMoePrefillResidents(weights.data(), experts, residents, false) &&
-            residents.nativeWeights && residents.sharedWeights, "prefill cannot borrow native FP16 weights");
+            residents.nativeWeights && residents.sharedWeights, "prefill cannot borrow native weights");
         for (int part = 0; part < 2; ++part) {
             const int idx = route[0] * 2 + part;
             auto &weight = *weights[idx + 2];
-            Require(residents.weights[idx] && !weight.numasData.empty() && !weight.cpuData, "missing FP16 resident or sole NUMA owner");
+            Require(residents.weights[idx] && !weight.numasData.empty() && !weight.cpuData, "missing resident or sole NUMA owner");
             std::vector<uint8_t> bytes(weight.GetBytes());
             Cuda(cudaMemcpy(bytes.data(), residents.weights[idx], bytes.size(), cudaMemcpyDeviceToHost));
             const size_t shard = bytes.size() / weight.numasData.size();
             for (size_t n = 0; n < weight.numasData.size(); ++n)
-                Require(!std::memcmp(bytes.data() + n * shard, weight.numasData[n], shard), "FP16 resident payload differs from NUMA rows");
+                Require(!std::memcmp(bytes.data() + n * shard, weight.numasData[n], shard), "resident payload differs from NUMA rows");
+        }
+        if (rows == 1 && pool.pageLoan) {
+            cudaGraph_t graph;
+            cudaGraphExec_t exec;
+            Cuda(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+            launch();
+            Cuda(cudaStreamEndCapture(cudaStreamPerThread, &graph));
+            Cuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+            FastllmCudaShareMoePages(model, {&pool});
+            std::vector<int> pages;
+            for (int phase = 0; phase < 3; ++phase) {
+                if (phase == 1) {
+                    pool.ExtendPageIndices(pages, 16);
+                    Cuda(cudaMemset(pool.cudaData, 0x5a, pool.GetBytes()));
+                } else if (phase == 2) {
+                    pool.ReleasePageIndices(pages);
+                    pool.RelendFreePages();
+                }
+                uint64_t stats[5];
+                Require(fastllm_moe_cuda_cache_stats(0, stats, false) &&
+                        (phase == 1 ? stats[3] == 16 : stats[3] > 16), "native cache slot bounds");
+                for (int step = 0; step < 8; ++step) {
+                    for (int k = 0; k < topk; ++k) route[k] = 8 + step * topk + k;
+                    Cuda(cudaMemcpy(ids.cudaData, route.data(), topk * sizeof(int32_t), cudaMemcpyHostToDevice));
+                    Cuda(cudaGraphLaunch(exec, cudaStreamPerThread));
+                    Cuda(cudaStreamSynchronize(cudaStreamPerThread));
+                    check();
+                }
+                if (phase == 1) {
+                    std::vector<uint8_t> kv(pool.GetBytes());
+                    Cuda(cudaMemcpy(kv.data(), pool.cudaData, kv.size(), cudaMemcpyDeviceToHost));
+                    Require(std::all_of(kv.begin(), kv.end(), [](uint8_t b) { return b == 0x5a; }),
+                            "native experts overwrote active KV");
+                }
+            }
+            Cuda(cudaGraphExecDestroy(exec));
+            Cuda(cudaGraphDestroy(graph));
         }
     }
     FastllmCudaReleaseMoeCache(weights.data(), int(weights.size()));
@@ -2813,10 +2862,17 @@ int main(int argc, char **argv) {
                 CheckTypedExchange(fastllm::DATA_GGUF_FORMAT, type);
             std::puts("PASS: typed exchange swaps, grouped projections and exact restoration"); return 0;
         }
-        if (argc > 1 && std::strcmp(argv[1], "--native-fp16-cache") == 0) {
+        if (argc > 1 && (std::strcmp(argv[1], "--native-fp16-cache") == 0 ||
+                         std::strcmp(argv[1], "--native-bf16-cache") == 0)) {
             fastllm::SetThreads(4);
-            RunNativeHalfCache();
-            std::puts("PASS: native FP16 cache projections and prefill aliases"); return 0;
+            if (std::strcmp(argv[1], "--native-fp16-cache") == 0) {
+                RunNativeHalfCache<half>(fastllm::FLOAT16, GGML_TYPE_F16);
+                std::puts("PASS: native FP16 cache projections and prefill aliases");
+            } else {
+                RunNativeHalfCache<__nv_bfloat16>(fastllm::BFLOAT16, GGML_TYPE_BF16);
+                std::puts("PASS: native BF16 cache projections and prefill aliases");
+            }
+            return 0;
         }
         if (argc > 1 && std::strcmp(argv[1], "--shared-weights") == 0) {
             RunSharedGGUFRecords();

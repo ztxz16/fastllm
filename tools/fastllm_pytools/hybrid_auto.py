@@ -1000,17 +1000,22 @@ def weight_costs(tensors, model, args):
             # NUMA Q5_K/Q6_K R4 cannot currently be restored by the cache;
             # the entire cache group takes its established host snapshot.
             snapshot = True
-        if is_expert and name.endswith(".weight") and not tensor.preserve_source:
+        # HF stores routed matrices either per expert or stacked along an
+        # expert axis without a .weight suffix. Do not match auxiliary scales.
+        stacked = is_expert and not is_draft and name.endswith(
+            (".gate_up_proj", ".up_proj", ".gate_proj", ".down_proj"))
+        if (is_expert and (name.endswith(".weight") or stacked) and not tensor.preserve_source and
+                args.moe_cuda_cache == "auto" and args.moe_device != "disk"):
             target = args.moe_dtype or args.dtype
-            dense_expert = target in ("float16", "bfloat16", "float32") or (
-                target == "auto" and tensor.kind in ("F16", "BF16", "F32"))
-            if args.moe_device != "disk" and args.moe_cuda_cache == "auto" and dense_expert:
-                raise ValueError("Hybrid auto CUDA cache requires GGUF, FP8 or packed FP4 expert weights")
-            if (args.moe_device != "disk" and args.moe_cuda_cache == "auto" and
-                    model.family in ("glm5", "deepseek_v41") and
+            if (model.family in ("glm5", "deepseek_v41") and
                     not ((tensor.kind in ("U8", "I8") and target in ("auto", "nvfp4")) or
                          (tensor.kind in ("F8_E4M3", "F8_E4M3FN") and target in ("auto", "fp8_e4m3")))):
                 raise ValueError("Hybrid auto: this model's NUMA CUDA cache requires GGUF, native FP8 E4M3 or packed FP4 experts")
+            floating = target in ("float16", "bfloat16", "float32") or (
+                target == "auto" and tensor.kind in ("F16", "BF16", "F32"))
+            if floating and (target == "float32" or tensor.kind not in ("F16", "BF16") or
+                             (args.moe_device == "cpu" and not getattr(args, "_host_moe_shared", False))):
+                raise ValueError("Hybrid auto: floating CUDA expert cache requires native FP16 or BF16 weights and a shared host backend")
         if not tensor.preserve_source:
             dtype = (args.moe_dtype or args.dtype) if is_expert or is_shared else args.dtype
             if dtype not in ("auto", "float16", "bfloat16", "float32", "fp8_e4m3", "nvfp4"):
@@ -2169,11 +2174,14 @@ def prepare(args, metadata, tensors, model, mode, mapping, *, costs=None):
     """Validate backend capabilities and normalize budgets without mutating args."""
     from .util import _memory_size_bytes
     planning_args = copy.copy(args)
+    if args.moe_device == "cpu" and not hasattr(args, "_host_moe_shared"):
+        from .env import env
+        planning_args._host_moe_shared = env.use_numas
     for name in ("moe_cuda_cache", "moe_cpu_cache"):
         if getattr(planning_args, name) != "auto":
             setattr(planning_args, name, _memory_size_bytes(getattr(planning_args, name)))
     if (model.family in ("glm5", "deepseek_v41") and args.moe_device == "cpu" and
-            args.moe_cuda_cache == "auto" and not getattr(args, "_host_moe_shared", False)):
+            args.moe_cuda_cache == "auto" and not planning_args._host_moe_shared):
         raise ValueError("Hybrid auto: this model's CUDA expert cache requires --moe_device numa or disk")
     if model.family == "qwen4" and mode == "tp":
         # Match Qwen4's native head partition checks before selecting TP over PP.

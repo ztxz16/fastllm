@@ -699,6 +699,54 @@ class HybridAutoTest(unittest.TestCase):
         e, dense, common, host, largest, _ = auto.weight_costs(t, g, a)
         self.assertEqual((sum(e), sum(dense), common, host, largest), (64, 0, 0, 16384, 16384))
 
+    def test_native_16bit_experts_share_auto_cache(self):
+        g, _, gpu, ram = fixture()
+        g.experts = 256
+        for kind, dtype in (("F16", "float16"), ("BF16", "bfloat16")):
+            for stacked in (False, True):
+                for device in ("cpu", "numa"):
+                    with self.subTest(kind=kind, stacked=stacked, device=device):
+                        suffix = "gate_up_proj" if stacked else "0.gateup_proj.weight"
+                        shape = (256, 1024, 2048) if stacked else (1024, 2048)
+                        t = [auto.Tensor("model.layers.0.mlp.experts." + suffix, shape,
+                                         (256 if stacked else 1) * 4 * MiB, kind)]
+                        for override in ("", dtype):
+                            a = args(moe_device=device, moe_device_layers=-1, moe_dtype=override, _host_moe_shared=True)
+                            costs = auto.weight_costs(t, g, a)
+                            self.assertEqual(costs[0][0], t[0].bytes)
+                            self.assertFalse(costs[-1])
+                            if stacked:
+                                p = auto.plan(a, g, costs, "pp", {0: 1}, gpu, ram)
+                                self.assertGreater(p["moe_cuda_cache"], 0)
+                                self.assertIn("moe_cuda_cache_growth_reserve", p)
+
+    def test_native_16bit_cpu_cache_uses_build_capability(self):
+        g, _, gpu, ram = fixture()
+        g.experts = 256
+        t = [auto.Tensor("model.layers.0.mlp.experts.gate_up_proj", (256, 1024, 2048), GiB, "BF16")]
+        a = args(moe_device="cpu", moe_device_layers=-1)
+        with patch("fastllm_pytools.env.env", types.SimpleNamespace(use_numas=True)), \
+                patch.object(auto, "model_inputs", return_value=({}, t, g)), \
+                patch.object(auto, "host_memory", return_value=ram), redirect_stdout(io.StringIO()):
+            plan = auto.resolve(a, gpu.__getitem__)
+        self.assertIn("moe_cuda_cache_growth_reserve", plan)
+        self.assertFalse(hasattr(a, "_host_moe_shared"))
+
+    def test_native_16bit_cache_requires_compatible_layout(self):
+        g, *_ = fixture()
+        for name in ("0.down_proj.weight", "down_proj"):
+            t = [auto.Tensor("model.layers.0.mlp.experts." + name, (8, 8), 128, "BF16")]
+            for family in ("glm5", "deepseek_v41"):
+                g.family = family
+                with self.assertRaises(ValueError):
+                    auto.weight_costs(t, g, args())
+            g.family = "qwen4"
+            with self.assertRaises(ValueError):
+                auto.weight_costs(t, g, args(moe_dtype="float32"))
+            with self.assertRaises(ValueError):
+                auto.weight_costs(t, g, args(moe_device="cpu", _host_moe_shared=False))
+            self.assertEqual(auto.weight_costs(t, g, args(moe_cuda_cache=0))[0][0], 128)
+
     def test_native_fp8_experts_support_numa_cuda_cache(self):
         from dataclasses import replace
         g, _, _, _ = fixture()
