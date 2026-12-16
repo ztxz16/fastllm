@@ -27,9 +27,13 @@ public:
 
     void Attach(Data &key, Data &value, const std::shared_ptr<Qwen4KvMem> &owner);
     void Reset();
-    // Copy the token-major prefix on the current stream, respecting host
-    // registration boundaries when the backing allocation was split.
-    bool StagePrefix(void *key, void *value, int length) const;
+    // Copy the token-major prefix on the given stream (default: current
+    // thread), respecting host registration boundaries.
+    bool StagePrefix(void *key, void *value, int length, void *stream = nullptr) const;
+    // A fresh append beyond the initial hot window has no device slot until
+    // the first refill. Copy the packed rows straight from the prefill view.
+    bool CanStageAppend(int previous, int count) const;
+    bool StoreStagedAppend(const void *key, const void *value, int previous, int count) const;
     // A non-null source supplies only the selected rows for each query tile.
     static bool SparsePrefill(const Data &query, const Data &key, const Data &value,
                               const Data &indices, Data &output, int groups, float scale,

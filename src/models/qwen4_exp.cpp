@@ -1414,6 +1414,7 @@ namespace fastllm {
         std::vector<int> devices;
         bool failed = false;
 #ifdef USE_CUDA
+        void BindResidentPages(const Qwen4ExpModel &model, int page, int resident);
         void *asyncReadyEvent = nullptr;
         int asyncReadyDevice = -1;
         bool asyncReadyPending = false;
@@ -10020,23 +10021,103 @@ namespace fastllm {
         return result;
     }
 
+#ifdef USE_CUDA
+    // A bounded request that cannot evict a page can use the ordinary
+    // device-only KV layout for its entire lifetime. The slot owns the page
+    // tables and index. Only the payload aliases the retained hot allocation.
+    static bool Qwen4BindResidentPlane(Data &tensor, const std::shared_ptr<Qwen4KvMem> &storage,
+                                       bool value, int pages, int page, int ratio, int indexDim, DataType type) {
+        auto pool = std::make_shared<PagedCacheManager>();
+        pool->type = PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE;
+        pool->pageLen = page;
+        pool->dataType = type;
+        pool->UpdateUnitSize();
+        pool->dataDevice = CUDA;
+        pool->dataDeviceIds = {FastllmCudaGetDevice()};
+        pool->Resize({pages, page, storage->heads, storage->dim});
+        pool->cudaData = value ? storage->deviceValue : storage->deviceKey;
+        pool->cudaDataBorrowed = true;
+        pool->kvStorageOwner = storage;
+        pool->SetMaxPages(pages);
+        if (!value) {
+            auto &aux = pool->auxiliaryPages;
+            aux = std::make_unique<Data>(FLOAT32);
+            aux->dataDevice = CUDA;
+            aux->dataDeviceIds = pool->dataDeviceIds;
+            aux->Resize({pages, page / ratio, indexDim});
+            const auto result = FastllmCudaTryMalloc(&aux->cudaData, aux->GetBytes());
+            if (result == FASTLLM_CUDA_TRY_MALLOC_CAPACITY_FAILURE) return false;
+            AssertInFastLLM(result == FASTLLM_CUDA_TRY_MALLOC_SUCCESS, "Qwen4 resident index allocation failed.");
+        }
+        Qwen4AttachPagedCache(*pool, tensor);
+        tensor.kvStorageOwner = pool;
+        return true;
+    }
+
+    void Qwen4ExpModel::DecodeServingSlot::BindResidentPages(
+            const Qwen4ExpModel &model, int page, int resident) {
+        if (devices.size() != 1) return;
+        Qwen4CudaDeviceGuard guard(devices);
+        const auto &stores = model.servingCache->kvMemStorage;
+        const int pages = resident / page;
+        const int ratio = model.indexerCompressRatio, dim = model.indexerHeadDim;
+        const int64_t bytes = stores.size() * (size_t(resident / ratio) * dim * sizeof(float) +
+                                                2 * size_t(pages) * sizeof(int));
+        if (bytes > Qwen4KvAvailableBytes(devices.front())) return;
+        for (int layer = 0; layer < model.block_cnt; ++layer) {
+            if (model.IsLinearAttentionLayer(layer)) continue;
+            auto it = stores.find(layer);
+            auto storage = it == stores.end() ? nullptr : std::dynamic_pointer_cast<Qwen4KvMem>(it->second);
+            auto &kv = cache[layer];
+            if (storage && storage->resident >= resident &&
+                Qwen4BindResidentPlane(kv.first, storage, false, pages, page, ratio, dim, model.kvCacheDataType) &&
+                Qwen4BindResidentPlane(kv.second, storage, true, pages, page, ratio, dim, model.kvCacheDataType)) continue;
+            // The graph must see just one layout, even if allocation failed halfway through.
+            for (auto &pair : cache) {
+                if (Qwen4IsPagedKV(pair.first)) Qwen4ResetCacheTensor(pair.first, false);
+                if (Qwen4IsPagedKV(pair.second)) Qwen4ResetCacheTensor(pair.second, false);
+            }
+            return;
+        }
+    }
+#endif
+
     // Caller holds decodeServingMutex. The scheduler owns logical request
     // metadata; persistent slots own the addresses captured by CUDA graphs.
     std::vector<std::pair<Data, Data>> &Qwen4ExpModel::BindDecodeServingCache(
             std::vector<std::pair<Data, Data>> &cache) {
 #ifdef USE_CUDA
         bool reusable = false;
+        int kvMemTokens = 0;
         if (!cache.empty() && threadTpRank < 0 && !threadTpState) {
             std::lock_guard<std::mutex> guard(stateMutex);
             auto state = requestStates.find(&cache.front().first);
             if (state != requestStates.end()) {
                 if (state->second.servingSlot) return cache;
                 reusable = state->second.reusableGraphRequest;
+                kvMemTokens = state->second.kvMemTokens;
             }
         }
         if (reusable) {
             auto &slot = decodeServingSlots[&cache.front().first];
             if (!slot) {
+                const int page = std::max(1, GetPageLen());
+                const int resident = std::min(kvMemConfig.residentTokens, kvMemConfig.maxTokens) / page * page;
+                const bool hot = kvMemConfig.enabled && kvMemTokens > 0 && maxBatch == 1 &&
+                    int64_t(kvMemTokens) + KvMemLookahead() <= resident && resident >= indexerBudget &&
+                    SupportsPagedQsaIndex(page) && executionMode == ExecutionMode::Gpu &&
+                    deviceMap.size() == 1 && !servingCache->kvMemStorage.empty();
+                // Direct graphs capture refill tables, paged graphs capture a
+                // different layout. Retire the old slot before changing modes.
+                if (kvMemConfig.enabled && maxBatch == 1 && !idleDecodeServingSlots.empty() &&
+                    Qwen4IsPagedKV(idleDecodeServingSlots.front()->cache[kvCacheId].first) != hot) {
+                    if (hot) {
+                        std::lock_guard<std::mutex> guard(stateMutex);
+                        RecycleQsaHostMirrors(&idleDecodeServingSlots.front()->cache.front().first);
+                    }
+                    ReleaseDecodeServingSlot(idleDecodeServingSlots.front());
+                    idleDecodeServingSlots.clear();
+                }
                 auto idle = std::min_element(idleDecodeServingSlots.begin(), idleDecodeServingSlots.end(),
                     [](const auto &a, const auto &b) { return a->id < b->id; });
                 const bool reused = idle != idleDecodeServingSlots.end();
@@ -10053,6 +10134,7 @@ namespace fastllm {
                             if (pool) devices.insert(pool->dataDeviceIds.front());
                     if (servingCache->mtp.first) devices.insert(servingCache->mtp.first->dataDeviceIds.front());
                     slot->devices.assign(devices.begin(), devices.end());
+                    if (hot) slot->BindResidentPages(*this, page, resident);
                 }
                 Qwen4CudaDeviceGuard deviceGuard;
                 for (int device : slot->devices) { FastllmCudaSetDevice(device); if (reused) ForceDeviceSync(); }
@@ -10060,6 +10142,7 @@ namespace fastllm {
                     std::lock_guard<std::mutex> guard(stateMutex);
                     auto &state = requestStates[&slot->cache.front().first];
                     ResetDecodeServingState(state, reused && slot->devices.size() != 1 && !UseFullHybridGraph());
+                    state.kvMemTokens = kvMemTokens;
                     state.servingSlot = slot.get();
                 }
                 std::map<int, std::pair<std::vector<void*>, std::vector<size_t>>> linearZeros;
@@ -11250,6 +11333,7 @@ namespace fastllm {
         std::optional<int> batchSampledToken;
         Data logits;
         int qsaPreviousLength = 0;
+        std::optional<Qwen4KvPrefetch> kvPrefetch;
         std::unique_ptr<Data> fallbackCausalMask;
         const Data *effectiveAttentionMask = nullptr;
         bool qsaDeviceCompatibleMask = false;
@@ -12044,6 +12128,23 @@ namespace fastllm {
         ApplyDeviceMap(this->deviceMap, layer + 1, this->block_cnt);
 
 #ifdef USE_CUDA
+        // Start the next QSA transfer while the intervening recurrent
+        // layers are running. A forward only borrows its own device arena.
+        if (kvMemConfig.enabled && servingCache && !f.kvPrefetch && !verificationCapture &&
+            inputIds.dims[1] >= 32 && f.qsaPreviousLength >= kvMemConfig.residentTokens &&
+            qsaDeviceCompatibleMask && !qwen4MtpDecodeEquivalentTarget &&
+            !FastllmCudaGraphIsCapturingFast()) {
+            int next = layer;
+            while (next < f.endLayer && IsLinearAttentionLayer(next)) ++next;
+            if (next < f.endLayer) {
+                const Data &key = pastKeyValues[next].first;
+                if (key.kvMemCache && key.dataDeviceIds.size() == 1 &&
+                    key.dataDeviceIds.front() == FastllmCudaGetDevice()) {
+                    if (auto arena = servingCache->KvPrefillWorkspace(key))
+                        f.kvPrefetch.emplace().Start(key, inputIds.dims[1], arena);
+                }
+            }
+        }
         if (!f.pleGraphEmbedding.dims.empty() &&
             (layer == 0 || SelectDeviceFromMap(deviceMap, layer, block_cnt) !=
                            SelectDeviceFromMap(deviceMap, layer + 1, block_cnt))) {
@@ -12532,8 +12633,11 @@ namespace fastllm {
                     // prompt before their first chunk. Reserve before decode
                     // can cross an aligned QSA compression-group boundary.
                     const int prompt = std::max(generationConfig.input_token_length, inputIds.dims[1]);
+                    // Verification appends a full block before rejected rows are
+                    // rolled back, including at the last logical context boundary.
+                    const int lookahead = kvMemConfig.enabled ? KvMemLookahead() : 0;
                     GetQsaHostMirror(*requestState, layer)->ReserveForPrefill(
-                        prompt, generationConfig.output_token_limit, indexerHeadDim);
+                        prompt + lookahead, generationConfig.output_token_limit, indexerHeadDim);
                     if (kvMemConfig.enabled && servingCache && attentionInput.dataDeviceIds.size() == 1 &&
                         !FastllmCudaGraphIsCapturingFast())
                         ReserveKvMemPrefill(attentionInput.dataDeviceIds.front(), prompt);
@@ -12549,7 +12653,9 @@ namespace fastllm {
                                  attentionOutput,
                                  verificationCapture == nullptr ? nullptr :
                                      &verificationCapture->qsaRawKeys[layer],
-                                 f.decodeReserveTokens);
+                                 f.decodeReserveTokens, nullptr, nullptr,
+                                 f.kvPrefetch ? &*f.kvPrefetch : nullptr);
+                f.kvPrefetch.reset();
             }
         }
         DumpTensorIfRequested("layer_" + std::to_string(layer) +
@@ -13654,8 +13760,7 @@ namespace fastllm {
         };
         const int ratio = std::max(1, indexerCompressRatio);
         const int fullPageLen = std::max(1, GetPageLen());
-        const bool pagedIndex = fullPageLen % ratio == 0 && indexerKvHeads == 1 &&
-                                ratio == 4 && indexerHeadDim == 128 && rotary_dim == 64;
+        const bool pagedIndex = SupportsPagedQsaIndex(fullPageLen);
         std::map<int, DeviceBudget> budgets;
         std::vector<std::vector<std::pair<Shape, Shape>>> shapes;
         for (const auto &target : targets) {
@@ -14276,7 +14381,8 @@ namespace fastllm {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         std::shared_ptr<const qwen4::PrefillL2Policy> prefillL2;
 #endif
-        auto run = [&](int length, int decodeSteps, bool sampling, bool measure = false) {
+        enum class WarmupPass { Load, Sample, Measure, Retain };
+        auto run = [&](int length, int decodeSteps, WarmupPass pass) {
             ClearWarmupCache(cache);
             for (int layer = 0; layer < this->block_cnt; layer++) {
                 const DataType cacheType = this->IsLinearAttentionLayer(layer)
@@ -14286,7 +14392,7 @@ namespace fastllm {
             std::vector<float> positions(length);
             for (int i = 0; i < length; ++i) positions[i] = (float)i;
             std::vector<float> ids(length, 1.0f);
-            if (measure) {
+            if (pass == WarmupPass::Measure) {
                 // Vary token IDs so the prefill trial also exercises expert routing.
                 const int vocab = std::max(1, Qwen4DictInt(weight.dicts, "vocab_size", 1));
                 uint32_t seed = 1;
@@ -14298,7 +14404,13 @@ namespace fastllm {
             GenerationConfig config;
             config.input_token_length = length;
             config.output_token_limit = decodeSteps + 1;
-            if (sampling) {
+            // Throwaway tuning runs never serve another request. Pin the
+            // full logical backing only once, for the final retained cache.
+            if (kvMemConfig.enabled && pass != WarmupPass::Retain && !threadTpState) {
+                std::lock_guard<std::mutex> guard(stateMutex);
+                requestStates[&cache.front().first].kvMemTokens = length + decodeSteps;
+            }
+            if (pass == WarmupPass::Sample) {
                 config.do_sample = true;
                 config.top_k = 10;
                 config.top_p = 0.8f;
@@ -14319,7 +14431,7 @@ namespace fastllm {
             // configured prefill chunk and both serving sampling paths.
             // Populate real KV shapes on the attention owner so the scheduler
             // can derive its byte budget for DP just as it does for TP.
-            run(dp ? std::max(1, std::min(64, max_positions)) : 1, 0, false);
+            run(dp ? std::max(1, std::min(64, max_positions)) : 1, 0, WarmupPass::Load);
 #ifdef USE_CUDA
             if (!dp && !GetKVCacheInCPU() && Qwen4CudaOnlyDeviceMap(deviceMap)) {
                 WarmupNumaMoeWeights();
@@ -14336,7 +14448,7 @@ namespace fastllm {
                 std::printf("[Fastllm] Qwen4-Exp runtime warmup: prefill %d tokens, decode %d steps, MTP %d.\n",
                     length, steps, drafts);
                 std::fflush(stdout);
-                run(std::min(length, 16), sampleSteps, true);
+                run(std::min(length, 16), sampleSteps, WarmupPass::Sample);
 #ifndef USE_ROCM
                 if (executionMode == ExecutionMode::Gpu && threadTpRank < 0) {
                     std::vector<int> devices;
@@ -14345,10 +14457,10 @@ namespace fastllm {
                     else if (!threadTpState && deviceMap.size() == 1 && !cache.empty())
                         devices = cache.front().first.dataDeviceIds;
                     prefillL2 = qwen4::TunePrefillL2(devices, length, hcCount, embed_dim,
-                        [&] { return run(length, 0, false, true); });
+                        [&] { return run(length, 0, WarmupPass::Measure); });
                 }
 #endif
-                run(length, steps, false);
+                run(length, steps, WarmupPass::Retain);
             }
 #endif
             this->elementsInKVCachePerToken = 0;

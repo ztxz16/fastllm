@@ -71,9 +71,22 @@ struct Qwen4PrefixCacheTestAccess {
         const size_t plane = size_t(Qwen4KvMem::stageTokens) * stride;
         Check(arena && arena->Capacity() >= plane && arena->Capacity() <= 2 * plane,
               "unexpected staged KV capacity");
-        base = arena.get();
-        model.ReserveKvMemPrefill(0, 1048576);
-        Check(arena.get() == base && arena->Capacity() <= 2 * plane, "unbounded long KV workspace");
+        // Force both sides of the optional full-layer staging decision.
+        const float saved = GetGpuMemRatio();
+        model.kvMemConfig.maxTokens = 3 * Qwen4KvMem::stageTokens;
+        SetGpuMemRatio(0.f);
+        model.ReserveKvMemPrefill(0, 2 * Qwen4KvMem::stageTokens);
+        SetGpuMemRatio(saved);
+        Check(arena && arena->Capacity() >= plane && arena->Capacity() <= 2 * plane,
+              "low-memory prefill did not fall back to tiled staging");
+        uint64_t free = 0, total = 0;
+        if (FastllmCudaGetMemoryInfo(0, free, total) && free > 6 * plane + (2ULL << 30)) {
+            SetGpuMemRatio(1.f);
+            model.ReserveKvMemPrefill(0, model.kvMemConfig.maxTokens);
+            SetGpuMemRatio(saved);
+            Check(arena && arena->Capacity() >= 3 * plane && arena->Capacity() <= 6 * plane,
+                  "long prefill did not stage a full layer");
+        }
     }
 };
 }
@@ -273,6 +286,27 @@ static void PrefillAcrossHotWindow(DataType type) {
     Check(FastllmCudaQwen4GatherKV(fullK, fullV, indices, a, b) &&
           FastllmCudaQwen4GatherKV(hotK, hotV, indices, c, d), "QSA fused prefill KV gather");
     Equal(a, c); Equal(b, d);
+    // Exercise the copy stream and a partial final page. Poison the host
+    // suffix so the gather fails if only the device staging area was updated.
+    const int begin = cfg.residentTokens, count = rows - begin - 1;
+    Check(!owner->CanStageAppend(begin - 1, count) &&
+          !owner->CanStageAppend(begin, rows), "staged append outside cold KV");
+    if (owner->CanStageAppend(begin, count)) {
+        Data stagedK(type, shape), stagedV(type, shape);
+        GPU(stagedK, 0); GPU(stagedV, 0);
+        cudaStream_t copy;
+        C(cudaStreamCreateWithFlags(&copy, cudaStreamNonBlocking));
+        C(cudaStreamSynchronize(cudaStreamPerThread));
+        Check(owner->StagePrefix(stagedK.cudaData, stagedV.cudaData, rows, copy), "KV async prefix");
+        C(cudaStreamSynchronize(copy));
+        C(cudaStreamDestroy(copy));
+        const size_t stride = GetDataBytes(type, heads, dim);
+        for (void *host : {owner->hostKey, owner->hostValue})
+            std::memset(static_cast<uint8_t *>(host) + begin * stride, 0xa5, count * stride);
+        Check(owner->StoreStagedAppend(stagedK.cudaData, stagedV.cudaData, begin, count), "KV staged writeback");
+        Check(FastllmCudaQwen4GatherKV(hotK, hotV, indices, c, d), "KV gather after writeback");
+        Equal(a, c); Equal(b, d);
+    }
 }
 static void Run(int device, int heads, int dim, int rows, int resident, int group = 4, int length = 16384,
                 bool causal = false, DataType cacheType = FLOAT16) {

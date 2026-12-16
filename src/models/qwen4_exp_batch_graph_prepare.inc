@@ -41,7 +41,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
     const bool draft = !drafts.empty();
     // KVMem changes QSA addressing only. Keep the GDN kernels and speculative
     // state updates independent of the KV storage tier.
-    const bool indirectQsa = indirectVerify && !kvMemConfig.enabled;
+    const bool indirectQsa = indirectVerify && RequestBatchState::UseIndirectQsa(*this, frames, draft);
     if (draft) { firstLayer = block_cnt; endLayer = block_cnt + 1; }
     else if (endLayer < 0) endLayer = block_cnt;
     const int device = FastllmCudaGetDevice();

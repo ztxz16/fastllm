@@ -44,6 +44,7 @@ namespace fastllm {
     struct Qwen4RuntimeTensorCopies;
     struct Qwen4RuntimeTensorTransfer;
     struct Qwen4TargetCommitPlan;
+    struct Qwen4KvPrefetch;
     class Qwen4ExpModel : public Qwen3NextModel, public parallel::AttentionParallelModel {
     public:
         Qwen4ExpModel();
@@ -433,6 +434,7 @@ namespace fastllm {
                 std::shared_ptr<CudaWorkspace> workspace;
             };
             std::map<int, KvPrefillBuffer> kvPrefillWorkspaces;
+            std::shared_ptr<CudaWorkspace> KvPrefillWorkspace(const Data &key);
             // One idle pinned buffer pair per layer, exclusively owned by
             // its next request. The pool never retains logical history.
             std::map<int, std::shared_ptr<QsaHostMirrorTransfer>> qsaHostMirrors;
@@ -454,6 +456,10 @@ namespace fastllm {
         }
         ServingCache *RequestAdmissionCache() const;
         int KvMemLookahead() const;
+        bool SupportsPagedQsaIndex(int page) const {
+            return indexerCompressRatio == 4 && page % 4 == 0 && indexerKvHeads == 1 &&
+                   indexerHeadDim == 128 && rotary_dim == 64;
+        }
         int64_t KvMemPoolTokens(const KvMemConfig &config) const;
         uint64_t CheckKvMemBudget(const KvMemConfig &config) const;
         bool HasServingCapacity(const ServingCache &cache, const ResponseContext *candidate, int horizon) const;
@@ -886,7 +892,8 @@ namespace fastllm {
                               Data *qsaRawKeyCapture = nullptr,
                               int decodeReserveTokens = 0,
                               const FullAttentionProjections *projections = nullptr,
-                              Data *outputProjectionInput = nullptr);
+                              Data *outputProjectionInput = nullptr,
+                              Qwen4KvPrefetch *prefetch = nullptr);
 #ifdef USE_CUDA
         // Shared by target decode/verification and the MTP draft. Storage
         // preparation never commits a token; graph replay owns all GPU work.
@@ -924,7 +931,8 @@ namespace fastllm {
                               Data *qsaRawKeyCapture = nullptr,
                               int decodeReserveTokens = 0,
                               const FullAttentionProjections *projections = nullptr,
-                              Data *outputProjectionInput = nullptr);
+                              Data *outputProjectionInput = nullptr,
+                              Qwen4KvPrefetch *prefetch = nullptr);
         void RunLinearAttention(int layer, const Data &input, Data &pastConv, Data &pastRecurrent,
                                 Data &output, TargetVerificationCapture *capture = nullptr,
                                 bool saveRecurrentState = false,

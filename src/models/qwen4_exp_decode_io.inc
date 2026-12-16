@@ -27,13 +27,16 @@ struct Qwen4ExpModel::BatchGraph::DecodeEmbedding {
         const bool localHybrid = staged || (BatchGraph::LocalHybridTarget(model) &&
             std::all_of(frames.begin(), frames.end(), [](auto *frame) { return frame->work->verificationCapture != nullptr; }));
         if (frames.empty() || (!localHybrid && model.executionMode != ExecutionMode::Gpu) ||
-            model.threadTpState || model.kvMemConfig.enabled || GetKVCacheInCPU() ||
+            model.threadTpState || GetKVCacheInCPU() ||
             !GetFastllmEnv().cudaGraph || !model.HasDeviceEmbedding() ||
             Qwen4TensorDumpDirectory()) return false;
         const bool verify = model.dflash || (model.threadTpOwner && model.threadTpOwner->hasDFlash) ||
             model.UsesNativeMtpServingGraphs();
         for (auto *frame : frames) {
             const auto &f = *frame->work;
+            // Single-token embedding and sampling have no KV dependency.
+            // Keep proposal uploads on the existing tiered verifier path.
+            if (model.kvMemConfig.enabled && f.verificationCapture) return false;
             if (f.prefill || f.precomputedEmbedding || !f.hostInputTokens ||
                 f.inputIds.dims.size() != 2 || f.inputIds.dims[0] != 1 || f.inputIds.dims[1] < 1 ||
                 f.hostInputTokens->size() != size_t(f.inputIds.dims[1])) return false;

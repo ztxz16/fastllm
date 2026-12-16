@@ -247,12 +247,30 @@ namespace fastllm {
     }
     Qwen4KvMem::~Qwen4KvMem() { Release(); }
 
-    bool Qwen4KvMem::StagePrefix(void *key, void *value, int length) const {
+    bool Qwen4KvMem::StagePrefix(void *key, void *value, int length, void *stream) const {
         if (!keyStorage || !valueStorage || !key || !value || length < 0 || length > capacity)
             return false;
         const size_t bytes = size_t(length) * pageBytes / pageTokens;
-        return keyStorage->CopyToDeviceAsync(key, hostKey, bytes, cudaStreamPerThread) == cudaSuccess &&
-               valueStorage->CopyToDeviceAsync(value, hostValue, bytes, cudaStreamPerThread) == cudaSuccess;
+        auto copy = stream ? static_cast<cudaStream_t>(stream) : cudaStreamPerThread;
+        return keyStorage->CopyToDeviceAsync(key, hostKey, bytes, copy) == cudaSuccess &&
+               valueStorage->CopyToDeviceAsync(value, hostValue, bytes, copy) == cudaSuccess;
+    }
+
+    bool Qwen4KvMem::CanStageAppend(int previous, int count) const {
+        return prefixResident && previous >= resident && count > 0 && previous <= capacity - count &&
+               type != FP4_E2M1 && !keyStorage->Registrations() && !valueStorage->Registrations();
+    }
+
+    bool Qwen4KvMem::StoreStagedAppend(const void *key, const void *value, int previous, int count) const {
+        if (!key || !value || !CanStageAppend(previous, count)) return false;
+        const size_t offset = size_t(previous) * (pageBytes / pageTokens);
+        const size_t bytes = size_t(count) * (pageBytes / pageTokens);
+        auto write = [&](void *host, const void *source) {
+            return cudaMemcpyAsync(static_cast<uint8_t *>(host) + offset,
+                                   static_cast<const uint8_t *>(source) + offset,
+                                   bytes, cudaMemcpyDeviceToHost, cudaStreamPerThread) == cudaSuccess;
+        };
+        return write(hostKey, key) && write(hostValue, value);
     }
 
     void Qwen4KvMem::SetLength(int tokens) {

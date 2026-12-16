@@ -103,6 +103,15 @@ struct Qwen4ExpModel::RequestBatchState {
         uint64_t used = 0;
         size_t rows = 0;
     };
+    // The graph key and the captured QSA addressing must agree. KVMem
+    // draft layers always retain their own refill buffers.
+    static bool UseIndirectQsa(const Qwen4ExpModel &m, const std::vector<ForwardState*> &frames, bool draft = false) {
+        if (!m.kvMemConfig.enabled) return true;
+        return !draft && !frames.empty() && std::all_of(frames.begin(), frames.end(), [&](const auto *frame) {
+            const auto &cache = frame->work->pastKeyValues;
+            return size_t(m.kvCacheId) < cache.size() && Qwen4IsPagedKV(cache[m.kvCacheId].first);
+        });
+    }
     static bool ShortQsa(const Qwen4ExpModel &m, size_t batch, int rows) {
         return rows > 0 && rows <= 8 && batch <= size_t(65535 / rows) &&
             m.dataType == FLOAT16 && !m.kvMemConfig.enabled &&
@@ -812,9 +821,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
         }
     }
     RequestBatchState::Key graphKey;
-    // Tiered QSA captures each request's refill buffers, even when GDN reads
-    // the same indirect descriptors as the all-device graph.
-    if (useIndirectVerifyGraph && !kvMemConfig.enabled) {
+    if (useIndirectVerifyGraph && RequestBatchState::UseIndirectQsa(*this, frames)) {
         graphKey = RequestBatchState::IndirectKey(frames.size(), uniformVerifyRows);
     } else {
         for (auto *frame : frames) {

@@ -1,6 +1,27 @@
 #pragma once
 #include "qwen4_exp.h"
 namespace fastllm {
+    // One outstanding layer per forward. The copy never touches shared
+    // FlashInfer scratch while the preceding layers are still computing.
+    struct Qwen4KvPrefetch {
+#ifdef USE_CUDA
+        std::shared_ptr<KvMemCache> owner;
+        std::shared_ptr<CudaWorkspace> workspace;
+        void *lease = nullptr, *stream = nullptr, *event = nullptr;
+        size_t plane = 0;
+        int previous = 0, length = 0, page = 0;
+        Qwen4KvPrefetch() = default;
+        Qwen4KvPrefetch(const Qwen4KvPrefetch &) = delete;
+        Qwen4KvPrefetch &operator=(const Qwen4KvPrefetch &) = delete;
+        ~Qwen4KvPrefetch();
+        void Start(const Data &key, int rows, const std::shared_ptr<CudaWorkspace> &arena);
+        void Wait();
+#endif
+    };
+#ifdef USE_CUDA
+    int64_t Qwen4KvAvailableBytes(int device);
+#endif
+
     struct Qwen4QsaMirrorCompletion;
     struct Qwen4ExpModel::QsaHostMirrorTransfer {
 #ifdef USE_CUDA
