@@ -23,7 +23,7 @@ class ChatClient:
         if top_k > 0:
             extra["top_k"] = top_k
         if repeat_penalty != 1.0:
-            extra["frequency_penalty"] = repeat_penalty
+            extra["repetition_penalty"] = repeat_penalty
 
         stream = self._client.chat.completions.create(
             model=self._model_name,
@@ -31,7 +31,7 @@ class ChatClient:
             stream=True,
             temperature=temperature,
             top_p=top_p,
-            **extra,
+            extra_body=extra or None,
         )
         for chunk in stream:
             if chunk.choices and chunk.choices[0].delta.content:

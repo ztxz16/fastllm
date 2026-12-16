@@ -1,4 +1,4 @@
-"""Check Harness/OpenAI token budgets through the production HTTP route."""
+"""Check OpenAI generation parameters through the production HTTP route."""
 import json
 import unittest
 from unittest.mock import patch
@@ -33,6 +33,70 @@ class CompletionTokenLimitTest(unittest.TestCase):
     def request(self, **fields):
         return self.client.post('/v1/chat/completions', json={
             'model': 'qwen3.5', 'messages': [{'role': 'user', 'content': 'hello'}], **fields})
+
+    def test_additive_penalties_do_not_override_repetition_scaling(self):
+        for default in (1.0, 1.1):
+            self.model.default_generation_config = {
+                **self.model.default_generation_config, 'repetition_penalty': default}
+            for fields in ({}, {'frequency_penalty': 0}, {'frequency_penalty': None},
+                           {'frequency_penalty': 0.2}, {'frequency_penalty': 0.5, 'stream': True},
+                           {'frequency_penalty': 1.0}, {'frequency_penalty': -0.5},
+                           {'presence_penalty': 0.5}, {'repetition_penalty': None}):
+                with self.subTest(default=default, fields=fields):
+                    response = self.request(**fields)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertEqual(self.model.captured_launch_kwargs['repeat_penalty'], default)
+
+    def test_explicit_repetition_penalty_is_independent(self):
+        self.model.default_generation_config = {
+            **self.model.default_generation_config, 'repetition_penalty': 1.1}
+        for factor in (2.0 ** -149, 0.8, 1.0, 1.2, float.fromhex('0x1.fffffep+127')):
+            with self.subTest(factor=factor):
+                response = self.request(repetition_penalty=factor, frequency_penalty=0.5,
+                                        presence_penalty=0.2)
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(self.model.captured_launch_kwargs['repeat_penalty'], factor)
+
+    def test_unsupported_penalties_only_warn_once_for_nonzero_values(self):
+        with patch('logging.warning') as warning:
+            self.request(frequency_penalty=0, presence_penalty=None)
+            warning.assert_not_called()
+            self.request(presence_penalty=0.4)
+            self.request(frequency_penalty=0.5)
+            warning.assert_called_once()
+
+    def test_studio_sends_repetition_penalty_through_openai_sdk(self):
+        from openai import OpenAI
+        from example.fastllmStudio.app.models.chat_client import ChatClient
+
+        sdk = OpenAI(api_key='test', base_url='http://testserver/v1', http_client=self.client)
+        with patch('example.fastllmStudio.app.models.chat_client.OpenAI', return_value=sdk):
+            client = ChatClient(8000, 'qwen3.5')
+            list(client.stream_chat([{'role': 'user', 'content': 'hello'}], top_k=20, repeat_penalty=1.15))
+        self.assertEqual(self.model.captured_launch_kwargs['top_k'], 20)
+        self.assertEqual(self.model.captured_launch_kwargs['repeat_penalty'], 1.15)
+
+    def test_invalid_repetition_penalty_is_rejected_before_launch(self):
+        for factor in (0, -0.5, 1e-60, 1e60, 'NaN', 'Infinity'):
+            with self.subTest(factor=factor):
+                self.model.captured_launch_kwargs = None
+                response = self.request(repetition_penalty=factor)
+                self.assertEqual(response.status_code, 422, response.text)
+                self.assertEqual(response.json()['detail'][0]['loc'], ['body', 'repetition_penalty'])
+                self.assertIsNone(self.model.captured_launch_kwargs)
+
+    def test_overflowing_json_repetition_penalty_returns_validation_error(self):
+        # Send the exponent verbatim so the server's JSON decoder sees it.
+        for literal in ('1e309', '-1e309'):
+            with self.subTest(literal=literal):
+                self.model.captured_launch_kwargs = None
+                response = self.client.post(
+                    '/v1/chat/completions',
+                    content='{"model":"qwen3.5","messages":"hello","repetition_penalty":' + literal + '}',
+                    headers={'Content-Type': 'application/json'})
+                self.assertEqual(response.status_code, 422, response.text)
+                self.assertEqual(response.json()['detail'][0]['loc'], ['body', 'repetition_penalty'])
+                self.assertIsNone(self.model.captured_launch_kwargs)
 
     def test_session_metadata_reaches_launch_without_leaking(self):
         for route, body in (

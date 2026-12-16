@@ -142,6 +142,7 @@ class ChatCompletionStreamResponseWithUsage(BaseModel):
 
 class FastLLmCompletion:
   chat_input_pool = None
+  _warned_additive_penalties = False
 
   def __init__(self,
                model_name,
@@ -3204,7 +3205,6 @@ class FastLLmCompletion:
       top_k = request.top_k if request.top_k is not None else default_gen['top_k']
       temperature = request.temperature if request.temperature is not None else default_gen['temperature']
       do_sample, top_p, top_k, temperature = self._normalize_sampling_args(top_p, top_k, temperature)
-      frequency_penalty = default_gen['repetition_penalty']
       max_length = request.max_tokens or -1
 
       # Claude Code sends effort through Anthropic output_config. Resolve it
@@ -3255,7 +3255,7 @@ class FastLLmCompletion:
           "top_p": top_p,
           "top_k": top_k,
           "temperature": temperature,
-          "repeat_penalty": frequency_penalty,
+          "repeat_penalty": default_gen['repetition_penalty'],
           "tools": model_tools,
           "one_by_one": True,
           "enable_thinking": enable_thinking,
@@ -3404,14 +3404,14 @@ class FastLLmCompletion:
       top_k = request.top_k if request.top_k is not None else default_gen['top_k']
       temperature = request.temperature if request.temperature is not None else default_gen['temperature']
       do_sample, top_p, top_k, temperature = self._normalize_sampling_args(top_p, top_k, temperature)
-      frequency_penalty = default_gen['repetition_penalty']
-      if request.frequency_penalty and request.frequency_penalty != 0.0:
-        frequency_penalty = request.frequency_penalty
+      # OpenAI frequency and presence penalties are additive. Using either
+      # as a repetition scale below 1 would reward previously seen tokens.
+      repeat_penalty = (request.repetition_penalty if request.repetition_penalty is not None
+                        else default_gen['repetition_penalty'])
 
       clover_options = None
-      if getattr(self.model, "config", {}).get("model_type") == "clover_moe":
+      if (getattr(self.model, "config", None) or {}).get("model_type") == "clover_moe":
           clover_options = dict(request.clover_options or {})
-          # OpenAI additive penalties are independent of repetition scaling.
           # An omitted field uses the checkpoint default; explicit zero disables it.
           for key in ("presence_penalty", "frequency_penalty"):
               value = getattr(request, key)
@@ -3419,12 +3419,15 @@ class FastLLmCompletion:
                   clover_options[key] = value
               else:
                   clover_options.setdefault(key, default_gen[key])
-          frequency_penalty = (request.repetition_penalty if request.repetition_penalty is not None
-                               else default_gen['repetition_penalty'])
           if request.do_sample is not None:
               do_sample = request.do_sample and request.temperature != 0
           elif not any(getattr(request, key) is not None for key in ("temperature", "top_p", "top_k")):
               do_sample = default_gen.get("do_sample", False)
+      elif (request.frequency_penalty or request.presence_penalty) and not self._warned_additive_penalties:
+          self._warned_additive_penalties = True
+          logging.warning(
+              "Ignoring frequency_penalty and presence_penalty for %s. "
+              "This model only supports multiplicative repetition_penalty.", self.model_name)
 
       max_length = request.max_tokens or -1
       min_length = request.min_tokens if request.min_tokens else 0
@@ -3499,7 +3502,7 @@ class FastLLmCompletion:
           "top_p": top_p,
           "top_k": top_k,
           "temperature": temperature,
-          "repeat_penalty": frequency_penalty,
+          "repeat_penalty": repeat_penalty,
           "tools": tools,
           "one_by_one": True,
           "enable_thinking": enable_thinking,

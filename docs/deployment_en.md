@@ -223,6 +223,10 @@ NVFP4 small-matrix decode tuning is enabled by default on SM75 devices with 68 S
 | `--hide_input` | Off | Hide request content from server logs |
 | `--startup-progress` | `off` | Set to `ndjson` to emit model-loading and readiness events to stderr |
 
+On `/v1/chat/completions`, use `repetition_penalty` for multiplicative scaling. Omit it or send `null` to keep the server default. Explicit values must remain positive and finite when converted to FP32. A value of `1` disables scaling, values above `1` discourage repetition, and values between `0` and `1` encourage it. With the OpenAI Python SDK, pass `extra_body={"repetition_penalty": 1.1}`.
+
+OpenAI's `frequency_penalty` and `presence_penalty` are independent additive penalties. Clover supports both. Other models ignore them, and the Python server logs a warning the first time it receives a nonzero value.
+
 Inspect the complete command-specific help:
 
 ~~~bash

@@ -238,6 +238,7 @@ class CloverSamplingAPITest(unittest.IsolatedAsyncioTestCase):
         for overrides, presence, frequency, repetition, sample in (
                 ({}, .9, 0., 1.05, False),
                 ({"presence_penalty": 0., "frequency_penalty": .4}, 0., .4, 1.05, False),
+                ({"presence_penalty": .2, "frequency_penalty": -.5, "repetition_penalty": 1.2}, .2, -.5, 1.2, False),
                 ({"repetition_penalty": 1.2, "temperature": 1.0}, .9, 0., 1.2, True),
                 ({"temperature": 0., "do_sample": True}, .9, 0., 1.05, False)):
             with self.subTest(overrides=overrides):

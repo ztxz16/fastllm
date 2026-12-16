@@ -227,6 +227,10 @@ NVFP4 小矩阵解码默认在 SM75、68 个 SM 的设备（如 RTX 2080 Ti）�
 | `--hide_input` | 关闭 | 不在服务日志中显示请求内容 |
 | `--startup-progress` | `off` | 设置为 `ndjson` 时向 stderr 输出模型加载与就绪事件 |
 
+`/v1/chat/completions` 使用 `repetition_penalty` 设置乘性重复惩罚。省略或传 `null` 时沿用服务端默认值。显式传入的数值转为 FP32 后必须仍是有限正数。传 `1` 关闭缩放，大于 `1` 抑制重复，介于 `0` 和 `1` 之间会鼓励重复。使用 OpenAI Python SDK 时可传 `extra_body={"repetition_penalty": 1.1}`。
+
+OpenAI 的 `frequency_penalty` 和 `presence_penalty` 是独立的加性惩罚。Clover 原生支持这两个字段。其他模型会忽略它们，首次收到非零值时 Python 服务会记录警告。
+
 查看完整参数：
 
 ~~~bash

@@ -7,6 +7,13 @@ from tools.ftllm_agent_runtime.src.ftllm_agent_runtime.runtime import PiAgentRun
 
 
 class ModelReasoningTest(unittest.TestCase):
+    def test_repetition_penalty_uses_the_native_field(self):
+        client = OpenAIModelClient('http://localhost:1/v1', 'alias')
+        for stream in (False, True):
+            payload = client._payload([], 32, 1, 1, 1, 1.15, 'default', stream)
+            self.assertEqual(payload['repetition_penalty'], 1.15)
+            self.assertNotIn('frequency_penalty', payload)
+
     def test_model_alias_uses_api_metadata_and_sends_exact_effort(self):
         client = OpenAIModelClient('http://localhost:1/v1', 'custom-alias')
         for efforts, default in ((['none', 'low', 'high', 'max'], 'high'),

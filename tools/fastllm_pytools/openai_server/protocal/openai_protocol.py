@@ -1,12 +1,14 @@
 # Adapted from
 # https://github.com/lm-sys/FastChat/blob/v0.2.36/fastchat/protocol/openai_api_protocol.py
+from ctypes import c_float
 from typing import Literal, Optional, List, Dict, Any, Union
 
+import math
 import time
 import uuid
 
 import shortuuid
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class ErrorResponse(BaseModel):
@@ -101,7 +103,7 @@ class ChatCompletionRequest(BaseModel):
     stream: Optional[bool] = False
     presence_penalty: Optional[float] = 0.0
     frequency_penalty: Optional[float] = 0.0
-    repetition_penalty: Optional[float] = None
+    repetition_penalty: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
     do_sample: Optional[bool] = None
     clover_options: Optional[Dict[str, Any]] = None
     user: Optional[str] = None
@@ -121,6 +123,23 @@ class ChatCompletionRequest(BaseModel):
     ], int]] = None
     chat_template_kwargs: Optional[Dict[str, Any]] = None
     response_format: Optional[Dict[str, Any]] = None
+
+    @field_validator("repetition_penalty", mode="before")
+    @classmethod
+    def normalize_nonfinite_penalty(cls, value):
+        # JSON exponents like 1e309 decode to inf. FastAPI echoes invalid input
+        # in the 422 response, so let allow_inf_nan reject a serializable string.
+        return str(value) if isinstance(value, float) and not math.isfinite(value) else value
+
+    @field_validator("repetition_penalty")
+    @classmethod
+    def validate_repetition_penalty(cls, value):
+        if value is not None:
+            # Match the conversion at the native generation boundary.
+            native = c_float(value).value
+            if native <= 0 or not math.isfinite(native):
+                raise ValueError("repetition_penalty must remain positive and finite in FP32")
+        return value
 
     @model_validator(mode="after")
     def normalize_completion_token_limit(self):

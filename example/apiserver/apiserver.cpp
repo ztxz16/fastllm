@@ -100,6 +100,7 @@ using socket_t = int;
 #include <cassert>
 #include <cctype>
 #include <climits>
+#include <cmath>
 #include <condition_variable>
 #include <cstring>
 #include <errno.h>
@@ -393,6 +394,21 @@ struct WorkQueue {
 
             close(node->client);
         } else if ((req->route == "/v1/chat/completions" || req->route == "/v1/chat/completions/") && req->method == "POST") {
+            // OpenAI frequency and presence penalties are additive. Only the
+            // explicit repetition scale belongs in GenerationConfig.
+            fastllm::GenerationConfig config;
+            const auto &penalty = node->config["repetition_penalty"];
+            if (!penalty.is_null()) {
+                config.repeat_penalty = static_cast<float>(penalty.number_value());
+                if (!penalty.is_number() || !std::isfinite(config.repeat_penalty) || config.repeat_penalty <= 0) {
+                    const char error[] = "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n"
+                                         "Connection: close\r\n\r\n"
+                                         R"({"error":{"message":"repetition_penalty must be a positive finite number"}})";
+                    write(node->client, error, sizeof(error) - 1);
+                    close(node->client);
+                    return;
+                }
+            }
             std::string message = "";
             message += "HTTP/1.1 200 OK\r\n";
             message += "Content-Type:application/json\r\n";
@@ -444,11 +460,7 @@ struct WorkQueue {
                 tokens.push_back(((float *) inputs.cpuData)[i]);
             }
 
-            fastllm::GenerationConfig config;
             config.output_token_limit = !node->config["max_tokens"].is_number() ? 256 : node->config["max_tokens"].int_value();
-            if (node->config["frequency_penalty"].is_number()) {
-                config.repeat_penalty = node->config["frequency_penalty"].number_value();
-            }
             if (node->config["temperature"].is_number()) {
                 config.temperature = node->config["temperature"].number_value();
             }

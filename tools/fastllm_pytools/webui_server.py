@@ -484,7 +484,7 @@ class OpenAIModelClient:
             "temperature": float(temperature),
             "top_p": float(top_p),
             "top_k": int(top_k),
-            "frequency_penalty": float(repeat_penalty),
+            "repetition_penalty": float(repeat_penalty),
         }
         payload.update(self._thinking_args(thinking_level))
         return payload
