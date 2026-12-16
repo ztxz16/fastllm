@@ -1194,7 +1194,7 @@ class AutoConfigTest(unittest.TestCase):
         one = self.args(*options, '--device', 'cuda:0')
         one.cache_history = 'true'  # MoE default, never requested by the user.
         single = self.resolve(one)
-        self.assertEqual((one.moe_device, one.cache_history, one.prefix_cache), ('numa', 'false', 'false'))
+        self.assertEqual((one.moe_device, one.cache_history, one.prefix_cache), ('numa', 'false', ''))
         self.assertLess(single['resident_layers'], self.g.layers)
         two = self.args(*options)
         dual = self.resolve(two)
@@ -1220,7 +1220,11 @@ class AutoConfigTest(unittest.TestCase):
         a = self.args(*options)
         plan = self.resolve(a)
         self.assertEqual((plan['mode'], plan['resident_layers'], a.max_batch), ('tp', 4, 4))
-        self.assertEqual((a.max_context_length, a.tokens), (262144, 524288))
+        self.assertEqual((a.max_context_length, a.tokens), (262144, 393216))
+        # With no private forks to budget, the old shared capacity remains available.
+        uncached = self.args(*options, '--prefix_cache', 'false')
+        self.resolve(uncached)
+        self.assertEqual((uncached.max_context_length, uncached.tokens), (262144, 524288))
         self.assertEqual(json.loads(a.kvmem)['max_tokens'], a.max_context_length)
         self.g.context = 1048576
         b = self.args(*options)
@@ -1343,7 +1347,12 @@ class AutoConfigTest(unittest.TestCase):
 
     def test_kvmem_tp_limits_growth_by_host_ram_and_keeps_fp4_accounting(self):
         options = self.kvmem_tp_fixture() + ('--tp', '2', '--max_batch', '4')
-        for flag, value in [('--auto_host_memory_limit', '10g'), ('--kv_cache_dtype', 'fp4')]:
+        # The four live requests fit in 10 GiB, but isolated prefix snapshots need more RAM.
+        with self.assertRaisesRegex(ValueError, 'host RAM'):
+            self.resolve(self.args(*options, '--auto_host_memory_limit', '10g'))
+        no_prefix = self.resolve(self.args(*options, '--auto_host_memory_limit', '10g', '--prefix_cache', 'false'))
+        self.assertLessEqual(no_prefix['host_estimated_bytes'], no_prefix['host_budget_bytes'])
+        for flag, value in [('--auto_host_memory_limit', '11g'), ('--kv_cache_dtype', 'fp4')]:
             a = self.args(*options, flag, value)
             plan = self.resolve(a)
             self.assertEqual((a.max_batch, plan['resident_layers'], a.chunked_prefill_size), (4, 4, 1024))
@@ -1364,7 +1373,7 @@ class AutoConfigTest(unittest.TestCase):
 
     def test_explicit_kvmem_rejects_conflicts_and_keeps_limits(self):
         self.streaming_fixture()
-        for invalid in (('--prefix_cache', 'true'), ('--cache_history', 'true'),
+        for invalid in (('--prefix_cache', 'false', '--cache_history', 'true'),
                         ('--tokens', '2048'), ('--kv_cache_limit', '1g'),
                         ('--kvmem', '4097'), ('--kvmem', '{"resident_tokens":4096,"host_mib":64}')):
             a = self.args('--kvmem', '4096', *invalid)
@@ -1380,6 +1389,30 @@ class AutoConfigTest(unittest.TestCase):
         self.ram['available'] = GiB
         with self.assertRaises(ValueError):
             self.resolve(self.args('--kvmem', '4096'))
+
+    def test_kvmem_native_prefix_cache(self):
+        self.streaming_fixture()
+        budgets = {}
+        for options, prefix in [((), ''), (('--prefix_cache', 'true'), 'true'),
+                                (('--prefix_cache', 'false'), 'false'), (('--cache_history', 'true'), 'true')]:
+            with self.subTest(options=options):
+                args = self.args('--kvmem', '4096', '--max_batch', '2', '--max_context_length', '8192',
+                                 '--tokens', '16384', *options)
+                result = self.resolve(args)
+                budgets[options] = result['host_estimated_bytes']
+                self.assertEqual((args.prefix_cache, args.cache_history), (prefix, 'false'))
+        self.assertEqual(budgets[()], budgets[('--prefix_cache', 'true')])
+        self.assertEqual(budgets[()], budgets[('--cache_history', 'true')])
+        self.assertGreater(budgets[()], budgets[('--prefix_cache', 'false')])
+
+    def test_kvmem_prefix_budget_respects_runtime_limits(self):
+        args = self.args()
+        with patch.dict(os.environ, {'FASTLLM_PREFIX_CACHE': '0', 'FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_MB': '4'}):
+            self.assertEqual(memory._qwen_kvmem_prefix_bytes(args, 2, 8192, 1024), 0)
+            args.prefix_cache = 'true'
+            self.assertEqual(memory._qwen_kvmem_prefix_bytes(args, 1, 8192, 1024), 0)
+            self.assertEqual(memory._qwen_kvmem_prefix_bytes(args, 2, 8192, 1024), 8 * memory.MiB)
+            self.assertEqual(memory._qwen_kvmem_prefix_bytes(args, 2, 1024, 1024), 5 * memory.MiB)
 
     def test_default_reuse_is_not_disabled_to_fit_memory(self):
         self.streaming_fixture()

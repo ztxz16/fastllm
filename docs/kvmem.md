@@ -14,7 +14,11 @@ Qwen3/3.5 的数字简写会先留出 sink、最近上下文、prefill 和一个
 
 ## Qwen4 QSA
 
-Qwen4 全 GPU 专家和混推均可使用原生 QSA 选页，支持 FP16 激活搭配 FP16、FP8 E4M3 或分块缩放 FP4 E2M1 KV。主存保存完整 K/V，GPU 每层保留 `resident_tokens` 个热 token（4 的倍数）。冷页、热槽和 prefill 共用的一层临时 KV 均采用所选精度。启用 KVMem 时关闭跨请求前缀复用。
+Qwen4 全 GPU 专家和混推均可使用原生 QSA 选页，支持 FP16 激活搭配 FP16、FP8 E4M3 或分块缩放 FP4 E2M1 KV。主存保存完整 K/V，GPU 每层保留 `resident_tokens` 个热 token（4 的倍数）。冷页、热槽和 prefill 共用的一层临时 KV 均采用所选精度。
+
+Qwen4 文本请求默认复用跨请求前缀。相同提示词通常保留最后一个 token 重新计算 logits。MTP 同时恢复草稿 KV 和推测状态。TP 要求所有 rank 在同一位置命中。可用 `--prefix_cache false` 关闭。
+
+单并发直接复用 KV 和 QSA 索引。切换到无关请求或从较早位置分叉后，被覆盖的后缀不能复用。多并发使用只读主存快照，每个命中的请求单独恢复可写存储。快照额外占用主存，受已有快照预算限制，默认各卡合计 4 GiB。超出预算的检查点会跳过，后续请求使用较短的可用前缀或重新计算。
 
 Qwen4 可直接用 `--auto --kvmem 4096`。规划器固定每请求每层的热缓存额度，自动选择设备、专家放置、并发和 chunk。省略 `--draft` 即可使用无外部草稿的配置。需要自定义 `host_mib` 等 JSON 参数时使用手动配置。
 

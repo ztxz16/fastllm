@@ -306,12 +306,14 @@ def _requested_qsa_pool(args, model):
         raise ValueError("Qwen4 --kvmem must be a positive multiple of 4")
     if not model.streamed_kv or args.atype != "float16" or _fastllm_env_flag_enabled("FASTLLM_SKIP_WARMUP"):
         raise ValueError("Qwen4 --kvmem requires supported QSA geometry, FP16 compute and warmup")
-    if any(_arg_enabled(getattr(args, k)) for k in ("prefix_cache", "cache_history")
-           if k in getattr(args, "_auto_explicit", ())):
-        raise ValueError("Qwen4 --kvmem cannot reuse a prefix or history across requests")
+    # Qwen4 owns its recurrent checkpoints. Never enable the generic chat cache.
+    if "cache_history" in getattr(args, "_auto_explicit", ()) and _arg_enabled(args.cache_history):
+        if "prefix_cache" in args._auto_explicit and not _arg_enabled(args.prefix_cache):
+            raise ValueError("Qwen4 --kvmem history reuse requires --prefix_cache true")
+        args.prefix_cache = "true"
     if not resident <= args.max_context_length <= args.tokens <= args.max_context_length * args.max_batch:
         raise ValueError("Qwen4 --kvmem requires resident <= context <= tokens <= context * max_batch")
-    args.prefix_cache = args.cache_history = "false"
+    args.cache_history = "false"
     return resident
 
 
@@ -360,8 +362,7 @@ def kv_residencies(args, model):
             not args.max_context_length <= args.tokens <= args.max_context_length * args.max_batch or
             _fastllm_env_flag_enabled("FASTLLM_SKIP_WARMUP")):
         return [0]
-    # KVMem cannot preserve prefix/history reuse. Keep reuse enabled by
-    # default; only consider streaming when both caches are explicitly off.
+    # Preserve the placement policy for callers who did not request KVMem.
     prefix = args.prefix_cache or os.environ.get("FASTLLM_PREFIX_CACHE", "")
     history = args.cache_history
     if any(str(v).lower() not in ("false", "0", "off") for v in (prefix, history)):
@@ -1078,7 +1079,7 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
                                   max_context_length=prepared.max_context_length, tokens=prepared.tokens)
                     score = latency_score(result, model, costs, prepared, mode, mapping, info, peers)
                     if kv_resident:
-                        notes.append("Exact QSA KV streaming leaves GPU memory for experts; prefix/history reuse disabled")
+                        notes.append("Exact QSA KV streaming leaves GPU memory for experts")
                     if notes:
                         result["notes"] = notes
                     roomy = model.family == "qwen4" and full_kv_has_expert_room(

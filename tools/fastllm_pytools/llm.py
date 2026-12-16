@@ -3834,7 +3834,9 @@ class model:
         each request and --tokens bounds their combined KV reservation (default:
         max_batch * max_tokens). host_mib must cover the pool and per-slot
         padding. Allow extra host memory for the uncompressed QSA index mirror.
-        Cross-request prefix reuse is disabled. MiMo/Naive N0.5 supports CUDA TP with an explicit
+        Qwen4 supports native prefix checkpoints. One lane rewinds in place.
+        Concurrent lanes need extra host memory for private checkpoint copies.
+        MiMo/Naive N0.5 supports CUDA TP with an explicit
         max_batch set before KVMem, BF16/FP8 KV and CUDA Graph. Its Indexer stays
         on GPU and preserves exact TopK; prefill stages one layer at a time.
         MiMo KVMem supports DSpark, shared paged prefixes and GPU SWA/draft checkpoints.

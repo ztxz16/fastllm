@@ -1626,6 +1626,22 @@ def _qwen_paged_tp_kv(model, tokens, page, batch, speculative, shards):
             for kv, raw in zip(model.kv, model.streamed_kv)]
 
 
+def _qwen_kvmem_prefix_bytes(args, batch, context, row_bytes):
+    """One lane rewinds its own storage. Concurrent requests fork from host copies."""
+    prefix = getattr(args, "prefix_cache", "") or os.environ.get("FASTLLM_PREFIX_CACHE", "")
+    if batch <= 1 or str(prefix) in ("0", "false", "FALSE", "off", "OFF"):
+        return 0
+    # Match Qwen4PrefixSnapshotByteLimit, summed over the attention ranks.
+    try:
+        limit = max(1, int(os.environ.get("FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_MB", 4096))) * MiB
+    except ValueError:
+        limit = 4096 * MiB
+    # Prompt and output boundaries per lane, plus one incoming checkpoint
+    # while replacement candidates are still live.
+    record = min(limit, context * row_bytes)
+    return min(limit, 2 * batch * record) + record
+
+
 def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_gpu=False,
          kv_resident=0, explicit_kvmem=False, per_device_cache=False, implicit_embedding_bytes=0,
          hybrid_cpu_embedding=False, disk_experts=False):
@@ -1678,6 +1694,8 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
         # ReserveForPrefill rounds each request to 4096 rows.
         mirror_rows = (tokens + batch * (speculative + 4095)) // 4096 * 4096
         mirror_bytes = mirror_rows * mirror_row_bytes
+        prefix_row_bytes = (target_bytes + layer_bytes) * head_copies + mirror_row_bytes + ranks * sum(index_sizes)
+        prefix_bytes = _qwen_kvmem_prefix_bytes(args, batch, context, prefix_row_bytes)
         # Long requests can spill the FP32 index to host for every KV dtype.
         # The optional GPU allocation is checked against free VRAM at runtime.
         index_rows = logical
@@ -1758,7 +1776,7 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
         decode_rows = batch * max(speculative + 1, model.dspark_block_size)
         rows = max(prefill_rows, decode_rows)
         if streaming:
-            host_kv = kv_host_bytes + mirror_bytes
+            host_kv = kv_host_bytes + mirror_bytes + prefix_bytes
         elif paged_tp_kv is not None:
             # Prefix snapshots share serving pages. Bound only the warmup
             # mirror, including ReserveForPrefill's 8192-row growth allowance.
