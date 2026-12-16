@@ -252,6 +252,7 @@ struct Qwen4ExpModel::BatchedRequest {
     std::vector<int> tokens, positions, output, verified;
     std::vector<unsigned char> accepted;
     bool verify = false;
+    bool outputEnd = false;
     bool overlapDraft = false;
     int resultIndex = 0;
 
@@ -3348,6 +3349,13 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             window->ObservePrefix(r->state->mtpState->draftPeaks, int(accepted.size()), int(n));
         }
     }
+    auto commitDFlash = [&](BatchedRequest &r) {
+        const int committed = int(r.output.size());
+        FinishTargetVerification(r.input, r.position, r.tokens, committed, *r.cache, *r.state, false);
+        r.tokens = r.output;
+        r.positions.resize(committed);
+        r.state->mtpState->pendingOutputTokens.assign(r.output.begin() + 1, r.output.end());
+    };
     bool anyAsyncDFlash = false;
 #ifdef USE_CUDA
     bool ranBatchedDFlash = false;
@@ -3417,19 +3425,11 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             for (auto *rp : verifyReqs) {
                 auto &r = *rp;
                 auto &mtp = *r.state->mtpState;
-                int accepted = 0;
-                AssertInFastLLM(r.config->IsSimpleGreedy() || r.accepted.size() == mtp.proposals.size(),
-                    "Qwen4 TP batched verifier returned an invalid acceptance shape.");
-                while (accepted < (int)mtp.proposals.size() &&
-                    (r.config->IsSimpleGreedy() ? r.verified[accepted] == mtp.proposals[accepted]
-                                               : r.accepted[accepted] != 0)) ++accepted;
-                const int committed = accepted + 1;
-                r.output.assign(mtp.proposals.begin(), mtp.proposals.begin() + accepted);
-                r.output.push_back(r.verified[accepted]);
+                r.outputEnd = FinishVerifiedOutput(*r.config, mtp, r.verified, r.accepted, r.output);
                 if (!mtp.targetCheckpoint.transfer) {
                     mtp.targetCheckpoint.transfer.reset(new Qwen4RuntimeTensorTransfer());
                 }
-                verifyCommitted.push_back(committed);
+                verifyCommitted.push_back(int(r.output.size()));
                 verifyAnchors.push_back(r.output.back());
                 verifyConfigs.push_back(r.config);
                 if (threadTpRank == 0 && dflash) {
@@ -3499,32 +3499,17 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
                     FastllmCudaSetDevice(peerDev);
                     FastllmCudaCurrentThreadStreamWaitEvent(l0Ev);
                 }
-                for (size_t k = 0; k < verifyReqs.size(); ++k) {
-                    auto &r = *verifyReqs[k];
-                    auto &mtp = *r.state->mtpState;
-                    if (l0Ev && mtp.targetCheckpoint.transfer) {
-                        mtp.targetCheckpoint.transfer->AddStreamWaitEvent(peerDev, l0Ev);
-                    }
-                    const int committed = verifyCommitted[k];
-                    FinishTargetVerification(r.input, r.position, r.tokens, committed, *r.cache, *r.state, false);
-                    r.tokens = r.output;
-                    r.positions.resize(committed);
-                    mtp.pendingOutputTokens.assign(r.output.begin() + 1, r.output.end());
+                for (auto *r : verifyReqs) {
+                    auto &transfer = r->state->mtpState->targetCheckpoint.transfer;
+                    if (l0Ev && transfer) transfer->AddStreamWaitEvent(peerDev, l0Ev);
+                    commitDFlash(*r);
                 }
                 finishedVerifyEarly = true;
             }
             qwen4DeferredPleCommit.Flush();
             while (!storage.owned.empty()) storage.owned.pop_back();
             if (!finishedVerifyEarly) {
-                for (size_t k = 0; k < verifyReqs.size(); ++k) {
-                    auto &r = *verifyReqs[k];
-                    auto &mtp = *r.state->mtpState;
-                    const int committed = verifyCommitted[k];
-                    FinishTargetVerification(r.input, r.position, r.tokens, committed, *r.cache, *r.state, false);
-                    r.tokens = r.output;
-                    r.positions.resize(committed);
-                    mtp.pendingOutputTokens.assign(r.output.begin() + 1, r.output.end());
-                }
+                for (auto *r : verifyReqs) commitDFlash(*r);
             }
             bool nextSplitPeerDraftReady = tp.sharedSplitPeerDraftReady;
             if (threadTpRank == 0 && dflash) {
@@ -3653,21 +3638,13 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             for (auto *rp : verifyReqs) {
                 auto &r = *rp;
                 auto &mtp = *r.state->mtpState;
-                int accepted = 0;
-                AssertInFastLLM(r.config->IsSimpleGreedy() || r.accepted.size() == mtp.proposals.size(),
-                    "Qwen4 batched verifier returned an invalid acceptance shape.");
-                while (accepted < (int)mtp.proposals.size() &&
-                    (r.config->IsSimpleGreedy() ? r.verified[accepted] == mtp.proposals[accepted]
-                                               : r.accepted[accepted] != 0)) ++accepted;
-                const int committed = accepted + 1;
-                r.output.assign(mtp.proposals.begin(), mtp.proposals.begin() + accepted);
-                r.output.push_back(r.verified[accepted]);
+                r.outputEnd = FinishVerifiedOutput(*r.config, mtp, r.verified, r.accepted, r.output);
                 if (!mtp.targetCheckpoint.transfer) {
                     mtp.targetCheckpoint.transfer.reset(new Qwen4RuntimeTensorTransfer());
                 }
                 mtp.targetCheckpoint.transfer->MarkVerifyReady(commonDev);
                 verifySessions.push_back(mtp.dflashSession.get());
-                verifyCommitted.push_back(committed);
+                verifyCommitted.push_back(int(r.output.size()));
                 verifyAnchors.push_back(r.output.back());
                 verifyConfigs.push_back(r.config);
             }
@@ -3682,15 +3659,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             auto batchProposals = dflash->DraftBatch(*this, dflashDev, verifySessions, verifyAnchors, verifyConfigs, &asyncDraft);
             // 3. Submit all requests' target commits/linear updates onto side streams (waiting
             //    only on verifyReady) while the batched Draft CUDA graph executes on GPU.
-            for (size_t k = 0; k < verifyReqs.size(); ++k) {
-                auto &r = *verifyReqs[k];
-                auto &mtp = *r.state->mtpState;
-                const int committed = verifyCommitted[k];
-                FinishTargetVerification(r.input, r.position, r.tokens, committed, *r.cache, *r.state, false);
-                r.tokens = r.output;
-                r.positions.resize(committed);
-                mtp.pendingOutputTokens.assign(r.output.begin() + 1, r.output.end());
-            }
+            for (auto *r : verifyReqs) commitDFlash(*r);
             // 4. Leave batched Draft in flight asynchronously when next verify can
             //    read proposal tokens directly on GPU, overlapping all CPU scheduler
             //    + PrepareBatchGraph work behind DraftGraph!
@@ -3771,15 +3740,8 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             dflash->ClearPendingProposal(*mtp.dflashSession);
         }
 #endif
-        int accepted = 0;
-        AssertInFastLLM(r.config->IsSimpleGreedy() || r.accepted.size() == mtp.proposals.size(),
-            "Qwen4 batched verifier returned an invalid acceptance shape.");
-        while (accepted < (int)mtp.proposals.size() &&
-            (r.config->IsSimpleGreedy() ? r.verified[accepted] == mtp.proposals[accepted]
-                                       : r.accepted[accepted] != 0)) ++accepted;
-        const int committed = accepted + 1;
-        r.output.assign(mtp.proposals.begin(), mtp.proposals.begin() + accepted);
-        r.output.push_back(r.verified[accepted]);
+        r.outputEnd = FinishVerifiedOutput(*r.config, mtp, r.verified, r.accepted, r.output);
+        const int committed = int(r.output.size());
         if (dflash) {
             bool allowAsyncDraft = false;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
@@ -3798,10 +3760,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             mtp.targetCheckpoint.transfer->MarkVerifyReady(FastllmCudaGetDevice());
 #endif
             mtp.proposals = dflash->Advance(*this, *mtp.dflashSession, committed, r.output.back(), *r.config, allowAsyncDraft);
-            FinishTargetVerification(r.input, r.position, r.tokens, committed, *r.cache, *r.state, false);
-            r.tokens = r.output;
-            r.positions.resize(committed);
-            mtp.pendingOutputTokens.assign(r.output.begin() + 1, r.output.end());
+            commitDFlash(r);
 #if defined(USE_CUDA) && !defined(USE_ROCM)
             const auto pv = dflash->PendingProposal(*mtp.dflashSession);
             if (pv.pending && pv.slots > 0) {
@@ -3812,10 +3771,15 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             }
 #endif
         } else {
+            const int length = mtp.targetCheckpoint.keyLengths[kvCacheId] + committed;
+            const bool due = r.outputEnd || (r.config->causalServingCache &&
+                length - r.state->lastPrefixSnapshotLen >= RecurrentPrefixInterval(GetPageLen()) && CanRecordPrefixSnapshot());
+            // Only a common boundary can change the TP draft collective sequence.
+            const bool save = ThreadTpAllTrue(due);
 #if defined(USE_CUDA) && !defined(USE_ROCM)
             // The native draft owns independent KV. Submit it from the accepted
             // hidden rows while the CPU restores the target checkpoint.
-            const bool overlap = requests.size() == 1 && threadTpOwner && threadTpOwner->peerMtp &&
+            const bool overlap = !save && requests.size() == 1 && threadTpOwner && threadTpOwner->peerMtp &&
                 !r.config->IsSimpleGreedy() && minP == 0.f && !window && Qwen4MtpDraftsPerStep() >= 3 &&
                 UsesNativeMtpServingGraphs() && GetFastllmEnv().cudaGraph &&
                 ThreadTpAllTrue(r.hidden.cudaDataBorrowed && executionMode == ExecutionMode::Gpu &&
@@ -3836,7 +3800,14 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             }
 #endif
             FinishTargetVerification(r.input, r.position, r.tokens, committed, *r.cache, *r.state, false);
+            r.tokens = r.output;
+            r.positions.resize(committed);
+            if (save) {
+                r.hidden.Resize({1, committed, r.hidden.dims.back()});
+                RecordMtpBoundary(*r.cache, *r.state, *r.config, r.hidden, r.tokens, r.positions, r.outputEnd);
+            }
             mtp.pendingOutputTokens.assign(r.output.begin() + 1, r.output.end());
+            if (save && r.outputEnd) continue;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
             if (overlap) {
                 auto &slot = threadTpOwner->pendingDraft.slots[threadTpRank];
@@ -3852,9 +3823,13 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
                 Split(r.hidden, 1, 0, committed, prefix);
                 r.hidden.CopyFrom(prefix);
             }
-            r.tokens = r.output;
-            r.positions.resize(committed);
             drafts.push_back(&r);
+        }
+    }
+    if (blockDraft) {
+        for (auto *r : requests) {
+            if (r->verify)
+                MaybeRecordPrefixSnapshot(*r->cache, *r->state, r->config->input_token_length, r->outputEnd);
         }
     }
     bool batchDraft = !threadTpOwner;

@@ -8712,37 +8712,66 @@ namespace fastllm {
         return promptLength > 0 && (length == promptLength - 1 || length == promptLength);
     }
 
+    // A length-L target has not consumed the token sampled from its last row.
+    // Stop there even when verification accepted more rows in the same round.
+    bool Qwen4ExpModel::IsDecodeEnd(const GenerationConfig &config, int length, int token) const {
+        return token == eos_token_id || eos_token_ids.count(token) || config.stop_token_ids.count(token) ||
+            (config.output_token_limit > 0 && length - config.input_token_length + 1 >= config.output_token_limit) ||
+            (max_positions > 0 && length >= max_positions - 1);
+    }
+
+    bool Qwen4ExpModel::CanRecordPrefixSnapshot() const {
+        return !kvMemConfig.enabled && !autoWarmupRunning.load() &&
+            !(servingCache && servingCache->preCapturingRows) && PrefixCacheEnabled();
+    }
+
+    bool Qwen4ExpModel::FinishVerifiedOutput(const GenerationConfig &config, const MtpRuntimeState &mtp,
+            const std::vector<int> &verified, const std::vector<unsigned char> &accepted,
+            std::vector<int> &output, AdaptiveDraftWindow *window) const {
+        const auto &draft = mtp.proposals;
+        const bool greedy = config.IsSimpleGreedy();
+        AssertInFastLLM(verified.size() == draft.size() + 1 && (greedy || accepted.size() == draft.size()),
+                        "Qwen4-Exp verifier returned an invalid shape.");
+        size_t n = 0;
+        while (n < draft.size() && (greedy ? verified[n] == draft[n] : accepted[n] != 0)) ++n;
+        if (window) window->ObservePrefix(mtp.draftPeaks, int(draft.size()), int(n));
+        output.assign(draft.begin(), draft.begin() + n);
+        output.push_back(verified[n]);
+
+        if (!config.causalServingCache || config.input_token_length <= 0 || !CanRecordPrefixSnapshot()) return false;
+        const int previous = mtp.targetCheckpoint.keyLengths[kvCacheId];
+        for (size_t i = 0; i < output.size(); ++i) {
+            if (IsDecodeEnd(config, previous + int(i) + 1, output[i])) {
+                output.resize(i + 1);
+                return true;
+            }
+        }
+        return false;
+    }
+
     bool Qwen4ExpModel::ShouldRecordPrefixSnapshot(
             const std::vector<std::pair<Data, Data>> &pastKeyValues,
-            const RequestState &state, int &cachedLen, int promptLength) const {
-        if (kvMemConfig.enabled || (state.hasMultimodalInput && state.prefixImages.empty()) || autoWarmupRunning.load() ||
-            (servingCache && servingCache->preCapturingRows) || !PrefixCacheEnabled() ||
-            (int)pastKeyValues.size() < this->block_cnt) {
-            return false;
-        }
+            const RequestState &state, int &cachedLen, int promptLength, bool outputEnd) const {
+        cachedLen = int(state.processedTokens.size());
+        if (cachedLen <= 0 || cachedLen < state.mediaEnd || (state.hasMultimodalInput && state.prefixImages.empty()) ||
+            (int)pastKeyValues.size() < block_cnt || !CanRecordPrefixSnapshot()) return false;
+        const int delta = cachedLen - state.lastPrefixSnapshotLen;
+        if (delta == 1 && cachedLen == promptLength && state.prefixPromptLength == promptLength) return false;
+        if (delta < RecurrentPrefixInterval(GetPageLen()) &&
+            !(delta > 0 && (outputEnd || Qwen4PromptEndpoint(cachedLen, promptLength))) &&
+            !(state.hasMultimodalInput && !state.lastPrefixSnapshotLen)) return false;
 
-        cachedLen = 0;
-        for (int layer = 0; layer < this->block_cnt; layer++) {
-            if (this->IsLinearAttentionLayer(layer)) {
-                continue;
-            }
+        // Check the actual KV lengths only at a candidate boundary.
+        bool hasAttention = false;
+        for (int layer = 0; layer < block_cnt; ++layer) {
+            if (IsLinearAttentionLayer(layer)) continue;
+            hasAttention = true;
             const Data &key = pastKeyValues[layer].first;
             const Data &value = pastKeyValues[layer].second;
             if (key.dims.size() < 2 || value.dims.size() < 2 ||
-                key.dims[1] <= 0 || key.dims[1] != value.dims[1] ||
-                (cachedLen > 0 && cachedLen != key.dims[1])) {
-                return false;
-            }
-            cachedLen = key.dims[1];
+                key.dims[1] != cachedLen || value.dims[1] != cachedLen) return false;
         }
-        if (cachedLen == promptLength && state.prefixPromptLength == promptLength &&
-            state.lastPrefixSnapshotLen == cachedLen - 1) return false;
-        const int interval = RecurrentPrefixInterval(GetPageLen());
-        return cachedLen > 0 && cachedLen >= state.mediaEnd &&
-            cachedLen == (int)state.processedTokens.size() &&
-            (cachedLen - state.lastPrefixSnapshotLen >= interval ||
-             (Qwen4PromptEndpoint(cachedLen, promptLength) && cachedLen > state.lastPrefixSnapshotLen) ||
-             (state.hasMultimodalInput && !state.lastPrefixSnapshotLen));
+        return hasAttention;
     }
 
     Qwen4ExpModel::PrefixSnapshot::Priority
@@ -8935,17 +8964,18 @@ namespace fastllm {
 #endif
 
     void Qwen4ExpModel::MaybeRecordPrefixSnapshot(
-            const std::vector<std::pair<Data, Data>> &pastKeyValues,
-            RequestState &state, int promptLength) {
+            std::vector<std::pair<Data, Data>> &pastKeyValues,
+            RequestState &state, int promptLength, bool outputEnd) {
         int cachedLen = 0;
         if (!ShouldRecordPrefixSnapshot(
-                pastKeyValues, state, cachedLen, promptLength)) {
+                pastKeyValues, state, cachedLen, promptLength, outputEnd)) {
             return;
         }
 #ifdef USE_CUDA
-        if (state.deferredLinearCommitted > 0) {
-            FlushDeferredLinearCommit(state, const_cast<std::vector<std::pair<Data, Data>> &>(pastKeyValues));
-        }
+        // The verifier can publish the accepted GDN state on its transfer stream.
+        if (state.mtpState && state.mtpState->targetCheckpoint.transfer)
+            state.mtpState->targetCheckpoint.transfer->Synchronize();
+        FlushDeferredLinearCommit(state, pastKeyValues);
 #endif
 
         {
@@ -9048,7 +9078,7 @@ namespace fastllm {
         }
 
         uint64_t stateBytes =
-            ((uint64_t)state.processedTokens.size() + cachedLen) * sizeof(int) +
+            (uint64_t)cachedLen * sizeof(int) +
             (uint64_t)state.convHistory.size() * sizeof(float);
         stateBytes += Qwen4FloatVectorMapBytes(state.indexerRawKeys) +
             Qwen4FloatVectorMapBytes(state.indexerPositions) + Qwen4FloatVectorMapBytes(state.indexerBlockKeys);
@@ -9112,28 +9142,29 @@ namespace fastllm {
         snapshot->tensorBytes = tensorBytes;
         snapshot->stateBytes = stateBytes;
         snapshot->tokens = state.processedTokens;
-        snapshot->state = state;
-        // Upload buffers belong to the active request, including across prefix restores.
-        snapshot->state.pleStaging.reset();
-        snapshot->state.pleRawFp8Staging.reset();
-        snapshot->state.prefixSessionKey.clear();
+        // Save only resumable state. Graph scratch, prefetch tickets and staging
+        // buffers belong to the live request. The token vector lives in the key.
+        auto &saved = snapshot->state;
+        saved.causalServingCache = state.causalServingCache;
+        saved.servingCache = state.servingCache;
+        saved.previousToken1 = state.previousToken1;
+        saved.previousToken2 = state.previousToken2;
+        saved.convHistory = state.convHistory;
+        Qwen4CopyRuntimeTensor(pleHistory, saved.pleConvHistoryTensors[0]);
+        saved.parallelPlePrefillLength = state.parallelPlePrefillLength;
+        saved.indexerRawKeys = state.indexerRawKeys;
+        saved.indexerPositions = state.indexerPositions;
+        saved.indexerBlockKeys = state.indexerBlockKeys;
+        saved.denseGraphWidth = state.denseGraphWidth;
+        saved.hasMultimodalInput = state.hasMultimodalInput;
+        saved.scalarMediaDecode = state.scalarMediaDecode;
+        saved.prefixImages = state.prefixImages;
+        saved.mediaEnd = state.mediaEnd;
         if (state.mtpState) {
-            snapshot->state.mtpState = CloneMtpPrefixState(*state.mtpState, cachedLen);
-            if (!snapshot->state.mtpState) return;
+            saved.mtpState = CloneMtpPrefixState(*state.mtpState, cachedLen);
+            if (!saved.mtpState) return;
         }
-        snapshot->state.mtpDisabled = !snapshot->state.mtpState;
-        snapshot->state.borrowedPrefixSnapshot.reset();
-        snapshot->state.pleConvHistoryTensors[0].reset();
-        snapshot->state.pleConvHistoryTensors[1].reset();
-        snapshot->state.pleConvHistoryIndex = 0;
-        Qwen4CopyRuntimeTensor(pleHistory, snapshot->state.pleConvHistoryTensors[0]);
-        snapshot->state.indexerHostMirrorTransfers.clear();
-        snapshot->state.indexerTailKeyTensors.clear();
-        snapshot->state.indexerTailPositionTensors.clear();
-        snapshot->state.indexerBlockKeyTensors.clear();
-        snapshot->state.geometricCacheGrowthReadyLayers.clear();
-        snapshot->state.lastPrefixSnapshotLen = cachedLen;
-        snapshot->state.prefixPromptLength = cachedLen + 1 == promptLength ? promptLength : 0;
+        saved.prefixPromptLength = cachedLen + 1 == promptLength ? promptLength : 0;
         snapshot->layers.resize(this->block_cnt);
 
 #ifdef USE_CUDA
@@ -9283,8 +9314,7 @@ namespace fastllm {
             snapshot->cachedLen <= 0 ||
             (int)snapshot->layers.size() < this->block_cnt ||
             (int)pastKeyValues.size() < this->block_cnt ||
-            (int)snapshot->state.processedTokens.size() !=
-                snapshot->cachedLen) {
+            (int)snapshot->tokens.size() != snapshot->cachedLen) {
             return false;
         }
         if (snapshot->state.mtpState == nullptr &&
@@ -9419,6 +9449,7 @@ namespace fastllm {
         }
 
         RequestState restored = snapshot->state;
+        restored.processedTokens = snapshot->tokens;
         const auto &activeHistory = snapshot->state.pleConvHistoryTensors[0];
         restored.pleConvHistoryTensors[0].reset();
         Qwen4CopyRuntimeTensor(activeHistory, restored.pleConvHistoryTensors[0]);
@@ -9428,17 +9459,9 @@ namespace fastllm {
             if (restored.mtpState == nullptr) {
                 return false;
             }
-            restored.mtpDisabled = false;
-        } else {
-            restored.mtpState.reset();
-            restored.mtpDisabled = true;
         }
+        restored.mtpDisabled = !restored.mtpState;
         restored.borrowedPrefixSnapshot = snapshot;
-        restored.geometricCacheGrowthReadyLayers.clear();
-        restored.indexerHostMirrorTransfers.clear();
-        restored.indexerTailKeyTensors.clear();
-        restored.indexerTailPositionTensors.clear();
-        restored.indexerBlockKeyTensors.clear();
         for (int layer = 0; layer < this->block_cnt; layer++) {
             const PrefixLayerSnapshot &layerSnapshot =
                 snapshot->layers[layer];
@@ -9500,6 +9523,10 @@ namespace fastllm {
 #endif
             mtp->targetCheckpointPrepared = false;
             mtp->targetCheckpoint.request.indexerTailPositionTensors.clear();
+            if (mtp->hasDeferredTargetHidden && !mtp->deferredPosition.empty()) {
+                const int pos = mtp->deferredPosition.back();
+                mtp->deferredPosition.assign(scalar ? 1 : 3, pos);
+            }
             SetMediaDecodePositions(mtp->attentionState, scalar);
         }
         for (auto &item : state.indexerTailPositionTensors) {
@@ -10434,6 +10461,52 @@ namespace fastllm {
     }
 #endif
 
+    // MTP pairs hidden[i] with token[i+1]. Consume only the known pairs,
+    // then checkpoint the last hidden row before the next proposal advances
+    // draft QSA. Prefill and committed decode use the same restore format.
+    void Qwen4ExpModel::RecordMtpBoundary(std::vector<std::pair<Data, Data>> &cache,
+            RequestState &state, const GenerationConfig &config, Data &hidden,
+            std::vector<int> &tokens, std::vector<int> &positions, bool outputEnd) {
+        auto &mtp = *state.mtpState;
+        const int rows = int(tokens.size());
+        AssertInFastLLM(rows > 0 && hidden.dims.size() == 3 && hidden.dims[1] == rows &&
+            (positions.size() == tokens.size() || positions.size() == 3 * tokens.size()),
+            "Qwen4-Exp MTP prefix snapshot boundary is misaligned.");
+        const size_t axes = positions.size() / rows;
+        mtp.proposals.clear();
+        if (rows > 1) {
+            Data prefix;
+            Split(hidden, 1, 0, rows - 1, prefix);
+            RunMtpDraft(mtp, prefix, std::vector<int>(tokens.begin(), tokens.end() - 1),
+                        std::vector<int>(positions.begin(), positions.end() - axes), nullptr, false);
+            Split(hidden, 1, rows - 1, rows, mtp.deferredTargetHidden);
+            if (!outputEnd) hidden.CopyFrom(mtp.deferredTargetHidden);
+            tokens.erase(tokens.begin(), tokens.end() - 1);
+            positions.erase(positions.begin(), positions.end() - axes);
+        } else {
+            mtp.deferredTargetHidden.CopyFrom(hidden);
+        }
+        // Generated text has identical coordinates on all three media axes.
+        mtp.deferredPosition = positions;
+        if (state.UsesMediaPositions() && axes == 1)
+            mtp.deferredPosition.assign(3, positions.back());
+        mtp.hasDeferredTargetHidden = true;
+        MaybeRecordPrefixSnapshot(cache, state, config.input_token_length, outputEnd);
+        mtp.hasDeferredTargetHidden = false;
+        mtp.deferredPosition.clear();
+        mtp.deferredTargetHidden.FreeSpace();
+        mtp.deferredTargetHidden = Data();
+#ifdef USE_CUDA
+        // The snapshot can now share the partially filled draft page.
+        if (servingCache && servingCache->mtp.first && !outputEnd) {
+            Qwen4PagedAppendBatch pages;
+            pages.Add(mtp.key, Qwen4MtpDraftsPerStep());
+            pages.Add(mtp.value, Qwen4MtpDraftsPerStep());
+            CommitServingPages(pages);
+        }
+#endif
+    }
+
     std::vector<int> Qwen4ExpModel::ForwardBatchInternal(
             int batch,
             const Data &inputIds,
@@ -10455,9 +10528,8 @@ namespace fastllm {
         const int rows = inputIds.dims[1];
         const int prompt = generationConfig.input_token_length;
         if (rows > 1 && prompt >= rows && threadTpRank < 0 && !prefill && !precomputedEmbedding &&
-            !kvMemConfig.enabled && !autoWarmupRunning.load() && PrefixCacheEnabled() &&
-            generationConfig.causalServingCache && inputIds.dataDevice == CPU && inputIds.cpuData &&
-            positionIds.dataDevice == CPU &&
+            generationConfig.causalServingCache && CanRecordPrefixSnapshot() &&
+            inputIds.dataDevice == CPU && inputIds.cpuData && positionIds.dataDevice == CPU &&
             positionIds.dataType == FLOAT32 && positionIds.cpuData && positionIds.Count(0) == rows &&
             positionIds.dims.size() == 2 && positionIds.dims[1] == rows &&
             ((const float *)positionIds.cpuData)[rows - 1] == prompt - 1 &&
@@ -10585,16 +10657,16 @@ namespace fastllm {
             return result;
         };
 
-        auto prefixSnapshotDue = [&]() {
+        auto prefixSnapshotDue = [&](bool outputEnd) {
             int cachedLen = 0;
             bool due = ShouldRecordPrefixSnapshot(
-                pastKeyValues, *requestState, cachedLen, generationConfig.input_token_length);
-            if (due && cachedLen != generationConfig.input_token_length) {
+                pastKeyValues, *requestState, cachedLen, generationConfig.input_token_length, outputEnd);
+            if (due && !outputEnd && cachedLen != generationConfig.input_token_length) {
                 std::lock_guard<std::mutex> guard(this->prefixCacheMutex);
                 due = FindPrefixSnapshotLocked(
                     requestState->processedTokens, cachedLen, cachedLen, requestState->prefixImages) == nullptr;
             }
-            // Splitting the MTP prompt at a snapshot boundary changes its
+            // Splitting the MTP sequence at a snapshot boundary changes its
             // collective sequence. Independent rank eviction must never let
             // only some ranks enter this branch.
             return ThreadTpAllTrue(due);
@@ -10746,55 +10818,13 @@ namespace fastllm {
             AssertInFastLLM(
                 hasPairedHidden && !mtpTokens.empty(),
                 "Qwen4-Exp MTP failed to align its prompt states.");
-            if (prefixSnapshotDue()) {
-                const int pairedRows = (int)mtpTokens.size();
-                AssertInFastLLM(
-                    pairedRows > 0 &&
-                    pairedHidden.dims.size() == 3 &&
-                    pairedHidden.dims[1] == pairedRows,
-                    "Qwen4-Exp MTP prefix snapshot boundary is misaligned.");
-                if (pairedRows > 1) {
-                    Data prefixHidden;
-                    Split(pairedHidden, 1, 0, pairedRows - 1,
-                          prefixHidden);
-                    RunMtpDraft(
-                        mtp, prefixHidden,
-                        std::vector<int>(mtpTokens.begin(),
-                                         mtpTokens.end() - 1),
-                        std::vector<int>(mtpPositions.begin(),
-                                         mtpPositions.end() - axes),
-                        nullptr, false);
-                }
-                Data finalPairedHidden;
-                Split(pairedHidden, 1, pairedRows - 1, pairedRows,
-                      finalPairedHidden);
-                mtp.deferredTargetHidden.CopyFrom(finalPairedHidden);
-                mtp.deferredPosition.assign(mtpPositions.end() - axes, mtpPositions.end());
-                mtp.hasDeferredTargetHidden = true;
-                MaybeRecordPrefixSnapshot(pastKeyValues, *requestState, generationConfig.input_token_length);
-                mtp.hasDeferredTargetHidden = false;
-                mtp.deferredPosition.clear();
-                // Data assignment does not release the owned chunk-tail buffer.
-                // Retire it after pairing, before resetting the metadata.
-                mtp.deferredTargetHidden.FreeSpace();
-                mtp.deferredTargetHidden = Data();
-#ifdef USE_CUDA
-                // Publishing the shifted draft prefix can share its last page
-                // after AcquireServingCache reserved this forward's writes.
-                // Detach it through the same reclaimable page budget as target KV.
-                if (servingCache && servingCache->mtp.first) {
-                    Qwen4PagedAppendBatch pages;
-                    pages.Add(mtp.key, Qwen4MtpDraftsPerStep());
-                    pages.Add(mtp.value, Qwen4MtpDraftsPerStep());
-                    CommitServingPages(pages);
-                }
-#endif
-                GenerateMtpProposals(mtp, generationConfig,
-                    finalPairedHidden, {mtpTokens.back()},
-                    std::vector<int>(mtpPositions.end() - axes, mtpPositions.end()));
-            } else {
-                GenerateMtpProposals(mtp, generationConfig,
-                    pairedHidden, mtpTokens, mtpPositions);
+            const bool save = prefixSnapshotDue(false);
+            if (save) {
+                RecordMtpBoundary(pastKeyValues, *requestState, generationConfig,
+                                  pairedHidden, mtpTokens, mtpPositions, false);
+            }
+            GenerateMtpProposals(mtp, generationConfig, pairedHidden, mtpTokens, mtpPositions);
+            if (!save) {
                 MaybeRecordPrefixSnapshot(
                     pastKeyValues, *requestState, generationConfig.input_token_length);
             }
@@ -10942,35 +10972,17 @@ namespace fastllm {
         }
 #endif
 
-        int acceptedDrafts = 0;
-        const bool sampledVerification =
-            !generationConfig.IsSimpleGreedy();
-        AssertInFastLLM(
-            !sampledVerification ||
-                verificationAccepted.size() == mtp.proposals.size(),
-            "Qwen4-Exp MTP rejection sampling returned an invalid shape.");
-        while (acceptedDrafts < (int)mtp.proposals.size()) {
-            const bool accepted = sampledVerification
-                ? verificationAccepted[acceptedDrafts] != 0
-                : targetTokens[acceptedDrafts] ==
-                    mtp.proposals[acceptedDrafts];
-            if (!accepted) {
-                break;
-            }
-            acceptedDrafts++;
-        }
-        const int committedInputs = acceptedDrafts + 1;
         const int verifiedWidth = int(mtp.proposals.size());
-        if (window && threadTpRank <= 0) {
-            if (!blockDraft) window->ObserveTime(verifiedWidth, Qwen4DraftClock() - verifyStart);
-            window->ObservePrefix(mtp.draftPeaks, verifiedWidth, acceptedDrafts);
-        }
+        if (window && threadTpRank <= 0 && !blockDraft)
+            window->ObserveTime(verifiedWidth, Qwen4DraftClock() - verifyStart);
         std::vector<int> verifiedOutputs;
-        verifiedOutputs.reserve(committedInputs);
-        for (int i = 0; i < acceptedDrafts; i++) {
-            verifiedOutputs.push_back(mtp.proposals[i]);
-        }
-        verifiedOutputs.push_back(targetTokens[acceptedDrafts]);
+        const bool outputEnd = FinishVerifiedOutput(generationConfig, mtp, targetTokens,
+            verificationAccepted, verifiedOutputs, threadTpRank <= 0 ? window : nullptr);
+        const int committedInputs = int(verifiedOutputs.size());
+        auto finishDFlash = [&] {
+            MaybeRecordPrefixSnapshot(pastKeyValues, *requestState, generationConfig.input_token_length, outputEnd);
+            mtp.pendingOutputTokens.assign(verifiedOutputs.begin() + 1, verifiedOutputs.end());
+        };
 
 #ifdef USE_CUDA
         if (threadTpOwner && threadTpOwner->hasDFlash) {
@@ -10982,7 +10994,7 @@ namespace fastllm {
                     verifiedOutputs.back(), generationConfig, false);
                 threadTpOwner->sharedProposals = mtp.proposals;
             }
-            mtp.pendingOutputTokens.assign(verifiedOutputs.begin() + 1, verifiedOutputs.end());
+            finishDFlash();
             threadTpOwner->Barrier();
             if (threadTpRank > 0) {
                 mtp.proposals = threadTpOwner->sharedProposals;
@@ -11030,36 +11042,11 @@ namespace fastllm {
 #endif
             if (window && threadTpRank <= 0 && !(outgoingAsync && !useAsyncDeviceProposal))
                 window->ObserveTime(verifiedWidth, Qwen4DraftClock() - verifyStart);
-            mtp.pendingOutputTokens.assign(verifiedOutputs.begin() + 1, verifiedOutputs.end());
+            finishDFlash();
             return {verifiedOutputs.front()};
         }
         FinishTargetVerification(candidateIds, candidatePositionIds, candidateTokens, committedInputs,
-            pastKeyValues, *requestState, requestState->servingSlot == nullptr && !dflash);
-        if (dflash) {
-            bool allowAsyncDraft = false;
-#if defined(USE_CUDA) && !defined(USE_ROCM)
-            allowAsyncDraft = pinnedPleCtx != nullptr && Qwen4HasDraftEmbedding(weight, languagePrefix, embed_dim) && !generationConfig.IsSimpleGreedy() &&
-                threadTpRank < 0 && !threadTpState && executionMode == ExecutionMode::Gpu &&
-                !kvMemConfig.enabled && !GetKVCacheInCPU() && GetFastllmEnv().cudaGraph &&
-                HasDeviceEmbedding();
-#endif
-            mtp.proposals = dflash->Advance(*this, *mtp.dflashSession, committedInputs,
-                verifiedOutputs.back(), generationConfig, allowAsyncDraft);
-#if defined(USE_CUDA) && !defined(USE_ROCM)
-            const auto pv = dflash->PendingProposal(*mtp.dflashSession);
-            if (pv.pending && pv.slots > 0) {
-                mtp.proposals.assign(pv.slots, -1);
-            } else if (requestState->servingSlot == nullptr && mtp.targetCheckpoint.transfer) {
-                mtp.targetCheckpoint.transfer->Synchronize();
-            }
-#elif defined(USE_CUDA)
-            if (requestState->servingSlot == nullptr && mtp.targetCheckpoint.transfer) {
-                mtp.targetCheckpoint.transfer->Synchronize();
-            }
-#endif
-            mtp.pendingOutputTokens.assign(verifiedOutputs.begin() + 1, verifiedOutputs.end());
-            return {verifiedOutputs.front()};
-        }
+            pastKeyValues, *requestState, requestState->servingSlot == nullptr);
         Data committedTargetHidden;
 #ifdef USE_CUDA
         if (threadTpRank < 0 && targetHidden.dataDevice == DataDevice::CUDA &&
@@ -11078,10 +11065,18 @@ namespace fastllm {
             Split(targetHidden, 1, 0, committedInputs,
                   committedTargetHidden);
         }
-        GenerateMtpProposals(mtp, generationConfig,
-            committedTargetHidden, verifiedOutputs,
-            std::vector<int>(candidatePositions.begin(),
-                             candidatePositions.begin() + committedInputs), window);
+        candidatePositions.resize(committedInputs);
+        std::vector<int> pairedTokens;
+        const bool save = prefixSnapshotDue(outputEnd);
+        if (save) {
+            pairedTokens = verifiedOutputs;
+            RecordMtpBoundary(pastKeyValues, *requestState, generationConfig, committedTargetHidden,
+                              pairedTokens, candidatePositions, outputEnd);
+        }
+        if (!outputEnd) {
+            GenerateMtpProposals(mtp, generationConfig, committedTargetHidden,
+                                 save ? pairedTokens : verifiedOutputs, candidatePositions, window);
+        }
 #ifdef USE_CUDA
         // Persistent serving slots publish target and draft state on every
         // participating device in PublishDecodeServingCache. It waits for the
@@ -11091,10 +11086,7 @@ namespace fastllm {
         // Direct/non-serving callers retain their existing publication fence.
         if (requestState->servingSlot == nullptr) ForceDeviceSync();
 #endif
-        mtp.pendingOutputTokens.clear();
-        for (int i = 1; i < (int)verifiedOutputs.size(); i++) {
-            mtp.pendingOutputTokens.push_back(verifiedOutputs[i]);
-        }
+        mtp.pendingOutputTokens.assign(verifiedOutputs.begin() + 1, verifiedOutputs.end());
         return {verifiedOutputs.front()};
     }
 
@@ -11582,7 +11574,27 @@ namespace fastllm {
         return work->model.RunForwardAttention(*work, layer) ? Complete : Continue;
     }
     void Qwen4ExpModel::ForwardState::EndLayer(int layer) { work->model.EndForwardLayer(*work, layer); }
-    std::vector<int> Qwen4ExpModel::ForwardState::Finish() { return work->model.FinishForward(*work); }
+    std::vector<int> Qwen4ExpModel::ForwardState::Finish() {
+        auto &f = *work;
+        auto result = f.model.FinishForward(f);
+        if (f.recordPrefixSnapshot) {
+            const auto &config = f.generationConfig;
+            // A peer can still be waiting for rank zero's PLE history. Use
+            // the replicated KV length to make the broadcast decision.
+            const int length = f.qsaPreviousLength + f.inputIds.dims[1];
+            bool outputEnd = false;
+            if (config.causalServingCache && config.input_token_length > 0 && length > config.input_token_length &&
+                !result.empty() && f.model.CanRecordPrefixSnapshot()) {
+                // Only rank zero necessarily has the sampled token for ordinary TP decode.
+                int token = result.front();
+                if (f.model.threadTpOwner && (!config.IsSimpleGreedy() || config.output_logits))
+                    token = f.model.threadTpOwner->BroadcastToken(f.model.threadTpRank, token);
+                outputEnd = f.model.IsDecodeEnd(config, length, token);
+            }
+            f.model.MaybeRecordPrefixSnapshot(f.pastKeyValues, *f.requestState, config.input_token_length, outputEnd);
+        }
+        return result;
+    }
     void Qwen4ExpModel::ForwardState::RunExperts(int layer) {
         Qwen4ReduceScatterScope spGuard(work->hcSeqParallel);
         const Data *mlpHalf = work->layerData->mlpHalfInput.cudaData ? &work->layerData->mlpHalfInput : nullptr;
@@ -12744,7 +12756,6 @@ namespace fastllm {
         auto &allVerificationTokens = f.allVerificationTokens;
         auto &verificationAccepted = f.verificationAccepted;
         auto &verificationCapture = f.verificationCapture;
-        auto &recordPrefixSnapshot = f.recordPrefixSnapshot;
         auto &hostInputTokens = f.hostInputTokens;
         auto &prefill = f.prefill;
         auto &requestState = f.requestState;
@@ -12775,10 +12786,6 @@ namespace fastllm {
             if (targetMultiHidden && !prefill->sampleOutput)
                 targetMultiHidden->CopyFrom(*hiddenStates);
             if (!prefill->sampleOutput) return {};
-        }
-
-        if (recordPrefixSnapshot) {
-            MaybeRecordPrefixSnapshot(pastKeyValues, *requestState, generationConfig.input_token_length);
         }
 
         // Only rank zero owns retLogits. Use the shared request flag so all

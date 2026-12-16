@@ -1210,17 +1210,25 @@ namespace fastllm {
         bool RestoreThreadTpPrefixSnapshot(
             ResponseContext *context,
             const std::shared_ptr<PrefixSnapshot> &snapshot);
+        bool CanRecordPrefixSnapshot() const;
         bool ShouldRecordPrefixSnapshot(
             const std::vector<std::pair<Data, Data>> &pastKeyValues,
-            const RequestState &state, int &cachedLen, int promptLength = 0) const;
+            const RequestState &state, int &cachedLen, int promptLength = 0, bool outputEnd = false) const;
+        bool IsDecodeEnd(const GenerationConfig &config, int length, int token) const;
+        bool FinishVerifiedOutput(const GenerationConfig &config, const MtpRuntimeState &mtp,
+            const std::vector<int> &verified, const std::vector<unsigned char> &accepted,
+            std::vector<int> &output, AdaptiveDraftWindow *window = nullptr) const;
+        void RecordMtpBoundary(std::vector<std::pair<Data, Data>> &cache, RequestState &state,
+                               const GenerationConfig &config, Data &hidden,
+                               std::vector<int> &tokens, std::vector<int> &positions, bool outputEnd);
         PrefixSnapshot::Priority EvictionPriorityLocked(const PrefixSnapshot &snapshot) const;
         bool PlanPrefixUpdateLocked(PrefixUpdate &update) const;
         void ApplyPrefixUpdateLocked(const PrefixUpdate &update);
         void OfferPrefixSnapshotLocked(PrefixUpdate update);
         static void PublishTpPrompt(const std::vector<Qwen4ExpModel *> &models);
         void MaybeRecordPrefixSnapshot(
-            const std::vector<std::pair<Data, Data>> &pastKeyValues,
-            RequestState &state, int promptLength = 0);
+            std::vector<std::pair<Data, Data>> &pastKeyValues,
+            RequestState &state, int promptLength = 0, bool outputEnd = false);
         bool RestorePrefixSnapshot(
             ResponseContext *context,
             const std::shared_ptr<PrefixSnapshot> &snapshot);

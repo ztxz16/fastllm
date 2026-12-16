@@ -130,7 +130,7 @@ struct Qwen4PrefixCacheTestAccess {
     }
 
     static size_t Record(Qwen4ExpModel &model,
-                         const std::vector<std::pair<Data, Data>> &kv) {
+                         std::vector<std::pair<Data, Data>> &kv) {
         model.MaybeRecordPrefixSnapshot(kv, model.requestStates[&kv[0].first]);
         return model.prefixSnapshots.size();
     }
