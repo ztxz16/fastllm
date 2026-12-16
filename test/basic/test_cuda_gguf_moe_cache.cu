@@ -3,6 +3,7 @@
 #include "utils/hybrid_moe.h"
 #include "fastllm.h"
 #include "moe_cache_config.h"
+#include "devices/cuda/fastllm-cuda-moe-prefill.h"
 #include "fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-gguf-projections.h"
 #include "devices/cuda/fastllm-cuda-moe-policy.h"
@@ -41,15 +42,15 @@ static void Cuda(cudaError_t e) { if (e != cudaSuccess) throw std::runtime_error
 template<class T> static T Cast(float f) { return T(f); }
 static void Gpu(fastllm::Data &d) { d.dataDevice = fastllm::CUDA; d.dataDeviceIds = {0}; d.Allocate(false); }
 
-static void AllocateExpertPages(fastllm::PagedCacheManager &pool, int device = 0) {
+static void AllocateExpertPages(fastllm::PagedCacheManager &pool, int device = 0, int pages = 16) {
     fastllm::SetMoeCudaCacheReserve(device, 0);
     pool.dataType = fastllm::FLOAT16;
     pool.UpdateUnitSize();
     pool.directMemory = true;
     pool.ToDevice(fastllm::CUDA, {device}, false);
-    pool.Resize({16, 128, 16, 256});
+    pool.Resize({pages, 128, 16, 256});
     pool.AllocatePages();
-    pool.SetMaxPages(16);
+    pool.SetMaxPages(pages);
 }
 
 static std::unique_ptr<fastllm::Data> Weight(ggml_type type, int rows, int cols, int seed,
@@ -261,7 +262,7 @@ template<class T> static void Run(ggml_type type, fastllm::DataType dtype, int b
     fastllm::PagedCacheManager pool;
     std::vector<int> pages;
     if (elastic) {
-        AllocateExpertPages(pool);
+        AllocateExpertPages(pool, 0, 48);
         auto &key = model.weight["gate"];
         key.FakeFrom(*tables[0][2], 0);
         key.Resize(tables[0][2]->dims);
@@ -295,14 +296,14 @@ template<class T> static void Run(ggml_type type, fastllm::DataType dtype, int b
         Require(FastllmCudaMergeMOECache(input, gate, output, tables[layer].data(), tables[layer].size(),
             static_cast<int32_t *>(ids.cudaData), static_cast<float *>(scores.cudaData), topk), "GGUF compute failed");
     };
-    uint64_t fixed = 0;
+    uint64_t fixed = 0, generation = 0;
     for (int pass = 0; pass < (elastic ? 12 : 9); ++pass) {
         // Both graphs have already captured the original partitions.
         // Replay them after moving partition 1, reclaiming, and lending again.
         if (pool.pageLoan && pass >= 6 && pass % 2 == 0) {
             if (pass == 6) FastllmCudaShareMoePages(model, {&pool});
             if (pass == 8) {
-                pool.ExtendPageIndices(pages, 16);
+                pool.ExtendPageIndices(pages, pool.maxPages);
                 Cuda(cudaMemset(pool.cudaData, 0x5a, pool.GetBytes()));
             }
             if (pass == 10) {
@@ -311,7 +312,21 @@ template<class T> static void Run(ggml_type type, fastllm::DataType dtype, int b
                 pool.RelendFreePages();
             }
             Require(fastllm_moe_cuda_cache_stats(0, stats, false) &&
-                (pages.empty() ? stats[3] > fixed : stats[3] == fixed), "mixed GGUF slot bounds");
+                (pages.empty() ? stats[3] == stats[4] : stats[3] == fixed), "mixed GGUF slot bounds");
+            std::vector<std::vector<fastllm::Data *>> weights{tables[0], tables[1]};
+            FastllmCudaResidentExperts view;
+            Require(FastllmCudaGetResidentExperts(weights, 2, topk, view) == pages.empty(),
+                    "resident dispatch did not follow the KV loan");
+            if (pages.empty()) {
+                Require(view.generation > generation, "resident graph reused a stale pointer table");
+                generation = view.generation;
+                for (int t = 0; t < 2; ++t) for (size_t i = 2; i < weights[t].size(); ++i) {
+                    auto *v = (*view.layers[t])[i];
+                    Require(v->cudaDataBorrowed && v->cudaData && v->ggmlType == weights[t][i]->ggmlType,
+                            "missing or converted resident expert");
+                }
+                FastllmCudaRestoreHybridExperts(weights, 2);
+            }
         }
         const int layer = pass < 2 ? 0 : pass % 2;
         std::vector<int32_t> routes(batch * topk);
@@ -1644,7 +1659,7 @@ static void RunNativeHalfCache(fastllm::DataType dtype, ggml_type type) {
     }
     SetMoeCudaCacheBytes(16 * (weights[2]->GetBytes() + weights[3]->GetBytes()));
     PagedCacheManager pool;
-    AllocateExpertPages(pool);
+    AllocateExpertPages(pool, 0, 32);
     FastllmCudaMoeCacheLayer layer{weights.data(), int(weights.size())};
     Require(!FastllmCudaPrepareMoeCache(&layer, 1), "unregistered native expert accepted");
     Require(FastllmCudaPrepareMoeCache(&layer, 1, [&] {
@@ -1709,7 +1724,7 @@ static void RunNativeHalfCache(fastllm::DataType dtype, ggml_type type) {
             std::vector<int> pages;
             for (int phase = 0; phase < 3; ++phase) {
                 if (phase == 1) {
-                    pool.ExtendPageIndices(pages, 16);
+                    pool.ExtendPageIndices(pages, pool.maxPages);
                     Cuda(cudaMemset(pool.cudaData, 0x5a, pool.GetBytes()));
                 } else if (phase == 2) {
                     pool.ReleasePageIndices(pages);
@@ -1717,7 +1732,26 @@ static void RunNativeHalfCache(fastllm::DataType dtype, ggml_type type) {
                 }
                 uint64_t stats[5];
                 Require(fastllm_moe_cuda_cache_stats(0, stats, false) &&
-                        (phase == 1 ? stats[3] == 16 : stats[3] > 16), "native cache slot bounds");
+                        (phase == 1 ? stats[3] == 16 : stats[3] == experts), "native cache slot bounds");
+                std::vector<std::vector<Data *>> layers{weights};
+                FastllmCudaResidentExperts view;
+                Require(FastllmCudaGetResidentExperts(layers, 1, topk, view) == (phase != 1),
+                        "native cache dispatch did not track page loans");
+                if (phase != 1) {
+                    // The NUMA source interleaves gate/up rows. A resident GPU
+                    // projection must see the exact original dense row order.
+                    for (int expert : {0, experts - 1}) for (int part = 0; part < 2; ++part) {
+                        auto *v = (*view.layers[0])[2 * (expert + 1) + part];
+                        const auto &expected = reference[2 * expert + part];
+                        Require(v->dataType == dtype && v->cudaDataBorrowed &&
+                                v->GetBytes() == expected.size() * sizeof(T), "native view changed precision");
+                        std::vector<T> actual(expected.size());
+                        Cuda(cudaMemcpy(actual.data(), v->cudaData, v->GetBytes(), cudaMemcpyDeviceToHost));
+                        for (size_t j = 0; j < actual.size(); ++j)
+                            Require(float(actual[j]) == expected[j], "resident native expert changed row order");
+                    }
+                    FastllmCudaRestoreHybridExperts(layers, 1);
+                }
                 for (int step = 0; step < 8; ++step) {
                     for (int k = 0; k < topk; ++k) route[k] = 8 + step * topk + k;
                     Cuda(cudaMemcpy(ids.cudaData, route.data(), topk * sizeof(int32_t), cudaMemcpyHostToDevice));
@@ -1982,7 +2016,28 @@ static void RunHybrid(ggml_type format, int rows, bool single = false, bool freq
                 Require(fastllm_moe_cuda_cache_stats(rank, stats, false) && stats[3] == expected,
                         "incorrect rank-local elastic cache capacity");
             }
+            std::vector<std::vector<Data *>> targets{tables[0], tables[1]};
+            for (int rank = 0; rank < ranks; ++rank) {
+                Cuda(cudaSetDevice(rank));
+                FastllmCudaResidentExperts view;
+                Require(!FastllmCudaGetResidentExperts(targets, 2, topk, view, 1-rank, ranks),
+                        "borrowed a peer's expert mapping");
+                Require(FastllmCudaGetResidentExperts(targets, 2, topk, view, rank, ranks) == pages[rank].empty(),
+                        "rank-local resident view did not follow KV ownership");
+                if (!pages[rank].empty()) continue;
+                for (int t = 0; t < 2; ++t) {
+                    const auto &local = *view.layers[t];
+                    Require(local.size() == 2 * (1 + (experts + ranks - 1 - rank) / ranks),
+                            "incorrect number of resident expert pairs");
+                    for (int e = rank; e < experts; e += ranks) {
+                        const auto *v = local[2 * (1 + e/ranks)];
+                        Require(v && v->cudaDataBorrowed && v->cudaData && v->dataDeviceIds == std::vector<int>{rank} &&
+                                v->dims == targets[t][2*(e+1)]->dims, "invalid rank-local expert");
+                    }
+                }
+            }
             Cuda(cudaSetDevice(0));
+            FastllmCudaRestoreHybridExperts(targets, 2);
         }
         const int layer = step % 2;
         auto &table = tables[layer];

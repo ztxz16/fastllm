@@ -1,4 +1,6 @@
 #include "fastllm.h"
+#include "moe_cache_config.h"
+#include "devices/cuda/fastllm-cuda-moe-prefill.h"
 #include "utils/hybrid_moe.h"
 #include "devices/moe_decode_scheduler.h"
 #include "devices/cuda/fastllm-cuda-moe-policy.h"
@@ -85,14 +87,16 @@ static void CheckLayeredModelCache(std::vector<fastllm::Data *> &hostWeights) {
 }
 
 template<class T>
-static void Run(fastllm::DataType dtype, int hidden, int inter,
+static bool Run(fastllm::DataType dtype, int hidden, int inter,
                 fastllm::DataType weightType = fastllm::DataType::NVFP4_BLOCK_16_E4M3,
-                int batch = 1, bool borrow = false) {
+                int batch = 1, bool borrow = false, bool elastic = false) {
     constexpr int experts = 32, topk = 10;
-    std::vector<std::unique_ptr<fastllm::Data>> owned;
+    fastllm::WeightMap model;
     std::vector<fastllm::Data *> weights(2 * (experts + 1), nullptr);
     for (int e = 0; e < experts; ++e) for (int part = 0; part < 2; ++part) {
-        auto weight = std::make_unique<fastllm::Data>(weightType);
+        auto *weight = &model.weight[std::to_string(2 * e + part)];
+        weight->dataType = weightType;
+        weight->UpdateUnitSize();
         int rows = part == 0 ? 2 * inter : hidden;
         int cols = part == 0 ? hidden : inter;
         weight->blockK = weightType == fastllm::DataType::FP8_E4M3 ? 128 : 1;
@@ -123,8 +127,7 @@ static void Run(fastllm::DataType dtype, int hidden, int inter,
                 }
             }
         }
-        weights[2 * (e + 1) + part] = weight.get();
-        owned.push_back(std::move(weight));
+        weights[2 * (e + 1) + part] = weight;
     }
     FastllmCudaMoeCacheLayer layer{weights.data(), int(weights.size())};
     fastllm::SetMoeCudaCacheBytes(0);
@@ -133,6 +136,18 @@ static void Run(fastllm::DataType dtype, int hidden, int inter,
     Require(!FastllmCudaPrepareMoeCache(&layer, 1), "insufficient budget accepted");
     const size_t stride = ExpertRecordBytes(*weights[2], *weights[3]);
     fastllm::SetMoeCudaCacheBytes(16 * stride);
+    fastllm::PagedCacheManager pool;
+    if (elastic) {
+        fastllm::SetMoeCudaCacheReserve(0, 0);
+        pool.dataType = fastllm::FLOAT16;
+        pool.UpdateUnitSize();
+        pool.directMemory = true;
+        pool.ToDevice(fastllm::CUDA, {0}, false);
+        pool.Resize({16, 128, 16, 256});
+        pool.AllocatePages();
+        pool.SetMaxPages(16);
+        if (!pool.pageLoan) return false;
+    }
     if (weightType == fastllm::DataType::FP8_E4M3) {
         const float saved = weights[2]->scales.back();
         weights[2]->scales.pop_back();
@@ -238,17 +253,56 @@ static void Run(fastllm::DataType dtype, int hidden, int inter,
         }
     }
     cudaGraphExecDestroy(exec); cudaGraphDestroy(graph);
+    if (checkSnapshot) weights[3]->scales[0] = 1.f / 32;
+    if (elastic) {
+        FastllmCudaShareMoePages(model, {&pool});
+        std::vector<std::vector<fastllm::Data *>> layers{weights};
+        std::vector<int> pages;
+        uint64_t generation = 0;
+        FastllmCudaResidentExperts view;
+        for (int pass = 0; pass < 3; ++pass) {
+            if (pass == 1) {
+                pool.ExtendPageIndices(pages, pool.maxPages);
+                Check(cudaMemset(pool.cudaData, 0x5a, pool.GetBytes()));
+            } else if (pass == 2) {
+                pool.ReleasePageIndices(pages);
+                pool.RelendFreePages();
+            }
+            Require(FastllmCudaGetResidentExperts(layers, 1, topk, view) == (pass != 1),
+                    "resident adapter ignored KV ownership");
+            if (pass == 1) {
+                Require(!view.generation, "failed lookup left a stale graph generation");
+                continue;
+            }
+            Require(view.generation > generation, "stale resident adapter graph");
+            generation = view.generation;
+            for (size_t i = 2; i < weights.size(); ++i) {
+                auto *v = (*view.layers[0])[i];
+                const auto &source = *weights[i];
+                Require(v->cudaDataBorrowed && v->dataType == weightType && v->GetBytes() == source.GetBytes(),
+                        "resident adapter changed the weight layout");
+                std::vector<uint8_t> bytes(source.GetBytes());
+                Check(cudaMemcpy(bytes.data(), v->cudaData, bytes.size(), cudaMemcpyDeviceToHost));
+                Require(!std::memcmp(bytes.data(), source.cpuData, bytes.size()) && v->scales == source.scales,
+                        "resident payload or scales changed");
+                if (weightType == fastllm::FP8_E4M3) {
+                    const size_t n = source.scales.size() * sizeof(float);
+                    Check(cudaMemcpy(bytes.data(), v->extraCudaData.at(0), n, cudaMemcpyDeviceToHost));
+                    Require(!std::memcmp(bytes.data(), source.scales.data(), n), "wrong device scales");
+                }
+            }
+        }
+    }
     FastllmCudaReleaseMoeCache(weights.data(), weights.size());
     Require(!FastllmCudaMoeCacheBorrowsCompactWeights(weights.data(), int(weights.size())),
             "released table retained host weights");
-    if (checkSnapshot) weights[3]->scales[0] = 1.f / 32;
     Require(!supported(), "released table still registered");
     FastllmCudaReleaseMoeCache(weights.data(), weights.size());
-    if (dtype == fastllm::DataType::FLOAT32 && hidden == 128 && batch == 1) {
+    if (!elastic && dtype == fastllm::DataType::FLOAT32 && hidden == 128 && batch == 1) {
         CheckLayeredModelCache(weights);
     }
 #ifdef USE_NUMAS
-    if (borrow) {
+    if (borrow && !elastic) {
         fastllm::HybridMoeCachePlan plan;
         plan.Add(weights, "cpu");
         Require(plan.Prepare() && FastllmCudaCanRunMoeHybrid(weights.data(), int(weights.size())),
@@ -259,6 +313,7 @@ static void Run(fastllm::DataType dtype, int hidden, int inter,
     fastllm::SetMoeCudaCacheBytes(0);
     std::printf("PASS adapter weight=%d dtype=%d hidden=%d inter=%d batch=%d, graph/eviction/release/validation\n",
                 int(weightType), int(dtype), hidden, inter, batch);
+    return true;
 }
 
 template<class T>
@@ -1159,6 +1214,18 @@ static void CheckDecodePolicy() {
 int main(int argc, char **argv) {
     try {
 #ifdef USE_NUMAS
+        if (argc == 2 && std::strcmp(argv[1], "--elastic") == 0) {
+            int devices = 0;
+            if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
+            Check(cudaSetDevice(0));
+            for (auto type : {fastllm::NVFP4_BLOCK_16_E4M3, fastllm::FP8_E4M3, fastllm::FP8_E4M3_BLOCK_128}) {
+                if (!Run<float>(fastllm::FLOAT32, 128, 128, type, 1, false, true)) return 77;
+            }
+            // BorrowImmutable is supported only for compact NVFP4. FP8 uses a snapshot.
+            if (!Run<float>(fastllm::FLOAT32, 128, 128, fastllm::NVFP4_BLOCK_16_E4M3, 1, true, true)) return 77;
+            std::puts("ALL_PASS elastic expert adapters");
+            return 0;
+        }
         if (argc == 2 && std::strcmp(argv[1], "--unbound") == 0) {
             fastllm::SetThreads(8);
             for (auto type : {fastllm::NVFP4_BLOCK_16_E4M3, fastllm::FP8_E4M3, fastllm::FP8_E4M3_BLOCK_128}) {
