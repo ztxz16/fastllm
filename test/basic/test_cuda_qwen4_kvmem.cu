@@ -183,6 +183,8 @@ static void CheckIndexPlacement() {
     // Simulate no unreserved driver memory, without filling the GPU.
     const float saved = GetGpuMemRatio();
     SetGpuMemRatio(0.f);
+    Check(!Qwen4KvMem::TryCreateDeviceIndex(0, blocks, dim),
+          "optional QSA device reservation must not fall back to mapped host memory");
     auto hot = Qwen4KvMem::CreateIndex(0, blocks, dim, true, workspace);
     auto spill = Qwen4KvMem::CreateIndex(0, blocks, dim, true, workspace);
     SetGpuMemRatio(saved);

@@ -1,6 +1,8 @@
 #include "fastllm.h"
 #include "executor.h"
 #include "devices/cuda/fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-prefill-workspace.h"
+#include "devices/cuda/fastllm-cuda-graph-workspace.h"
 
 #include <cuda_runtime_api.h>
 #include <algorithm>
@@ -286,6 +288,54 @@ bool RunPinnedWorkspaceOomRegression() {
     if (!passed) std::cerr << "OOM retry released a graph-owned workspace\n";
     else std::cout << "graph-owned workspace survives OOM retry: PASS\n";
     return passed;
+}
+
+bool RunFrozenGraphReservation(const std::shared_ptr<fastllm::CudaWorkspace> &arena) {
+    // No idle blocks: recording can use temporary slices, but capture
+    // needs pool addresses that survive both the scope and eager reuse.
+    FastllmCudaReleaseIdleCachedBuffers(0);
+    constexpr size_t small = 128 * 1024, large = 4 * 1024 * 1024;
+    {
+        fastllm::CudaPrefillReservationScope scope(&arena);
+        // A partial miss must release earlier blocks for immediate retry.
+        if (FastllmCudaReserveGraphWorkspace({small, arena->Capacity()}) ||
+            FastllmCudaGetThreadError() || FastllmCudaGetGraphError() ||
+            std::string(FastllmCudaGraphLastError()).find(std::to_string(arena->Capacity())) == std::string::npos)
+            return false;
+        if (!FastllmCudaReserveGraphWorkspace({small, large})) return false;
+    }
+    if (arena->LiveBytes() != small + large || !FastllmCudaGraphMemoryPoolBegin()) return false;
+    if (!FastllmCudaGraphBeginCapture()) {
+        FastllmCudaGraphMemoryPoolAbort();
+        return false;
+    }
+    void *a = FastllmCudaMalloc(small), *b = FastllmCudaMalloc(large);
+    bool ok = a && b && cudaMemsetAsync(a, 0x35, small, cudaStreamPerThread) == cudaSuccess &&
+        cudaMemsetAsync(b, 0x79, large, cudaStreamPerThread) == cudaSuccess;
+    FastllmCudaFree(a);
+    FastllmCudaFree(b);
+    void *graph = nullptr, *exec = nullptr;
+    std::vector<void *> pins;
+    if (!FastllmCudaGraphEndCapture(&graph) || !FastllmCudaGraphMemoryPoolEnd(pins)) {
+        FastllmCudaGraphMemoryPoolAbort();
+        ok = false;
+    }
+    ok = ok && graph && FastllmCudaGraphInstantiate(graph, &exec);
+    FastllmCudaReleaseIdleCachedBuffers(0);
+    void *other = nullptr;
+    unsigned char values[2] = {};
+    ok = ok && pins.size() == 2 && arena->LiveBytes() == small + large &&
+        FastllmCudaTryMalloc(&other, small) == FASTLLM_CUDA_TRY_MALLOC_CAPACITY_FAILURE &&
+        !other && FastllmCudaGraphLaunch(exec) && FastllmCudaGraphLaunch(exec) &&
+        cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess &&
+        cudaMemcpy(values, a, 1, cudaMemcpyDeviceToHost) == cudaSuccess &&
+        cudaMemcpy(values + 1, b, 1, cudaMemcpyDeviceToHost) == cudaSuccess &&
+        values[0] == 0x35 && values[1] == 0x79;
+    if (exec) FastllmCudaGraphExecDestroy(exec);
+    if (graph) FastllmCudaGraphDestroy(graph);
+    FastllmCudaGraphMemoryPoolRelease(pins);
+    FastllmCudaReleaseIdleCachedBuffers(0);
+    return ok && !arena->LiveBytes() && !FastllmCudaGetThreadError();
 }
 
 bool RunCrossDeviceCapturePoolRegression(int deviceCount) {
@@ -601,6 +651,9 @@ int main() {
         return 11;
     }
     FastllmCudaFree(warmed);
+    std::shared_ptr<fastllm::CudaWorkspace> prefill;
+    if (fastllm::GetFastllmEnv().cudaMemCheck)
+        prefill = std::make_shared<fastllm::CudaWorkspace>(0, missBytes);
     DisableCudaMalloc();
 
     if (!fastllm::GetFastllmEnv().cudaMemCheck) {
@@ -628,6 +681,18 @@ int main() {
         return 0;
     }
 
+    // The warmed prefill arena is existing device memory. A frozen request
+    // must still be able to use it without changing the driver allocation cap.
+    {
+        fastllm::CudaPrefillReservationScope scope(&prefill);
+        void *scratch = nullptr;
+        if (FastllmCudaTryMalloc(&scratch, missBytes) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS ||
+            !scratch || prefill->LiveBytes() < missBytes) {
+            std::cerr << "frozen pool did not reuse the prefill workspace\n";
+            return 20;
+        }
+        FastllmCudaFree(scratch);
+    }
     // Optional acceleration workspaces may fall back when the frozen pool has
     // insufficient capacity. Both pooled and direct try-allocation APIs must
     // report that condition without poisoning thread or graph error state.
@@ -707,6 +772,12 @@ int main() {
         return 19;
     }
     FastllmCudaClearThreadError();
+    FastllmCudaClearGraphError();
+
+    if (!RunFrozenGraphReservation(prefill)) {
+        std::cerr << "frozen capture reservation or pinned replay failed\n";
+        return 25;
+    }
 
     std::cout << "CUDA graph pool-miss, deferred-clear, and allocation-freeze "
                  "regression: PASS; allocation freeze enabled by "
