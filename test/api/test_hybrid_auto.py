@@ -2112,6 +2112,7 @@ class HybridAutoTest(unittest.TestCase):
             self.assertEqual(fallback["host_estimated_bytes"] - p["host_estimated_bytes"],
                              a.tokens * sum(g.kv) - mirror)
 
+    @patch.dict(os.environ, {}, clear=True)
     def test_streaming_counts_tiered_index_draft_host_budget_and_staging(self):
         g, costs, gpu, ram = fixture()
         g.family, g.context = "qwen4", 131072
@@ -2131,21 +2132,28 @@ class HybridAutoTest(unittest.TestCase):
             self.assertLess(saved, 152 * MiB)
         a.max_batch = 2
         a.tokens += 8193  # The shared KVMem budget need not be a multiple of the GPU page.
-        concurrent = auto.plan(a, g, costs, "pp", {0: 1, 1: 1}, gpu, ram, kv_resident=32768)
-        self.assertEqual(concurrent["total_tokens"], a.tokens)
-        self.assertEqual(concurrent["kvmem"]["max_tokens"], a.max_context_length)
-        # Count the original FP32 mirror and the compressed mapped index
-        # separately from the K/V-only host_mib.
         wide = copy.deepcopy(g)
         wide.kv = [2304] * 4
-        wider = auto.plan(a, wide, costs, "pp", {0: 1, 1: 1}, gpu, ram, kv_resident=32768)
-        self.assertEqual(wider["kvmem"], concurrent["kvmem"])
         mirror_rows = (a.tokens + 2 * 4095) // 4096 * 4096
         logical_rows = (a.tokens + 2 * 3 + 3) // 4 * 4
+        index_growth = (mirror_rows * 4 + logical_rows) * 128 * 4
+        # Both histories reach the default snapshot limit. The incoming
+        # checkpoint still needs one full mirror and compressed index.
+        incoming_growth = a.max_context_length * (4 + 1) * 128 * 4
+
+        def plan(model):
+            return auto.plan(a, model, costs, "pp", {0: 1, 1: 1}, gpu, ram, kv_resident=32768)
+
+        concurrent, wider = plan(g), plan(wide)
+        self.assertEqual(concurrent["total_tokens"], a.tokens)
+        self.assertEqual(concurrent["kvmem"]["max_tokens"], a.max_context_length)
+        self.assertEqual(wider["kvmem"], concurrent["kvmem"])
         self.assertEqual(wider["host_estimated_bytes"] - concurrent["host_estimated_bytes"],
-                         (mirror_rows * 4 + logical_rows) * 128 * 4)
+                         index_growth + incoming_growth)
         self.assertGreater(concurrent["kvmem"]["host_mib"], streamed["kvmem"]["host_mib"])
         self.assertGreater(concurrent["gpu_estimated_bytes"][0], streamed["gpu_estimated_bytes"][0])
+        a.prefix_cache = "false"
+        self.assertEqual(plan(wide)["host_estimated_bytes"] - plan(g)["host_estimated_bytes"], index_growth)
         a.moe_device_layers = 0
         with self.assertRaises(ValueError):
             auto.plan(a, g, costs, "pp", {0: 1, 1: 1}, gpu, ram,
