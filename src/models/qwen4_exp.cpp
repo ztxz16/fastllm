@@ -962,6 +962,11 @@ namespace fastllm {
         return false;
     }
 
+    static bool Qwen4PackedPromptRows(const Data &x) {
+        return !x.multiDeviceData && x.dims.size() == 3 && x.dims[0] == 1 &&
+               x.strides.size() == 3 && x.strides[1] == size_t(x.dims[2]) && x.strides[2] == 1;
+    }
+
 #ifdef USE_CUDA
     static bool Qwen4CompactTpPrefill(int sequence) {
         return sequence >= qwen4::HyperPrefillTileRows && qwen4ThreadTpExecution && qwen4::PreferCompactTpMemory();
@@ -4081,17 +4086,17 @@ namespace fastllm {
                                 normalizedCapture, stableHistory, overrideHistoryIn, overrideHistoryOut);
         };
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-        // Limit PLE scratch without shrinking the main attention and MoE
-        // GEMMs. Each FP32 [512, 8192] projection or norm uses 16 MiB.
-        const int tile = hyperInput.dims.size() == 3 && Qwen4CompactTpPrefill(hyperInput.dims[1]) ?
-                         qwen4::CompactPleTileRows : qwen4::HyperPrefillTileRows;
+        // Bound PLE scratch independently of the attention and MoE GEMMs.
+        // A short final chunk must respect the tile used during warmup.
+        const bool hybrid = executionMode == ExecutionMode::Hybrid;
+        const bool compact = hybrid || (hyperInput.dims.size() == 3 &&
+            Qwen4CompactTpPrefill(std::max(hyperInput.dims[1], GetChunkedPrefillSize())));
+        const int tile = compact ? qwen4::CompactPleTileRows : qwen4::HyperPrefillTileRows;
         auto packedRows = [](const Data &x) {
-            return x.dataDevice == CUDA && x.cudaData && !x.multiDeviceData &&
-                x.dims.size() == 3 && x.dims[0] == 1 && x.strides.size() == 3 &&
-                x.strides[1] == size_t(x.dims[2]) && x.strides[2] == 1;
+            return x.dataDevice == CUDA && x.cudaData && Qwen4PackedPromptRows(x);
         };
         if (hyperInput.dims.size() == 3 && hyperInput.dims[1] > tile &&
-            executionMode == ExecutionMode::Gpu && !normalizedCapture && !stableHistory &&
+            (executionMode == ExecutionMode::Gpu || hybrid) && !normalizedCapture && !stableHistory &&
             !overrideHistoryIn && !overrideHistoryOut && packedRows(hyperInput) && packedRows(embeddingData) &&
             hyperInput.dataType == FLOAT32 && embeddingData.dataType == FLOAT32 &&
             hyperInput.dims[1] == embeddingData.dims[1] && !FastllmCudaGraphIsCapturingFast() &&
@@ -5695,9 +5700,6 @@ namespace fastllm {
                 destination.reset();
                 return;
             }
-            if (destination == nullptr) {
-                destination = std::make_shared<Data>();
-            }
             const bool expandedSource =
                 !source->expansionDims.empty() &&
                 std::all_of(
@@ -5705,7 +5707,7 @@ namespace fastllm {
                     source->expansionDims.end(),
                     [](int dimension) { return dimension > 0; });
             const bool reusableExpansion =
-                expandedSource && destination->expansionBytes > 0 &&
+                expandedSource && destination && destination->expansionBytes > 0 &&
                 destination->dataType == source->dataType &&
                 destination->dataDevice == source->dataDevice &&
                 destination->dataDeviceIds == source->dataDeviceIds &&
@@ -5721,8 +5723,7 @@ namespace fastllm {
                 // as a compact tensor, which would force a new allocation on
                 // the next truncate.
 #ifdef USE_CUDA
-                // Empty ToDevice only records placement. Expansion allocates on
-                // the current device, which may be the other pipeline stage.
+                // Allocate on the source device even when a different pipeline stage is current.
                 Qwen4CudaDeviceGuard deviceGuard(
                     source->dataDevice == DataDevice::CUDA
                         ? source->dataDeviceIds : std::vector<int>());
@@ -5732,8 +5733,14 @@ namespace fastllm {
                 destination->UpdateUnitSize();
                 destination->ToDevice(
                     source->dataDevice, source->dataDeviceIds, false);
-                destination->Expansion(source->expansionDims);
+                // Expansion on an empty tensor forces a direct allocation.
+                // Keep the padded strides but let checkpoint copies reuse the pool.
+                destination->Resize(source->expansionDims);
+                destination->Allocate();
+                destination->expansionDims = source->expansionDims;
                 destination->Resize(source->dims);
+            } else if (!destination) {
+                destination = std::make_shared<Data>();
             }
             if (copies == nullptr || !copies->Add(*destination, *source)) {
                 destination->CopyFrom(*source);
@@ -8117,7 +8124,7 @@ namespace fastllm {
         const std::string layerPrefix = "mtp.layers.0.";
         const std::string attentionHyperPrefix = layerPrefix + "attn_hyper_connection.";
         auto runPrefix = [&] {
-            Data normalizedEmbeds, projectedEmbeds, normalizedHidden, attentionNorm;
+            Data normalizedEmbeds, projectedEmbeds, normalizedHidden;
             RMSNorm(prefixEmbeds,
                     this->weight["mtp.pre_fc_norm_embedding.weight"],
                     this->rms_norm_eps, normalizedEmbeds);
@@ -8132,6 +8139,14 @@ namespace fastllm {
             Qwen4CastLike(projectedEmbeds, projectedHidden);
             RepeatAddTo(projectedHidden, projectedEmbeds, 2, this->hcCount);
             projectedHidden.Reshape({1, sequence, this->hcCount * this->embed_dim});
+            // The projection has consumed normalizedHidden. Reuse the same
+            // wide scratch for the draft attention norm during prompt fill.
+            Data separateNorm;
+            Data &attentionNorm = !sampleToken && !nextMultiHidden &&
+                normalizedHidden.dataType == projectedHidden.dataType &&
+                normalizedHidden.dataDevice == projectedHidden.dataDevice &&
+                normalizedHidden.dataDeviceIds == projectedHidden.dataDeviceIds
+                ? normalizedHidden : separateNorm;
             GroupedRMSNorm(projectedHidden,
                 this->weight[attentionHyperPrefix + "hc_norm.weight"], attentionNorm);
             HyperMixNormalized(attentionNorm, attentionHyperPrefix, attentionInput, &attentionInjection);
@@ -11054,24 +11069,22 @@ namespace fastllm {
                 result.back() = threadTpOwner->BroadcastToken(threadTpRank, result.back());
             std::vector<int> mtpTokens;
             std::vector<int> mtpPositions;
+            const int pairedCurrentRows = sequence - (finalPromptChunk ? 0 : 1);
             Data pairedHidden;
-            bool hasPairedHidden = false;
-            auto appendHidden = [&](const Data &part) {
-                if (part.dims.empty() || part.dims[1] <= 0) {
-                    return;
-                }
-                if (!hasPairedHidden) {
-                    pairedHidden.CopyFrom(part);
-                    hasPairedHidden = true;
-                    return;
-                }
-                Data combined;
-                Cat(pairedHidden, part, 1, combined);
-                pairedHidden.CopyFrom(combined);
-            };
-
             if (mtp.hasDeferredTargetHidden) {
-                appendHidden(mtp.deferredTargetHidden);
+                if (pairedCurrentRows > 0) {
+                    // Pair the previous tail directly with the current rows. A
+                    // contiguous single prompt needs no chunk-sized Split copy.
+                    Data current;
+                    if (Qwen4PackedPromptRows(targetHidden) && targetHidden.dims[1] == sequence) {
+                        Qwen4BatchView(current, targetHidden, 0, pairedCurrentRows);
+                    } else {
+                        Split(targetHidden, 1, 0, pairedCurrentRows, current);
+                    }
+                    Cat(mtp.deferredTargetHidden, current, 1, pairedHidden);
+                } else {
+                    pairedHidden.CopyFrom(mtp.deferredTargetHidden);
+                }
                 mtpTokens.push_back(ids.front());
                 mtpPositions.insert(mtpPositions.end(), mtp.deferredPosition.begin(), mtp.deferredPosition.end());
                 mtp.hasDeferredTargetHidden = false;
@@ -11079,21 +11092,13 @@ namespace fastllm {
                 // Retire it after pairing, before resetting the metadata.
                 mtp.deferredTargetHidden.FreeSpace();
                 mtp.deferredTargetHidden = Data();
+            } else if (pairedCurrentRows > 0) {
+                Split(targetHidden, 1, 0, pairedCurrentRows, pairedHidden);
             }
 
-            const int pairedCurrentRows =
-                sequence - (finalPromptChunk ? 0 : 1);
-            if (pairedCurrentRows > 0) {
-                Data currentPart;
-                Split(targetHidden, 1, 0, pairedCurrentRows, currentPart);
-                appendHidden(currentPart);
-                for (int row = 0; row < pairedCurrentRows; row++) {
-                    mtpTokens.push_back(
-                        row + 1 < sequence
-                            ? ids[row + 1]
-                            : result.back());
-                    appendPosition(mtpPositions, row);
-                }
+            for (int row = 0; row < pairedCurrentRows; row++) {
+                mtpTokens.push_back(row + 1 < sequence ? ids[row + 1] : result.back());
+                appendPosition(mtpPositions, row);
             }
 
             if (!finalPromptChunk) {
@@ -11102,7 +11107,10 @@ namespace fastllm {
                 mtp.deferredPosition.clear();
                 appendPosition(mtp.deferredPosition, sequence - 1);
                 mtp.hasDeferredTargetHidden = true;
-                if (hasPairedHidden) {
+            }
+            targetHidden.FreeSpace();
+            if (!finalPromptChunk) {
+                if (!mtpTokens.empty()) {
                     RunMtpDraft(
                         mtp, pairedHidden, mtpTokens, mtpPositions,
                         nullptr, false, nullptr, nullptr, nullptr, 0, nullptr,
@@ -11117,7 +11125,7 @@ namespace fastllm {
             }
 
             AssertInFastLLM(
-                hasPairedHidden && !mtpTokens.empty(),
+                !pairedHidden.dims.empty() && !mtpTokens.empty(),
                 "Qwen4-Exp MTP failed to align its prompt states.");
             const bool save = prefixSnapshotDue(false);
             if (save) {
