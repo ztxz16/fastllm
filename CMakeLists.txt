@@ -1687,7 +1687,9 @@ if (UNIT_TEST)
             fastllm_add_checked_test(cuda_moe_native_bf16_cache cuda_gguf_moe_cache_test "PASS: native BF16 cache" 120 --native-bf16-cache)
             set_tests_properties(cuda_moe_native_fp16_cache cuda_moe_native_bf16_cache PROPERTIES LABELS "cuda;moe;numa" RUN_SERIAL TRUE)
             fastllm_add_checked_test(cuda_gguf_moe_native_prefill cuda_gguf_moe_cache_test "PASS: native cached GGUF prefill" 120 --host-native-cache)
-            set_tests_properties(cuda_gguf_moe_native_prefill PROPERTIES LABELS "cuda;gguf;moe;numa" RUN_SERIAL TRUE)
+            # Native quantized GGUF records require one NUMA shard.
+            set_tests_properties(cuda_gguf_moe_native_prefill PROPERTIES LABELS "cuda;gguf;moe;numa"
+                ENVIRONMENT "FT_NUMAS=1" RUN_SERIAL TRUE)
             fastllm_add_checked_test(cuda_gguf_moe_shared_weights cuda_gguf_moe_cache_test "PASS: shared GGUF weights" 300 --shared-weights)
             set_tests_properties(cuda_gguf_moe_shared_weights PROPERTIES LABELS "cuda;gguf;moe;numa" RUN_SERIAL TRUE)
             fastllm_add_checked_test(cuda_gguf_moe_hybrid cuda_gguf_moe_cache_test "PASS: GGUF CPU/GPU hybrid expert decode" 300 --hybrid)
