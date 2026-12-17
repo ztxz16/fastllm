@@ -116,7 +116,9 @@ static void CheckLargePrefill(std::vector<Data *> &weights, int hidden) {
     }
 }
 
-static void Run(int gateKind, int downKind, int hidden = 256, int inter = 128, int passes = 40,
+enum class CacheCase { Default, Full, Placement };
+
+static void Run(int gateKind, int downKind, int hidden, int inter, int passes, CacheCase cacheCase,
                 bool ownedPp = false, int device = 0, bool qwenTopk10 = false, bool overlapReplay = false,
                 bool workspaceReplay = false, bool largePrefill = false, bool batchEntry = false) {
     constexpr int experts = 64, layers = 2;
@@ -141,7 +143,8 @@ static void Run(int gateKind, int downKind, int hidden = 256, int inter = 128, i
         descriptors[layer] = {weights[layer].data(), int(weights[layer].size()), false, 0, false,
             ownedPp ? (layer < layers ? device : 1-device) : -1, true};
     }
-    SetMoeCudaCacheBytes((workspaceReplay ? 64 : 32) * ((stride+127)/128*128));
+    const int slots = cacheCase == CacheCase::Full ? layers * experts : workspaceReplay ? 64 : 32;
+    SetMoeCudaCacheBytes(slots * ((stride+127)/128*128));
     Require(FastllmCudaPrepareMoeCache(descriptors, cacheLayers, [&] { RegisterNumasMoeWeightBatch(registration); }),
             "prepare Qwen shared cache");
     Require(FastllmCudaMoeCacheIsQwen38(weights[0].data(), weights[0].size()), "Qwen cache profile missing");
@@ -189,7 +192,7 @@ static void Run(int gateKind, int downKind, int hidden = 256, int inter = 128, i
         FastllmCudaEndMoeDecode(scope);
         Cuda(cudaSetDevice(device));
     }
-    if (std::getenv("FASTLLM_TEST_PLACEMENT_POLICY"))
+    if (cacheCase == CacheCase::Placement)
         Qwen4GGUFTestAccess::CheckResidentPrefixPolicy(weights[0], hidden);
     if (largePrefill && native) CheckLargePrefill(weights[0], hidden);
     double worstL2 = 0;
@@ -490,16 +493,21 @@ int main(int argc, char **argv) {
         }
         const bool modelShape = qwenTopk10 || (argc > 1 && std::strcmp(argv[1], "--model-shape") == 0);
         const bool placementPolicy = argc > 1 && std::strcmp(argv[1], "--placement-policy") == 0;
-        if (placementPolicy) setenv("FASTLLM_TEST_PLACEMENT_POLICY", "1", 1);
         const bool ownedPp = argc > 1 && std::strcmp(argv[1], "--owned-pp") == 0;
         Require(!ownedPp || FastllmCudaGetDeviceCount() >= 2, "owned PP test requires two GPUs");
         const int hidden = modelShape ? 2560 : 256, inter = modelShape ? 640 : largePrefill || groupedFormats ? 256 : 128;
         const std::vector<std::pair<int,int>> formats = groupedFormats
             ? std::vector<std::pair<int,int>>{{16,20},{17,20},{23,23},{22,42},{21,20},{18,20}}
             : std::vector<std::pair<int,int>>{{-1,-1},{22,42},{42,42},{21,20},{18,20}};
+        const int passes = batchEntry ? 2 : placementPolicy || largePrefill ? 1 :
+            overlapReplay ? 12 : modelShape || ownedPp || groupedFormats ? 4 : 40;
+        const auto cacheCase = placementPolicy ? CacheCase::Placement : CacheCase::Default;
         for (int device = 0; device < (ownedPp ? 2 : 1); ++device)
             for (auto pair : formats)
-                Run(pair.first,pair.second,hidden,inter,batchEntry ? 2 : placementPolicy || largePrefill ? 1 : overlapReplay ? 12 : modelShape || ownedPp || groupedFormats ? 4 : 40,ownedPp,device,qwenTopk10,overlapReplay,workspaceReplay,largePrefill,batchEntry);
+                Run(pair.first, pair.second, hidden, inter, passes, cacheCase, ownedPp, device,
+                    qwenTopk10, overlapReplay, workspaceReplay, largePrefill, batchEntry);
+        // A full cache still needs a live mailbox step on its first replay.
+        if (argc == 1) Run(-1, -1, 256, 128, 2, CacheCase::Full);
         if (groupedFormats || qwenTopk10) {
             const auto report=kernels::Report();
             Require(report.find("cuda.moe.gguf.grouped")!=std::string::npos,"grouped candidates registered");

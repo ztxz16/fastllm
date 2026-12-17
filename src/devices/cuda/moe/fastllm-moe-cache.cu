@@ -5769,11 +5769,14 @@ static void *BeginMoeDecodeGroup(fastllm::Data **weights, int weightsBatch, int 
         cache->frequencyActive = false;
         return cache;
     }
-    const bool frequencyScope = v41FrequencyScope || (!group->layout.deepSeekV41 && !group->layout.glm5) ||
-        (group->layout.glm5 && (NativeSharedRecords(*group) ||
-         group->layout.weightType == fastllm::DATA_GGUF_FORMAT));
-    if (frequencyScope && (v41FrequencyScope || cache->NeedsReplacement(group->totalRecords) ||
-        (group->layout.glm5 && group->layout.weightType == fastllm::DATA_GGUF_FORMAT))) {
+    // Native mailbox replay needs a live step even when warmup filled the
+    // cache before the first mailbox was created.
+    const bool replace = cache->NeedsReplacement(group->totalRecords);
+    const bool standardStep = !group->layout.deepSeekV41 && !group->layout.glm5 &&
+        (replace || group->qwen38FlashNext || group->layout.standardFp8Graph);
+    const bool glmStep = group->layout.glm5 && (group->layout.weightType == fastllm::DATA_GGUF_FORMAT ||
+        (replace && NativeSharedRecords(*group)));
+    if (v41FrequencyScope || standardStep || glmStep) {
         PrepareFrequencyPolicy(group, cache);
         cache->frequency->BeginStep();
         cache->frequencyActive = true;
