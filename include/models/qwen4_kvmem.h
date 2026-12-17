@@ -19,6 +19,8 @@ public:
     static constexpr int stageTokens = 131072;
     static std::shared_ptr<Data> CreateIndex(int device, int blocks, int dim, bool preferDevice = false,
                                              const std::shared_ptr<CudaWorkspace> &workspace = {});
+    // Optional serving reservation. Never spill to host or consume prefill scratch.
+    static std::shared_ptr<Data> TryCreateDeviceIndex(int device, int blocks, int dim);
     static void StageIndex(const Data &index, void *destination);
     // Borrow the host alias of a mapped index for an exact checkpoint copy.
     static void *HostIndex(const Data &index);

@@ -726,6 +726,13 @@ namespace fastllm {
             if (!paged && !previousLength && kvMemConfig.enabled &&
                 indexerHeadDim % 4 == 0 && currentKeysFloat.dataDeviceIds.size() == 1 &&
                 !FastllmCudaGraphIsCapturingFast()) {
+                if (servingCache && maxBatch == 1 && !autoWarmupRunning.load()) {
+                    auto it = servingCache->kvMemIndices.find(layer);
+                    if (it != servingCache->kvMemIndices.end() && sameDevice(*it->second)) {
+                        blockCache = it->second;
+                        blockCache->Resize({0, indexerHeadDim});
+                    }
+                }
                 if (indexTokens > Qwen4KvMem::deviceIndexTokens) {
                     const int blocks = (KvMemPrefixCapacity(indexTokens) + KvMemLookahead() + ratio - 1) / ratio;
                     if (!blockCache || !sameDevice(*blockCache) || !blockCache->cudaData ||

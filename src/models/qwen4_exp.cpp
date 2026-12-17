@@ -14818,37 +14818,87 @@ namespace fastllm {
         // Native MTP on TP shares capture scratch across shapes. Pinning even
         // one oversized prefill block there forces long prompts to allocate
         // again. Consolidate the idle warmup blocks before capture on each rank.
-        const bool reservePrefillFirst = threadTpState && !threadTpState->ranks.empty() &&
-            threadTpState->ranks.front()->UsesNativeMtpServingGraphs();
+        const bool tp = threadTpState && !threadTpState->ranks.empty();
+        const bool reservePrefillFirst = tp && threadTpState->ranks.front()->UsesNativeMtpServingGraphs();
         if (!reservePrefillFirst) PreCaptureServingGraphs();
         // Exchange routes vary between chunks. Reuse unpinned warmup storage
         // for the resulting expert shapes once decode graphs own their buffers.
+        const bool gpu = executionMode == ExecutionMode::Gpu;
+        const bool singleKv = kvMemConfig.enabled && maxBatch == 1 && !GetKVCacheInCPU() &&
+                              (gpu || executionMode == ExecutionMode::Hybrid);
         const auto *admission = RequestAdmissionCache();
-        if ((executionMode == ExecutionMode::Gpu || BatchGraph::StagedDecode(*this) ||
-             (admission && admission->elasticNvfp4)) && !GetKVCacheInCPU()) {
+        const bool reuseIdle = gpu || BatchGraph::StagedDecode(*this) ||
+                               (admission && admission->elasticNvfp4);
+        auto forEachRank = [&](auto &&prepare) {
+            if (tp) {
+                for (auto &rank : threadTpState->ranks) prepare(*rank);
+            } else {
+                prepare(*this);
+            }
+        };
+        if (singleKv || (reuseIdle && !GetKVCacheInCPU())) {
             Qwen4CudaDeviceGuard guard;
-            auto retain = [](Qwen4ExpModel &rank) {
-                if (!rank.servingCache || rank.servingCache->layers.empty()) return;
-                const auto &page = rank.servingCache->layers.front().first;
-                if (!page || page->dataDeviceIds.size() != 1) return;
-                const int device = page->dataDeviceIds.front();
+            if (tp && threadTpState->devices.size() == 2 && !threadTpState->hybrid.hostMoe)
+                FastllmWarmTP2P2PAllReduce();
+            forEachRank([reuseIdle](Qwen4ExpModel &rank) {
+                if (!rank.servingCache) return;
+                const auto &cache = *rank.servingCache;
+                // KVMem has no paged allocation on full-attention layers.
+                const auto &layers = cache.layers;
+                auto page = std::find_if(layers.begin(), layers.end(), [](const auto &layer) {
+                    return layer.first && layer.first->dataDeviceIds.size() == 1;
+                });
+                if (page == layers.end()) return;
+                const int device = page->first->dataDeviceIds.front();
                 FastllmCudaSetDevice(device);
                 FastllmCudaSyncDevice(device);
-                rank.prefillReservation = TakeIdleCudaPrefillWorkspace(rank.servingCache->continuedPrefillBytes);
+                size_t continuation = cache.continuedPrefillBytes;
+                if (!reuseIdle) {
+                    // The hybrid KVMem pool retains hot KV separately. Budget
+                    // concurrent recurrent snapshots and the same HC scratch
+                    // as the verifier, within the measured spare capacity.
+                    int64_t stateBytes = 0;
+                    for (const auto &layer : layers) {
+                        if (layer.first && layer.second && layer.first->isLinearAttention &&
+                            layer.first->dataDeviceIds == page->first->dataDeviceIds)
+                            stateBytes += layer.first->GetBytes() + layer.second->GetBytes();
+                    }
+                    const int copies = int(cache.kvMemStorage.count(rank.block_cnt)) +
+                        (rank.PrefixCacheEnabled() ? std::min(2, RecurrentPrefixMaxRecords(1)) + 1 : 0);
+                    const int64_t rows = std::clamp(rank.GetChunkedPrefillSize(), 0, rank.kvMemConfig.maxTokens);
+                    const int64_t scratch = rows * rank.hcCount * rank.embed_dim * 4 * sizeof(float);
+                    continuation = std::min(stateBytes * copies + scratch,
+                        std::max<int64_t>(0, Qwen4KvAvailableBytes(device)));
+                }
+                rank.prefillReservation = TakeIdleCudaPrefillWorkspace(continuation);
                 if (rank.prefillReservation)
-                    std::printf("[Fastllm] Qwen4-Exp GPU %d: reusing %.2f MiB of warmup storage for prefill allocations.\n",
+                    std::printf("[Fastllm] Qwen4-Exp GPU %d: %.2f MiB of workspace for prefill allocations.\n",
                         device, rank.prefillReservation->Capacity() / 1048576.0);
-            };
-            if (threadTpState && !threadTpState->ranks.empty()) {
-                if (threadTpState->devices.size() == 2 && !threadTpState->hybrid.hostMoe)
-                    FastllmWarmTP2P2PAllReduce();
-                for (auto &rank : threadTpState->ranks) retain(*rank);
-                prefillReservation = threadTpState->ranks.front()->prefillReservation;
-            } else {
-                retain(*this);
-            }
+            });
+            if (tp) prefillReservation = threadTpState->ranks.front()->prefillReservation;
         }
         if (reservePrefillFirst) PreCaptureServingGraphs();
+        // One serving lane owns stable K/V and can also keep the compressed
+        // index at its final address. Leave the incremental path in place for
+        // budgets that cannot fit the entire index in addition to scratch.
+        if (singleKv && kvMemConfig.maxTokens > Qwen4KvMem::deviceIndexTokens) {
+            forEachRank([](Qwen4ExpModel &rank) {
+                auto &cache = rank.servingCache;
+                if (!cache || cache->kvMemStorage.empty() || rank.deviceMap.size() != 1 ||
+                    !rank.prefillReservation || rank.indexerHeadDim <= 0 || rank.indexerCompressRatio <= 0) return;
+                const int device = rank.prefillReservation->Device();
+                Qwen4CudaDeviceGuard guard({device});
+                const int ratio = rank.indexerCompressRatio;
+                const int blocks = (rank.kvMemConfig.maxTokens + rank.KvMemLookahead() + ratio - 1) / ratio;
+                const int64_t bytes = int64_t(blocks) * rank.indexerHeadDim * sizeof(float) * cache->kvMemStorage.size();
+                if (bytes > Qwen4KvAvailableBytes(device)) return;
+                for (const auto &entry : cache->kvMemStorage) {
+                    auto index = Qwen4KvMem::TryCreateDeviceIndex(device, blocks, rank.indexerHeadDim);
+                    if (!index) break;
+                    cache->kvMemIndices.emplace(entry.first, std::move(index));
+                }
+            });
+        }
 #endif
         if (!threadTpState && threadTpRank < 0 && GetMoeCpuCacheBytes() &&
             std::any_of(weights.begin(), weights.end(), [](const auto &layer) {

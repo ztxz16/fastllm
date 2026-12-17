@@ -436,6 +436,7 @@ namespace fastllm {
 #endif
             // Single-request KVMem can retain the backing store after warmup.
             std::map<int, std::shared_ptr<KvMemCache>> kvMemStorage;
+            std::map<int, std::shared_ptr<Data>> kvMemIndices;
             // One layer per device. V can reuse the sparse prefill float arena.
             struct KvPrefillBuffer {
                 size_t requested = 0;

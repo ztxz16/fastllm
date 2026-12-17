@@ -4,6 +4,7 @@
 #include "models/qwen4_paged_cache.h"
 #include "devices/cuda/cudaworkspace.h"
 #include "devices/cuda/fastllm-cuda-mapped-host.h"
+#include "devices/cuda/fastllm-prefill-workspace.h"
 namespace {
     void Qwen4KvMemCheck(cudaError_t status) {
         if (status != cudaSuccess) throw std::runtime_error(
@@ -110,8 +111,11 @@ namespace {
 }
 
 namespace fastllm {
-    std::shared_ptr<Data> Qwen4KvMem::CreateIndex(int device, int blocks, int dim, bool preferDevice,
-                                                  const std::shared_ptr<CudaWorkspace> &workspace) {
+    enum class Qwen4IndexPlacement { Host, PreferDevice, DeviceOnly };
+
+    static std::shared_ptr<Data> CreateQwen4Index(int device, int blocks, int dim, Qwen4IndexPlacement placement,
+                                                  const std::shared_ptr<CudaWorkspace> &workspace = {}) {
+        const bool preferDevice = placement != Qwen4IndexPlacement::Host;
         Qwen4CudaDeviceGuard guard({device});
         auto backing = std::make_shared<Qwen4IndexBacking>();
         auto &view = backing->view;
@@ -130,6 +134,9 @@ namespace fastllm {
             const uint64_t reserve = uint64_t(total * (1.0 - std::clamp(GetGpuMemRatio(), 0.f, 1.f)));
             const uint64_t headroom = std::max<uint64_t>(128ULL << 20, view.expansionBytes);
             if (free > reserve + headroom + view.expansionBytes) {
+                // Persistent indices may borrow only through the capped
+                // workspace path below, not through the eager allocator.
+                CudaPrefillReservationScope noImplicitBorrow(nullptr);
                 const auto result = FastllmCudaTryMalloc(&view.cudaData, view.expansionBytes);
                 AssertInFastLLM(result != FASTLLM_CUDA_TRY_MALLOC_ERROR, "Qwen4 KVMem index allocation failed.");
             }
@@ -142,12 +149,23 @@ namespace fastllm {
             view.cudaData = AllocateCudaWorkspace(workspace, view.expansionBytes, false);
         }
         if (!view.cudaData) {
+            if (placement == Qwen4IndexPlacement::DeviceOnly) return {};
             Qwen4KvMemCheck(backing->storage.Allocate(view.expansionBytes));
             view.cudaData = backing->storage.Device();
             view.cudaDataBorrowed = true;
         }
         view.Resize({0, dim});
         return std::shared_ptr<Data>(backing, &view);
+    }
+
+    std::shared_ptr<Data> Qwen4KvMem::CreateIndex(int device, int blocks, int dim, bool preferDevice,
+                                                  const std::shared_ptr<CudaWorkspace> &workspace) {
+        const auto placement = preferDevice ? Qwen4IndexPlacement::PreferDevice : Qwen4IndexPlacement::Host;
+        return CreateQwen4Index(device, blocks, dim, placement, workspace);
+    }
+
+    std::shared_ptr<Data> Qwen4KvMem::TryCreateDeviceIndex(int device, int blocks, int dim) {
+        return CreateQwen4Index(device, blocks, dim, Qwen4IndexPlacement::DeviceOnly);
     }
 
     void *Qwen4KvMem::HostIndex(const Data &index) {
