@@ -21,8 +21,17 @@ __global__ void PublishPageableExperts(PageableExpertRequest *box, int table,
         box->table = table; box->count = n;
     }
     if (threadIdx.x < n && threadIdx.x < kMaxTopK) box->experts[threadIdx.x] = experts[threadIdx.x];
-    __threadfence_system(); __syncthreads();
-    if (threadIdx.x == 0 && n) atomicExch_system(&box->published, 1u);
+    __syncthreads();
+    if (threadIdx.x == 0 && n) {
+        // Only this lane publishes. A release store pairs with LoadHostSignal
+        // without requiring native system atomics on mapped host memory.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(&box->published), "r"(1u) : "memory");
+#else
+        __threadfence_system();
+        *reinterpret_cast<volatile unsigned *>(&box->published) = 1u;
+#endif
+    }
 }
 
 __device__ __forceinline__ unsigned WaitPageablePrefix(const unsigned *signal, unsigned needed) {
