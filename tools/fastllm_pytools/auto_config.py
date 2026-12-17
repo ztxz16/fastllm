@@ -351,6 +351,18 @@ def _grow_qsa_window(args, plan, native_context, solve):
         low, plan = mid, candidate
     args.max_context_length = plan["context_tokens"]
     args.tokens = plan["total_tokens"]
+    # Refine the chunk only after settling capacity. A failed optional
+    # refinement must not discard the working window or increase the ratio.
+    if args.chunked_prefill_size == "auto" and plan["moe_device_layers"] == 0:
+        trial.max_context_length, trial.tokens = args.max_context_length, args.tokens
+        trial.chunked_prefill_size = "auto"
+        try:
+            larger = solve(trial, refine_chunk=True)
+        except ValueError:
+            return plan
+        if (larger["gpu_mem_ratio"] <= plan["gpu_mem_ratio"] and
+                larger["chunked_prefill_size"] > plan["chunked_prefill_size"]):
+            return larger
     return plan
 
 
@@ -631,9 +643,7 @@ def _qwen_hybrid_defaults(args, model, tensors, hardware, numa):
     if (getattr(args, "vision_device", None) is None and
             any(t.name.startswith("model.visual.") for t in tensors)):
         defaults["FASTLLM_QWEN4_VISION_DEVICE"] = "cpu"
-    if memory._qwen_q8_rules(args):
-        defaults["FASTLLM_QWEN38_PREFILL_DEQUANT"] = "1"
-    if gguf:
+    if memory._qwen_q8_rules(args) or gguf:
         defaults["FASTLLM_QWEN38_PREFILL_DEQUANT"] = "1"
     return defaults
 
@@ -711,10 +721,6 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
     info, peers = hardware
     numa = env.use_numas if use_numa is None else use_numa
     hybrid_defaults = _qwen_hybrid_defaults(base, model, tensors, info, numa)
-    for key, value in hybrid_defaults.items():
-        if key not in os.environ:
-            os.environ[key] = value
-            _AUTO_QWEN_ENV_APPLIED[key] = value
     if (("threads" not in explicit or args.threads == -1) and
             "FT_THREADS" not in os.environ and "FASTLLM_NUMA_THREADS" not in os.environ and
             model.hidden >= 1024 and model.intermediate >= 256):
@@ -811,19 +817,13 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
     # concurrent serving retain their previous workspace lifetime policy.
     if (hybrid_defaults and base.max_batch == 1 and len(gpu) == 1 and
             next(iter(gpu.values()))["total"] <= 24 * memory.GiB):
-        for key in ("FASTLLM_QWEN38_PREFILL_REUSE",):
-            hybrid_defaults[key] = "1"
-            if key not in os.environ:
-                os.environ[key] = "1"
-                _AUTO_QWEN_ENV_APPLIED[key] = "1"
-    if (hybrid_defaults and base.max_batch == 1 and len(gpu) == 1 and
-            getattr(base, "dtype_config", "") and
-            next(iter(gpu.values()))["total"] <= 24 * memory.GiB):
-        key = "FASTLLM_QWEN38_PREFILL_ARENA"
-        hybrid_defaults[key] = "1"
+        hybrid_defaults["FASTLLM_QWEN38_PREFILL_REUSE"] = "1"
+        if getattr(base, "dtype_config", ""):
+            hybrid_defaults["FASTLLM_QWEN38_PREFILL_ARENA"] = "1"
+    for key, value in hybrid_defaults.items():
         if key not in os.environ:
-            os.environ[key] = "1"
-            _AUTO_QWEN_ENV_APPLIED[key] = "1"
+            os.environ[key] = value
+            _AUTO_QWEN_ENV_APPLIED[key] = value
     ram = ram if ram is not None else memory.host_memory()
     host_shared = numa
     base._host_moe_shared = host_shared
@@ -910,7 +910,7 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
                                          not {"cuda_embedding", "low_gpu_mem"} & explicit)
                         prefer_cache = (model.family == "qwen4" and backend != "disk" and
                                         prepared.moe_device_layers == "auto" and prepared.moe_cuda_cache == "auto")
-                        def rank(p):
+                        def rank(p, refine_chunk=not grow_qsa):
                             score = latency_score(p, model, costs, prepared, mode, mapping, info, peers)
                             # Keep full GPU execution when it fits. Otherwise
                             # prefer flexible caching; partial residency remains
@@ -919,10 +919,13 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
                                          int(p["resident_layers"] == 0 and p["moe_cuda_cache"] > 0)) if prefer_cache else 0
                             priority = (_deepseek_priority(p, model, backend) if model.family == "deepseek_v41"
                                         else (0, 0, 0))
+                            chunk = 0
                             if requested_pool and p["resident_layers"] == model.layers:
-                                priority = (min(p["chunked_prefill_size"], 1024), 0, 0)
+                                chunk = p["chunked_prefill_size"]
+                                priority = (min(chunk, 1024), 0, 0)
                             ratio_cost = p["gpu_mem_ratio"] if requested_pool else 0
-                            return (priority, placement, -ratio_cost, -score, -p["host_estimated_bytes"], -p["resident_layers"])
+                            return (priority, placement, -ratio_cost, chunk if refine_chunk else 0,
+                                    -score, -p["host_estimated_bytes"], -p["resident_layers"])
                         # Native embeddings are much larger than packed GGUF
                         # embeddings. On a constrained hybrid GPU, CPU lookup
                         # can preserve prefill capacity and enlarge the expert
@@ -959,9 +962,9 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
                                 # Bound allocation-page overhead for the small draft expert shards.
                                 resident.cuda_slab = 16
                             variants.insert(0, resident)
-                        def solve(candidate):
+                        def solve(candidate, *, refine_chunk=not grow_qsa):
                             return memory.plan(candidate, model, costs, mode, mapping, gpu, ram,
-                                               rank=rank, allow_full_gpu=True, kv_resident=kv_resident,
+                                               rank=lambda p: rank(p, refine_chunk), allow_full_gpu=True, kv_resident=kv_resident,
                                                explicit_kvmem=bool(requested_pool),
                                                per_device_cache=model.family == "qwen4",
                                                implicit_embedding_bytes=0 if candidate.low_gpu_mem else implicit_embedding_bytes,

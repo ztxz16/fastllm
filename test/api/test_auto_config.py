@@ -1345,6 +1345,22 @@ class AutoConfigTest(unittest.TestCase):
         self.assertEqual((baseline['mode'], baseline['resident_layers'], tight.max_batch), ('tp', 4, 4))
         self.assertEqual((tight.gpu_mem_ratio, tight.tokens), (.98, 131072))
 
+    def test_kvmem_largest_resident_chunk_at_fixed_capacity(self):
+        options = self.kvmem_tp_fixture() + ('--tp', '2', '--max_batch', '4', '--tokens', '524288',
+                                             '--max_context_length', '524288', '--cuda_embedding')
+        self.gpu = {d: dict(total=8 * GiB, free=8 * GiB) for d in (0, 1)}
+        fixed = self.resolve(self.args(*options, '--chunked_prefill_size', '1536'))
+        cap = max(fixed['gpu_estimated_bytes'].values())
+        limited = options + ('--auto_gpu_memory_limit', str(cap))
+        best = self.resolve(self.args(*limited))
+        self.assertEqual((best['resident_layers'], best['chunked_prefill_size']), (self.g.layers, 1536))
+        self.assertEqual((best['tokens'], best['max_batch'], best['kvmem']['prefill_tokens']), (524288, 4, 1536))
+        self.assertLessEqual(max(best['gpu_estimated_bytes'].values()), cap)
+        tighter = self.resolve(self.args(*options, '--auto_gpu_memory_limit', str(cap - 1)))
+        self.assertEqual((tighter['resident_layers'], tighter['chunked_prefill_size']), (self.g.layers, 1280))
+        manual = self.resolve(self.args(*limited, '--chunked_prefill_size', '1024'))
+        self.assertEqual(manual['chunked_prefill_size'], 1024)
+
     def test_kvmem_tp_limits_growth_by_host_ram_and_keeps_fp4_accounting(self):
         options = self.kvmem_tp_fixture() + ('--tp', '2', '--max_batch', '4')
         # The four live requests fit in 10 GiB, but isolated prefix snapshots need more RAM.
@@ -2054,10 +2070,10 @@ class NativeQwenMtpEmbeddingTest(unittest.TestCase):
         _, small = self.resolve()
         _, large = self.resolve(capacity=48)
         _, batch = self.resolve(options=("--max_batch", "2", "--max_context_length", "8192"))
-        for key in ("FASTLLM_QWEN38_PREFILL_REUSE",):
-            self.assertEqual(small["automatic"]["hybrid_optimizations"][key], "1")
-            self.assertNotIn(key, large["automatic"]["hybrid_optimizations"])
-            self.assertNotIn(key, batch["automatic"]["hybrid_optimizations"])
+        key = "FASTLLM_QWEN38_PREFILL_REUSE"
+        self.assertEqual(small["automatic"]["hybrid_optimizations"][key], "1")
+        self.assertNotIn(key, large["automatic"]["hybrid_optimizations"])
+        self.assertNotIn(key, batch["automatic"]["hybrid_optimizations"])
 
     def test_qwen_hybrid_weight_slab_preserves_explicit_override(self):
         for flags, expected in [((),64), (("--cuda_slab","0"),0), (("--cuda_slab","32"),32)]:

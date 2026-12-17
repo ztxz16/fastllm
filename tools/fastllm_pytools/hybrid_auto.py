@@ -1762,6 +1762,11 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
             if model.layers not in residents or (streaming and not explicit_kvmem):
                 raise ValueError("Qwen4 DFlash2 requires a fully CUDA-resident target on one GPU or tensor parallel GPUs")
             residents = [model.layers]
+    # Only fully resident KVMem plans need intermediate chunk sizes.
+    # Leave the search for partial and explicitly sized plans unchanged.
+    standard_chunks = set(chunks)
+    if explicit_kvmem and args.chunked_prefill_size == "auto" and model.layers in residents:
+        chunks = sorted(standard_chunks.union(range(256, max(chunks), 256)), reverse=True)
     cpu_auto = args.moe_cpu_cache == "auto"
     selected, selected_score = None, None
     resident_shortfall = None
@@ -1783,7 +1788,7 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
             host_kv = math.ceil((chunk + 8192) / 4096) * 4096 * mirror_row_bytes
         else:
             host_kv = tokens * sum(model.kv)  # request mirrors / saved prefix
-        for resident in residents:
+        for resident in residents if chunk in standard_chunks else (model.layers,):
             canonical_gguf = model.disk_prefill.get("canonical_gguf", False)
             # A larger automatic chunk must not leave the streamed grouped
             # MMQ path and spend its extra workspace at the expense of cache.
