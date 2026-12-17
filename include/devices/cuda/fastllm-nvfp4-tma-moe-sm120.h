@@ -6,9 +6,22 @@
 #include <cstdint>
 #include <functional>
 
+namespace fastllm { class Data; }
+
 namespace fastllm::cuda::nvfp4_tma_moe {
 
+// Optional indirection into a read-only, interleaved elastic expert pool.
+// The pool owns both the records and the local-expert-to-slot mapping.
+struct RecordLayout {
+    const int *slots = nullptr;
+    size_t stride = 0;
+    int count = 0;
+    int keyStride = 1;  // Shared TP tables interleave ranks in the cache key space.
+};
+
 struct WeightsView {
+    // For records, these point into slot zero and advance by records.stride
+    // bytes. Block scales are row-major [rows, k/16] in that layout.
     const uint8_t *gateUpCodes = nullptr;   // [experts, 2 * inter, hidden / 2] raw E2M1
     const uint8_t *gateUpScales = nullptr;  // [experts, (2 * inter) / 128, hidden / 64, 32, 4] swizzled E4M3
     const float *gateGlobal = nullptr;      // [experts] exact checkpoint gate_proj weight_scale_2
@@ -19,6 +32,7 @@ struct WeightsView {
     int experts = 0;
     int hidden = 0;
     int intermediate = 0;
+    RecordLayout records;
 };
 
 struct PrefillParams {
@@ -41,6 +55,9 @@ struct PrefillParams {
 
 // Returns true iff compiled with SM120 support and runtime device supports TMA NVFP4 MoE.
 bool Supported(int device);
+// The cache owns the mapping and payload until the view key is retired.
+bool SupportsResident(int device, int hidden, int inter, int experts);
+bool BindResident(const Data &key, const WeightsView &weights);
 
 // Swizzle one expert's raw [rows, k/16] E4M3 scales into TMA [rows/128, k/64, 32, 4] u32 layout.
 bool SwizzleExpertScales(const uint8_t *src, uint8_t *dst, int rows, int k, void *stream);

@@ -64,6 +64,12 @@ __device__ __forceinline__ void tma_load_2d(void *dst, const CUtensorMap *map, i
                  :: "r"(smem_u32(dst)), "l"(map), "r"(x), "r"(y), "r"(smem_u32(bar)) : "memory");
 }
 
+__device__ __forceinline__ void tma_load_record(void *dst, const CUtensorMap *map, int x, int y, int slot, uint64_t *bar) {
+    asm volatile("cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
+                 "[%0], [%1, {%2, %3, %4}], [%5];\n"
+                 :: "r"(smem_u32(dst)), "l"(map), "r"(x), "r"(y), "r"(slot), "r"(smem_u32(bar)) : "memory");
+}
+
 __device__ __forceinline__ void load_packed_tile(void *dst, const void *src, int bytes, uint64_t *bar) {
     asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
                  :: "r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(bar)) : "memory");
@@ -421,6 +427,7 @@ struct TmaCfg {
     // Input FP4 codes are dead after gate/up: reuse their H/2 bytes per route.
     static constexpr int downStripWidth = H / (2 * sizeof(float));
     static constexpr bool gate = Gate, atomicDown = AtomicDown;
+    static constexpr bool records = false;
     static_assert(!AtomicDown || !Gate);
     static constexpr int cols = Cols, feats = Feats, step_k = StepK, stages = Stages;
     static constexpr int row_warps = RowWarps, blocks_per_sm = BlocksPerSm;
@@ -475,7 +482,7 @@ void TmaNvfp4MoeKernel(
         uint8_t *__restrict__ prodCodes,
         uint8_t *__restrict__ prodScales,
         float *__restrict__ outF32,
-        float swigluLimit, int firstFeature, int tokens) {
+        float swigluLimit, int firstFeature, int tokens, RecordLayout records) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     extern __shared__ __align__(1024) uint8_t smemRaw[];
     auto &tile = *reinterpret_cast<TmaSmem<C> *>(smemRaw);
@@ -566,14 +573,16 @@ void TmaNvfp4MoeKernel(
         constexpr int weightBytes = expertRows * C::k / 2;
         constexpr int scaleBytes = expertRows * C::k / 16;
         const uint8_t *expert = Packed ? packedExperts[e] : nullptr;
+        const int slot = C::records ? records.slots[e * records.keyStride] : e;
         auto globalScale = [&](int row) {
+            const size_t pos = C::records ? size_t(slot) * (records.stride / sizeof(float)) : size_t(e);
             if constexpr (Packed) {
                 const auto *scales = reinterpret_cast<const float *>(expert + weightBytes + scaleBytes);
                 return scales[row / 32];
             } else if constexpr (C::gate) {
-                return row >= C::rows ? upGlobal[e] : gateGlobal[e];
+                return row >= C::rows ? upGlobal[pos] : gateGlobal[pos];
             } else {
-                return gateGlobal[e];
+                return gateGlobal[pos];
             }
         };
 
@@ -608,6 +617,9 @@ void TmaNvfp4MoeKernel(
                                 load_packed_tile(tile.bScales[stage][br] + t * (bytes / 32),
                                                  expert + weightBytes + off / 8, bytes / 8, &tile.full[stage]);
                             }
+                        } else if constexpr (C::records) {
+                            tma_load_record(tile.b[stage][br], &maps.bCodes, kt * C::code_bytes, r, slot, &tile.full[stage]);
+                            tma_load_record(tile.bScales[stage][br], &maps.bScales, kt * 16, r, slot, &tile.full[stage]);
                         } else {
                             tma_load_2d(tile.b[stage][br], &maps.bCodes, kt * C::code_bytes, bCodeBase + r, &tile.full[stage]);
                             const int sRow = ((r >> 7) * (C::k >> 6) + kt * C::scale_step) * 32;
@@ -688,7 +700,9 @@ void TmaNvfp4MoeKernel(
                             ldmatrix_x2(b0, b1,
                                         tile.b[stage][br] + swizzle_off<C>(fBase + b_row, half * 32 + b_byte));
                             const int rLoc = (rowBegin & 127) + fBase + b_scale_row;
-                            const uint32_t bSc = tile.bScales[stage][br][(half * 32 + (rLoc & 31)) * 4 + (rLoc >> 5)];
+                            const int scaleIndex = C::records ? (fBase + b_scale_row) * 4 + half :
+                                (half * 32 + (rLoc & 31)) * 4 + (rLoc >> 5);
+                            const uint32_t bSc = tile.bScales[stage][br][scaleIndex];
                             return make_uint3(b0, b1, bSc);
                         };
                         uint3 wCur = loadB(0);
@@ -860,21 +874,31 @@ using DownC64  = TmaCfg<2048, 512, 8, false,  64, 128, 128, 2, 4, 2, 2>;
 using GateC32  = TmaCfg<2048, 512, 8, true,   32,  64, 128, 2, 2, 1, 2>;
 using DownC32  = TmaCfg<2048, 512, 8, false,  32, 128, 128, 2, 4, 1, 2>;
 
+// The compact cache stores scales in row-major order. A K=256 tile
+// transfers exactly 16 scale bytes per output feature, with no repack.
+template<class C>
+struct RecordStage : C {
+    static_assert(C::step_k == 256);
+    static constexpr bool records = true;
+    static constexpr int scale_box_rows = C::feats;
+    static constexpr int scale_box_bytes = 16 * scale_box_rows;
+};
+
 template <class C>
 constexpr int KernelSmemBytes() {
     constexpr size_t scratch = C::atomicDown ? C::warps * 8 * (C::warp_feats + 4) * sizeof(float) : 0;
     return (sizeof(TmaSmem<C>) + scratch + 15u) & ~size_t(15u);
 }
 
-static bool MakeMap2D(CUtensorMap &m, const void *ptr, uint64_t cols, uint64_t rows,
+static bool MakeTensorMap(CUtensorMap &m, const void *ptr, uint64_t cols, uint64_t rows,
                       uint32_t boxCols, uint32_t boxRows,
                       CUtensorMapSwizzle swizzle,
-                      CUtensorMapL2promotion l2 = CU_TENSOR_MAP_L2_PROMOTION_NONE) {
-    uint64_t dims[2] = {cols, rows};
-    uint64_t strides[1] = {cols};
-    uint32_t box[2] = {boxCols, boxRows};
-    uint32_t step[2] = {1, 1};
-    return cuTensorMapEncodeTiled(&m, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void *>(ptr),
+                      CUtensorMapL2promotion l2 = CU_TENSOR_MAP_L2_PROMOTION_NONE, RecordLayout records = {}) {
+    uint64_t dims[3] = {cols, rows, uint64_t(records.count)};
+    uint64_t strides[2] = {cols, records.stride};
+    uint32_t box[3] = {boxCols, boxRows, 1};
+    uint32_t step[3] = {1, 1, 1};
+    return cuTensorMapEncodeTiled(&m, CU_TENSOR_MAP_DATA_TYPE_UINT8, records.slots ? 3 : 2, const_cast<void *>(ptr),
                                   dims, strides, box, step,
                                   CU_TENSOR_MAP_INTERLEAVE_NONE, swizzle, l2,
                                   CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
@@ -913,7 +937,7 @@ template <class C, bool Packed = false>
 static bool LaunchTmaStage(
         const void *aCodes, const void *aScales,
         const void *bCodes, const void *bScales,
-        const uint8_t *const *packedExperts, RouteGroups g, const float *gGlob, const float *uGlob,
+        const uint8_t *const *packedExperts, RecordLayout records, RouteGroups g, const float *gGlob, const float *uGlob,
         const float *rowSc, const float *scores,
         uint8_t *prodCodes, uint8_t *prodScales, float *outF32,
         int aRows, int experts, int sms, float limit, cudaStream_t stream,
@@ -921,14 +945,19 @@ static bool LaunchTmaStage(
     constexpr auto sw = (C::step_k == 128) ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_128B;
     constexpr auto l2 = C::gate ? CU_TENSOR_MAP_L2_PROMOTION_L2_128B : CU_TENSOR_MAP_L2_PROMOTION_NONE;
     TmaMaps maps{};
-    if (!MakeMap2D(maps.aCodes, aCodes, C::k / 2, aRows, C::code_bytes, C::cols, sw) ||
-        !MakeMap2D(maps.aScales, aScales, C::a_scale_stride, aRows, 16, C::cols, CU_TENSOR_MAP_SWIZZLE_NONE)) {
+    if (!MakeTensorMap(maps.aCodes, aCodes, C::k / 2, aRows, C::code_bytes, C::cols, sw) ||
+        !MakeTensorMap(maps.aScales, aScales, C::a_scale_stride, aRows, 16, C::cols, CU_TENSOR_MAP_SWIZZLE_NONE)) {
         return false;
     }
-    if constexpr (!Packed) {
+    if constexpr (C::records) {
+        constexpr int rows = C::rows * C::branches;
+        if (!MakeTensorMap(maps.bCodes, bCodes, C::k / 2, rows, C::code_bytes, C::feats, sw, l2, records) ||
+            !MakeTensorMap(maps.bScales, bScales, C::k / 16, rows, 16, C::feats, CU_TENSOR_MAP_SWIZZLE_NONE, l2, records))
+            return false;
+    } else if constexpr (!Packed) {
         const uint64_t rows = uint64_t(experts) * C::rows * C::branches;
-        if (!MakeMap2D(maps.bCodes, bCodes, C::k / 2, rows, C::code_bytes, C::feats, sw, l2) ||
-            !MakeMap2D(maps.bScales, bScales, 16, (rows / 128) * (C::k / 64) * 32,
+        if (!MakeTensorMap(maps.bCodes, bCodes, C::k / 2, rows, C::code_bytes, C::feats, sw, l2) ||
+            !MakeTensorMap(maps.bScales, bScales, 16, (rows / 128) * (C::k / 64) * 32,
                        16, C::scale_box_rows, CU_TENSOR_MAP_SWIZZLE_NONE, l2)) return false;
     }
     const int smem = KernelSmemBytes<C>();
@@ -945,7 +974,7 @@ static bool LaunchTmaStage(
     }
     for (int first = 0; first < C::rows; first += width) {
         LaunchMoePdl(TmaNvfp4MoeKernel<C, Packed>, dim3(grid), dim3(C::threads), size_t(smem), stream, true,
-            maps, packedExperts, g, gGlob, uGlob, rowSc, scores, prodCodes, prodScales, (C::gate || C::atomicDown) ? outF32 : partials, limit, first, tokens);
+            maps, packedExperts, g, gGlob, uGlob, rowSc, scores, prodCodes, prodScales, (C::gate || C::atomicDown) ? outF32 : partials, limit, first, tokens, records);
         if constexpr (!C::gate && !C::atomicDown) {
             WriteExpertOutput<C><<<(tokens * (width / 4) + 255) / 256, 256, 0, stream>>>(
                 reinterpret_cast<const float4 *>(partials), reinterpret_cast<float4 *>(outF32), first, tokens, shared, gate);
@@ -1049,18 +1078,18 @@ static bool PrepareTmaKernel(Kernel fn, int smem) {
 }
 
 // An optional specialization must never disable the ordered fallback.
-template<bool Packed>
+template<bool Packed, class Down = DownAtomic>
 static bool AtomicDownSupported(int device) {
     static thread_local int lastDevice = -1;
     static thread_local bool ready = false;
     if (lastDevice != device) {
-        ready = PrepareTmaKernel(TmaNvfp4MoeKernel<DownAtomic, Packed>, KernelSmemBytes<DownAtomic>());
+        ready = PrepareTmaKernel(TmaNvfp4MoeKernel<Down, Packed>, KernelSmemBytes<Down>());
         lastDevice = device;
     }
     return ready;
 }
 
-template<bool Packed>
+template<bool Packed, bool Records = false>
 static bool CheckKernels(int device) {
     static std::mutex mu;
     static std::map<int, bool> cache;
@@ -1074,7 +1103,12 @@ static bool CheckKernels(int device) {
               prop.major == 12 &&
               cudaDeviceGetAttribute(&maxOptin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) == cudaSuccess &&
               maxOptin >= KernelSmemBytes<DownC128>();
-    if (ok) {
+    if constexpr (Records) {
+        using Gate = RecordStage<GateC128>;
+        using Down = RecordStage<DownC128>;
+        ok = ok && PrepareTmaKernel(TmaNvfp4MoeKernel<Gate>, KernelSmemBytes<Gate>()) &&
+             PrepareTmaKernel(TmaNvfp4MoeKernel<Down>, KernelSmemBytes<Down>());
+    } else if (ok) {
         ok = PrepareTmaKernel(TmaNvfp4MoeKernel<GateC128, Packed>, KernelSmemBytes<GateC128>()) &&
              PrepareTmaKernel(TmaNvfp4MoeKernel<DownC128, Packed>, KernelSmemBytes<DownC128>()) &&
              PrepareTmaKernel(TmaNvfp4MoeKernel<GateC64, Packed>,  KernelSmemBytes<GateC64>()) &&
@@ -1097,11 +1131,11 @@ __device__ __forceinline__ uint2 LoadRoutedWeight(const uint2 *p) {
 
 // The native TMA pack is row-major E2M1 plus tiled UE4M3 scales. The
 // same FP16 MMA used by compact Linear can consume it without repacking.
-template<bool Gate, bool FloatInput, bool Grouped, int KWarps>
+template<bool Gate, bool FloatInput, bool Grouped, int KWarps, bool Records>
 __global__ void RoutedW4A16Kernel(const uint8_t *codes, const uint8_t *scales,
         const float *global, const float *upGlobal, const void *input, const int *ids,
         const float *scores, void *output, int experts, int width, int columns,
-        int topk, float limit, bool fusedGate, bool direct, const int *plan, int routes) {
+        int topk, float limit, bool fusedGate, bool direct, const int *plan, int routes, RecordLayout records) {
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int part = lane % 4, fragment = lane / 4;
     const int tile = blockIdx.x;
@@ -1125,17 +1159,24 @@ __global__ void RoutedW4A16Kernel(const uint8_t *codes, const uint8_t *scales,
     const int row = Gate ? route / topk : route;
     const int groups = width / 16;
     float acc[4] = {};
-    if (unsigned(expert) < unsigned(experts)) {
-        const auto *w = reinterpret_cast<const uint2 *>(codes) + size_t(expert) * columns * groups;
-        const auto *s = scales + size_t(expert) * columns * groups;
+    const bool valid = unsigned(expert) < unsigned(experts);
+    const size_t offsetBytes = Records && valid ? size_t(records.slots[expert * records.keyStride]) * records.stride : 0;
+    if (valid) {
+        const size_t base = Records ? 0 : size_t(expert) * columns * groups;
+        const auto *w = reinterpret_cast<const uint2 *>(codes + offsetBytes) + base;
+        const auto *s = scales + offsetBytes + base;
         for (int tile = warp; tile < width / 64; tile += KWarps) {
             const int group = 4 * tile + part;
             const uint2 *aPtr = w + size_t(col) * groups + group;
             const uint2 *bPtr = w + size_t(paired) * groups + group;
             const uint2 a = Grouped ? LoadRoutedWeight(aPtr) : *aPtr;
             const uint2 b = Grouped ? LoadRoutedWeight(bPtr) : *bPtr;
-            const half2 sa = fastllm_compact_gemv::BlockScale(s[fastllm_native_layout::ScaleIndex(col, group, groups)]);
-            const half2 sb = fastllm_compact_gemv::BlockScale(s[fastllm_native_layout::ScaleIndex(paired, group, groups)]);
+            auto blockScale = [&](int feature) {
+                int i = Records ? feature * groups + group :
+                    fastllm_native_layout::ScaleIndex(feature, group, groups);
+                return fastllm_compact_gemv::BlockScale(s[i]);
+            };
+            const half2 sa = blockScale(col), sb = blockScale(paired);
             const size_t offset = size_t(row) * width + group * 16;
             uint4 x[2];
             if constexpr (FloatInput) {
@@ -1168,8 +1209,8 @@ __global__ void RoutedW4A16Kernel(const uint8_t *codes, const uint8_t *scales,
         sum.x += v.x; sum.z += v.z;
         if constexpr (Grouped) { sum.y += v.y; sum.w += v.w; }
     }
-    const bool valid = unsigned(expert) < unsigned(experts);
-    const float scale = valid ? global[expert] : 0.f;
+    const size_t globalIndex = Records ? offsetBytes / sizeof(float) : size_t(expert);
+    const float scale = valid ? global[globalIndex] : 0.f;
 #pragma unroll
     for (int j = 0; j < (Grouped ? 2 : 1); ++j) {
         int target = tile;
@@ -1180,7 +1221,7 @@ __global__ void RoutedW4A16Kernel(const uint8_t *codes, const uint8_t *scales,
         float a = j ? sum.y : sum.x, b = j ? sum.w : sum.z;
         if constexpr (Gate) {
             const half g = __float2half_rn(a * scale);
-            const half u = __float2half_rn(b * (valid ? upGlobal[expert] : 0.f));
+            const half u = __float2half_rn(b * (valid ? upGlobal[globalIndex] : 0.f));
             if (fusedGate) {
                 float gate = __half2float(g), up = __half2float(u);
                 if (limit > 0.f) { gate = fminf(gate, limit); up = fminf(fmaxf(up, -limit), limit); }
@@ -1199,33 +1240,41 @@ __global__ void RoutedW4A16Kernel(const uint8_t *codes, const uint8_t *scales,
     }
 }
 
+template<class Launch>
+static void DispatchW4A16(const WeightsView &w, const int *plan, Launch launch) {
+    auto dispatch = [&](auto grouped) {
+        if (w.records.slots) launch(grouped, std::true_type{});
+        else launch(grouped, std::false_type{});
+    };
+    if (plan) dispatch(std::true_type{});
+    else dispatch(std::false_type{});
+}
+
 void GateW4A16(const WeightsView &w, const void *input, bool floatInput, bool direct, const int *ids,
                int routes, int topk, float limit, void *output, bool fused, const int *plan, void *stream) {
-    auto launch = [&](auto floatTag, auto groupedTag) {
+    auto launch = [&](auto floatTag, auto groupedTag, auto recordTag) {
         constexpr bool fp32 = decltype(floatTag)::value, grouped = decltype(groupedTag)::value;
         constexpr int kw = grouped ? 8 : 4;
-        RoutedW4A16Kernel<true, fp32, grouped, kw><<<dim3(routes, w.intermediate / 8), kw * 32,
+        RoutedW4A16Kernel<true, fp32, grouped, kw, decltype(recordTag)::value><<<dim3(routes, w.intermediate / 8), kw * 32,
             0, static_cast<cudaStream_t>(stream)>>>(w.gateUpCodes, w.gateUpScales, w.gateGlobal,
-            w.upGlobal, input, ids, nullptr, output, w.experts, w.hidden, 2 * w.intermediate, topk, limit, fused, direct, plan, routes);
+            w.upGlobal, input, ids, nullptr, output, w.experts, w.hidden, 2 * w.intermediate,
+            topk, limit, fused, direct, plan, routes, w.records);
     };
-    if (floatInput) {
-        if (plan) launch(std::true_type{}, std::true_type{});
-        else launch(std::true_type{}, std::false_type{});
-    } else if (plan) launch(std::false_type{}, std::true_type{});
-    else launch(std::false_type{}, std::false_type{});
+    DispatchW4A16(w, plan, [&](auto grouped, auto records) {
+        if (floatInput) launch(std::true_type{}, grouped, records);
+        else launch(std::false_type{}, grouped, records);
+    });
 }
 
 void DownW4A16(const WeightsView &w, const void *input, const int *ids, const float *scores, int routes,
                float *output, bool direct, const int *plan, void *stream) {
-    auto launch = [&](auto groupedTag) {
+    DispatchW4A16(w, plan, [&](auto groupedTag, auto recordTag) {
         constexpr bool grouped = decltype(groupedTag)::value;
         constexpr int kw = 4;
-        RoutedW4A16Kernel<false, false, grouped, kw><<<dim3(routes, w.hidden / 16), kw * 32,
+        RoutedW4A16Kernel<false, false, grouped, kw, decltype(recordTag)::value><<<dim3(routes, w.hidden / 16), kw * 32,
             0, static_cast<cudaStream_t>(stream)>>>(w.downCodes, w.downScales, w.downGlobal, nullptr, input, ids, scores,
-            output, w.experts, w.intermediate, w.hidden, 1, 0.f, false, direct, plan, routes);
-    };
-    if (plan) launch(std::true_type{});
-    else launch(std::false_type{});
+            output, w.experts, w.intermediate, w.hidden, 1, 0.f, false, direct, plan, routes, w.records);
+    });
 }
 
 bool SwizzleExpertScales(const uint8_t *src, uint8_t *dst, int rows, int k, void *streamPtr) {
@@ -1248,7 +1297,8 @@ static bool EnqueuePrefill(const PrefillParams &p, WorkspaceView &ws,
         const int sliceBatch = std::min(kMaxSliceBatch, p.batch - sliceStart);
         const int sliceRoutes = sliceBatch * p.topk;
         const int avgRoutes = sliceRoutes / w.experts;
-        const int cols = (avgRoutes >= 100) ? 128 : (avgRoutes >= 40 ? 64 : 32);
+        // Record stages require K=256 and share the 128-column job list.
+        const int cols = (w.records.slots || avgRoutes >= 100) ? 128 : (avgRoutes >= 40 ? 64 : 32);
 
         const int32_t *sliceIdx = p.indices + size_t(sliceStart) * p.topk;
         const float *sliceScores = p.scores + size_t(sliceStart) * p.topk;
@@ -1329,16 +1379,21 @@ static bool EnqueuePrefill(const PrefillParams &p, WorkspaceView &ws,
 
         const auto launch = [&](auto gate, auto down) {
             return gate(ws.inCodes, ws.inScales, w.gateUpCodes, w.gateUpScales,
-                        gateTable, g, w.gateGlobal, w.upGlobal, ws.rowScale, sliceScores,
+                        gateTable, w.records, g, w.gateGlobal, w.upGlobal, ws.rowScale, sliceScores,
                         ws.prodCodes, ws.prodScales, sliceOut,
                         ws.maxRoutes, w.experts, p.sms, p.swigluLimit, mainStream, nullptr, 0, nullptr, nullptr) &&
                    down(ws.prodCodes, ws.prodScales, w.downCodes, w.downScales,
-                        downTable, g, w.downGlobal, nullptr, nullptr, sliceScores,
+                        downTable, w.records, g, w.downGlobal, nullptr, nullptr, sliceScores,
                         nullptr, nullptr, sliceOut, ws.maxRoutes, w.experts, p.sms, 0.0f, mainStream,
                         reinterpret_cast<float *>(ws.inCodes), sliceBatch, sliceShared, sliceGate);
         };
         bool ok;
-        if (cols == 128) {
+        if (w.records.slots) {
+            const bool atomic = GetPrefillMode() == Nvfp4PrefillMode::Fast &&
+                AtomicDownSupported<false, RecordStage<DownAtomic>>(p.device);
+            ok = launch(LaunchTmaStage<RecordStage<GateC128>>,
+                        atomic ? LaunchTmaStage<RecordStage<DownAtomic>> : LaunchTmaStage<RecordStage<DownC128>>);
+        } else if (cols == 128) {
             const bool atomic = GetPrefillMode() == Nvfp4PrefillMode::Fast && AtomicDownSupported<Packed>(p.device);
             ok = launch(LaunchTmaStage<GateC128, Packed>,
                         atomic ? LaunchTmaStage<DownAtomic, Packed> : LaunchTmaStage<DownC128, Packed>);
@@ -1374,9 +1429,15 @@ bool ExecutePackedPrefill(const PrefillParams &p, const uint8_t *const *gate, co
 
 bool Supported(int device) { return CheckKernels<false>(device); }
 
+bool SupportsResident(int device, int hidden, int inter, int experts) {
+    return hidden == GateC128::hidden && inter == GateC128::inter &&
+           experts >= GateC128::topk && experts <= kMaxExperts && CheckKernels<false, true>(device);
+}
+
 bool ExecutePrefill(const PrefillParams &p) {
     const auto &w = p.weights;
-    if (!Supported(p.device) || !w.gateUpCodes || !w.gateUpScales || !w.gateGlobal ||
+    if (!(w.records.slots ? CheckKernels<false, true>(p.device) : Supported(p.device)) ||
+        !w.gateUpCodes || !w.gateUpScales || !w.gateGlobal ||
         !w.upGlobal || !w.downCodes || !w.downScales || !w.downGlobal ||
         !p.input || !p.indices || !p.scores || !p.output ||
         w.hidden != 2048 || w.intermediate != 512 || p.topk != 8 ||

@@ -1,3 +1,5 @@
+#include "devices/cuda/fastllm-nvfp4-tma-moe-sm120.h"
+
 // A KV pool is backed in full. Its low page IDs have a second mapping at
 // the end of the expert allocation. KV takes pages from high IDs downwards.
 // Interleave equal-size blocks across layers so one growing layer revokes
@@ -30,15 +32,19 @@ struct ElasticExpertCache {
 
     bool SupportsResidentView() const {
         const auto &layout = group.layout;
+        const int owned = cache.OwnedExperts(layout.experts);
         if (group.tensorParallelRequested || !group.expertDevices.empty() ||
             layout.deepSeekV41 || layout.glm5 || layout.swigluLimit != 0 ||
-            cache.OwnedExperts(layout.experts) == 0 ||
-            size_t(cache.LiveCount()) < group.tableKeys.size() * cache.OwnedExperts(layout.experts)) return false;
-        // Only layouts with a lossless inverse to ordinary GPU weights.
+            !owned || size_t(cache.LiveCount()) < group.tableKeys.size() * owned) return false;
+        // Borrowed NVFP4 records have no dense Linear fallback. Unsupported
+        // shapes may still borrow KV pages for the ordinary hybrid cache.
+        if (layout.weightType == fastllm::NVFP4_BLOCK_16_E4M3)
+            return layout.gateBlockK == 1 && layout.downBlockK == 1 &&
+                layout.gateBlockM == 16 && layout.downBlockM == 16 &&
+                fastllm::cuda::nvfp4_tma_moe::SupportsResident(cache.device, layout.hidden, layout.inter, owned);
         return layout.weightType == fastllm::DATA_GGUF_FORMAT ||
                layout.weightType == fastllm::FP8_E4M3_BLOCK_128 ||
-               layout.weightType == fastllm::FP8_E4M3 ||
-               layout.weightType == fastllm::NVFP4_BLOCK_16_E4M3;
+               layout.weightType == fastllm::FP8_E4M3;
     }
 
     ~ElasticExpertCache() { ClearViews(); }
@@ -52,6 +58,7 @@ struct ElasticExpertCache {
                 fastllm::ReleaseCudaIndexedMoeWeights(table.data());
         }
         tables.clear();
+        // NVFP4 Data destructors retire the non-owning backend entries.
         views.clear();
         descriptors.clear();
     }
@@ -59,6 +66,8 @@ struct ElasticExpertCache {
     void RetireViews() {
         if (tables.empty()) return;
         ClearViews();
+        // Native NVFP4 readers leave codes, scales and slot ownership intact.
+        if (group.layout.weightType == fastllm::NVFP4_BLOCK_16_E4M3) return;
         // Some GPU kernels transform weights in place. Restore only live
         // slots, once on the full -> partial transition. Original NUMA
         // buffers are authoritative and no second GPU model is retained.
@@ -76,6 +85,8 @@ struct ElasticExpertCache {
     }
 
     bool BindViews(const std::vector<Table *> &sources, int topk) {
+        const bool nvfp4 = group.layout.weightType == fastllm::NVFP4_BLOCK_16_E4M3;
+        if (nvfp4 && topk != 8) return false;
         if (generation) return true;
         if (!complete || !CacheStorageAvailable(cache)) return false;
         // While a peer was short on slots the ordinary shared-table
@@ -111,6 +122,10 @@ struct ElasticExpertCache {
                 const int slot = cache.hostKeyToSlot[t*l.experts + e];
                 if (slot < 0 || slot >= cache.slots) { complete = false; RetireViews(); return false; }
                 auto *record = cache.records + cache.hostSlotOffsets[slot];
+                if (nvfp4 && cache.hostSlotOffsets[slot] != size_t(slot) * l.recordStride) {
+                    RetireViews();
+                    return false;
+                }
                 if (native) {
                     auto *raw = static_cast<uint8_t *>(cache.frequencyUpload.cudaData);
                     checkCudaErrors("elastic packed source", cudaMemcpyAsync(raw, record,
@@ -141,27 +156,38 @@ struct ElasticExpertCache {
                     v->Resize(src.dims);
                     v->expansionSize = v->Count(0);
                     v->expansionBytes = part ? l.downBytes : l.gateBytes;
-                    const size_t scales = part ? l.downScaleBytes : l.gateScaleBytes;
-                    const size_t scaleOffset = part ? l.gateScaleBytes : 0;
-                    if (scales && group.hostRecords) {
-                        const uint8_t *host = group.hostRecords + group.layerHostOffsets[t];
-                        if (group.sharedLayout.shards) {
-                            host += e * group.sharedLayout.auxiliaryBytes;
-                            if (l.weightType == fastllm::NVFP4_BLOCK_16_E4M3)
-                                host += group.sharedLayout.auxiliary[2].sourceOffset;
+                    if (l.weightType == fastllm::FP8_E4M3) {
+                        const size_t scales = part ? l.downScaleBytes : l.gateScaleBytes;
+                        const size_t offset = part ? l.gateScaleBytes : 0;
+                        if (group.hostRecords) {
+                            const auto *host = group.hostRecords + group.layerHostOffsets[t];
+                            host += group.sharedLayout.shards ? e * group.sharedLayout.auxiliaryBytes
+                                                             : e * l.recordStride + l.scalesOffset;
+                            v->scales.resize(scales / sizeof(float));
+                            std::memcpy(v->scales.data(), host + offset, scales);
                         } else {
-                            host += e * l.recordStride + l.scalesOffset;
+                            v->scales = src.scales;
                         }
-                        v->scales.resize(scales / sizeof(float));
-                        std::memcpy(v->scales.data(), host + scaleOffset, scales);
-                    } else if (scales) {
-                        v->scales = src.scales;
+                        v->extraCudaData = {record + l.scalesOffset + offset, nullptr};
                     }
-                    if (l.weightType == fastllm::FP8_E4M3)
-                        v->extraCudaData = {record + l.scalesOffset + scaleOffset, nullptr};
                     if (v->GetBytes() != v->expansionBytes) { RetireViews(); return false; }
                     table[2 * (e / cache.prefillOwnerCount + 1) + part] = v.get();
                     views.push_back(std::move(v));
+                }
+            }
+            if (nvfp4) {
+                // Admissions publish both the records and the GPU slot map.
+                // KV reclamation fences readers before invalidating either.
+                const auto *gate = cache.records, *down = gate + l.downOffset;
+                const auto *globals = reinterpret_cast<const float *>(gate + l.scalesOffset);
+                const int *slots = cache.keyToSlot + t * l.experts + cache.prefillOwnerRank;
+                if (!fastllm::cuda::nvfp4_tma_moe::BindResident(*table[2], {
+                        gate, gate + fastllm::GetNVFP4WeightBytes(2 * l.inter, l.hidden), globals, globals + 1,
+                        down, down + fastllm::GetNVFP4WeightBytes(l.hidden, l.inter), globals + 2,
+                        cache.OwnedExperts(l.experts), l.hidden, l.inter,
+                        {slots, l.recordStride, cache.slots, cache.prefillOwnerCount}})) {
+                    RetireViews();
+                    return false;
                 }
             }
             if (table[2]->dataType == fastllm::DATA_GGUF_FORMAT &&

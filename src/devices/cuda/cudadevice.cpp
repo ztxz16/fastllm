@@ -11126,6 +11126,11 @@ namespace fastllm {
                     }
                 }
             }
+            // Compact E4M3 expert records have no dense Linear fallback. Never
+            // gather routes into scratch after their indexed backend failed.
+            if (weights && weightsBatch >= 4 && weights[2] && weights[2]->dataType == NVFP4_BLOCK_16_E4M3) {
+                throw std::runtime_error("CUDA MoE: no compatible indexed kernel for compact NVFP4 E4M3 experts.");
+            }
             cudaMergeMOEUsedGraphUnsafeFallback = true;
             // batch=1 fast path only needs index on CPU to choose expert weights;
             // scores can stay on CUDA and be consumed by the grouped down kernel.
@@ -11133,7 +11138,6 @@ namespace fastllm {
             ToDataType(index, DataType::INT32);
             
             int32_t *indexData = (int32_t*)index.cpuData;
-            int n = index.dims[0];
             int topk = index.dims[1];
             
             if (batch == 1 && swigluLimit == 0.0f &&
@@ -11149,7 +11153,21 @@ namespace fastllm {
 
             score.ToDevice(DataDevice::CPU);
             ToDataType(score, DataType::FLOAT32);
-            float *scoreData = (float*)score.cpuData;
+            const auto *scoreData = reinterpret_cast<const float *>(score.cpuData);
+            // Slot zero is shared. Remote EP routes are masked by a zero score
+            // or a negative ID and must not consume any gather workspace.
+            auto forEachRoute = [&](int row, auto visit) {
+                for (int j = 0; j <= topk; ++j) {
+                    const bool shared = j == topk;
+                    const int at = row * topk + j;
+                    const float value = shared ? sharedScale : scoreData[at];
+                    if (value == 0.f || (!shared && indexData[at] < 0)) continue;
+                    const size_t slot = shared ? 0 : size_t(indexData[at]) + 1;
+                    AssertInFastLLM(weightsBatch < 0 || slot < size_t(weightsBatch / 2),
+                                    "Invalid CUDA MoE expert index.");
+                    if (weights[2 * slot] && weights[2 * slot + 1]) visit(slot, value);
+                }
+            };
 
             if (batch == 1) {
                 if (swigluLimit == 0.0f) {
@@ -11161,23 +11179,8 @@ namespace fastllm {
                         return;
                     }
                 }
-                std::vector <std::pair <int, float> > v;
-                v.resize(topk + 1);
-                for (int j = 0; j < topk; j++) {
-                    // index 存储的是专家索引（从0开始），需要+1因为0表示shared expert
-                    int expertIdx = indexData[j];
-                    float expertScore = scoreData[j];
-                    v[j] = std::make_pair(expertIdx + 1, expertScore);
-                }
-                v.back() = (std::make_pair(0, sharedScale));
                 bool wroteOutput = false;
-                for (int j = 0; j < v.size(); j++) {
-                    int idx = v[j].first;
-                    float value = v[j].second;
-                    if (weights[idx * 2] == nullptr) {
-                        continue;
-                    }
-
+                forEachRoute(0, [&](size_t idx, float value) {
                     RunCudaExpertLinear(input, *weights[idx * 2], w3);
 
                     ApplyCudaMoeGate(w3, w1, gateType, false, swigluLimit);
@@ -11191,7 +11194,7 @@ namespace fastllm {
                     } else {
                         FastllmCudaAddTo(output, w2, value);
                     }
-                }
+                });
                 if (!wroteOutput) {
                     output.dataType = input.dataType;
                     output.Resize(input.dims);
@@ -11207,115 +11210,56 @@ namespace fastllm {
                 }
 
                 FastllmCudaMemset0(output.cudaData, output.GetBytes());
-                
-                // 计算最大专家数量
-                int maxExpert = 0;
-                for (int i = 0; i < n; i++) {
-                    for (int j = 0; j < topk; j++) {
-                        int expertIdx = indexData[i * topk + j];
-                        if (expertIdx > maxExpert) {
-                            maxExpert = expertIdx;
-                        }
+
+                // Visits are ordered by token. Coalesce duplicates so an expert
+                // gathers each token once and never races its own scatter.
+                std::vector<std::vector<std::pair<int, float>>> expertTasks;
+                for (int row = 0; row < batch; ++row) {
+                    forEachRoute(row, [&](size_t slot, float value) {
+                        if (expertTasks.size() <= slot) expertTasks.resize(slot + 1);
+                        auto &tasks = expertTasks[slot];
+                        if (!tasks.empty() && tasks.back().first == row) tasks.back().second += value;
+                        else tasks.emplace_back(row, value);
+                    });
+                }
+                if (expertTasks.empty()) return;
+
+                std::vector<int> rows;
+                std::vector<float> scales;
+                size_t maxRows = 0;
+                for (const auto &tasks : expertTasks) {
+                    maxRows = std::max(maxRows, tasks.size());
+                    for (auto [row, scale] : tasks) {
+                        rows.push_back(row);
+                        scales.push_back(scale);
                     }
                 }
-                int m = maxExpert + 1; // 专家数量
-                
-                std::vector <std::vector <std::pair <int, float> > > expertTasks; // expertTasks[i]代表专家i的task, expertTasks[i][j] = (第j个任务对应的行数， 权重)
-                expertTasks.resize(m + 1);
-                for (int b = 0; b < batch; b++) {
-                    expertTasks[0].push_back(std::make_pair(b, sharedScale));
-                    for (int j = 0; j < topk; j++) {
-                        int expertIdx = indexData[b * topk + j];
-                        float value = scoreData[b * topk + j];
-                        expertTasks[expertIdx + 1].push_back(std::make_pair(b, value));
-                    }
-                }
+                Data indices(INT32, {int(rows.size())}), factors(FLOAT32, {int(scales.size())});
+                Data tempInput(input.dataType, {int(maxRows), input.dims[1]}), tempMiddle, tempSwiglu, tempOutput;
+                for (auto *buf : {&indices, &factors, &tempInput, &tempMiddle, &tempSwiglu, &tempOutput})
+                    buf->ToDevice(CUDA, {curDeviceId}, false);
+                indices.Allocate(false);
+                factors.Allocate(false);
+                tempInput.Allocate(false);
+                FastllmCudaCopyFromHostToDevice(indices.cudaData, rows.data(), indices.GetBytes());
+                FastllmCudaCopyFromHostToDevice(factors.cudaData, scales.data(), factors.GetBytes());
 
-                std::vector <int> indexVec2;
-                std::vector <float> scales;
-                std::vector <int> startIdx;                
-                for (int i = 0; i < expertTasks.size(); i++) {
-                    startIdx.push_back(indexVec2.size());
-                    for (int j = 0; j < expertTasks[i].size(); j++) {
-                        indexVec2.push_back(expertTasks[i][j].first);
-                        scales.push_back(expertTasks[i][j].second);
-                    }
-                }
-
-                int *cudaIndex = (int*)FastllmCudaMalloc(indexVec2.size() * sizeof(int));
-                FastllmCudaCopyFromHostToDevice(cudaIndex, indexVec2.data(), indexVec2.size() * sizeof(int));
-
-                float *cudaScales = (float*)FastllmCudaMalloc(scales.size() * sizeof(float));
-                FastllmCudaCopyFromHostToDevice(cudaScales, scales.data(), scales.size() * sizeof(float));
-
-                Data *firstLocalGate = nullptr;
-                int localWeightsBatch = weightsBatch > 0 ? weightsBatch : (int)expertTasks.size() * 2;
-                for (int i = 0; i < expertTasks.size(); i++) {
-                    if (i * 2 + 1 < localWeightsBatch && weights[i * 2] != nullptr && weights[i * 2 + 1] != nullptr) {
-                        firstLocalGate = weights[i * 2];
-                        break;
-                    }
-                }
-                if (firstLocalGate == nullptr) {
-                    FastllmCudaFree(cudaIndex);
-                    FastllmCudaFree(cudaScales);
-                    return;
-                }
-
-                Data tempInput, tempMiddle, tempSwiglu, tempOutput;
-                tempInput.Resize(input.dims);
-                tempInput.dataType = input.dataType;
-                tempInput.ToDevice(input.dataDevice);
-                tempInput.Allocate();
-
-                tempMiddle.Resize({input.dims[0], firstLocalGate->dims[0]});
-                tempMiddle.dataType = input.dataType;
-                tempMiddle.ToDevice(input.dataDevice);
-                tempMiddle.Allocate();
-
-                tempSwiglu.Resize({input.dims[0], firstLocalGate->dims[0] / 2});
-                tempSwiglu.dataType = input.dataType;
-                tempSwiglu.ToDevice(input.dataDevice);
-                tempSwiglu.Allocate();
-
-                tempOutput.Resize(output.dims);
-                tempOutput.dataType = output.dataType;
-                tempOutput.ToDevice(output.dataDevice);
-                tempOutput.Allocate();
-
-                for (int i = 0; i < expertTasks.size(); i++) {
-                    if (expertTasks[i].size() == 0 || weights[i * 2] == nullptr) {
-                        continue;
-                    }
-
-                    tempInput.Resize({(int)expertTasks[i].size(), tempInput.dims[1]});
-                    FastllmCudaPickInput (
-                        (uint8_t*)input.cudaData, 
-                        (uint8_t*)tempInput.cudaData, 
-                        expertTasks[i].size(), 
-                        GetDataBytes(input.dataType, 1, input.dims[1]), 
-                        cudaIndex + startIdx[i]
-                    );
-
+                size_t offset = 0;
+                for (size_t i = 0; i < expertTasks.size(); ++i) {
+                    const int count = int(expertTasks[i].size());
+                    if (!count) continue;
+                    auto *ids = static_cast<int *>(indices.cudaData) + offset;
+                    auto *scores = static_cast<float *>(factors.cudaData) + offset;
+                    tempInput.Resize({count, input.dims[1]});
+                    FastllmCudaPickInput(static_cast<uint8_t *>(input.cudaData), static_cast<uint8_t *>(tempInput.cudaData),
+                                         count, GetDataBytes(input.dataType, 1, input.dims[1]), ids);
                     RunCudaExpertLinear(tempInput, *weights[i * 2], tempMiddle);
-
                     ApplyCudaMoeGate(tempMiddle, tempSwiglu, gateType, false, swigluLimit);
-
                     RunCudaExpertLinear(tempSwiglu, *weights[i * 2 + 1], tempOutput);
-
-                    FastllmCudaPickOutput (
-                        (uint8_t*)tempOutput.cudaData, 
-                        (uint8_t*)output.cudaData, 
-                        expertTasks[i].size(), 
-                        output.dims[1], 
-                        cudaIndex + startIdx[i],
-                        cudaScales + startIdx[i], 
-                        output.dataType
-                    );
+                    FastllmCudaPickOutput(static_cast<uint8_t *>(tempOutput.cudaData), static_cast<uint8_t *>(output.cudaData),
+                                          count, output.dims[1], ids, scores, output.dataType);
+                    offset += count;
                 }
-
-                FastllmCudaFree(cudaIndex);
-                FastllmCudaFree(cudaScales);
             }
         }
     }

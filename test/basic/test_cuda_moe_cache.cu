@@ -1,6 +1,7 @@
 #include "fastllm.h"
 #include "moe_cache_config.h"
 #include "devices/cuda/fastllm-cuda-moe-prefill.h"
+#include "devices/cuda/fastllm-nvfp4-tma-moe-sm120.h"
 #include "utils/hybrid_moe.h"
 #include "devices/moe_decode_scheduler.h"
 #include "devices/cuda/fastllm-cuda-moe-policy.h"
@@ -54,6 +55,18 @@ static size_t ExpertRecordBytes(const fastllm::Data &gate, const fastllm::Data &
     const size_t scaleBytes = gate.dataType == fastllm::DataType::FP8_E4M3_BLOCK_128 ? 0 :
         (gate.scales.size() + down.scales.size()) * sizeof(float);
     return (scalesOffset + scaleBytes + 127) / 128 * 128;
+}
+
+static bool AllocateElasticPool(fastllm::PagedCacheManager &pool, int pages) {
+    fastllm::SetMoeCudaCacheReserve(0, 0);
+    pool.dataType = fastllm::FLOAT16;
+    pool.UpdateUnitSize();
+    pool.directMemory = true;
+    pool.ToDevice(fastllm::CUDA, {0}, false);
+    pool.Resize({pages, 128, 16, 256});
+    pool.AllocatePages();
+    pool.SetMaxPages(pages);
+    return bool(pool.pageLoan);
 }
 
 static void CheckLayeredModelCache(std::vector<fastllm::Data *> &hostWeights) {
@@ -137,17 +150,7 @@ static bool Run(fastllm::DataType dtype, int hidden, int inter,
     const size_t stride = ExpertRecordBytes(*weights[2], *weights[3]);
     fastllm::SetMoeCudaCacheBytes(16 * stride);
     fastllm::PagedCacheManager pool;
-    if (elastic) {
-        fastllm::SetMoeCudaCacheReserve(0, 0);
-        pool.dataType = fastllm::FLOAT16;
-        pool.UpdateUnitSize();
-        pool.directMemory = true;
-        pool.ToDevice(fastllm::CUDA, {0}, false);
-        pool.Resize({16, 128, 16, 256});
-        pool.AllocatePages();
-        pool.SetMaxPages(16);
-        if (!pool.pageLoan) return false;
-    }
+    if (elastic && !AllocateElasticPool(pool, 16)) return false;
     if (weightType == fastllm::DataType::FP8_E4M3) {
         const float saved = weights[2]->scales.back();
         weights[2]->scales.pop_back();
@@ -268,9 +271,15 @@ static bool Run(fastllm::DataType dtype, int hidden, int inter,
                 pool.ReleasePageIndices(pages);
                 pool.RelendFreePages();
             }
-            Require(FastllmCudaGetResidentExperts(layers, 1, topk, view) == (pass != 1),
-                    "resident adapter ignored KV ownership");
-            if (pass == 1) {
+            // This small NVFP4 shape can borrow slots but has no resident kernel.
+            uint64_t stats[5];
+            Require(fastllm_moe_cuda_cache_stats(0, stats, false) && stats[3] == (pass == 1 ? 16 : experts),
+                    "expert cache did not follow KV ownership");
+            const bool resident = pass != 1 && weightType != fastllm::NVFP4_BLOCK_16_E4M3;
+            Require(FastllmCudaResidentExpertsReady(layers, 1) == resident &&
+                    FastllmCudaGetResidentExperts(layers, 1, topk, view) == resident,
+                    "resident adapter readiness and binding disagree");
+            if (!resident) {
                 Require(!view.generation, "failed lookup left a stale graph generation");
                 continue;
             }
@@ -1211,13 +1220,211 @@ static void CheckDecodePolicy() {
     Require(!slower.UseGpu(), "failed trial was immediately repeated");
 }
 
+#ifdef USE_NUMAS
+static void CheckLocalizedFallback() {
+    using namespace fastllm;
+    constexpr int hidden = 64, inter = 32, topk = 8;
+    Data gate(FLOAT32, {2 * inter, hidden}), down(FLOAT32, {hidden, inter});
+    Data sharedDown(FLOAT32, {hidden, inter});
+    Data *weights[] = {&gate, &sharedDown, &gate, &down};
+    auto fill = [](Data &data, float value) {
+        AllocateGpu(data);
+        std::vector<float> values(data.Count(0), value);
+        Check(cudaMemcpy(data.cudaData, values.data(), data.GetBytes(), cudaMemcpyHostToDevice));
+    };
+    fill(gate, 1.f / hidden);
+    fill(down, 1.f / inter);
+    fill(sharedDown, 2.f / inter);
+    for (int rows : {1, 17}) {
+        Data input(FLOAT32, {rows, hidden}), output(FLOAT32, {rows, hidden}), w1, w2, w3;
+        fill(input, 1.f);
+        for (int pass = 0; pass < 3; ++pass) {
+            const bool empty = pass == 2;
+            const float sharedScale = pass == 1 ? 0.25f : 0.f;
+            Data ids(INT32, {rows, topk}), scores(FLOAT32, {rows, topk});
+            fill(output, -1.f);
+            std::vector<int> routes(rows * topk);
+            std::vector<float> values(rows * topk);
+            // Localized EP routes may repeat a local expert, have zero
+            // scores or use a negative id to mask a nonzero score.
+            for (int r = 0; r < rows; ++r) {
+                routes[r * topk + 1] = -1;
+                values[r * topk + 1] = 1.f;
+                if (empty || r % 3 == 2) continue;
+                values[r * topk] = 0.25f;
+                values[r * topk + 6] = 0.75f;
+            }
+            AllocateGpu(ids);
+            Check(cudaMemcpy(ids.cudaData, routes.data(), ids.GetBytes(), cudaMemcpyHostToDevice));
+            AllocateGpu(scores);
+            Check(cudaMemcpy(scores.cudaData, values.data(), scores.GetBytes(), cudaMemcpyHostToDevice));
+            FastllmCudaMergeMOEClearGraphUnsafeFallbackFlag();
+            DoCudaMergeMOE(input, output, ids, scores, w1, w2, w3, weights, nullptr, sharedScale, MoeGateSwiglu, 4);
+            Require(FastllmCudaMergeMOEUsedGraphUnsafeFallback(), "expected grouped CUDA fallback");
+            std::vector<float> result(rows * hidden);
+            Check(cudaMemcpy(result.data(), output.cudaData, output.GetBytes(), cudaMemcpyDeviceToHost));
+            for (int i = 0; i < int(result.size()); ++i) {
+                const float local = empty || i / hidden % 3 == 2 ? 0.f : 1.f;
+                const float expected = (local + 2.f * sharedScale) / (1.f + std::exp(-1.f));
+                Require(std::abs(result[i] - expected) < 1e-5f, "localized fallback route sum mismatch");
+            }
+        }
+    }
+    FastllmCudaMergeMOEClearGraphUnsafeFallbackFlag();
+    std::puts("PASS localized fallback: duplicate, masked, shared and empty routes");
+}
+
+static void CheckElasticNvfp4Execution() {
+    using namespace fastllm;
+    constexpr int hidden = 2048, inter = 512, experts = 32, topk = 8;
+    cuda::nvfp4_tma_moe::PrefillModeScope mode(Nvfp4PrefillMode::Ordered);
+    WeightMap model;
+    std::vector<Data *> host(2 * (experts + 1)), dense(host.size());
+    std::mt19937 random(37);
+    for (int i = 2; i < int(host.size()); ++i) {
+        const int rows = i % 2 ? hidden : 2 * inter, cols = i % 2 ? inter : hidden;
+        auto &w = model.weight[std::to_string(i)];
+        auto &d = model.weight["gpu." + std::to_string(i)];
+        for (auto *p : {&w, &d}) {
+            p->dataType = NVFP4_BLOCK_16_E4M3;
+            p->blockK = 1; p->blockM = 16;
+            p->Resize({rows, cols});
+            if (i % 2 == 0) p->scales = {0.03125f, 0.046875f};
+            else p->scales = {float(i) / 1024};
+        }
+        w.Allocate(false);
+        for (size_t b = 0; b < w.GetBytes(); ++b)
+            w.cpuData[b] = b < size_t(rows * cols / 2) ? uint8_t(random()) : uint8_t(48 + random() % 16);
+        d.directMemory = true;
+        AllocateGpu(d);
+        Check(cudaMemcpy(d.cudaData, w.cpuData, w.GetBytes(), cudaMemcpyHostToDevice));
+        host[i] = &w; dense[i] = &d;
+    }
+    SetMoeCudaCacheBytes(16 * ExpertRecordBytes(*host[2], *host[3]));
+    PagedCacheManager pool;
+    Require(AllocateElasticPool(pool, 48), "missing elastic NVFP4 pool");
+    FastllmCudaMoeCacheLayer layer{host.data(), int(host.size())};
+    Require(FastllmCudaPrepareMoeCache(&layer, 1), "NVFP4 cache preparation failed");
+    // The first decode creates the device cache. Seed it out of order so
+    // local expert IDs cannot double as physical record indices.
+    Data seed(FLOAT32, {1, hidden}), routes(INT32, {1, topk}), probs(FLOAT32, {1, topk}), gate, out;
+    AllocateGpu(seed); AllocateGpu(routes); AllocateGpu(probs);
+    Check(cudaMemset(seed.cudaData, 0, seed.GetBytes()));
+    std::vector<float> warmScores(topk, 1.f / topk);
+    Check(cudaMemcpy(probs.cudaData, warmScores.data(), probs.GetBytes(), cudaMemcpyHostToDevice));
+    auto warm = [&](int offset) {
+        int ids[topk];
+        for (int i = 0; i < topk; ++i) ids[i] = (offset + 3 * i) % experts;
+        Check(cudaMemcpy(routes.cudaData, ids, sizeof(ids), cudaMemcpyHostToDevice));
+        Require(FastllmCudaMergeMOECache(seed, gate, out, host.data(), int(host.size()),
+                    static_cast<int *>(routes.cudaData), static_cast<float *>(probs.cudaData), topk),
+                "elastic NVFP4 warmup failed");
+        Check(cudaStreamSynchronize(cudaStreamPerThread));
+    };
+    warm(7);
+    FastllmCudaShareMoePages(model, {&pool});
+    std::vector<std::vector<Data *>> layers{host};
+    uint64_t generation = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        FastllmCudaResidentExperts view;
+        Require(FastllmCudaResidentExpertsReady(layers, 1) &&
+                FastllmCudaGetResidentExperts(layers, 1, topk, view) && view.generation > generation,
+                "elastic NVFP4 did not acquire fresh views");
+        generation = view.generation;
+        FastllmCudaResidentExperts invalid;
+        Require(!FastllmCudaGetResidentExperts(layers, 1, topk - 1, invalid) && !invalid.generation,
+                "cached NVFP4 table accepted an incompatible top-k");
+        auto &borrowed = *view.layers[0];
+        for (int rows : {1, 8, 96, 257, 512}) {
+            Data input(FLOAT32, {rows, hidden}), ids(INT32, {rows, topk}), scores(FLOAT32, {rows, topk});
+            std::vector<float> x(rows * hidden), scales(rows * topk);
+            std::vector<int> ix(rows * topk);
+            for (auto &v : x) v = float(int(random() % 127) - 63) / 512.f;
+            for (int i = 0; i < int(ix.size()); ++i) {
+                const bool local = pass == 0 || (i * 7 + i / topk) % 5 < 3;
+                ix[i] = local ? (i * 3 + i / topk + pass) % experts : 0;
+                scales[i] = local ? 0.125f : 0.f;
+            }
+            AllocateGpu(input); AllocateGpu(ids); AllocateGpu(scores);
+            Check(cudaMemcpy(input.cudaData, x.data(), input.GetBytes(), cudaMemcpyHostToDevice));
+            Check(cudaMemcpy(ids.cudaData, ix.data(), ids.GetBytes(), cudaMemcpyHostToDevice));
+            Check(cudaMemcpy(scores.cudaData, scales.data(), scores.GetBytes(), cudaMemcpyHostToDevice));
+            auto run = [&](std::vector<Data *> &weights) {
+                Data gate, mid, out;
+                Require(FastllmCudaMergeMOENVFP4E4M3MarlinIndexed(input, gate, mid, out, weights.data(),
+                    int(weights.size()), static_cast<int *>(ids.cudaData), static_cast<float *>(scores.cudaData),
+                    rows, topk), "NVFP4 resident execution failed");
+                Check(cudaStreamSynchronize(cudaStreamPerThread));
+                std::vector<float> result(x.size());
+                Check(cudaMemcpy(result.data(), out.cudaData, input.GetBytes(), cudaMemcpyDeviceToHost));
+                return result;
+            };
+            const auto expected = run(dense), actual = run(borrowed);
+            Require(expected == actual && std::any_of(actual.begin(), actual.end(), [](float v) { return v != 0.f; }),
+                    "elastic NVFP4 differs from owned TMA weights");
+            if (rows == 512) {
+                // Fast mode can accumulate the eight routes in any order.
+                {
+                    cuda::nvfp4_tma_moe::PrefillModeScope fast(Nvfp4PrefillMode::Fast);
+                    const auto unordered = run(borrowed);
+                    for (size_t i = 0; i < expected.size(); ++i)
+                        Require(std::abs(unordered[i] - expected[i]) <= 1e-5f * (1.f + std::abs(expected[i])),
+                                "elastic NVFP4 fast prefill mismatch");
+                }
+                Data shared(FLOAT32, input.dims), gate, mid, result;
+                AllocateGpu(shared);
+                Check(cudaMemset(shared.cudaData, 0, shared.GetBytes()));
+                for (auto type : {FLOAT16, BFLOAT16}) {
+                    Require(FastllmCudaTryMarlinPrefillAddSharedTyped(input, ids, scores, shared, result,
+                        gate, mid, borrowed.data(), int(borrowed.size()), type, nullptr),
+                        "elastic NVFP4 TP prefill rejected");
+                    Require(result.dataType == type && result.dims == input.dims, "wrong TP result layout");
+                    std::vector<uint16_t> values(x.size());
+                    Check(cudaMemcpy(values.data(), result.cudaData, result.GetBytes(), cudaMemcpyDeviceToHost));
+                    for (size_t i = 0; i < values.size(); ++i) {
+                        const uint16_t bits = type == FLOAT16 ? __half_as_ushort(__float2half(expected[i]))
+                            : __bfloat16_as_ushort(__float2bfloat16(expected[i]));
+                        Require(values[i] == bits, "elastic NVFP4 TP result mismatch");
+                    }
+                }
+            }
+        }
+        for (size_t i = 2; i < borrowed.size(); ++i) {
+            std::vector<uint8_t> bytes(host[i]->GetBytes());
+            Require(borrowed[i]->cudaDataBorrowed && borrowed[i]->cudaData, "borrowed weight was released");
+            Check(cudaMemcpy(bytes.data(), borrowed[i]->cudaData, bytes.size(), cudaMemcpyDeviceToHost));
+            Require(!std::memcmp(bytes.data(), host[i]->cpuData, bytes.size()), "borrowed weight was repacked");
+        }
+        std::vector<int> pages;
+        pool.ExtendPageIndices(pages, pool.maxPages);
+        Require(!FastllmCudaResidentExpertsReady(layers, 1) &&
+                !FastllmCudaGetResidentExperts(layers, 1, topk, view) && !view.generation,
+                "KV reclaim left NVFP4 views active");
+        Check(cudaMemset(pool.cudaData, 0x5a, pool.GetBytes()));
+        warm(17);
+        pool.ReleasePageIndices(pages);
+        pool.RelendFreePages();
+    }
+    FastllmCudaReleaseMoeCache(host.data(), int(host.size()));
+    SetMoeCudaCacheBytes(0);
+    std::puts("PASS elastic NVFP4 decode/prefill and KV reclaim");
+}
+#endif
+
 int main(int argc, char **argv) {
     try {
 #ifdef USE_NUMAS
-        if (argc == 2 && std::strcmp(argv[1], "--elastic") == 0) {
+        if (argc == 2 && (std::strcmp(argv[1], "--elastic") == 0 || std::strcmp(argv[1], "--elastic-nvfp4") == 0)) {
             int devices = 0;
             if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
             Check(cudaSetDevice(0));
+            if (std::strcmp(argv[1], "--elastic-nvfp4") == 0) {
+                if (!fastllm::cuda::nvfp4_tma_moe::SupportsResident(0, 2048, 512, 32)) return 77;
+                CheckElasticNvfp4Execution();
+                std::puts("ALL_PASS elastic NVFP4");
+                return 0;
+            }
+            CheckLocalizedFallback();
             for (auto type : {fastllm::NVFP4_BLOCK_16_E4M3, fastllm::FP8_E4M3, fastllm::FP8_E4M3_BLOCK_128}) {
                 if (!Run<float>(fastllm::FLOAT32, 128, 128, type, 1, false, true)) return 77;
             }

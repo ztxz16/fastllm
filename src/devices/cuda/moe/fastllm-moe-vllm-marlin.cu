@@ -4464,6 +4464,8 @@ struct Nvfp4E4M3MarlinLayerCache {
     float *downGlobalScale = nullptr;
 
     bool tmaLayout = false;
+    // Read-only view. Leave the packer's owning pointers null for KV loans.
+    fastllm::cuda::nvfp4_tma_moe::WeightsView borrowed;
 
     int32_t *expertCounts = nullptr;
     int32_t *expertStarts = nullptr;
@@ -5178,7 +5180,7 @@ static bool RunTmaNvfp4Moe(const Nvfp4E4M3MarlinLayerCache &cache, const fastllm
         const half *sharedGate, fastllm::DataType outputType, int parallelJoinLayer,
         const std::function<void()> *beforeReduceHook) {
     namespace tma = fastllm::cuda::nvfp4_tma_moe;
-    const tma::WeightsView weights{
+    const auto weights = cache.borrowed.records.slots ? cache.borrowed : tma::WeightsView{
         reinterpret_cast<const uint8_t *>(cache.gateWeight), cache.gateScale, cache.gateGlobalScale,
         cache.gateGlobalScale + cache.experts,
         reinterpret_cast<const uint8_t *>(cache.downWeight), cache.downScale, cache.downGlobalScale,
@@ -5190,7 +5192,7 @@ static bool RunTmaNvfp4Moe(const Nvfp4E4M3MarlinLayerCache &cache, const fastllm
     const int routes = static_cast<int>(routeCount);
     const bool inPlace = shared && shared == output.cudaData;
     const bool useW4A4 = tma::IsOptInW4A4Active() && !customActivation && !skipAbsent &&
-        outputType == fastllm::FLOAT32 && topk == 8 && batch >= tma::MinW4A4Rows;
+        (outputType == fastllm::FLOAT32 || weights.records.slots) && topk == 8 && batch >= tma::MinW4A4Rows;
     if (inPlace && !useW4A4) return false;
     if (shared) output.ToDevice(input.dataDevice, input.dataDeviceIds, false);
     PrepareNvfp4MoeOutput(input, output, outputType);
@@ -5208,7 +5210,11 @@ static bool RunTmaNvfp4Moe(const Nvfp4E4M3MarlinLayerCache &cache, const fastllm
         p.scores = scores;
         p.shared = shared;
         p.sharedGate = sharedGate;
-        p.output = static_cast<float *>(output.cudaData);
+        // TP may reduce in BF16/FP16. Keep the local sum in FP32 until
+        // the shared expert has been added, reusing idle gate scratch.
+        const bool narrow = outputType != fastllm::FLOAT32;
+        if (narrow) PrepareNvfp4MoeOutput(input, gateOutput, fastllm::FLOAT32);
+        p.output = static_cast<float *>(narrow ? gateOutput.cudaData : output.cudaData);
         p.batch = batch;
         p.topk = topk;
         p.swigluLimit = swigluLimit;
@@ -5216,7 +5222,13 @@ static bool RunTmaNvfp4Moe(const Nvfp4E4M3MarlinLayerCache &cache, const fastllm
         p.sms = cache.sms;
         p.stream = stream;
         if ((beforeReduceHook && *beforeReduceHook) || parallelJoinLayer >= 0) p.beforeOutputWrite = join;
-        if (tma::ExecutePrefill(p)) return true;
+        if (tma::ExecutePrefill(p)) {
+            // One completed row per token. Match W4A16's round-to-nearest
+            // conversion on the same stream, without adding shared twice.
+            if (narrow) SumNvfp4FloatRows(reinterpret_cast<const float4 *>(p.output), nullptr, nullptr,
+                                           output, batch, 1, cache.hidden, stream);
+            return true;
+        }
         if (inPlace) return false;
     }
 
@@ -6524,6 +6536,31 @@ int FastllmCudaNvfp4ExpertShardAlignment(const std::vector<int> &devices) {
     alignment[devices] = unit;
     return unit;
 }
+
+namespace fastllm::cuda::nvfp4_tma_moe {
+#ifndef FASTLLM_ENABLE_NVFP4_TMA_MOE_SM120
+bool SupportsResident(int, int, int, int) { return false; }
+#endif
+
+bool BindResident(const Data &key, const WeightsView &weights) {
+    using namespace fastllm_marlin_moe;
+    const int device = FastllmCudaGetDevice();
+    if (!key.cudaDataBorrowed || key.dataType != NVFP4_BLOCK_16_E4M3 || !weights.records.slots ||
+        weights.records.count < weights.experts || weights.records.keyStride < 1 ||
+        !SupportsResident(device, weights.hidden, weights.intermediate, weights.experts)) return false;
+    auto cache = std::make_shared<Nvfp4E4M3MarlinLayerCache>();
+    if (cudaDeviceGetAttribute(&cache->sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
+        cache->sms <= 0) return false;
+    cache->borrowed = weights;
+    cache->device = device;
+    cache->hidden = weights.hidden;
+    cache->intermediate = weights.intermediate;
+    cache->experts = weights.experts;
+    cache->tmaLayout = cache->ready = true;
+    std::lock_guard<std::mutex> lock(Nvfp4E4M3LayerCacheRegistryMutex());
+    return Nvfp4E4M3LayerCacheRegistry().emplace(&key, std::move(cache)).second;
+}
+} // namespace fastllm::cuda::nvfp4_tma_moe
 
 bool FastllmCudaPrepareNVFP4E4M3Moe(fastllm::Data **weights, int weightsBatch) {
     return fastllm_marlin_moe::GetOrBuildNvfp4E4M3LayerCache(
