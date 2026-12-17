@@ -1771,30 +1771,28 @@ namespace fastllm {
             for (int i = 0; i < seq; ++i) AppendPLEDiskRows((*tokens)[i], p1, p2, rows);
             if (prefetched && prefetched->values.valid() && prefetched->rows == rows)
                 lookup = *prefetched;
-            else if (state.nextChunkPlePrefetch.values.valid() && state.nextChunkPlePrefetch.rows == rows)
-                lookup = std::move(state.nextChunkPlePrefetch);
+            else if (state.pleHint.read.values.valid() && state.pleHint.read.rows == rows)
+                lookup = std::move(state.pleHint.read);
             else
                 lookup = pleDiskReader->ReadAsync(rows);
 
             const auto &data = lookup.values.get();
             AssertInFastLLM(data.size() == bytes, "Qwen4 prefill FP8 PLE byte count mismatch.");
             raw = data.data();
-            if (!state.prefillHintTokens.empty()) {
-                const size_t end = state.prefillHintCursor + seq;
-                if (end < state.prefillHintTokens.size() &&
+            if (!state.pleHint.tokens.empty()) {
+                const size_t end = state.pleHint.cursor + seq;
+                if (end < state.pleHint.tokens.size() &&
                     std::equal(tokens->begin(), tokens->begin() + seq,
-                               state.prefillHintTokens.begin() + state.prefillHintCursor)) {
-                    state.prefillHintCursor = end;
-                    const size_t n = std::min(size_t(state.prefillHintChunkSize), state.prefillHintTokens.size() - end);
+                               state.pleHint.tokens.begin() + state.pleHint.cursor)) {
+                    state.pleHint.cursor = end;
+                    const size_t n = std::min(size_t(state.pleHint.chunkSize), state.pleHint.tokens.size() - end);
                     rows.clear();
                     int next1 = p1, next2 = p2;
                     for (size_t i = 0; i < n; ++i)
-                        AppendPLEDiskRows(state.prefillHintTokens[end + i], next1, next2, rows);
-                    state.nextChunkPlePrefetch = pleDiskReader->ReadAsync(rows);
+                        AppendPLEDiskRows(state.pleHint.tokens[end + i], next1, next2, rows);
+                    state.pleHint.read = pleDiskReader->ReadAsync(rows);
                 } else {
-                    state.prefillHintTokens.clear();
-                    state.prefillHintCursor = 0;
-                    state.nextChunkPlePrefetch = {};
+                    state.pleHint = {};
                 }
             }
             if (parallel) {
@@ -12115,11 +12113,11 @@ namespace fastllm {
                         : half_to_float(reinterpret_cast<const uint16_t *>(inputIds.cpuData)[s])) + 0.01f);
                 AppendPLEDiskRows(tok, p1, p2, rows);
             }
-            if (requestState->nextChunkPlePrefetch.values.valid() &&
-                requestState->nextChunkPlePrefetch.rows == rows) {
-                plePrefetch = std::move(requestState->nextChunkPlePrefetch);
+            if (requestState->pleHint.read.values.valid() &&
+                requestState->pleHint.read.rows == rows) {
+                plePrefetch = std::move(requestState->pleHint.read);
             } else {
-                requestState->nextChunkPlePrefetch = DiskEmbeddingRowReader::Ticket{};
+                requestState->pleHint.read = DiskEmbeddingRowReader::Ticket{};
                 plePrefetch = pleDiskReader->ReadAsync(rows);
             }
         }
@@ -14734,10 +14732,10 @@ namespace fastllm {
         auto &st = this->requestStates[cacheKey];
         const int total = allInputIds.dims[1];
         const float *vals = reinterpret_cast<const float *>(allInputIds.cpuData);
-        st.prefillHintTokens.resize(total);
-        for (int i = 0; i < total; ++i) st.prefillHintTokens[i] = int(vals[i] + 0.01f);
-        st.prefillHintChunkSize = chunkSize;
-        st.prefillHintCursor = 0;
+        st.pleHint.tokens.resize(total);
+        for (int i = 0; i < total; ++i) st.pleHint.tokens[i] = int(vals[i] + 0.01f);
+        st.pleHint.chunkSize = chunkSize;
+        st.pleHint.cursor = 0;
         // Start the first disk read before the embedding layer.
         const int firstLen = std::min(total, chunkSize);
         int p1 = st.previousToken1 < 0 ? this->eosToken : st.previousToken1;
@@ -14745,10 +14743,10 @@ namespace fastllm {
         std::vector<int32_t> firstRows;
         firstRows.reserve(size_t(firstLen) * this->ngramHeads);
         for (int i = 0; i < firstLen; ++i) {
-            const int tok = st.prefillHintTokens[i];
+            const int tok = st.pleHint.tokens[i];
             AppendPLEDiskRows(tok, p1, p2, firstRows);
         }
-        st.nextChunkPlePrefetch = pleDiskReader->ReadAsync(firstRows);
+        st.pleHint.read = pleDiskReader->ReadAsync(firstRows);
     }
 
     void Qwen4ExpModel::WarmUp() {

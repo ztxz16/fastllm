@@ -1612,11 +1612,17 @@ namespace fastllm {
         int mediaEnd = 0;
         int kvMemTokens = 0;
         std::string prefixSessionKey;
+        PlePrefetch hint;
         {
             std::lock_guard<std::mutex> lock(stateMutex);
             const auto found = requestStates.find(key);
             if (found != requestStates.end()) {
-                const auto &state = found->second;
+                auto &state = found->second;
+                // Prefix lookup locks stateMutex before forwardMutex. Take the hint in that order too.
+                if (pleDiskReader && inputIds.Count(0) > 1 && !state.pleHint.tokens.empty()) {
+                    hint = std::move(state.pleHint);
+                    state.pleHint = {};
+                }
                 prefixSessionKey = state.prefixSessionKey;
                 kvMemTokens = state.kvMemTokens;
                 if (hasMultimodalInput) {
@@ -1790,17 +1796,9 @@ namespace fastllm {
                 if (kvMemTokens) model.requestStates[&cache.front().first].kvMemTokens = kvMemTokens;
                 if (generationConfig.causalServingCache)
                     model.requestStates[&cache.front().first].prefixSessionKey = prefixSessionKey;
-                if (r == 0 && pleDiskReader && inputIds.Count(0) > 1) {
-                    std::scoped_lock lock(stateMutex, model.stateMutex);
-                    auto it = requestStates.find(key);
-                    if (it != requestStates.end() && !it->second.prefillHintTokens.empty()) {
-                        auto &src = it->second;
-                        auto &dst = model.requestStates[&cache.front().first];
-                        dst.prefillHintTokens = std::move(src.prefillHintTokens);
-                        dst.prefillHintChunkSize = src.prefillHintChunkSize;
-                        dst.prefillHintCursor = src.prefillHintCursor;
-                        dst.nextChunkPlePrefetch = std::move(src.nextChunkPlePrefetch);
-                    }
+                if (r == 0 && !hint.tokens.empty()) {
+                    std::lock_guard<std::mutex> rankGuard(model.stateMutex);
+                    model.requestStates[&cache.front().first].pleHint = std::move(hint);
                 }
                 if (entry->reuseMtpGraphs) {
                     model.requestStates[&cache.front().first].reusableGraphRequest = true;

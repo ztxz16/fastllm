@@ -203,15 +203,15 @@ struct Qwen4PrefixCacheTestAccess {
         model.MaybeRecordPrefixSnapshot(context.pastKeyValues, state, 17);
         if (model.prefixSnapshots.size() != 1) return false;
         state.previousToken1 = 42;
-        state.prefillHintTokens = {1, 2};
+        state.pleHint.tokens = {1, 2};
 #ifdef USE_CUDA
         state.deferredLinearUpdates[0].resize(1);
 #endif
         model.MaybeRecordPrefixSnapshot(context.pastKeyValues, state, 17, true);
         if (model.prefixSnapshots.size() != 2) return false;
         const auto &saved = model.prefixSnapshots.back()->state;
-        if (saved.previousToken1 != 42 || !saved.prefillHintTokens.empty() ||
-            !saved.processedTokens.empty() || state.prefillHintTokens.size() != 2) return false;
+        if (saved.previousToken1 != 42 || !saved.pleHint.tokens.empty() ||
+            !saved.processedTokens.empty() || state.pleHint.tokens.size() != 2) return false;
 #ifdef USE_CUDA
         if (!saved.deferredLinearUpdates[0].empty() || state.deferredLinearUpdates[0].size() != 1) return false;
 #endif

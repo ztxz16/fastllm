@@ -288,6 +288,13 @@ namespace fastllm {
         void FinishBatchGraph(BatchGraph &graph, const std::vector<ForwardState*> &frames,
                               const std::vector<BatchedRequest*> &drafts);
 #endif
+        struct PlePrefetch {
+            std::vector<int> tokens;
+            int chunkSize = 0;
+            size_t cursor = 0;
+            DiskEmbeddingRowReader::Ticket read;
+        };
+
         struct RequestState {
             int kvMemTokens = 0;
             std::shared_ptr<RequestBatchState> batchState;
@@ -366,10 +373,7 @@ namespace fastllm {
             int deferredLinearCommitted = 0;
             int deferredLinearDevice = -1;
 #endif
-            std::vector<int> prefillHintTokens;
-            int prefillHintChunkSize = 0;
-            size_t prefillHintCursor = 0;
-            DiskEmbeddingRowReader::Ticket nextChunkPlePrefetch;
+            PlePrefetch pleHint;
             std::shared_ptr<PinnedInputStaging> pleRawFp8Staging;
             // Peer convolution history is valid across consecutive parallel prefill chunks.
             size_t parallelPlePrefillLength = 0;
