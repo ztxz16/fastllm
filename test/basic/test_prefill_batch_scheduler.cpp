@@ -523,6 +523,27 @@ int main() {
                 for (int n : event.lengths) Check(n <= 128, "long prompt did not yield at chunk boundary");
         }
         {
+            struct FixedSlotModel : SchedulerModel {
+                FixedSlotModel() : SchedulerModel(false) {
+                    model_struct = "qwen4_exp";
+                    kvMemConfig.enabled = true;
+                    kvMemConfig.prefillTokens = 128;
+                }
+                bool SupportsKvMemBatch() const override { return true; }
+            } model;
+            Seed(model, 128);
+            Hold(model);
+            const size_t from = model.Events().size();
+            int h = Launch(model, 257);
+            model.holdDecode = false;
+            Drain(model, {h});
+            const auto events = model.Events();
+            Check(events.size() >= from + 5 && events[from].lengths == std::vector<int>{128} &&
+                !events[from+1].prefill && events[from+2].lengths == std::vector<int>{128} &&
+                !events[from+3].prefill && events[from+4].prefill && events[from+4].lengths == std::vector<int>{1},
+                "KVMem should alternate decode with a suspended prompt, including a single-token tail");
+        }
+        {
             SchedulerModel model;
             model.chunkedPrefillSize = 128;
             Check(model.SetPrefillBatching(1024, 0), "fairness batch config");

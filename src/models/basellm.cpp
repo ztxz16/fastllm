@@ -3717,6 +3717,11 @@ namespace fastllm {
                         fprintf(stderr, "[Fastllm] KV admission reserve unavailable for this configuration; using full reservation.\n");
                     bool recoveringKV = false;
                     const int prefillChunk = model->GetChunkedPrefillSize();
+                    // Independent KVMem slots can suspend a text prompt between
+                    // chunks without mixing its rows into a speculative batch.
+                    const bool interleaveKv = fixedKvSlots && qwen4Decode && !allowBatchPrefill &&
+                                              maxBatch > 1 && prefillChunk > 1;
+                    bool decodeBetweenChunks = false;
                     const int prefillBatchLimit = model->GetBatchedPrefillTokenLimit();
                     // Keep empty per-request history slots for sampling fallbacks,
                     // without allocating and destroying their queues every token.
@@ -4031,6 +4036,8 @@ namespace fastllm {
                                 const bool lp = left->NeedsPrefill(), rp = right->NeedsPrefill();
                                 if (lp != rp) return lp;
                                 if (lp) {
+                                    if (interleaveKv && bool(left->prefillOffset) != bool(right->prefillOffset))
+                                        return left->prefillOffset > 0;
                                     if (managedReplay && recoveringKV && left->replayingKV != right->replayingKV)
                                         return left->replayingKV;
                                     // A completed chunk rejoins behind work that has already
@@ -4047,7 +4054,8 @@ namespace fastllm {
                         if (trace) trace->Mark("schedule_scan_ms");
                         std::set<int> plannedPrefills;
                         std::map<int, int> plannedTokens;
-                        bool deferPrefill = false;
+                        bool deferPrefill = decodeBetweenChunks && activeDecode > 0;
+                        decodeBetweenChunks = false;
                         if (batchPrefill) {
                             inference_trace::DetailRegion previewRegion("prefill_preview");
                             int pendingRequests = 0;
@@ -4258,7 +4266,7 @@ namespace fastllm {
                                     it.second->curTokens == 0 && it.second->preTokens > 0 &&
                                     it.second->currentTokens.size() == 1 &&
                                     plannedPrefills.count(it.first) && model->SupportsDecodePipeline();
-                                const bool pendingPrefill = !pdFirst && ((batchPrefill || growthReserved)
+                                const bool pendingPrefill = !pdFirst && ((batchPrefill || growthReserved || it.second->prefillOffset)
                                     ? it.second->NeedsPrefill() : it.second->preTokens == 0);
                                 if (isPrompt && !pendingPrefill) {
                                     continue;
@@ -4307,7 +4315,8 @@ namespace fastllm {
                                     if (modelPageAdmission) requestStorageBlocked = true;
                                     continue;
                                 }
-                                if (isPrompt && !batchPrefill && (modelPageAdmission || model->DeferHistoryCacheRestore()) &&
+                                if (isPrompt && !batchPrefill && !it.second->prefillOffset &&
+                                    (modelPageAdmission || model->DeferHistoryCacheRestore()) &&
                                     !restoreSelectedPrefix(it.second)) continue;
                                 if (isPrompt && !batchPrefill && sharedKvPool &&
                                     !reserveSharedRequest(it.second)) continue;
@@ -4369,8 +4378,13 @@ namespace fastllm {
                                 }
                                 if (needsSlot) ++admittedNew;
 
-                                const bool scheduledPrefill = isPrompt && batchPrefill && scheduling.chunked && it.second->multimodalInput.empty();
-                                const int chunkTokens = scheduledPrefill ? plannedTokens.at(it.first) : 0;
+                                const bool textPrompt = isPrompt && it.second->multimodalInput.empty();
+                                const int remaining = int(it.second->currentTokens.size()) - it.second->prefillOffset;
+                                const bool slice = interleaveKv && textPrompt &&
+                                    (it.second->prefillOffset || (activeDecode > 0 && remaining > prefillChunk));
+                                const bool scheduledPrefill = slice || (textPrompt && batchPrefill && scheduling.chunked);
+                                const int chunkTokens = slice ? std::min(prefillChunk, remaining) :
+                                    scheduledPrefill ? plannedTokens.at(it.first) : 0;
                                 generationConfigs.push_back(it.second->generationConfig);
                                 if (scheduledPrefill)
                                     generationConfigs.back().prefill_chunk_remaining =
@@ -4739,6 +4753,7 @@ namespace fastllm {
                                 auto &it = *model->responseContextDict.dicts.find(handles[i]);
                                 tokenTrace.Next("stop_check_and_record");
                                 if (generationConfigs[i].prefill_chunk_remaining > 0) {
+                                    decodeBetweenChunks = interleaveKv;
                                     it.second->prefillOffset += seqLens[i];
                                     it.second->prefillQueuedAt = PrefillBatchPolicy::Clock::now();
                                     continue; // No sampling, output, EOS, grammar or output-limit update.
