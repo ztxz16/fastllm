@@ -396,6 +396,9 @@ namespace fastllm {
 #endif
         std::map<int, Data> prefillLinearInvScales;
 
+        // Fixed tables stay valid for every batch. Elastic tables must be
+        // checked again after reserving the current request's KV pages.
+        enum class ResidentPlan { None, Elastic, Fixed };
         struct ServingCache {
             using Pools = std::pair<std::shared_ptr<PagedCacheManager>,
                                     std::shared_ptr<PagedCacheManager>>;
@@ -405,7 +408,7 @@ namespace fastllm {
             // can replay request-independent graphs. Host slots are stable after warmup.
             std::vector<std::shared_ptr<void>> nativeMtpVerifiers;
             size_t continuedPrefillBytes = 0;
-            bool elasticNvfp4 = false;
+            ResidentPlan residentPlan = ResidentPlan::None;
             // Exact graph sizes are the small remainders, multiples of the
             // stride and the maximum batch. Any other batch needs two distinct
             // graphs, so the first group's verification records survive both.
@@ -474,7 +477,8 @@ namespace fastllm {
         int64_t KvMemPoolTokens(const KvMemConfig &config) const;
         uint64_t CheckKvMemBudget(const KvMemConfig &config) const;
         bool HasServingCapacity(const ServingCache &cache, const ResponseContext *candidate, int horizon) const;
-        bool CanBorrowResidentExperts() const;
+        bool CanUseResidentExperts() const;
+        bool CanBatchKvMem() const;
         bool EnterResidentExperts(Qwen4ResidentExperts &resident);
         void PlanServingPages(Qwen4PagedAppendBatch &pages, std::vector<std::pair<Data, Data>> &cache,
                               RequestState &state, int appendTokens) const;

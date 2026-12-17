@@ -289,6 +289,8 @@ struct Qwen4ExpModel::BatchedRequest {
 
 #if defined(USE_CUDA) && !defined(USE_ROCM)
     bool TryResidentDecode(Qwen4ExpModel &model, Qwen4ResidentExperts &resident) const {
+        if (model.servingCache->residentPlan == ResidentPlan::Fixed)
+            return model.EnterResidentExperts(resident);
         ApplyDeviceMap(model.deviceMap, 1, model.block_cnt);
         const bool ready = state->servingCache == model.servingCache &&
             (!verify || (model.dataType == FLOAT16 && state->mtpState)) &&
@@ -444,16 +446,20 @@ void Qwen4ExpModel::SampleIndependentTpBatch(BatchGraph &graph,
 // Both ranks must use the same row ordering for reductions and vocabulary gather.
 bool Qwen4ExpModel::TryThreadTpDecodeBatch(const std::vector<BatchedRequest*> &requests) {
     if (!threadTpState || requests.empty() ||
-        !GetFastllmEnv().cudaGraph || GetKVCacheInCPU() || (kvMemConfig.enabled && executionMode != ExecutionMode::Gpu) ||
+        !GetFastllmEnv().cudaGraph || GetKVCacheInCPU() || !CanBatchKvMem() ||
         (dataType != FLOAT16 && dataType != BFLOAT16)) return false;
     // DFlash can replay a hybrid graph after KV reclaims pages. Its NVFP4
     // records stay read-only and all EP ranks must switch together.
     auto &tp = *threadTpState;
-    const bool tryResident = requests.size() == 1 && tp.hybrid.hostMoe && !tp.ranks.empty() &&
-        (!tp.hasDFlash || tp.hybrid.hybridEp) &&
-        std::all_of(tp.ranks.begin(), tp.ranks.end(), [&](const auto &rank) {
-            return rank->CanBorrowResidentExperts() && (!tp.hasDFlash || rank->servingCache->elasticNvfp4);
-        });
+    const auto *cache = RequestAdmissionCache();
+    const bool fixed = cache && cache->residentPlan == ResidentPlan::Fixed;
+    // Fixed placement was validated on all ranks at startup. Only a
+    // revocable cache needs the single-request path and a fresh eligibility check.
+    const bool tryResident = fixed || (requests.size() == 1 && tp.hybrid.hostMoe && !tp.ranks.empty() &&
+        (!tp.hasDFlash || (tp.hybrid.hybridEp && cache && cache->residentPlan == ResidentPlan::Elastic)) &&
+        std::all_of(tp.ranks.begin(), tp.ranks.end(), [](const auto &rank) {
+            return rank->CanUseResidentExperts();
+        }));
     if (!tp.hasDFlash && Qwen4MtpDraftsPerStep() > 0 &&
         (tp.ranks.empty() || (!tryResident && !tp.ranks.front()->UsesNativeMtpServingGraphs()) ||
          !std::all_of(requests.begin(), requests.end(), [](const auto *r) { return r->verify; }))) return false;
@@ -499,7 +505,7 @@ bool Qwen4ExpModel::TryThreadTpDecodeBatch(const std::vector<BatchedRequest*> &r
             Qwen4ResidentExperts resident;
             // DFlash already has a batched hybrid verifier for incomplete ranks.
             const bool bound = tryResident && local.front().TryResidentDecode(model, resident);
-            if (tryResident && !bound && !tp.hasDFlash) {
+            if (tryResident && !bound && (!tp.hasDFlash || kvMemConfig.enabled)) {
                 if (rank == 0) fallback = true;
                 return;
             }
@@ -526,7 +532,7 @@ bool Qwen4ExpModel::TryForwardDecodeBatch(const Data &inputIds, const Data &atte
     return false;
 #else
     if (executionMode == ExecutionMode::Cpu || !GetFastllmEnv().cudaGraph ||
-        threadTpRank >= 0 || (kvMemConfig.enabled && executionMode != ExecutionMode::Gpu) ||
+        threadTpRank >= 0 || !CanBatchKvMem() ||
         state.UsesMediaPositions() || GetKVCacheInCPU() ||
         !Qwen4CudaOnlyDeviceMap(deviceMap) || inputIds.dims != std::vector<int>({1, 1}) ||
         cache.empty() || cache.front().first.dims.empty()) return false;
@@ -542,14 +548,16 @@ bool Qwen4ExpModel::TryForwardDecodeBatch(const Data &inputIds, const Data &atte
     request.verify = mtp;
     Qwen4ResidentExperts resident;
 #ifndef USE_ROCM
-    if (CanBorrowResidentExperts() && HasDeviceEmbedding() && (!mtp || !dflash || servingCache->elasticNvfp4)) {
+    if (CanUseResidentExperts() && HasDeviceEmbedding() &&
+        (!mtp || !dflash || servingCache->residentPlan != ResidentPlan::None)) {
         request.TryResidentDecode(*this, resident);
     }
 #endif
     if (Qwen4ResidentExperts::Mode(this) == ExecutionMode::Hybrid) {
+        if (kvMemConfig.enabled && !threadTpState) return false;
         const bool tpGraph = threadTpState && (threadTpState->hybrid.hybridEp ||
             (threadTpState->hybrid.hostMoe && !threadTpState->hasDFlash && !threadTpState->ranks.empty() &&
-             threadTpState->ranks.front()->CanBorrowResidentExperts()) ||
+             threadTpState->ranks.front()->CanUseResidentExperts()) ||
             (mtp && BatchGraph::HostTpVerify(*this)));
         const bool singleVerify = mtp && dflash && attentionDpRank < 0 && deviceMap.size() == 1;
         const bool exchangeGraph = !threadTpState && (hybridOwnedPp || singleVerify) && Qwen4HasExchangeExperts(weights);
@@ -665,6 +673,7 @@ std::vector<int> Qwen4ExpModel::ForwardRequests(
     } failure{*this, caches};
     std::vector<std::unique_ptr<BatchedRequest>> storage;
     std::vector<BatchedRequest*> ready;
+    const bool batchDecode = threadTpRank < 0 && CanBatchKvMem();
     std::vector<int> result(count, -1);
     int offset = 0;
     std::set<const void*> owners;
@@ -716,12 +725,9 @@ std::vector<int> Qwen4ExpModel::ForwardRequests(
         }
         const bool scalarTpMtp = threadTpState && !threadTpState->hasDFlash && Qwen4MtpDraftsPerStep() > 0 &&
             !r.verify;
-        // Prefill, TP and multimodal/KVMem preserve their existing
-        // admission/ownership path. Decode requests can have different positions,
-        // accepted prefix lengths and sampling configurations in the same batch.
-        if (seqLens[i] != 1 || threadTpRank >= 0 ||
-            scalarTpMtp ||
-            r.state->UsesMediaPositions() || (kvMemConfig.enabled && executionMode != ExecutionMode::Gpu) || (usesMtp && !r.verify)) {
+        // Decode requests may have different positions and accepted prefix lengths.
+        if (!batchDecode || seqLens[i] != 1 || scalarTpMtp ||
+            r.state->UsesMediaPositions() || (usesMtp && !r.verify)) {
             result[i] = ForwardBatchInternal(1, r.input, r.mask, r.position, *r.cache,
                 *r.config, r.lastTokens, r.logits.empty() ? nullptr : &r.logits)[0];
         } else {
@@ -733,22 +739,24 @@ std::vector<int> Qwen4ExpModel::ForwardRequests(
     std::sort(ready.begin(), ready.end(), [](const auto *a, const auto *b) {
         return std::less<const Data*>()(&a->cache->front().first, &b->cache->front().first);
     });
+    bool batched = false;
     if (threadTpState && !ready.empty()) {
 #ifdef USE_CUDA
-        if (TryThreadTpDecodeBatch(ready)) {
-            for (auto *r : ready) result[r->resultIndex] = r->output.front();
-        } else
+        batched = TryThreadTpDecodeBatch(ready);
 #endif
-        for (auto *r : ready)
-            result[r->resultIndex] = ForwardBatchInternal(1, r->input, r->mask, r->position, *r->cache,
+    } else if (ready.size() > 1) {
+        batched = true;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        Qwen4ResidentExperts resident;
+        if (servingCache && servingCache->residentPlan == ResidentPlan::Fixed)
+            batched = EnterResidentExperts(resident);
+#endif
+        if (batched) ForwardMtpBatch(ready);
+    }
+    for (auto *r : ready) {
+        result[r->resultIndex] = batched ? r->output.front() :
+            ForwardBatchInternal(1, r->input, r->mask, r->position, *r->cache,
                 *r->config, r->lastTokens, r->logits.empty() ? nullptr : &r->logits)[0];
-    } else if (ready.size() == 1) {
-        auto &r = *ready.front();
-        result[r.resultIndex] = ForwardBatchInternal(1, r.input, r.mask, r.position, *r.cache,
-            *r.config, r.lastTokens, r.logits.empty() ? nullptr : &r.logits)[0];
-    } else if (!ready.empty()) {
-        ForwardMtpBatch(ready);
-        for (auto *r : ready) result[r->resultIndex] = r->output.front();
     }
     for (size_t i = 0; i < count; ++i) PublishDecodeServingCache(*caches[i], *bound[i]);
     failure.completed = true;
@@ -768,7 +776,7 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     const auto targetMode = resident ? ExecutionMode::Gpu : executionMode;
 #ifndef USE_ROCM
     // A mixed batch can follow a previously all-resident single request.
-    if (targetMode == ExecutionMode::Hybrid && CanBorrowResidentExperts())
+    if (targetMode == ExecutionMode::Hybrid && CanUseResidentExperts())
         FastllmCudaRestoreHybridExperts(weights, block_cnt);
 #endif
     BatchGraph::DecodeEmbedding decodeEmbedding;

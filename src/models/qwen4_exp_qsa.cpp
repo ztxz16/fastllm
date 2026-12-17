@@ -11,6 +11,7 @@
 #include "devices/cuda/qwen4-decode-fusion.h"
 #include "fastllm-cuda.cuh"
 #include "utils/cuda_cache_budget.h"
+#include "moe_cache_config.h"
 #endif
 #include <algorithm>
 #include <cmath>
@@ -25,7 +26,10 @@ namespace fastllm {
     int64_t Qwen4KvAvailableBytes(int device) {
         uint64_t free = 0, total = 0;
         if (!FastllmCudaGetMemoryInfo(device, free, total)) return 0;
-        const int64_t available = int64_t(free) - int64_t(total * (1.0 - std::clamp(GetGpuMemRatio(), 0.f, 1.f)));
+        uint64_t reserve = 0;
+        GetMoeCudaCacheReserve(device, reserve);
+        const int64_t available = int64_t(free) - int64_t(std::max(reserve,
+            uint64_t(total * (1.0 - std::clamp(GetGpuMemRatio(), 0.f, 1.f)))));
         return available - CudaCacheRuntimeHeadroom(total, available);
     }
 
@@ -2065,7 +2069,7 @@ namespace fastllm {
         Qwen4AttentionInput(input, typed, dataType);
         FullAttentionProjections projections{&qGate, &key, &value};
 #ifdef USE_CUDA
-        if (pagedMeta || (kvMemConfig.enabled && executionMode == ExecutionMode::Gpu &&
+        if (pagedMeta || (kvMemConfig.enabled && Qwen4ResidentExperts::Mode(this) == ExecutionMode::Gpu &&
             std::all_of(batch.begin(), batch.end(), [](const auto &row) { return row.graph != nullptr; }))) {
             std::vector<FullAttentionGraphRequest> requests;
             requests.reserve(batch.size());

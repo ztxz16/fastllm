@@ -1274,7 +1274,7 @@ static void CheckLocalizedFallback() {
     std::puts("PASS localized fallback: duplicate, masked, shared and empty routes");
 }
 
-static void CheckElasticNvfp4Execution() {
+static void CheckResidentNvfp4Execution(bool fixed) {
     using namespace fastllm;
     constexpr int hidden = 2048, inter = 512, experts = 32, topk = 8;
     cuda::nvfp4_tma_moe::PrefillModeScope mode(Nvfp4PrefillMode::Ordered);
@@ -1300,9 +1300,9 @@ static void CheckElasticNvfp4Execution() {
         Check(cudaMemcpy(d.cudaData, w.cpuData, w.GetBytes(), cudaMemcpyHostToDevice));
         host[i] = &w; dense[i] = &d;
     }
-    SetMoeCudaCacheBytes(16 * ExpertRecordBytes(*host[2], *host[3]));
+    SetMoeCudaCacheBytes((fixed ? experts : 16) * ExpertRecordBytes(*host[2], *host[3]));
     PagedCacheManager pool;
-    Require(AllocateElasticPool(pool, 48), "missing elastic NVFP4 pool");
+    if (!fixed) Require(AllocateElasticPool(pool, 48), "missing elastic NVFP4 pool");
     FastllmCudaMoeCacheLayer layer{host.data(), int(host.size())};
     Require(FastllmCudaPrepareMoeCache(&layer, 1), "NVFP4 cache preparation failed");
     // The first decode creates the device cache. Seed it out of order so
@@ -1322,14 +1322,15 @@ static void CheckElasticNvfp4Execution() {
         Check(cudaStreamSynchronize(cudaStreamPerThread));
     };
     warm(7);
-    FastllmCudaShareMoePages(model, {&pool});
     std::vector<std::vector<Data *>> layers{host};
+    Require(FastllmCudaPrepareFixedExperts(layers, 1) == fixed, "incorrect fixed expert coverage");
+    if (!fixed) FastllmCudaShareMoePages(model, {&pool});
     uint64_t generation = 0;
     for (int pass = 0; pass < 2; ++pass) {
         FastllmCudaResidentExperts view;
         Require(FastllmCudaResidentExpertsReady(layers, 1) &&
                 FastllmCudaGetResidentExperts(layers, 1, topk, view) && view.generation > generation,
-                "elastic NVFP4 did not acquire fresh views");
+                "resident NVFP4 did not acquire fresh views");
         generation = view.generation;
         FastllmCudaResidentExperts invalid;
         Require(!FastllmCudaGetResidentExperts(layers, 1, topk - 1, invalid) && !invalid.generation,
@@ -1395,6 +1396,15 @@ static void CheckElasticNvfp4Execution() {
             Check(cudaMemcpy(bytes.data(), borrowed[i]->cudaData, bytes.size(), cudaMemcpyDeviceToHost));
             Require(!std::memcmp(bytes.data(), host[i]->cpuData, bytes.size()), "borrowed weight was repacked");
         }
+        if (fixed) {
+            FastllmCudaResidentExperts reused;
+            Require(FastllmCudaPrepareFixedExperts(layers, 1) &&
+                    FastllmCudaGetResidentExperts(layers, 1, topk, reused) &&
+                    reused.generation == generation, "fixed resident views were rebuilt");
+            FastllmCudaRestoreHybridExperts(layers, 1);
+            warm(17);
+            continue;
+        }
         std::vector<int> pages;
         pool.ExtendPageIndices(pages, pool.maxPages);
         Require(!FastllmCudaResidentExpertsReady(layers, 1) &&
@@ -1407,7 +1417,7 @@ static void CheckElasticNvfp4Execution() {
     }
     FastllmCudaReleaseMoeCache(host.data(), int(host.size()));
     SetMoeCudaCacheBytes(0);
-    std::puts("PASS elastic NVFP4 decode/prefill and KV reclaim");
+    std::puts(fixed ? "PASS fixed NVFP4 resident decode/prefill" : "PASS elastic NVFP4 decode/prefill and KV reclaim");
 }
 #endif
 
@@ -1420,7 +1430,8 @@ int main(int argc, char **argv) {
             Check(cudaSetDevice(0));
             if (std::strcmp(argv[1], "--elastic-nvfp4") == 0) {
                 if (!fastllm::cuda::nvfp4_tma_moe::SupportsResident(0, 2048, 512, 32)) return 77;
-                CheckElasticNvfp4Execution();
+                CheckResidentNvfp4Execution(false);
+                CheckResidentNvfp4Execution(true);
                 std::puts("ALL_PASS elastic NVFP4");
                 return 0;
             }

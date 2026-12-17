@@ -28,6 +28,8 @@ void FastllmCudaWarmupElasticMoe(std::vector<std::vector<fastllm::Data *>> &laye
                                int count, int topk, int maxRows);
 // Retire any in-place resident layout before returning to the hybrid kernels.
 void FastllmCudaRestoreHybridExperts(const std::vector<std::vector<fastllm::Data *>> &layers, int count);
+// Startup only, after final cache growth. Does not borrow any KV pages.
+bool FastllmCudaPrepareFixedExperts(const std::vector<std::vector<fastllm::Data *>> &layers, int count);
 bool FastllmCudaResidentExpertsReady(const std::vector<std::vector<fastllm::Data *>> &layers, int count);
 bool FastllmCudaGetResidentExperts(std::vector<std::vector<fastllm::Data *>> &layers,
                                   int count, int topk, FastllmCudaResidentExperts &result,

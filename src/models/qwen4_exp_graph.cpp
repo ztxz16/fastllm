@@ -137,7 +137,7 @@ namespace fastllm {
             const Data &input, const std::vector<FullAttentionGraphRequest> &requests,
             FullAttentionProjections projections, Data &unprojected, bool projectionsReady, Data *pagedBatchMeta,
             const void *indirectQsaPack, int indirectQsaMaxCap) {
-        if (requests.empty() || (kvMemConfig.enabled && executionMode != ExecutionMode::Gpu) || threadTpState ||
+        if (requests.empty() || (kvMemConfig.enabled && Qwen4ResidentExperts::Mode(this) != ExecutionMode::Gpu) || threadTpState ||
             !qwen4::CanBatchQsa(input, dataType, indexerKvHeads, head_dim))
             return false;
         std::vector<FastllmCudaQwen4QSARequest> batch;

@@ -12132,7 +12132,7 @@ namespace fastllm {
         // Bind only after this forward owns all its KV pages. TP workers
         // with different local placements must make the same decision.
         if (f.graphMode == ExecutionMode::Hybrid && !pages && !prefill && attentionDpRank < 0 &&
-            ThreadTpAllTrue(CanBorrowResidentExperts()) && EnterResidentExperts(f.residentExperts))
+            ThreadTpAllTrue(CanBatchKvMem() && CanUseResidentExperts()) && EnterResidentExperts(f.residentExperts))
             f.graphMode = ExecutionMode::Gpu;
 #endif
         if (!servingCache && !verificationCapture && inputIds.dims[1] > 1) {
@@ -13701,7 +13701,7 @@ namespace fastllm {
             if (maxBatch != 1 || threadTpState->hasDFlash || threadTpState->ranks.empty() ||
                 !Qwen4MtpDraftsPerStep() || dataType != FLOAT16) return;
             for (auto &rank : threadTpState->ranks) {
-                if (!rank->CanBorrowResidentExperts()) return;
+                if (!rank->CanUseResidentExperts()) return;
                 Qwen4CudaDeviceGuard guard({threadTpState->devices[rank->threadTpRank]});
                 if (!FastllmCudaResidentExpertsReady(rank->weights, block_cnt)) return;
             }
@@ -13984,6 +13984,7 @@ namespace fastllm {
         };
         struct DeviceBudget {
             long long kv = 0, fixed = 0, additional = 0, continuedPrefill = 0;
+            long long kvLayers = 0, maxLayerKv = 0, retainedKv = 0;
             long long expertSlack = 0, expertHeadroom = 0;
             std::optional<long long> expertReserve;
             long long privateGraphRow = 0, sharedGraphRow = 0;
@@ -13992,6 +13993,7 @@ namespace fastllm {
         const int ratio = std::max(1, indexerCompressRatio);
         const int fullPageLen = std::max(1, GetPageLen());
         const bool pagedIndex = SupportsPagedQsaIndex(fullPageLen);
+        const bool tieredKv = kvMemConfig.enabled;
         std::map<int, DeviceBudget> budgets;
         std::vector<std::vector<std::pair<Shape, Shape>>> shapes;
         for (const auto &target : targets) {
@@ -14016,8 +14018,10 @@ namespace fastllm {
                         budget.fixed += tensor->GetBytes();
                     } else {
                         if (tensor->dims.size() != 3) return;
-                        budget.kv += GetDataBytes(tensor->dataType, 1,
+                        const long long row = GetDataBytes(tensor->dataType, 1,
                             (long long)tensor->dims[0] * tensor->dims[2]);
+                        budget.kv += row;
+                        if (tieredKv) budget.maxLayerKv = std::max(budget.maxLayerKv, 2 * row);
                     }
                 }
                 auto shapeOf = [](const Data &tensor) {
@@ -14029,6 +14033,13 @@ namespace fastllm {
                 if (!linear) {
                     // The compressed index costs one FP32 row per compression group.
                     auto &budget = budgets[sources[layer].first->dataDeviceIds.front()];
+                    ++budget.kvLayers;
+                    // RetainQsaKvMemStorage keeps this allocation for one
+                    // serving slot. The free-memory sample already excludes it.
+                    if (tieredKv && maxBatch <= 1) {
+                        if (const auto *storage = Qwen4GetKvMem(*sources[layer].first))
+                            budget.retainedKv += storage->gpuBytes;
+                    }
                     budget.additional += ((long long)indexerHeadDim * sizeof(float) + ratio - 1) / ratio;
                     if (pagedIndex) {
                         const int page = fullPageLen;
@@ -14063,7 +14074,6 @@ namespace fastllm {
         // max_positions limits each request. The physical pool is shared by
         // all admitted requests and must honor their aggregate token budget.
         const long long speculativeSlots = (long long)lookahead * linearSlots;
-        const bool tieredKv = kvMemConfig.enabled;
         const bool autoCapacity = GetMaxTokens() <= 0 && !tieredKv;
         const bool reservePrefixTail = autoCapacity && PrefixCacheEnabled() && fullPageLen > 1;
         const auto poolPages = [&](long long tokens) {
@@ -14089,9 +14099,9 @@ namespace fastllm {
         if (pageLimit != std::numeric_limits<long long>::max())
             capacity = std::min(capacity, pageLimit * fullPageLen);
         const int chunkRows = GetChunkedPrefillSize();
-        // An elastic NVFP4 cache can switch between a resident verifier and
-        // the hybrid graph as KV pages are reclaimed. Plan for both up front.
-        const bool elasticNvfp4 = executionMode == ExecutionMode::Hybrid && pagedIndex && !tieredKv &&
+        // Plan for a resident verifier before warmup growth determines
+        // whether the NVFP4 cache can actually hold every expert.
+        const bool cacheNvfp4 = executionMode == ExecutionMode::Hybrid && (pagedIndex || tieredKv) &&
             std::all_of(budgets.begin(), budgets.end(), [](const auto &entry) {
                 return entry.second.expertReserve.has_value();
             }) &&
@@ -14099,7 +14109,8 @@ namespace fastllm {
                 const auto &layers = target.first->weights;
                 return !layers.empty() && std::all_of(layers.begin(), layers.end(), Qwen4HasNvfp4Experts);
             });
-        const bool reserveGpuGraphs = executionMode == ExecutionMode::Gpu || elasticNvfp4;
+        const bool elasticNvfp4 = cacheNvfp4 && !tieredKv;
+        const bool reserveGpuGraphs = executionMode == ExecutionMode::Gpu || cacheNvfp4;
         int fixedPrefixRecords = 0;
         if (reserveGpuGraphs && !GetKVCacheInCPU() && PrefixCacheEnabled() &&
             chunkRows > 0 && std::min<long long>(capacity, max_positions) > chunkRows) {
@@ -14131,7 +14142,7 @@ namespace fastllm {
             });
         });
         const bool reserveVerify = servingDraft && wholeRank && lookahead > 0 && lookahead < 8 && pagedIndex &&
-            reserveGpuGraphs && dataType == FLOAT16 && !tieredKv &&
+            reserveGpuGraphs && dataType == FLOAT16 && (!tieredKv || cacheNvfp4) &&
             GetFastllmEnv().cudaGraph && HasDeviceEmbedding() && Qwen4CudaOnlyDeviceMap(deviceMap);
         const auto prefillRows = std::max(int64_t(lookahead) + 1, int64_t(chunkRows) + (hasMtp ? 1 : 0));
         // Graphs and request-local caches must die before measuring capacity.
@@ -14219,16 +14230,17 @@ namespace fastllm {
                     4LL * model.num_attention_heads * (indexerBudget + ratio - 1) + 2LL * sharedReads * embed_dim;
                 budget.privateGraphRow = budget.linearRecordRow + 4LL * block_cnt * hcCount +
                     (2LL * (block_cnt - sharedReads) + 8) * embed_dim;
+                if (tieredKv) continue;
                 const long long optionalBytes = deviceBytes.at(dev) * (1.0 - GetGpuMemRatio());
                 const long long qsaRowBytes = ((std::min<long long>(capacity, max_positions) +
                     lookahead + ratio - 1) / ratio + indexerBudget / ratio) * sizeof(float);
                 const long long privateBudget = std::max(0LL, optionalBytes - verifyRows * (budget.sharedGraphRow + qsaRowBytes));
                 laneLimit = std::min(laneLimit, privateBudget / budget.privateGraphRow / (lookahead + 2));
             }
-            graphStride = 1;
+            graphStride = tieredKv ? 0 : 1;
             // An explicit KV token limit still shares the device with the
             // verifier. Bound graph residency independently of KV sizing.
-            if (allBatches > laneLimit) {
+            if (!tieredKv && allBatches > laneLimit) {
                 // Minimize resident rows, favoring power-of-two batches that
                 // are common in serving. Include the configured limit exactly.
                 for (int step = 2; step <= linearSlots; ) {
@@ -14238,7 +14250,9 @@ namespace fastllm {
                     step *= 2;
                 }
             }
-            retainedRows = ServingCache::GraphBatchLanes(linearSlots, graphStride) * (lookahead + 2LL);
+            // KVMem keeps request-local refill tables and two sets of verification records.
+            retainedRows = tieredKv ? 2 * verifyRows :
+                ServingCache::GraphBatchLanes(linearSlots, graphStride) * (lookahead + 2LL);
         }
         const bool shareDraftScratch = graphStride == 1 &&
             linearSlots <= qwen4::BatchQsaPackCapacity() &&
@@ -14253,7 +14267,7 @@ namespace fastllm {
                 (long long)(deviceBytes[device] * (1.0 - GetGpuMemRatio()));
             // Respect the per-device auto limit while sizing KV and retained
             // state, before assigning the remaining bytes to expert slots.
-            if (elasticNvfp4) configuredReserve = std::max(configuredReserve, *budget.expertReserve);
+            if (cacheNvfp4) configuredReserve = std::max(configuredReserve, *budget.expertReserve);
             const long long rawAvailable = freeBytes[device] - configuredReserve;
             const long long runtimeHeadroom = CudaCacheRuntimeHeadroom(deviceBytes[device], rawAvailable);
             auto qsaWorkspace = [&](long long poolTokens) -> long long {
@@ -14262,6 +14276,12 @@ namespace fastllm {
             };
             auto sharedQsaBytes = [&](long long tokens) -> long long {
                 if (!reserveVerify) return 0;
+                if (tieredKv) {
+                    // KVMem stores one score array per layer and request.
+                    return budget.kvLayers * (lookahead + 1LL) * (long long)sizeof(float) *
+                        ((tokens + speculativeSlots + linearSlots * (ratio - 1LL)) / ratio +
+                         1LL * linearSlots * (indexerBudget / ratio));
+                }
                 const long long context = std::min<int64_t>(tokens + speculativeSlots, int64_t(max_positions) + lookahead);
                 return verifyRows * ((context + ratio - 1) / ratio + indexerBudget / ratio) * sizeof(float);
             };
@@ -14284,7 +14304,7 @@ namespace fastllm {
                 graphBytes += std::min<long long>(max_positions, std::max(0, chunkRows)) *
                               hcCount * embed_dim * 4 * sizeof(float);
             }
-            if (servingDraft && device == shapes.front().front().first.device && !tieredKv)
+            if (servingDraft && device == shapes.front().front().first.device && (!tieredKv || reserveVerify))
                 graphBytes += servingDraft->DFlashWindowReserveBytes(linearSlots, chunkRows);
             auto servingHeadroom = [&](long long tokens) {
                 const long long graph = graphBytes + sharedQsaBytes(tokens);
@@ -14296,8 +14316,31 @@ namespace fastllm {
                                     : std::max(runtimeHeadroom, scratch) + graph;
             };
             auto spareAfterKV = [&](long long tokens) {
-                const long long rows = tieredKv ? tokens + speculativeSlots : poolPages(tokens) * fullPageLen;
-                const long long indexRows = pagedIndex && !tieredKv ? rows : tokens;
+                if (tieredKv) {
+                    // Only hot pages are device-resident. Each request also owns
+                    // a page map, while staging is shared one layer at a time.
+                    constexpr int page = Qwen4KvMem::pageTokens;
+                    const long long logical = (tokens + speculativeSlots + linearSlots * (page - 1LL)) / page;
+                    const long long hot = std::min(logical, 1LL * linearSlots * kvMemConfig.residentTokens / page);
+                    const long long maps = (3 * logical + 2 * hot + 3LL * linearSlots) * sizeof(int) +
+                        2LL * linearSlots * sizeof(uint64_t);
+                    const long long context = 1LL * kvMemConfig.maxTokens + lookahead;
+                    const long long stage = kvCacheDataType == FP4_E2M1 ? context :
+                        std::min<long long>(context, Qwen4KvMem::stageTokens);
+                    // Long prompts need the continuation workspace alongside
+                    // the verifier. Match the host-backed prefill estimate in
+                    // hybrid_auto, including whole (unsharded) routed experts.
+                    const long long inter = Qwen4DictInt(weight.dicts, "moe_intermediate_size", 0);
+                    const long long width = 8LL * hcCount * embed_dim + 12LL * num_v_heads * head_v_dim +
+                        num_experts_per_tok * (embed_dim + 3 * inter);
+                    const long long continuation = tokens > chunkRows && cacheNvfp4 ?
+                        prefillRows * width * sizeof(float) + qsaWorkspace(tokens) : 0;
+                    const long long hotBytes = hot * page * budget.kv + maps * budget.kvLayers;
+                    return rawAvailable - budget.fixed - std::max(0LL, hotBytes - budget.retainedKv) -
+                        tokens * budget.additional - stage * budget.maxLayerKv - servingHeadroom(tokens) - continuation;
+                }
+                const long long rows = poolPages(tokens) * fullPageLen;
+                const long long indexRows = pagedIndex ? rows : tokens;
                 return rawAvailable - budget.fixed - (rows - speculativeSlots) * budget.kv -
                        indexRows * budget.additional - servingHeadroom(tokens);
             };
@@ -14315,13 +14358,13 @@ namespace fastllm {
                 }
                 capacity = low;
             }
-            budget.continuedPrefill = capacity > chunkRows
-                ? std::clamp(spareAfterKV(capacity), 0LL, budget.continuedPrefill) : 0;
+            const long long spare = spareAfterKV(capacity);
+            budget.continuedPrefill = capacity > chunkRows ? std::clamp(spare, 0LL, budget.continuedPrefill) : 0;
             if (budget.expertReserve) {
                 // Keep the solver's token target and all reservations intact.
                 // The remaining ranks may lower capacity, never increase it.
                 budget.expertHeadroom = servingHeadroom(capacity) + budget.continuedPrefill;
-                budget.expertSlack = spareAfterKV(capacity) - budget.continuedPrefill -
+                budget.expertSlack = spare - budget.continuedPrefill -
                     std::max(0LL, *budget.expertReserve - configuredReserve);
             }
             if (reserveVerify)
@@ -14340,7 +14383,7 @@ namespace fastllm {
             auto &reserved = reservations[rank];
             const int device = shapes[rank].front().first.device;
             reserved->continuedPrefillBytes = capacity > chunkRows ? budgets[device].continuedPrefill : 0;
-            reserved->elasticNvfp4 = elasticNvfp4;
+            if (elasticNvfp4) reserved->residentPlan = ResidentPlan::Elastic;
             reserved->qsaHostMirrors = std::move(hostMirrors[rank]);
             reserved->verifyLookahead = lookahead;
             reserved->graphBatchStride = graphStride;
@@ -14451,6 +14494,21 @@ namespace fastllm {
                 FastllmCudaGrowMoeCache(*tables, dev, item.second.expertSlack, item.second.expertHeadroom);
             }
         }
+        // A fixed rank may also serve alongside a peer borrowing KV pages.
+        // Publish the fixed batch route only if every rank is complete.
+        if (cacheNvfp4 && num_experts_per_tok == 8 && GetFastllmEnv().cudaGraph &&
+            wholeRank && dataType == FLOAT16 && (servingDraft || !Qwen4MtpDraftsPerStep()) &&
+            (!servingDraft || !threadTpState || threadTpState->hybrid.hybridEp)) {
+            bool complete = true;
+            for (size_t rank = 0; rank < targets.size(); ++rank) {
+                auto &model = *targets[rank].first;
+                FastllmCudaSetDevice(shapes[rank].front().first.device);
+                if (!model.CanUseResidentExperts() ||
+                    !FastllmCudaPrepareFixedExperts(model.weights, block_cnt)) complete = false;
+            }
+            if (complete)
+                for (auto &target : targets) target.first->servingCache->residentPlan = ResidentPlan::Fixed;
+        }
 #endif
         std::printf("[Fastllm] Qwen4-Exp startup KV capacity: %d tokens, %d fixed linear slots, page size %d, %.2f MiB CUDA storage.\n",
             tokensLimit, linearSlots, GetPageLen(), allocatedBytes / 1048576.0);
@@ -14501,7 +14559,7 @@ namespace fastllm {
             if (threadTpState->hybrid.hostMoe) PreCaptureServingGraphs();
             return;
         }
-        if (!CanBorrowResidentExperts() || maxBatch != 1) return;
+        if (!CanUseResidentExperts() || maxBatch != 1) return;
         Qwen4CudaDeviceGuard guard;
         ApplyDeviceMap(deviceMap, 1, block_cnt);
         if (!FastllmCudaResidentExpertsReady(weights, block_cnt)) return;
@@ -14521,7 +14579,8 @@ namespace fastllm {
         const bool shared = threadTpRank >= 0 && hybridEpWorld <= 1;
         // Avoid re-packing a full rank on every chunk while a peer has
         // loaned pages reclaimed by KV. Vote before changing any layout.
-        const bool complete = threadTpRank < 0 || ThreadTpAllTrue(FastllmCudaResidentExpertsReady(weights, block_cnt));
+        const bool complete = threadTpRank < 0 || servingCache->residentPlan == ResidentPlan::Fixed ||
+            ThreadTpAllTrue(FastllmCudaResidentExpertsReady(weights, block_cnt));
         const bool ready = complete && FastllmCudaGetResidentExperts(weights, block_cnt, num_experts_per_tok,
             resident, shared ? threadTpRank : 0, shared ? ThreadTpWorldSize() : 1);
         if (!complete || !ThreadTpAllTrue(ready)) {
@@ -14533,17 +14592,23 @@ namespace fastllm {
     }
 #endif
 
-    bool Qwen4ExpModel::CanBorrowResidentExperts() const {
+    bool Qwen4ExpModel::CanUseResidentExperts() const {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         return executionMode == ExecutionMode::Hybrid && servingCache && !threadTpState &&
             (threadTpRank < 0 || (threadTpOwner && threadTpOwner->hybrid.hostMoe && !threadTpOwner->attentionDp2)) &&
             attentionDpRank < 0 && deviceMap.size() == 1 &&
-            Qwen4CudaOnlyDeviceMap(deviceMap) && !GetKVCacheInCPU() && !kvMemConfig.enabled &&
+            Qwen4CudaOnlyDeviceMap(deviceMap) && !GetKVCacheInCPU() &&
             stagedNVFP4Layers.empty() && FastllmCudaMoeCacheRequested() &&
             (mtpMoeWeights.size() <= 2 || draftMoePlan.backend == ExecutionMode::Gpu);
 #else
         return false;
 #endif
+    }
+
+    bool Qwen4ExpModel::CanBatchKvMem() const {
+        if (!kvMemConfig.enabled || executionMode == ExecutionMode::Gpu) return true;
+        const auto *cache = RequestAdmissionCache();
+        return cache && cache->residentPlan == ResidentPlan::Fixed;
     }
 
     void Qwen4ExpModel::AcquireServingCache(
@@ -14828,7 +14893,7 @@ namespace fastllm {
                               (gpu || executionMode == ExecutionMode::Hybrid);
         const auto *admission = RequestAdmissionCache();
         const bool reuseIdle = gpu || BatchGraph::StagedDecode(*this) ||
-                               (admission && admission->elasticNvfp4);
+                               (admission && admission->residentPlan != ResidentPlan::None);
         auto forEachRank = [&](auto &&prepare) {
             if (tp) {
                 for (auto &rank : threadTpState->ranks) prepare(*rank);

@@ -430,7 +430,8 @@ struct Qwen4ExpModel::BatchGraph {
             }
         } else
 #endif
-        if (!FastllmCudaNativeMoeGraphOwner(plan.weights->data(), plan.weights->size(), layer.input.dims[1])) {
+        if (Qwen4ResidentExperts::Get(&m) ||
+            !FastllmCudaNativeMoeGraphOwner(plan.weights->data(), plan.weights->size(), layer.input.dims[1])) {
             Dense(key, runWholeExpert);
             return;
         }
@@ -464,6 +465,9 @@ struct Qwen4ExpModel::BatchGraph {
     }
     void Route(Qwen4ExpModel &m, const MoEExecutionPlan &plan, Layer &layer) {
 #ifndef USE_ROCM
+        // Segmented KVMem graphs still reference the original host plan.
+        // A resident target runs both routing and experts in RunGpuMoE.
+        if (Qwen4ResidentExperts::Get(&m)) return;
         if (hostTpVerify) {
             m.PrepareMoERouting(plan.deviceLayer, layer.input, layer.moe);
             // Put routing, its mapped readback and the local shared expert

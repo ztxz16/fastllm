@@ -351,32 +351,42 @@ bool FastllmCudaAllocateMoePages(fastllm::PagedCacheManager &pool) {
 namespace {
 using ExpertPagePools = std::map<fastllm::PagedCacheManager *, ExpertPageLoan *>;
 
+bool CanBindExpertCache(const OffloadGroup &group, const DeviceCache &cache) {
+    return cache.ready && !cache.elastic && CacheStorageAvailable(cache) &&
+        cache.layerSlots.size() == group.tableKeys.size();
+}
+
+// Fixed and borrowed storage share the same slot validation, backend views
+// and generation lifetime. A full rank needs no KV pools or VMM aliases.
+bool BindFixedExperts(OffloadGroup &group, DeviceCache &cache) {
+    auto state = std::make_shared<ElasticExpertCache>(group, cache);
+    if (!state->SupportsResidentView()) return false;
+    fastllm::CudaDeviceScope device(std::vector<int>{cache.device});
+    checkCudaErrors("resident expert startup fence", cudaDeviceSynchronize());
+    state->FillCompleteRank();
+    if (!state->complete) return false;
+    cache.activeSlots = cache.slots;
+    cache.activeBytes = cache.recordBytes;
+    cache.fixedLayerSlots = cache.layerSlots;
+    for (auto span : cache.layerSlots)
+        cache.activeEnds[span.begin] = span.begin + span.count;
+    cache.elastic = std::move(state);
+    return true;
+}
+
 // Preserve each format's original physical offsets. Group the extra records
 // by slot ID, but distribute their payload across rounds in proportion to
 // layer ownership so that shrinking also works for mixed GGUF layouts.
 void BindExpertPages(OffloadGroup &group, DeviceCache &cache, const ExpertPagePools &pools) {
-    if (!CacheStorageAvailable(cache) || !cache.ready || !cache.storage ||
-        cache.elastic || !cache.liveSpans ||
-        cache.storage->Mapped() != cache.storage->Committed() ||
-        cache.layerSlots.size() != group.tableKeys.size()) return;
+    if (!CanBindExpertCache(group, cache) || !cache.storage || !cache.liveSpans ||
+        cache.storage->Mapped() != cache.storage->Committed()) return;
     // A rank may already fit all its experts after warmup. It still
     // participates in the collective choice of resident vs hybrid MoE,
     // even if only its peers need to borrow physical pages.
     const int owned = cache.OwnedExperts(group.layout.experts);
     if (!owned) return;
     if (size_t(cache.slots) >= owned * group.tableKeys.size()) {
-        if (cache.prefillOwnerCount == 1) return;
-        fastllm::CudaDeviceScope device(std::vector<int>{cache.device});
-        auto state = std::make_shared<ElasticExpertCache>(group, cache);
-        checkCudaErrors("resident expert startup fence", cudaDeviceSynchronize());
-        state->FillCompleteRank();
-        if (!state->complete) return;
-        cache.activeSlots = cache.slots;
-        cache.activeBytes = cache.recordBytes;
-        cache.fixedLayerSlots = cache.layerSlots;
-        for (auto span : cache.layerSlots)
-            cache.activeEnds[span.begin] = span.begin + span.count;
-        cache.elastic = std::move(state);
+        if (cache.prefillOwnerCount > 1) BindFixedExperts(group, cache);
         return;
     }
     if (cache.slots >= cache.metadataSlots) return;
@@ -540,16 +550,31 @@ OffloadGroup *FirstHostGroup(const std::vector<std::vector<fastllm::Data *>> &la
     }
     return nullptr;
 }
+
+// The caller holds group.mutex. A probe must never allocate a new cache.
+DeviceCache *FindResidentCache(OffloadGroup &group) {
+    auto it = group.deviceCaches.find(FastllmCudaGetDevice());
+    return it == group.deviceCaches.end() ? nullptr : it->second.get();
+}
 } // namespace
+
+bool FastllmCudaPrepareFixedExperts(const std::vector<std::vector<fastllm::Data *>> &layers, int count) {
+    auto *group = FirstHostGroup(layers, count);
+    if (!group) return false;
+    std::lock_guard<std::mutex> guard(group->mutex);
+    if (!CanShareExpertStorage(*group)) return false;
+    auto *cache = FindResidentCache(*group);
+    if (!cache) return false;
+    if (cache->elastic) return !cache->elastic->rounds && cache->elastic->complete;
+    return CanBindExpertCache(*group, *cache) && BindFixedExperts(*group, *cache);
+}
 
 bool FastllmCudaResidentExpertsReady(const std::vector<std::vector<fastllm::Data *>> &layers, int count) {
     auto *group = FirstHostGroup(layers, count);
     if (!group) return false;
     std::lock_guard<std::mutex> guard(group->mutex);
-    auto found = group->deviceCaches.find(FastllmCudaGetDevice());
-    if (found == group->deviceCaches.end() || !found->second) return false;
-    const auto &state = found->second->elastic;
-    return state && state->complete;
+    const auto *cache = FindResidentCache(*group);
+    return cache && cache->elastic && cache->elastic->complete;
 }
 
 void FastllmCudaRestoreHybridExperts(const std::vector<std::vector<fastllm::Data *>> &layers, int count) {
@@ -598,9 +623,9 @@ bool FastllmCudaGetResidentExperts(std::vector<std::vector<fastllm::Data *>> &la
     }
     if (!owner || std::find(sources.begin(), sources.end(), nullptr) != sources.end()) return false;
     std::lock_guard<std::mutex> lock(owner->mutex);
-    auto it = owner->deviceCaches.find(device);
-    if (it == owner->deviceCaches.end() || !it->second || !it->second->elastic) return false;
-    auto &state = *it->second->elastic;
+    auto *cache = FindResidentCache(*owner);
+    if (!cache || !cache->elastic) return false;
+    auto &state = *cache->elastic;
     if (state.cache.prefillOwnerRank != rank || state.cache.prefillOwnerCount != world ||
         !state.BindViews(sources, topk)) return false;
     for (int t = 0; t < int(sources.size()); ++t)
