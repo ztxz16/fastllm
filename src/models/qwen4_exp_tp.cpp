@@ -775,6 +775,7 @@ namespace fastllm {
             model->eos_token_id = eos_token_id;
             model->eos_token_ids = eos_token_ids;
             model->dataType = dataType;
+            model->nvfp4Prefill = nvfp4Prefill;
             model->kvCacheDataType = kvCacheDataType;
             model->maxBatch = maxBatch;
             model->max_positions = max_positions;

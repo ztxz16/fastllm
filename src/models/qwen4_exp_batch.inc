@@ -302,7 +302,7 @@ struct Qwen4ExpModel::BatchedRequest {
         model.PlanServingPages(pages, *cache, *state, rows);
         model.CommitServingPages(pages);
         if (!model.EnterResidentExperts(resident)) return false;
-        if (verify && model.servingCache->nativeMtpVerifiers.empty())
+        if (verify && !model.HasDFlashDraft() && model.servingCache->nativeMtpVerifiers.empty())
             model.servingCache->nativeMtpVerifiers.resize(1);
         return true;
     }
@@ -446,16 +446,17 @@ bool Qwen4ExpModel::TryThreadTpDecodeBatch(const std::vector<BatchedRequest*> &r
     if (!threadTpState || requests.empty() ||
         !GetFastllmEnv().cudaGraph || GetKVCacheInCPU() || (kvMemConfig.enabled && executionMode != ExecutionMode::Gpu) ||
         (dataType != FLOAT16 && dataType != BFLOAT16)) return false;
-    const bool tryResident = requests.size() == 1 && threadTpState->hybrid.hostMoe &&
-        !threadTpState->hasDFlash && !threadTpState->ranks.empty() &&
-        std::all_of(threadTpState->ranks.begin(), threadTpState->ranks.end(),
-            [](const auto &model) { return model->CanBorrowResidentExperts(); });
-    if (!threadTpState->hasDFlash && Qwen4MtpDraftsPerStep() > 0 &&
-        (threadTpState->ranks.empty() || (!tryResident && !threadTpState->ranks.front()->UsesNativeMtpServingGraphs()) ||
-         !std::all_of(requests.begin(), requests.end(), [](const auto *r) {
-             return r->verify;
-         }))) return false;
+    // DFlash can replay a hybrid graph after KV reclaims pages. Its NVFP4
+    // records stay read-only and all EP ranks must switch together.
     auto &tp = *threadTpState;
+    const bool tryResident = requests.size() == 1 && tp.hybrid.hostMoe && !tp.ranks.empty() &&
+        (!tp.hasDFlash || tp.hybrid.hybridEp) &&
+        std::all_of(tp.ranks.begin(), tp.ranks.end(), [&](const auto &rank) {
+            return rank->CanBorrowResidentExperts() && (!tp.hasDFlash || rank->servingCache->elasticNvfp4);
+        });
+    if (!tp.hasDFlash && Qwen4MtpDraftsPerStep() > 0 &&
+        (tp.ranks.empty() || (!tryResident && !tp.ranks.front()->UsesNativeMtpServingGraphs()) ||
+         !std::all_of(requests.begin(), requests.end(), [](const auto *r) { return r->verify; }))) return false;
     std::lock_guard<std::mutex> guard(tp.forwardMutex);
     std::vector<ThreadTpState::RequestCache*> slots;
     for (const auto *r : requests) {
@@ -496,7 +497,9 @@ bool Qwen4ExpModel::TryThreadTpDecodeBatch(const std::vector<BatchedRequest*> &r
             }
 #ifndef USE_ROCM
             Qwen4ResidentExperts resident;
-            if (tryResident && !local.front().TryResidentDecode(model, resident)) {
+            // DFlash already has a batched hybrid verifier for incomplete ranks.
+            const bool bound = tryResident && local.front().TryResidentDecode(model, resident);
+            if (tryResident && !bound && !tp.hasDFlash) {
                 if (rank == 0) fallback = true;
                 return;
             }
@@ -539,7 +542,7 @@ bool Qwen4ExpModel::TryForwardDecodeBatch(const Data &inputIds, const Data &atte
     request.verify = mtp;
     Qwen4ResidentExperts resident;
 #ifndef USE_ROCM
-    if (CanBorrowResidentExperts() && HasDeviceEmbedding() && (!mtp || !dflash)) {
+    if (CanBorrowResidentExperts() && HasDeviceEmbedding() && (!mtp || !dflash || servingCache->elasticNvfp4)) {
         request.TryResidentDecode(*this, resident);
     }
 #endif
@@ -3215,7 +3218,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
 #endif
     bool adaptive;
     const float minP = DraftMinProbability(&adaptive);
-    const bool blockDraft = dflash || (threadTpOwner && threadTpOwner->hasDFlash);
+    const bool blockDraft = HasDFlashDraft();
     auto *window = adaptive && std::all_of(requests.begin(), requests.end(), [](const auto *r) {
         return r->verify && !r->config->IsSimpleGreedy();
     }) ? DraftWindow(int(requests.size())) : nullptr;
@@ -3353,10 +3356,9 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             mtp.targetCheckpointPrepared = false;
             mtp.targetCapture.runtimeCheckpoint = &mtp.targetCheckpoint;
         }
-        const bool hasDFlashOrTp = (dflash != nullptr) || (threadTpOwner != nullptr && threadTpOwner->hasDFlash);
         storage.owned.emplace_back(new ForwardState(*this, Qwen4ResidentExperts::Mode(this), 1,
             r->input, r->mask, r->position, *r->cache, *r->config, r->lastTokens, &r->logits,
-            r->verify && !hasDFlashOrTp ? &r->hidden : nullptr, r->verify ? &r->verified : nullptr,
+            r->verify && !blockDraft ? &r->hidden : nullptr, r->verify ? &r->verified : nullptr,
             r->verify ? &r->accepted : nullptr,
             r->verify ? &r->state->mtpState->targetCapture : nullptr,
             !r->verify, false, r->verify, &r->tokens, r->verify, nullptr, nullptr));

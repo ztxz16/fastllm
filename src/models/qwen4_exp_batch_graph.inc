@@ -50,9 +50,7 @@ struct Qwen4ExpModel::BatchGraph {
             !m.MoeCudaCacheRequested() || m.targetMoePlans.size() != size_t(m.block_cnt))
             return false;
         return std::all_of(m.targetMoePlans.begin(), m.targetMoePlans.end(), [](const auto &p) {
-            return p.backend == ExecutionMode::Hybrid && p.weights && p.weights->size() > 2 &&
-                (*p.weights)[2] && ((*p.weights)[2]->dataType == NVFP4_BLOCK_16_E4M3 ||
-                                    (*p.weights)[2]->dataType == NVFP4_BLOCK_16_E4M3_PACKED);
+            return p.backend == ExecutionMode::Hybrid && p.weights && Qwen4HasNvfp4Experts(*p.weights);
         });
 #else
         return false;

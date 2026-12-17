@@ -405,6 +405,7 @@ namespace fastllm {
             // can replay request-independent graphs. Host slots are stable after warmup.
             std::vector<std::shared_ptr<void>> nativeMtpVerifiers;
             size_t continuedPrefillBytes = 0;
+            bool elasticNvfp4 = false;
             // Exact graph sizes are the small remainders, multiples of the
             // stride and the maximum batch. Any other batch needs two distinct
             // graphs, so the first group's verification records survive both.
@@ -1022,6 +1023,7 @@ namespace fastllm {
                     const std::function<void()> &sharedGraph = {}, HybridMoeBatch *batchWorkspace = nullptr,
                     const Data *precomputedHalfInput = nullptr);
 
+        bool HasDFlashDraft() const;
         bool HasMtpWeights() const;
         bool MtpSupportsGenerationConfig(
             const GenerationConfig &generationConfig) const;

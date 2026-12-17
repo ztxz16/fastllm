@@ -4,6 +4,10 @@
 namespace fastllm {
     inline constexpr int kQwen4DenseCacheMaxGrowth = 8192;
     inline const std::string kQwen4MtpExpertPrefix = "mtp.layers.0.mlp.experts.";
+    inline bool Qwen4HasNvfp4Experts(const std::vector<Data *> &weights) {
+        return weights.size() > 2 && weights[2] &&
+            (weights[2]->dataType == NVFP4_BLOCK_16_E4M3 || weights[2]->dataType == NVFP4_BLOCK_16_E4M3_PACKED);
+    }
     // A forward may borrow a full elastic cache without changing the model's
     // configured placement or any concurrent worker's execution plan.
     struct Qwen4ResidentExperts : FastllmCudaResidentExperts {

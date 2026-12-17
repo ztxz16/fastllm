@@ -3016,6 +3016,10 @@ namespace fastllm {
                this->linearLayers[layer];
     }
 
+    bool Qwen4ExpModel::HasDFlashDraft() const {
+        return dflash || (threadTpOwner && threadTpOwner->hasDFlash);
+    }
+
     bool Qwen4ExpModel::HasMtpWeights() const {
         if (Qwen4MtpDraftsPerStep() <= 0) {
             return false;
@@ -6474,7 +6478,7 @@ namespace fastllm {
         // different scheduler worker can consume the request. Callers without
         // that boundary retain the explicit completion guarantee.
 #ifdef USE_CUDA
-        const bool hasDFlashOrTp = (dflash != nullptr) || (threadTpOwner != nullptr && threadTpOwner->hasDFlash);
+        const bool hasDFlashOrTp = HasDFlashDraft();
         synchronize = synchronize ||
             (state.servingSlot == nullptr && !hasDFlashOrTp && copies.devices.size() > 1);
         if (!synchronize && (state.servingSlot != nullptr || hasDFlashOrTp) && !copies.devices.empty()) {
@@ -6644,7 +6648,7 @@ namespace fastllm {
 #endif
         if (!allAccepted) {
 #ifdef USE_CUDA
-            const bool hasDFlashOrTp = (dflash != nullptr) || (threadTpOwner != nullptr && threadTpOwner->hasDFlash);
+            const bool hasDFlashOrTp = HasDFlashDraft();
             if (!synchronizeRollback && (state.servingSlot != nullptr || hasDFlashOrTp) &&
                 !mtp.targetCheckpoint.transfer) {
                 mtp.targetCheckpoint.transfer.reset(new Qwen4RuntimeTensorTransfer());
@@ -6827,7 +6831,7 @@ namespace fastllm {
                 const auto &group = entry.second;
                 if (group.updates.empty()) continue;
                 Qwen4CudaDeviceGuard guard({entry.first});
-                const bool hasDFlashOrTp = (dflash != nullptr) || (threadTpOwner != nullptr && threadTpOwner->hasDFlash);
+                const bool hasDFlashOrTp = HasDFlashDraft();
                 const bool defer = !synchronize && (state.servingSlot || hasDFlashOrTp) && checkpoint.transfer;
                 const bool deferRecurrent = !synchronize && (state.servingSlot || dflash) && checkpoint.transfer &&
                     canDeferRecurrentCommit &&
@@ -6918,7 +6922,7 @@ namespace fastllm {
             Qwen4CudaDeviceGuard guard({group.first});
             std::vector<FastllmCudaQwen4LinearUpdate> prepared;
             if (FastllmCudaQwen4PrepareLinearUpdates(group.second, committedInputs, prepared)) {
-                const bool hasDFlashOrTp = (dflash != nullptr) || (threadTpOwner != nullptr && threadTpOwner->hasDFlash);
+                const bool hasDFlashOrTp = HasDFlashDraft();
                 bool defer = !synchronize && (state.servingSlot != nullptr || hasDFlashOrTp) && checkpoint.transfer;
                 for (const auto &item : group.second) {
                     // The immediately following checkpoint capture must reuse
@@ -9264,7 +9268,7 @@ namespace fastllm {
             const auto &mtpBlocks = state.mtpState->attentionState.indexerBlockKeyTensors;
             const auto index = mtpBlocks.find(block_cnt);
             const bool pagedIndex = index != mtpBlocks.end() && index->second && Qwen4IsPagedIndex(*index->second);
-            if (!kvMemConfig.enabled && !pagedIndex && !dflash && !(threadTpOwner && threadTpOwner->hasDFlash)) {
+            if (!kvMemConfig.enabled && !pagedIndex && !HasDFlashDraft()) {
                 MaterializeQsaHostHistory(this->block_cnt, std::max(0, cachedLen - 1),
                                           state.mtpState->attentionState);
             }
@@ -10984,7 +10988,7 @@ namespace fastllm {
             }
         }
         if (mtp.proposals.empty()) {
-            if (dflash || (threadTpOwner && threadTpOwner->hasDFlash)) {
+            if (HasDFlashDraft()) {
                 auto result = ForwardTarget(batch, inputIds, attentionMask, positionIds, pastKeyValues,
                     generationConfig, lastTokens, retLogits, nullptr, nullptr, nullptr, nullptr,
                     false, false, false, nullptr, false, precomputedEmbedding, prefill);
@@ -11156,7 +11160,7 @@ namespace fastllm {
         const float minP = DraftMinProbability(&adaptive);
         auto *window = adaptive && !generationConfig.IsSimpleGreedy() ? DraftWindow(1) : nullptr;
         const double verifyStart = window && threadTpRank <= 0 ? Qwen4DraftClock() : 0;
-        const bool blockDraft = dflash || (threadTpOwner && threadTpOwner->hasDFlash);
+        const bool blockDraft = HasDFlashDraft();
         if (minP > 0.f || (window && blockDraft)) {
             int width = ConfidentDrafts(mtp, int(mtp.proposals.size()), minP, window ? &mtp.draftPeaks : nullptr);
             if (window && int(mtp.draftPeaks.size()) == width)
@@ -11236,13 +11240,12 @@ namespace fastllm {
         requestState->activeDeviceProposalTokens = useAsyncDeviceProposal ? asyncProposalView.tokensCuda : nullptr;
         requestState->activeDeviceProposalAnchor = anchor;
         requestState->deferredPinnedPleAdvance = false;
-        const bool hasDFlashSingle = dflash != nullptr || (threadTpOwner && threadTpOwner->hasDFlash);
         ForwardTarget(
             1, candidateIds, candidateMask, candidatePositionIds,
             pastKeyValues, generationConfig, lastTokens, nullptr,
-            hasDFlashSingle ? nullptr : &targetHidden, &targetTokens, &verificationAccepted,
+            blockDraft ? nullptr : &targetHidden, &targetTokens, &verificationAccepted,
             &mtp.targetCapture,
-            false, !hasDFlashSingle && !requestState->UsesMediaPositions(), true, &candidateTokens, true);
+            false, !blockDraft && !requestState->UsesMediaPositions(), true, &candidateTokens, true);
         requestState->activeDeviceProposalTokens = nullptr;
         if (threadTpOwner && (threadTpOwner->hasDFlash || !generationConfig.IsSimpleGreedy()))
             threadTpOwner->ShareVerification(threadTpRank, targetTokens, verificationAccepted);
@@ -13974,6 +13977,7 @@ namespace fastllm {
         struct DeviceBudget {
             long long kv = 0, fixed = 0, additional = 0, continuedPrefill = 0;
             long long expertSlack = 0, expertHeadroom = 0;
+            std::optional<long long> expertReserve;
             long long privateGraphRow = 0, sharedGraphRow = 0;
             long long linearRecordRow = 0, linearUpdateRow = 0;
         };
@@ -14038,10 +14042,14 @@ namespace fastllm {
                : (hasMtp ? Qwen4MtpDraftsPerStep() : 0));
         const int linearSlots = std::max(1, maxBatch);
         long long totalBytesPerToken = 0, totalFixedBytes = 0;
-        for (auto &item : budgets) {
-            item.second.fixed = (item.second.fixed + lookahead * item.second.kv) * linearSlots;
-            totalBytesPerToken += item.second.kv;
-            totalFixedBytes += item.second.fixed;
+        for (auto &[device, budget] : budgets) {
+            budget.fixed = (budget.fixed + lookahead * budget.kv) * linearSlots;
+            totalBytesPerToken += budget.kv;
+            totalFixedBytes += budget.fixed;
+#ifndef USE_ROCM
+            uint64_t reserve;
+            if (autoWarmupRunning.load() && GetMoeCudaCacheReserve(device, reserve)) budget.expertReserve = reserve;
+#endif
         }
         if (totalBytesPerToken == 0) return;
         // max_positions limits each request. The physical pool is shared by
@@ -14073,8 +14081,19 @@ namespace fastllm {
         if (pageLimit != std::numeric_limits<long long>::max())
             capacity = std::min(capacity, pageLimit * fullPageLen);
         const int chunkRows = GetChunkedPrefillSize();
+        // An elastic NVFP4 cache can switch between a resident verifier and
+        // the hybrid graph as KV pages are reclaimed. Plan for both up front.
+        const bool elasticNvfp4 = executionMode == ExecutionMode::Hybrid && pagedIndex && !tieredKv &&
+            std::all_of(budgets.begin(), budgets.end(), [](const auto &entry) {
+                return entry.second.expertReserve.has_value();
+            }) &&
+            std::all_of(targets.begin(), targets.end(), [](const auto &target) {
+                const auto &layers = target.first->weights;
+                return !layers.empty() && std::all_of(layers.begin(), layers.end(), Qwen4HasNvfp4Experts);
+            });
+        const bool reserveGpuGraphs = executionMode == ExecutionMode::Gpu || elasticNvfp4;
         int fixedPrefixRecords = 0;
-        if (executionMode == ExecutionMode::Gpu && !GetKVCacheInCPU() && PrefixCacheEnabled() &&
+        if (reserveGpuGraphs && !GetKVCacheInCPU() && PrefixCacheEnabled() &&
             chunkRows > 0 && std::min<long long>(capacity, max_positions) > chunkRows) {
             // The first warm chunk has no retained prefix checkpoints. Later
             // chunks coexist with recurrent snapshots and the next draft's inputs.
@@ -14104,7 +14123,7 @@ namespace fastllm {
             });
         });
         const bool reserveVerify = servingDraft && wholeRank && lookahead > 0 && lookahead < 8 && pagedIndex &&
-            executionMode == ExecutionMode::Gpu && dataType == FLOAT16 && !kvMemConfig.enabled &&
+            reserveGpuGraphs && dataType == FLOAT16 && !tieredKv &&
             GetFastllmEnv().cudaGraph && HasDeviceEmbedding() && Qwen4CudaOnlyDeviceMap(deviceMap);
         const auto prefillRows = std::max(int64_t(lookahead) + 1, int64_t(chunkRows) + (hasMtp ? 1 : 0));
         // Graphs and request-local caches must die before measuring capacity.
@@ -14222,8 +14241,11 @@ namespace fastllm {
             // Match paged AutoWarmup: measured free memory already includes
             // weights, expert caches and warmed runtime workspaces. Charge
             // fixed states and delayed token-growing caches independently.
-            const long long configuredReserve =
+            long long configuredReserve =
                 (long long)(deviceBytes[device] * (1.0 - GetGpuMemRatio()));
+            // Respect the per-device auto limit while sizing KV and retained
+            // state, before assigning the remaining bytes to expert slots.
+            if (elasticNvfp4) configuredReserve = std::max(configuredReserve, *budget.expertReserve);
             const long long rawAvailable = freeBytes[device] - configuredReserve;
             const long long runtimeHeadroom = CudaCacheRuntimeHeadroom(deviceBytes[device], rawAvailable);
             auto qsaWorkspace = [&](long long poolTokens) -> long long {
@@ -14256,12 +14278,20 @@ namespace fastllm {
             }
             if (servingDraft && device == shapes.front().front().first.device && !tieredKv)
                 graphBytes += servingDraft->DFlashWindowReserveBytes(linearSlots, chunkRows);
+            auto servingHeadroom = [&](long long tokens) {
+                const long long graph = graphBytes + sharedQsaBytes(tokens);
+                const long long scratch = qsaWorkspace(tokens);
+                // Elastic serving consolidates idle warmup blocks into one arena.
+                // Its runtime allowance is a floor for delayed allocations. The
+                // retained graph and QSA prefill scratch can coexist.
+                return elasticNvfp4 ? std::max(runtimeHeadroom, graph + scratch)
+                                    : std::max(runtimeHeadroom, scratch) + graph;
+            };
             auto spareAfterKV = [&](long long tokens) {
                 const long long rows = tieredKv ? tokens + speculativeSlots : poolPages(tokens) * fullPageLen;
                 const long long indexRows = pagedIndex && !tieredKv ? rows : tokens;
                 return rawAvailable - budget.fixed - (rows - speculativeSlots) * budget.kv -
-                       indexRows * budget.additional - graphBytes - sharedQsaBytes(tokens) -
-                       std::max(runtimeHeadroom, qsaWorkspace(tokens));
+                       indexRows * budget.additional - servingHeadroom(tokens);
             };
             // Check KV and scratch at the same candidate capacity. A short
             // request may fit even when a full chunk's workspace would not.
@@ -14279,17 +14309,13 @@ namespace fastllm {
             }
             budget.continuedPrefill = capacity > chunkRows
                 ? std::clamp(spareAfterKV(capacity), 0LL, budget.continuedPrefill) : 0;
-#ifndef USE_ROCM
-            uint64_t floor;
-            if (autoWarmupRunning.load() && GetMoeCudaCacheReserve(device, floor)) {
+            if (budget.expertReserve) {
                 // Keep the solver's token target and all reservations intact.
                 // The remaining ranks may lower capacity, never increase it.
-                budget.expertHeadroom = std::max(runtimeHeadroom, qsaWorkspace(capacity)) +
-                    budget.continuedPrefill + graphBytes + sharedQsaBytes(capacity);
+                budget.expertHeadroom = servingHeadroom(capacity) + budget.continuedPrefill;
                 budget.expertSlack = spareAfterKV(capacity) - budget.continuedPrefill -
-                    std::max(0LL, static_cast<long long>(floor) - configuredReserve);
+                    std::max(0LL, *budget.expertReserve - configuredReserve);
             }
-#endif
             if (reserveVerify)
                 std::printf("[Fastllm] Qwen4 GPU %d DFlash serving reserve: %.2f MiB, shared target QSA: %.2f MiB, retained graph rows: %lld.\n",
                     device, graphBytes / 1048576.0, sharedQsaBytes(capacity) / 1048576.0, retainedRows);
@@ -14306,6 +14332,7 @@ namespace fastllm {
             auto &reserved = reservations[rank];
             const int device = shapes[rank].front().first.device;
             reserved->continuedPrefillBytes = capacity > chunkRows ? budgets[device].continuedPrefill : 0;
+            reserved->elasticNvfp4 = elasticNvfp4;
             reserved->qsaHostMirrors = std::move(hostMirrors[rank]);
             reserved->verifyLookahead = lookahead;
             reserved->graphBatchStride = graphStride;
@@ -14788,7 +14815,9 @@ namespace fastllm {
         if (!reservePrefillFirst) PreCaptureServingGraphs();
         // Exchange routes vary between chunks. Reuse unpinned warmup storage
         // for the resulting expert shapes once decode graphs own their buffers.
-        if ((executionMode == ExecutionMode::Gpu || BatchGraph::StagedDecode(*this)) && !GetKVCacheInCPU()) {
+        const auto *admission = RequestAdmissionCache();
+        if ((executionMode == ExecutionMode::Gpu || BatchGraph::StagedDecode(*this) ||
+             (admission && admission->elasticNvfp4)) && !GetKVCacheInCPU()) {
             Qwen4CudaDeviceGuard guard;
             auto retain = [](Qwen4ExpModel &rank) {
                 if (!rank.servingCache || rank.servingCache->layers.empty()) return;

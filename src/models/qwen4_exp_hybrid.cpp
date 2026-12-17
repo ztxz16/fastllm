@@ -543,9 +543,7 @@ namespace fastllm {
             for (int layer = 0; layer < block_cnt && allNvfp4; ++layer) {
                 if (!threadTpState->hybrid.hostMoeLayers[layer]) { allNvfp4 = false; break; }
                 const auto &w = weights[layer];
-                if (int(w.size()) != 2 + 2 * num_experts || !w[2] || !w[3] ||
-                    (w[2]->dataType != DataType::NVFP4_BLOCK_16_E4M3 &&
-                     w[2]->dataType != DataType::NVFP4_BLOCK_16_E4M3_PACKED)) {
+                if (int(w.size()) != 2 + 2 * num_experts || !Qwen4HasNvfp4Experts(w) || !w[3]) {
                     allNvfp4 = false;
                 }
             }
