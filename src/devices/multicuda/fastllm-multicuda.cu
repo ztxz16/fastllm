@@ -4102,9 +4102,9 @@ bool FastllmTP2DraftHeadPeerPublish(const void *, size_t) { return false; }
 #endif
 
 void FastllmWarmTP2P2PAllReduce() {
-    if (!FastllmCudaGetNcclForceSync()) {
-        FastllmInitTP2P2PState(FastllmGetTP2P2PState());
-    }
+    // Warmup forces synchronous collectives, but the first serving call
+    // needs the peer buffers already allocated before the pool is frozen.
+    FastllmInitTP2P2PState(FastllmGetTP2P2PState());
 #ifndef USE_ROCM
     FastllmInitTP2HostState(FastllmGetTP2HostState());
 #endif
