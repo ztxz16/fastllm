@@ -749,10 +749,10 @@ namespace fastllm {
                                 auto it = servingCache->kvMemStorage.find(block_cnt);
                                 if (it != servingCache->kvMemStorage.end() && it->second->Device() == device) {
                                     auto &draft = state.mtpState->attentionState.indexerBlockKeyTensors[block_cnt];
-                                    if (!draft) draft = AllocateKvMemIndex(device, indexTokens);
+                                    if (!draft) draft = AllocateKvMemIndex(block_cnt, device, indexTokens);
                                 }
                             }
-                            blockCache = AllocateKvMemIndex(device, indexTokens);
+                            blockCache = AllocateKvMemIndex(layer, device, indexTokens);
                         } else {
                             blockCache = Qwen4KvMem::CreateIndex(device, blocks, indexerHeadDim,
                                 !warming, prefillReservation);
@@ -884,8 +884,21 @@ namespace fastllm {
                 bool shardedSelected = false;
                 Data *scoreKeys = blockCache.get();
 #ifdef USE_CUDA
+                // Long prefill already splits query rows. For short queries
+                // only the owner scans the history; each rank keeps its own KV.
+                const int owner = !paged && kvMemConfig.enabled && sequence < 64 &&
+                    !qwen4IndependentDecode ? KvMemIndexOwner(layer, state.kvMemTokens) : -1;
+                if (owner >= 0 && owner != threadTpRank) {
+                    const int width = indexerBudget + (qsaQueryStart >= 0 ? ratio - 1 : keyLength % ratio);
+                    qsaIndices.dataType = INT32;
+                    qsaIndices.UpdateUnitSize();
+                    qsaIndices.Resize({sequence, width});
+                    qsaIndices.ToDevice(CUDA, query.dataDeviceIds, false);
+                    qsaIndices.Allocate(false);
+                    shardedSelected = true;
+                }
                 Data stagedIndex;
-                if (!paged && kvMemConfig.enabled && sequence >= 32 && blockCache &&
+                if (!shardedSelected && !paged && kvMemConfig.enabled && sequence >= 32 && blockCache &&
                     blockCache->cudaDataBorrowed && !FastllmCudaGraphIsCapturingFast()) {
                     Qwen4CudaDeviceGuard guard(blockCache->dataDeviceIds);
                     // Selection finishes on this stream before attention borrows
@@ -952,6 +965,9 @@ namespace fastllm {
                         this->indexerBudget, ratio, qsaIndices,
                         qsaQueryStart);
                 }
+#ifdef USE_CUDA
+                if (owner >= 0) ThreadTpBroadcastFromRank(qsaIndices, owner);
+#endif
                 if (useSparseAttention) {
                     qsaMask = Data();
                 } else {

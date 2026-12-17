@@ -3318,7 +3318,7 @@ static void PrepareQsaRequestsTyped(const std::vector<Batch> &batches,
         const fastllm::Data &queryGate, const fastllm::Data &key, const fastllm::Data &value,
         const fastllm::Data &indexProjection, const fastllm::Data &queryNorm, const fastllm::Data &keyNorm,
         const fastllm::Data &indexQueryNorm, const fastllm::Data &indexKeyNorm,
-        fastllm::Data &query, fastllm::Data &indexQuery, fastllm::Data &indices, fastllm::Data *pagedBatchMeta,
+        fastllm::Data &query, fastllm::Data &indexQuery, int32_t *indices, fastllm::Data *pagedBatchMeta,
         int capacity, int maxRequestRows, bool enableFused,
         const std::function<void()> &projectIndex = {}, const std::function<void()> &projectQkv = {}) {
     using namespace fastllm_qsa_batch;
@@ -3339,9 +3339,11 @@ static void PrepareQsaRequestsTyped(const std::vector<Batch> &batches,
                     (const float*)queryNorm.cudaData, (const float*)keyNorm.cudaData,
                     (const float*)indexQueryNorm.cudaData, (const float*)indexKeyNorm.cudaData,
                     static_cast<T*>(query.cudaData), static_cast<T*>(indexQuery.cudaData), first);
-                LaunchScores<Batch, T>(p, g, static_cast<const T *>(indexQuery.cudaData), first, count, capacity);
-                LaunchSelectExpand(p, g, (int32_t*)indices.cudaData,
-                    pagedBatchMeta ? (int32_t*)pagedBatchMeta->cudaData : nullptr, first, count, capacity);
+                if (indices) {
+                    LaunchScores<Batch, T>(p, g, static_cast<const T *>(indexQuery.cudaData), first, count, capacity);
+                    LaunchSelectExpand(p, g, indices,
+                        pagedBatchMeta ? (int32_t*)pagedBatchMeta->cudaData : nullptr, first, count, capacity);
+                }
                 i += count;
             }
         }
@@ -3384,6 +3386,9 @@ static void PrepareQsaRequestsTyped(const std::vector<Batch> &batches,
         } else {
             Compress<Batch, T><<<p.count,64,0,cudaStreamPerThread>>>(p,g,invFreqs,static_cast<const T*>(indexProjection.cudaData),(const float*)indexKeyNorm.cudaData);
         }
+        // A peer supplies the selected rows. Compression and KV append
+        // still run locally so the next prefill can split the query rows.
+        if (!indices) continue;
         for (int i = 0; i < n;) {
             const int count = std::min(65535,n-i), first = p.first+i;
             if (!useFusedCompress) {
@@ -3419,7 +3424,7 @@ static void PrepareQsaRequestsTyped(const std::vector<Batch> &batches,
             if (!launchedMulti) {
                 LaunchScores<Batch, T>(p, g, static_cast<const T *>(indexQuery.cudaData), first, count, capacity);
             }
-            LaunchSelectExpand(p, g, (int32_t*)indices.cudaData,
+            LaunchSelectExpand(p, g, indices,
                 pagedBatchMeta ? (int32_t*)pagedBatchMeta->cudaData : nullptr, first, count, capacity);
             i+=count;
         }
@@ -3454,7 +3459,7 @@ static void PrepareQsaRequests(const std::vector<Batch> &batches,
         const fastllm::Data &queryGate, const fastllm::Data &key, const fastllm::Data &value,
         const fastllm::Data &indexProjection, const fastllm::Data &queryNorm, const fastllm::Data &keyNorm,
         const fastllm::Data &indexQueryNorm, const fastllm::Data &indexKeyNorm,
-        fastllm::Data &query, fastllm::Data &indexQuery, fastllm::Data &indices, fastllm::Data *pagedBatchMeta,
+        fastllm::Data &query, fastllm::Data &indexQuery, int32_t *indices, fastllm::Data *pagedBatchMeta,
         int capacity, int maxRequestRows, bool enableFused,
         const std::function<void()> &projectIndex = {}, const std::function<void()> &projectQkv = {}) {
     if (query.dataType == fastllm::BFLOAT16) {
@@ -3475,7 +3480,8 @@ bool FastllmCudaQwen4QSABatchGraph(
         const fastllm::Data &keyNorm, const fastllm::Data &indexQueryNorm,
         const fastllm::Data &indexKeyNorm, fastllm::Data &output,
         int heads, int keyHeads, int headDim, int indexHeads, int indexDim,
-        int ratio, int budget, int rotaryDim, float theta, float eps, fastllm::Data *pagedBatchMeta) {
+        int ratio, int budget, int rotaryDim, float theta, float eps, fastllm::Data *pagedBatchMeta,
+        const FastllmQwen4QsaExchange &exchange) {
     using namespace fastllm;
     using namespace fastllm_qsa_batch;
     if (requests.empty() || heads <= 0 || keyHeads <= 0 || heads % keyHeads ||
@@ -3590,6 +3596,8 @@ bool FastllmCudaQwen4QSABatchGraph(
     if (actType == FLOAT16 && kvType == BFLOAT16) return false;
     // Only MMA and the dedicated tiered SIMT kernels resolve resident slots.
     // Reject unsupported layouts before mutating the index tail or the KV.
+    if (exchange.receive && !exchange.broadcast) return false;
+    if (exchange.broadcast && (!tiered || requests.size() != 1 || pagedDecode)) return false;
     const bool tieredSimt = tiered && !allowTC;
     if (tieredSimt && (FastllmCudaRuntimeArch() != 75 || headDim != 256 || heads != 8 * keyHeads ||
                        (kvType != FP8_E4M3 && kvType != FLOAT16))) return false;
@@ -3655,10 +3663,12 @@ bool FastllmCudaQwen4QSABatchGraph(
     }
     auto prepare = [&](const auto &batches) {
         PrepareQsaRequests(batches, requests, g, invFreqs, queryGate, key, value, indexProjection,
-            queryNorm, keyNorm, indexQueryNorm, indexKeyNorm, query, indexQuery, indices,
+            queryNorm, keyNorm, indexQueryNorm, indexKeyNorm, query, indexQuery,
+            exchange.receive ? nullptr : static_cast<int32_t *>(indices.cudaData),
             pagedBatchMeta, capacity, maxRequestRows, !tieredSimt);
     };
     if (decode.empty()) prepare(packs); else prepare(decode);
+    if (exchange.broadcast) exchange.broadcast(indices);
     if (pagedDecode) {
         auto run = [&](int first, int count) {
             AssertInFastLLM(PagedDecode(requests[first],g,query,indices,output,pagedBatchMeta,first,count),
@@ -4016,8 +4026,9 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
         else prepareDense(std::true_type{}, std::false_type{});
     } else {
         PrepareQsaRequests(indirectPacks, requests, g, invFreqs, queryGate, key, value, indexProjection,
-                queryNorm, keyNorm, indexQueryNorm, indexKeyNorm, query, indexQuery, indices,
-                pagedBatchMeta, capacity, maxRequestRows, FastllmCudaRuntimeArch() == 75,
+                queryNorm, keyNorm, indexQueryNorm, indexKeyNorm, query, indexQuery,
+                static_cast<int32_t *>(indices.cudaData), pagedBatchMeta, capacity, maxRequestRows,
+                FastllmCudaRuntimeArch() == 75,
                 shortQsa ? nullptr : projectIndex, shortQsa ? nullptr : projectQkv);
     }
 

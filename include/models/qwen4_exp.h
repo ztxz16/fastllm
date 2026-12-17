@@ -475,7 +475,9 @@ namespace fastllm {
         int KvMemPrefixCapacity(int tokens) const;
 #ifdef USE_CUDA
         int KvMemIndexBlocks(int tokens) const;
-        std::shared_ptr<Data> AllocateKvMemIndex(int device, int tokens,
+        void ReserveKvMemIndices();
+        int KvMemIndexOwner(int layer, int tokens) const;
+        std::shared_ptr<Data> AllocateKvMemIndex(int layer, int device, int tokens,
                                                  const std::shared_ptr<Data> &previous = {});
 #endif
         int ResidentKvTokens(int requestTokens) const;

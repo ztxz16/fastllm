@@ -928,6 +928,12 @@ struct FastllmCudaQwen4QSARequest {
     fastllm::Data *scores, *selected, *rawKeyCapture;
     int rows;
 };
+// A replicated TP index may select once and distribute the resulting token IDs.
+// All ranks still append their own raw keys and maintain their local KV slots.
+struct FastllmQwen4QsaExchange {
+    bool receive = false;
+    std::function<void(fastllm::Data &)> broadcast;
+};
 bool FastllmCudaQwen4QSABatchGraph(
     const std::vector<FastllmCudaQwen4QSARequest> &requests,
     const fastllm::Data &queryGate, const fastllm::Data &key, const fastllm::Data &value,
@@ -935,7 +941,8 @@ bool FastllmCudaQwen4QSABatchGraph(
     const fastllm::Data &keyNorm, const fastllm::Data &indexQueryNorm,
     const fastllm::Data &indexKeyNorm, fastllm::Data &output,
     int heads, int keyHeads, int headDim, int indexHeads, int indexDim,
-    int ratio, int budget, int rotaryDim, float theta, float eps, fastllm::Data *pagedBatchMeta = nullptr);
+    int ratio, int budget, int rotaryDim, float theta, float eps, fastllm::Data *pagedBatchMeta = nullptr,
+    const FastllmQwen4QsaExchange &exchange = {});
 
 bool FastllmCudaQwen4QSASelect(const fastllm::Data &query,
                                const fastllm::Data &compressedKeys,

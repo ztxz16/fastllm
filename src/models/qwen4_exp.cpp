@@ -5918,14 +5918,84 @@ namespace fastllm {
         return (KvMemPrefixCapacity(tokens) + KvMemLookahead() + indexerCompressRatio - 1) / indexerCompressRatio;
     }
 
+    void Qwen4ExpModel::ReserveKvMemIndices() {
+        const auto &tp = threadTpState;
+        if (tp) {
+            tp->replicatedIndexTokens = 0;
+            tp->indexOwners.clear();
+        }
+        const int world = tp ? int(tp->ranks.size()) : 1;
+        if (!world || indexerHeadDim <= 0 || indexerCompressRatio <= 0) return;
+        const auto local = [&](int r) -> Qwen4ExpModel & { return tp ? *tp->ranks[r] : *this; };
+        const auto &first = local(0).servingCache;
+        if (!first || first->kvMemStorage.empty()) return;
+        const int ratio = indexerCompressRatio;
+        const int blocks = KvMemIndexBlocks(kvMemConfig.maxTokens);
+        const int64_t blockBytes = int64_t(indexerHeadDim) * sizeof(float);
+        const int64_t layerBytes = blocks * blockBytes;
+        const int64_t layers = first->kvMemStorage.size();
+        bool share = world > 1 && !tp->attentionDp2 && !tp->hybrid.hostMoe;
+        int64_t budget = INT64_MAX;
+        for (int r = 0; r < world; ++r) {
+            auto &rank = local(r);
+            if (!rank.servingCache || rank.deviceMap.size() != 1 || !rank.prefillReservation ||
+                rank.servingCache->kvMemStorage.size() != size_t(layers)) return;
+            const int device = rank.prefillReservation->Device();
+            Qwen4CudaDeviceGuard guard({device});
+            budget = std::min(budget, Qwen4KvAvailableBytes(device));
+            share = share && rank.threadTpRank == r && rank.executionMode == ExecutionMode::Gpu;
+        }
+        // Keep stable addresses when the whole group fits. Under pressure
+        // grow at request boundaries with the draft first.
+        if (layerBytes * layers <= budget) {
+            for (int r = 0; r < world; ++r) {
+                auto &rank = local(r);
+                auto &cache = *rank.servingCache;
+                const int device = rank.prefillReservation->Device();
+                for (auto it = cache.kvMemStorage.rbegin(); it != cache.kvMemStorage.rend(); ++it) {
+                    auto index = Qwen4KvMem::TryCreateDeviceIndex(device, blocks, indexerHeadDim);
+                    if (!index) break;
+                    cache.kvMemIndices.emplace(it->first, std::move(index));
+                }
+            }
+            return;
+        }
+        if (!share) return;
+        // Account for the full-size draft before estimating the common limit
+        // for replicated target indices. Never branch on rank-local free space
+        // during capture or replay. Keep the ordinary path for short requests.
+        const int draft = first->kvMemStorage.count(block_cnt) != 0;
+        if (layers <= draft) return;
+        const int64_t available = std::max<int64_t>(0, budget - draft * layerBytes);
+        constexpr int quantum = Qwen4KvMem::deviceIndexTokens;
+        int64_t replicated = available / ((layers - draft) * blockBytes) * ratio - KvMemLookahead();
+        // Match KvMemPrefixCapacity once here, so every rank uses the same cutoff during replay.
+        if (PrefixCacheEnabled()) replicated = replicated / quantum * quantum;
+        tp->replicatedIndexTokens = int(std::max<int64_t>(quantum, replicated));
+        tp->indexOwners.assign(block_cnt, -1);
+        int ordinal = 0;
+        for (const auto &entry : first->kvMemStorage) {
+            if (entry.first != block_cnt) tp->indexOwners[entry.first] = ordinal++ % world;
+        }
+    }
+
+    int Qwen4ExpModel::KvMemIndexOwner(int layer, int tokens) const {
+        if (!threadTpOwner || threadTpRank < 0 || tokens <= threadTpOwner->replicatedIndexTokens ||
+            size_t(layer) >= threadTpOwner->indexOwners.size()) return -1;
+        return threadTpOwner->indexOwners[layer];
+    }
+
     std::shared_ptr<Data> Qwen4ExpModel::AllocateKvMemIndex(
-            int device, int tokens, const std::shared_ptr<Data> &previous) {
+            int layer, int device, int tokens, const std::shared_ptr<Data> &previous) {
         const int blocks = KvMemIndexBlocks(tokens);
         const int capacity = previous ? Qwen4AxisCapacity(*previous, 0) : 0;
-        if (capacity >= blocks && !previous->cudaDataBorrowed) return previous;
+        const int owner = KvMemIndexOwner(layer, tokens);
+        const bool local = owner < 0 || owner == threadTpRank;
+        if (capacity >= blocks && (!previous->cudaDataBorrowed || !local)) return previous;
         // Do not replace valid mapped storage with another mapped allocation.
         // At a turn boundary it can be promoted if the previous graph released space.
-        auto next = Qwen4KvMem::TryCreateDeviceIndex(device, blocks, indexerHeadDim, prefillReservation);
+        std::shared_ptr<Data> next;
+        if (local) next = Qwen4KvMem::TryCreateDeviceIndex(device, blocks, indexerHeadDim, prefillReservation);
         if (!next && capacity >= blocks) return previous;
         if (!next) next = Qwen4KvMem::CreateIndex(device, blocks, indexerHeadDim);
         if (previous && previous->dims[0]) {
@@ -6044,7 +6114,7 @@ namespace fastllm {
                     layer.backing->Attach(key, value, layer.backing);
                     if (current) current->Resize({count, width});
                     if (reservation > Qwen4KvMem::deviceIndexTokens)
-                        current = model.AllocateKvMemIndex(layer.device, reservation, current);
+                        current = model.AllocateKvMemIndex(layer.id, layer.device, reservation, current);
                     index = current;
                     mirror = layer.mirror;
                     if (mirror) mirror->Rollback(count * ratio);
@@ -14476,9 +14546,10 @@ namespace fastllm {
         // The two-rank peer sampler can stage host embedding rows in the
         // verifier and draft graphs without a device copy of the full table.
         const bool stagedTpMtp = threadTpState && threadTpState->peerMtp && threadTpState->devices.size() == 2;
-        // A single KVMem slot owns stable refill tables. Its target can share
-        // native verification scratch across widths, even when KV spills.
-        const bool stableKv = !tieredKv || (!threadTpState && linearSlots == 1);
+        // A single KVMem slot owns stable refill tables on each rank.
+        // Direct QSA graph signatures include the local index and its owner.
+        const bool stableKv = !tieredKv || (linearSlots == 1 &&
+            (!threadTpState || !threadTpState->attentionDp2));
         if (residentTopology && hasMtp && !dflash && !(threadTpState && threadTpState->hasDFlash) &&
             executionMode == ExecutionMode::Gpu && dataType == FLOAT16 && stableKv &&
             GetFastllmEnv().cudaGraph && (HasDeviceEmbedding() || stagedTpMtp)) {
@@ -14960,27 +15031,8 @@ namespace fastllm {
             if (tp) prefillReservation = threadTpState->ranks.front()->prefillReservation;
         }
         if (reservePrefillFirst) PreCaptureServingGraphs();
-        // One serving lane owns stable K/V and can also keep the compressed
-        // index at its final address. Leave the incremental path in place for
-        // budgets that cannot fit the entire index in addition to scratch.
-        if (singleKv && kvMemConfig.maxTokens > Qwen4KvMem::deviceIndexTokens) {
-            forEachRank([](Qwen4ExpModel &rank) {
-                auto &cache = rank.servingCache;
-                if (!cache || cache->kvMemStorage.empty() || rank.deviceMap.size() != 1 ||
-                    !rank.prefillReservation || rank.indexerHeadDim <= 0 || rank.indexerCompressRatio <= 0) return;
-                const int device = rank.prefillReservation->Device();
-                Qwen4CudaDeviceGuard guard({device});
-                const int ratio = rank.indexerCompressRatio;
-                const int blocks = (rank.kvMemConfig.maxTokens + rank.KvMemLookahead() + ratio - 1) / ratio;
-                const int64_t bytes = int64_t(blocks) * rank.indexerHeadDim * sizeof(float) * cache->kvMemStorage.size();
-                if (bytes > Qwen4KvAvailableBytes(device)) return;
-                for (const auto &entry : cache->kvMemStorage) {
-                    auto index = Qwen4KvMem::TryCreateDeviceIndex(device, blocks, rank.indexerHeadDim);
-                    if (!index) break;
-                    cache->kvMemIndices.emplace(entry.first, std::move(index));
-                }
-            });
-        }
+        if (singleKv && kvMemConfig.maxTokens > Qwen4KvMem::deviceIndexTokens)
+            ReserveKvMemIndices();
 #endif
         if (!threadTpState && threadTpRank < 0 && GetMoeCpuCacheBytes() &&
             std::any_of(weights.begin(), weights.end(), [](const auto &layer) {

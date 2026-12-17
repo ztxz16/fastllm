@@ -14,6 +14,9 @@ namespace fastllm {
         HybridTpState hybrid;
         bool routedExpertEp2 = false;
         bool attentionDp2 = false;
+        // Immutable after warmup. All ranks must enqueue the same broadcasts.
+        int replicatedIndexTokens = 0;
+        std::vector<int> indexOwners;
         int nextDpOwner = 0;
         std::map<const Data *, int> dpOwners;
         int dpRows[2] = {};

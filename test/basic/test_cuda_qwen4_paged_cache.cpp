@@ -915,6 +915,31 @@ struct Qwen4PrefixCacheTestAccess {
             Check(mapped.expired() && !Qwen4KvMem::HostIndex(promoted), "same-capacity index did not return to GPU");
             FastllmCudaCopyFromDeviceToHost(saved.data(), promoted.cudaData, promoted.GetBytes());
             Check(saved == index, "promoting an index changed compressed keys");
+            // A rewind may keep every address but change which rank selects
+            // the QSA rows. A captured broadcast must not survive that change.
+            Qwen4ExpModel::ThreadTpState tp;
+            model.threadTpOwner = &tp;
+            model.threadTpRank = 0;
+            tp.replicatedIndexTokens = Qwen4KvMem::deviceIndexTokens;
+            auto signature = [&](int reservation) {
+                auto &state = model.requestStates.at(&hotTurn.front().first);
+                state.kvMemTokens = reservation;
+                std::vector<uint64_t> sig;
+                auto &kv = hotTurn.front();
+                Check(model.PrepareFullAttentionGraphStorage(0, kv.first, kv.second, state,
+                      8, device, nullptr, sig), "tiered graph storage unavailable");
+                return sig;
+            };
+            auto local = signature(32769);
+            tp.indexOwners = {1};
+            auto receive = signature(32769);
+            Check(local != receive && receive == signature(32769) && local == signature(32768),
+                  "graph signature failed to distinguish local selection from receive");
+            tp.indexOwners[0] = 0;
+            auto send = signature(32769);
+            Check(send != receive && send != local, "graph signature missed broadcast root");
+            model.threadTpOwner = nullptr;
+            model.threadTpRank = -1;
             model.requestStates.erase(&hotTurn.front().first);
         }
         model.RetireKvMemSuffix(rows - 1);

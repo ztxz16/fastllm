@@ -309,7 +309,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
             const int selected = indexerBudget / indexerCompressRatio;
             auto &scores = graph.qsaScoreWorkspaces[layer];
             auto &indices = graph.qsaSelectedWorkspaces[layer];
-            if (g.reuseLayerScratch && Qwen4IsPagedIndex(*state.indexerBlockKeyTensors[layer])) {
+            if (g.reuseLayerScratch && (key.kvMemCache || Qwen4IsPagedIndex(*state.indexerBlockKeyTensors[layer]))) {
                 auto &ws = *g.targetWorkspace;
                 const int start = int(i) * a.rows;
                 if (!TargetWorkspace::Bind(scores, ws.scores[capacity], FLOAT32, device,

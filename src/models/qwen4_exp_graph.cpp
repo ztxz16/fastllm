@@ -188,10 +188,18 @@ namespace fastllm {
                     indexerCompressRatio, indexerBudget, rotary_dim, rope_base, rms_norm_eps, pagedBatchMeta,
                     indirectQsaPack, indirectQsaMaxCap, {}, {}, forceIndexed);
             }
+            FastllmQwen4QsaExchange exchange;
+            if (batch.size() == 1 && Qwen4GetKvMem(*batch.front().key)) {
+                const int owner = KvMemIndexOwner(layer, requests.front().state->kvMemTokens);
+                if (owner >= 0) {
+                    exchange.receive = owner != threadTpRank;
+                    exchange.broadcast = [this, owner](Data &ids) { ThreadTpBroadcastFromRank(ids, owner); };
+                }
+            }
             return FastllmCudaQwen4QSABatchGraph(batch, *projections.queryGate, *projections.key,
                 *projections.value, projected, qn, kn, iqn, ikn, unprojected,
                 num_attention_heads, num_key_value_heads, head_dim, indexerHeads, indexerHeadDim,
-                indexerCompressRatio, indexerBudget, rotary_dim, rope_base, rms_norm_eps, pagedBatchMeta);
+                indexerCompressRatio, indexerBudget, rotary_dim, rope_base, rms_norm_eps, pagedBatchMeta, exchange);
         };
 #if !defined(USE_ROCM)
         if (!projectionsReady && (indirectQsaPack || Qwen4GetKvMem(*batch.front().key))) {
@@ -398,12 +406,15 @@ namespace fastllm {
             qsaIndices.ToDevice(DataDevice::CUDA, std::vector<int>({device}));
             qsaIndices.Allocate(false);
         }
-        if (!wholeDenseGraph &&
+        const int owner = !wholeDenseGraph && pastKey.kvMemCache
+            ? KvMemIndexOwner(layer, requestState.kvMemTokens) : -1;
+        if (!wholeDenseGraph && (owner < 0 || threadTpRank == owner) &&
             !FastllmCudaQwen4QSASelectGraph(indexQuery, blockCache, decodeMeta, scoreWorkspace,
                                             selectedWorkspace, qsaIndices, this->indexerHeads,
                                             this->indexerHeadDim, this->indexerBudget, ratio)) {
             return false;
         }
+        if (owner >= 0) ThreadTpBroadcastFromRank(qsaIndices, owner);
         if (parallelQsa) {
             FastllmCudaGraphMarkParallelFirstDone(qsaParallelRegion);
             FastllmCudaGraphMarkParallelSecondBegin(qsaParallelRegion);
@@ -643,6 +654,7 @@ namespace fastllm {
             appendSignature(tiered->mappedKey, tiered->capacity, 0);
             appendSignature(tiered->mappedValue, tiered->resident, 0);
             appendSignature(tiered->pageSlots, 0, 0);
+            fullCacheSignature.push_back(uint64_t(KvMemIndexOwner(layer, requestState.kvMemTokens) + 1));
         }
         if (Qwen4IsPagedKV(pastKey)) {
             appendSignature(pastKey.pagedKVCacheData->cudaData, pastKey.pageLen, 0);

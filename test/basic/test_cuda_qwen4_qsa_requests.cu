@@ -133,7 +133,8 @@ enum class GraphMode { Direct, Indirect, Indexed };
 
 static void Case(int count, int sequence, int heads, int kh, int dim, int ih, int id, int ratio, int budget,
                  bool paged = false, int initialLength = -1, bool pagedDecode = false,
-                 DataType cacheType = FLOAT16, int resident = 0, GraphMode mode = GraphMode::Direct) {
+                 DataType cacheType = FLOAT16, int resident = 0, GraphMode mode = GraphMode::Direct,
+                 bool receive = false) {
     const bool indirect = mode != GraphMode::Direct;
     const bool forceIndexed = mode == GraphMode::Indexed;
     PagedCacheManager sharedKeys, sharedValues;
@@ -232,8 +233,34 @@ static void Case(int count, int sequence, int heads, int kh, int dim, int ih, in
     for(Data*d:{&qg,&key,&value,&index,&qn,&kn,&iqn,&ikn})Allocate(*d);
     Upload(qn,qw);Upload(kn,kw);Upload(iqn,iqw);Upload(ikn,ikw);
     std::vector<float> qv,kv,vv,iv;
+    // Emulate a peer selecting the first complete blocks plus the causal
+    // tail. Deliberately disagree with the local scores on every replay.
+    Data peer(INT32);
+    FastllmQwen4QsaExchange exchange;
+    if (receive) {
+        Check(!indirect && count == 1 && resident && initialLength > budget, "peer QSA geometry");
+        peer.Resize({total, budget + ratio - 1});
+        Allocate(peer);
+        exchange.receive = true;
+        exchange.broadcast = [&](Data &ids) {
+            Check(ids.GetBytes() == peer.GetBytes(), "peer QSA payload size");
+            Cuda(cudaMemcpyAsync(ids.cudaData, peer.cudaData, ids.GetBytes(), cudaMemcpyDeviceToDevice,
+                                 cudaStreamPerThread));
+        };
+    }
     auto inputs=[&](int seed){qv=Random(qg.Count(0),seed,true);kv=Random(key.Count(0),seed+2,true);vv=Random(value.Count(0),seed+4,true);iv=Random(index.Count(0),seed+6,true);Upload(qg,qv);Upload(key,kv);Upload(value,vv);Upload(index,iv);
         for(auto &p:owned){auto&r=*p;std::vector<float>positions(r.rows);for(int j=0;j<r.rows;++j)positions[j]=r.previous+j;Upload(r.pos,positions);
+            if (receive) {
+                const int width = budget + ratio - 1;
+                std::vector<int> ids(total * width, -1);
+                for (int row = 0; row < total; ++row) {
+                    const int end = r.previous + row + 1;
+                    auto dst = ids.begin() + row * width;
+                    std::iota(dst, dst + budget, 0);
+                    std::iota(dst + budget, dst + budget + end % ratio, end - end % ratio);
+                }
+                Cuda(cudaMemcpy(peer.cudaData, ids.data(), peer.GetBytes(), cudaMemcpyHostToDevice));
+            }
             if (pagedDecode) {
                 const auto meta = FastllmQwen4PagedDecodeMeta::ForToken(r.previous,budget,ratio);
                 Cuda(cudaMemcpy(r.meta.cudaData,&meta,sizeof(meta),cudaMemcpyHostToDevice));
@@ -277,7 +304,7 @@ static void Case(int count, int sequence, int heads, int kh, int dim, int ih, in
             Check(indexCalls == int(deferred) && qkvCalls == int(deferred), "QSA projection count");
             return ok;
         }
-        return FastllmCudaQwen4QSABatchGraph(requests,qg,key,value,index,qn,kn,iqn,ikn,output,heads,kh,dim,ih,id,ratio,budget,rotary,1000000.f,1e-6f,pagedMeta.cudaData ? &pagedMeta : nullptr);
+        return FastllmCudaQwen4QSABatchGraph(requests,qg,key,value,index,qn,kn,iqn,ikn,output,heads,kh,dim,ih,id,ratio,budget,rotary,1000000.f,1e-6f,pagedMeta.cudaData ? &pagedMeta : nullptr,exchange);
     };
     auto oracle=[&]{std::vector<float> result(size_t(total)*heads*dim),query(size_t(total)*heads*dim),iq(size_t(total)*ih*id);
         for(auto &ptr:owned){auto &r=*ptr;std::vector<float>raw(size_t(r.rows)*id);
@@ -306,7 +333,9 @@ static void Case(int count, int sequence, int heads, int kh, int dim, int ih, in
             for(int t=0;t<r.valid;++t){int row=r.start+t,length=r.previous+t+1,blocks=length/ratio,choose=std::min(blocks,budget/ratio);std::vector<float>scores(blocks);std::vector<int>order(blocks);std::iota(order.begin(),order.end(),0);
                 for(int b=0;b<blocks;++b){float s=0;for(int h=0;h<ih;++h){float dot=0;for(int d=0;d<id;++d)dot+=iq[(size_t(row)*ih+h)*id+d]*r.b[size_t(b)*id+d];s+=std::max(dot,0.f);}scores[b]=s/std::sqrt(float(id));}
                 std::stable_sort(order.begin(),order.end(),[&](int a,int b){return scores[a]>scores[b];});order.resize(choose);std::sort(order.begin(),order.end());
-                if (!dense) {
+                if (receive) {
+                    std::iota(order.begin(), order.end(), 0);
+                } else if (!dense) {
                     std::vector<int>chosen(choose);Cuda(cudaMemcpy(chosen.data(),(int32_t*)r.selected.cudaData+size_t(t)*(budget/ratio),choose*4,cudaMemcpyDeviceToHost));Check(chosen==order,"top-k set or tie order mismatch");
                 } else Check(choose == blocks, "dense QSA exceeded its budget");
                 std::vector<int>ids;for(int b:order)for(int j=0;j<ratio;++j)ids.push_back(b*ratio+j);for(int j=blocks*ratio;j<length;++j)ids.push_back(j);
@@ -474,6 +503,9 @@ int main(int argc,char**argv){try{
         Case(1,8,8,1,256,4,128,4,2048,false,2045,false,FLOAT16,2048);
         Case(2,7,8,1,256,4,128,4,128,false,161,false,FLOAT16,64);
         Case(1,1,8,1,256,4,128,4,128,false,161,false,FLOAT16,128);
+        for (auto type : {FLOAT16, FP8_E4M3})
+            for (int rows : {1, 3, 8})
+                Case(1,rows,8,1,256,4,128,4,128,false,161,false,type,128,GraphMode::Direct,true);
     }
     if (tieredMma) {
         for (auto type : {FP8_E4M3, FP4_E2M1}) {
