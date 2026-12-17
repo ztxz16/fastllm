@@ -1799,26 +1799,27 @@ static void FastllmCudaFP8E4M3Block128EnsureBFloat16BiasOnDevice(fastllm::Data &
     }
 }
 
-static void FastllmCudaFP8E4M3Block128EnsureBiasOnDevice(fastllm::Data &weight, const fastllm::Data &bias, int k) {
-    if (weight.cudaData == nullptr || weight.extraCudaData.empty() || !weight.extraCudaData[0]) {
-        cudaError_t state = cudaSuccess;
-        float *cudaBiasData;
-        state = cudaMalloc(&cudaBiasData, k * sizeof(float));
-        if (bias.dims.size() > 0) {
-            state = cudaMemcpy(cudaBiasData, (uint8_t*)bias.cudaData, k * sizeof(float), cudaMemcpyDeviceToDevice);
-        } else {
-            state = cudaMemset(cudaBiasData, 0, k * sizeof(float));
-        }
-        checkCudaErrors("Error: CUDA error when moving bias to device!", state);
-        if (weight.extraCudaData.empty()) weight.extraCudaData.resize(1, nullptr);
-        weight.extraCudaData[0] = (void*)cudaBiasData;
+// Exchange rebinds borrowed expert views on each layer. Kernels accept
+// nullptr for absent bias, so never attach a synthetic zero buffer.
+static float *GetFloatBiasOnDevice(fastllm::Data &weight, const fastllm::Data &bias, int k, size_t slot) {
+    if (bias.dims.empty()) return nullptr;
+    if (weight.extraCudaData.size() <= slot) weight.extraCudaData.resize(slot + 1, nullptr);
+    if (weight.extraCudaData[slot]) return static_cast<float *>(weight.extraCudaData[slot]);
+    float *cudaBiasData = nullptr;
+    const size_t bytes = size_t(k) * sizeof(float);
+    auto status = cudaMalloc(&cudaBiasData, bytes);
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    status = cudaMemcpy(cudaBiasData, bias.cudaData, bytes, cudaMemcpyDeviceToDevice);
+    if (status != cudaSuccess) {
+        cudaFree(cudaBiasData);
+        throw std::runtime_error(cudaGetErrorString(status));
     }
+    weight.extraCudaData[slot] = cudaBiasData;
+    return cudaBiasData;
 }
 
 bool FastllmCudaMatMulFloatFP8E4M3Block128(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
-    FastllmCudaFP8E4M3Block128EnsureBiasOnDevice(weight, bias, k);
-
-    float *cudaBiasData = (float*)weight.extraCudaData[0];
+    float *cudaBiasData = GetFloatBiasOnDevice(weight, bias, k, 0);
 
     float *cudaInput = (float*)FastllmCudaPrepareInput(input);
     float *cudaOutput = (float*)FastllmCudaPrepareOutput(output);
@@ -1887,9 +1888,7 @@ bool FastllmCudaMatMulFloatFP8E4M3Block128(const fastllm::Data &input, fastllm::
 }
 
 bool FastllmCudaMatMulFloatFP8E4M3PerChannel(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
-    FastllmCudaFP8E4M3Block128EnsureBiasOnDevice(weight, bias, k);
-
-    float *cudaBiasData = (float*)weight.extraCudaData[0];
+    float *cudaBiasData = GetFloatBiasOnDevice(weight, bias, k, 0);
     float *cudaInput = (float*)FastllmCudaPrepareInput(input);
     float *cudaOutput = (float*)FastllmCudaPrepareOutput(output);
 
@@ -2112,19 +2111,7 @@ bool FastllmCudaTryFp8DraftScores(const Data &input, Data &weight, const Data &b
 
 void FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(fastllm::Data &weight, const fastllm::Data &bias, int k) {
     FastllmCudaFP8E4M3EnsureScalesOnDevice(weight);
-    // Bias-free kernels accept nullptr. Exchange rebinds borrowed expert
-    // views on every layer, so a synthetic zero bias would lose its owner.
-    if (bias.dims.empty() || weight.extraCudaData[1]) return;
-    float *cudaBiasData = nullptr;
-    const size_t bytes = size_t(k) * sizeof(float);
-    auto status = cudaMalloc(&cudaBiasData, bytes);
-    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
-    status = cudaMemcpy(cudaBiasData, bias.cudaData, bytes, cudaMemcpyDeviceToDevice);
-    if (status != cudaSuccess) {
-        cudaFree(cudaBiasData);
-        throw std::runtime_error(cudaGetErrorString(status));
-    }
-    weight.extraCudaData[1] = cudaBiasData;
+    GetFloatBiasOnDevice(weight, bias, k, 1);
 }
 
 static void FastllmCudaFP8E4M3EnsureHalfBiasOnDevice(fastllm::Data &weight, const fastllm::Data &bias, int k) {
@@ -5523,9 +5510,7 @@ bool FastllmCudaMatMulFloatNVFP4(const fastllm::Data &input, fastllm::Data &weig
         throw("compact nvfp4 error");
         exit(0);
     }
-    FastllmCudaFP8E4M3Block128EnsureBiasOnDevice(weight, bias, k);
-
-    float *cudaBiasData = (float*)weight.extraCudaData[0];
+    float *cudaBiasData = GetFloatBiasOnDevice(weight, bias, k, 0);
     float *cudaInput = (float*)FastllmCudaPrepareInput(input);
     float *cudaOutput = (float*)FastllmCudaPrepareOutput(output);
 
@@ -5534,8 +5519,7 @@ bool FastllmCudaMatMulFloatNVFP4(const fastllm::Data &input, fastllm::Data &weig
     uint8_t *packedWeight = (uint8_t*)weight.cudaData;
     uint8_t *scaleBytes = packedWeight + fastllm::GetNVFP4WeightBytes(k, m);
     if (FastllmCudaNVFP4UseGemv(n)) {
-        float *cudaBias = bias.dims.size() == 0 ? nullptr : cudaBiasData;
-        LaunchFastllmGemmNVFP4(cudaInput, packedWeight, scaleBytes, cudaOutput, cudaBias,
+        LaunchFastllmGemmNVFP4(cudaInput, packedWeight, scaleBytes, cudaOutput, cudaBiasData,
                                n, m, k, weight.blockK, weight.blockM, packedM, scaleMs);
         FastllmCudaFinishInput(input, cudaInput);
         FastllmCudaFinishOutput(output, cudaOutput);
@@ -6071,9 +6055,7 @@ static inline size_t FastllmCudaNVFP4Block16E8M0BytesPerRow(
 }
 
 bool FastllmCudaMatMulFloatNVFP4Block16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
-    FastllmCudaFP8E4M3Block128EnsureBiasOnDevice(weight, bias, k);
-
-    float *cudaBiasData = (float*)weight.extraCudaData[0];
+    float *cudaBiasData = GetFloatBiasOnDevice(weight, bias, k, 0);
     float *cudaInput = (float*)FastllmCudaPrepareInput(input);
     float *cudaOutput = (float*)FastllmCudaPrepareOutput(output);
 
@@ -6081,9 +6063,8 @@ bool FastllmCudaMatMulFloatNVFP4Block16(const fastllm::Data &input, fastllm::Dat
     const bool compactScales = weight.dataType == fastllm::DataType::NVFP4_BLOCK_16_E4M3_PACKED;
     const size_t packedBytesPerRow = fastllm::GetDataBytes(weight.dataType, 1, m);
     if (FastllmCudaNVFP4UseGemv(n)) {
-        float *cudaBias = bias.dims.size() == 0 ? nullptr : cudaBiasData;
         LaunchFastllmGemmNVFP4Block16Layout(cudaInput, (uint8_t*)weight.cudaData, cudaOutput,
-            cudaBias, n, m, k, (int)packedBytesPerRow, planar, compactScales);
+            cudaBiasData, n, m, k, (int)packedBytesPerRow, planar, compactScales);
         FastllmCudaFinishInput(input, cudaInput);
         FastllmCudaFinishOutput(output, cudaOutput);
         return true;
@@ -6151,9 +6132,7 @@ bool FastllmCudaMatMulFloatNVFP4Block16(const fastllm::Data &input, fastllm::Dat
 }
 
 bool FastllmCudaMatMulFloatNVFP4Block16E8M0(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
-    FastllmCudaFP8E4M3Block128EnsureBiasOnDevice(weight, bias, k);
-
-    float *cudaBiasData = (float*)weight.extraCudaData[0];
+    float *cudaBiasData = GetFloatBiasOnDevice(weight, bias, k, 0);
     float *cudaInput = (float*)FastllmCudaPrepareInput(input);
     float *cudaOutput = (float*)FastllmCudaPrepareOutput(output);
 
@@ -6162,15 +6141,14 @@ bool FastllmCudaMatMulFloatNVFP4Block16E8M0(const fastllm::Data &input, fastllm:
     const size_t packedBytesPerRow =
         FastllmCudaNVFP4Block16E8M0BytesPerRow(m, block32);
     if (FastllmCudaNVFP4UseGemv(n)) {
-        float *cudaBias = bias.dims.size() == 0 ? nullptr : cudaBiasData;
         if (block32) {
             LaunchFastllmGemmNVFP4Block16<true, true>(
                 cudaInput, (uint8_t*)weight.cudaData, cudaOutput,
-                cudaBias, n, m, k, (int)packedBytesPerRow);
+                cudaBiasData, n, m, k, (int)packedBytesPerRow);
         } else {
             LaunchFastllmGemmNVFP4Block16<true>(
                 cudaInput, (uint8_t*)weight.cudaData, cudaOutput,
-                cudaBias, n, m, k, (int)packedBytesPerRow);
+                cudaBiasData, n, m, k, (int)packedBytesPerRow);
         }
         FastllmCudaFinishInput(input, cudaInput);
         FastllmCudaFinishOutput(output, cudaOutput);
