@@ -371,6 +371,7 @@ class Geometry:
     qsa_budget: int = 0
     fp8_projection_savings: int = 0
     paged_qsa: bool = False
+    vocab_size: int = 0
 
 
 def geometry(metadata, kv_dtype, mtp, dspark=0):
@@ -600,6 +601,7 @@ def geometry(metadata, kv_dtype, mtp, dspark=0):
                       score_divisor, width, chunk, streamed_kv, dspark_block)
     if family == "qwen4":
         result.tp_kv_heads = heads
+        result.vocab_size = int(config.get("vocab_size", 0))
         result.qsa_budget = qsa_budget
         # Match Qwen4ExpModel::SupportsPagedQsaIndex. Page alignment and
         # warmup depend on the serving options, not on the checkpoint.
@@ -1771,15 +1773,8 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
     selected, selected_score = None, None
     resident_shortfall = None
     gguf_mmq = all(gpu[d].get("capability", 0) >= 75 for d in mapping)
-    native_mtp_tp = (model.family == "qwen4" and args.mtp > 0 and mode == "tp" and
-                     args.moe_device_layers == 0)
+    decode_rows = batch * max(speculative + 1, model.dspark_block_size)
     for chunk in chunks:
-        # These paths serve one prompt chunk per forward. Decode rows,
-        # persistent KV and speculative checkpoints still cover the batch.
-        prefill_batch = 1 if model.family == "deepseek_v41" or model.dflash or native_mtp_tp else batch
-        prefill_rows = (chunk + (1 if args.mtp else 0)) * prefill_batch
-        decode_rows = batch * max(speculative + 1, model.dspark_block_size)
-        rows = max(prefill_rows, decode_rows)
         if streaming:
             host_kv = kv_host_bytes + mirror_bytes + prefix_bytes
         elif paged_tp_kv is not None:
@@ -1789,6 +1784,13 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
         else:
             host_kv = tokens * sum(model.kv)  # request mirrors / saved prefix
         for resident in residents if chunk in standard_chunks else (model.layers,):
+            # A resident TP plan processes one prompt chunk per forward even
+            # when placement was automatic. Decode and KV still cover all lanes.
+            qwen_resident_tp = model.family == "qwen4" and mode == "tp" and resident == model.layers
+            native_mtp_tp = qwen_resident_tp and args.mtp > 0 and getattr(args, "attn_dp_size", 1) == 1
+            prefill_batch = 1 if model.family == "deepseek_v41" or model.dflash or native_mtp_tp else batch
+            prefill_rows = (chunk + (1 if args.mtp else 0)) * prefill_batch
+            rows = max(prefill_rows, decode_rows)
             canonical_gguf = model.disk_prefill.get("canonical_gguf", False)
             # A larger automatic chunk must not leave the streamed grouped
             # MMQ path and spend its extra workspace at the expense of cache.
@@ -1845,6 +1847,12 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                     runtime[kind][d] += size
             used = {d: common + workspace + transport + guard +
                     sum(values[d] for key, values in runtime.items() if key != "host_graphs") for d in mapping}
+            sampling = 0
+            if explicit_kvmem and native_mtp_tp and batch > 1 and not model.dflash:
+                # Only the sampling rank retains two full FP32 vocabulary planes.
+                # Dynamic widths share them after the weight repack has finished.
+                sampling = batch * (speculative + 1) * model.vocab_size * 2 * 4
+                used[next(iter(mapping))] += sampling
             if model.dflash:
                 draft_bytes = model.dflash.root_bytes(model.hidden, batch, rows)
                 used[next(iter(mapping))] += draft_bytes
@@ -1852,7 +1860,6 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                 # shared head. Cover packed weights and their conversion layout.
                 for d in mapping:
                     used[d] += math.ceil(model.dflash.vocab * model.hidden / (len(mapping) if mode == "tp" and len(mapping) == 2 else 1))
-            qwen_resident_tp = model.family == "qwen4" and mode == "tp" and resident == model.layers
             qwen_resident_single = (model.family == "qwen4" and mode == "pp" and
                                     len(mapping) == 1 and resident == model.layers)
             if qwen_resident_single:
@@ -1878,7 +1885,11 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                         # Both phases need capacity, but their temporaries do
                         # not coexist. The Marlin scratch above stays resident.
                         repack = math.ceil(max(experts, default=0) / len(mapping))
-                        used[d] += max(0, repack - workspace) if model.compact_expert_savings or explicit_kvmem else repack
+                        if model.compact_expert_savings or explicit_kvmem:
+                            temporary = workspace + (sampling if d == next(iter(mapping)) else 0)
+                            used[d] += max(0, repack - temporary)
+                        else:
+                            used[d] += repack
             reallocation = dict.fromkeys(mapping, 0)
             logical_kv = dict.fromkeys(mapping, 0)
             capacity_kv = dict.fromkeys(mapping, 0)
@@ -1938,7 +1949,7 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                         # for the request and every speculative checkpoint.
                         state_bytes = math.ceil(state_bytes / len(mapping))
                     state_budget = (speculative + 1) * state_bytes
-                    if (explicit_kvmem and qwen_resident_tp and model.dflash and
+                    if (explicit_kvmem and qwen_resident_tp and (model.dflash or native_mtp_tp) and
                             state_bytes and model.gdn_verify_row_bytes):
                         # Live state, rollback checkpoint and verifier records.
                         # Records are rank-local vectors, not full state matrices.

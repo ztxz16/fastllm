@@ -1282,6 +1282,32 @@ class AutoConfigTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'CUDA:0.*short by'):
             self.resolve(self.args(*options, '--moe_device_layers', '0'))
 
+    def test_kvmem_native_mtp_tp_charges_one_prompt_and_per_lane_state(self):
+        self.kvmem_dflash_fixture()
+        self.g.dflash = None
+        self.g.gdn_verify_row_bytes = 8192
+        self.gpu = {d: dict(total=10 * GiB, free=10 * GiB) for d in (0, 1)}
+        options = ('--tp', '2', '--kvmem', '4096', '--mtp', '7', '--tokens', '262144',
+                   '--max_context_length', '262144', '--chunked_prefill_size', '2048')
+        one = self.resolve(self.args(*options, '--max_batch', '1'))
+        four = self.resolve(self.args(*options, '--max_batch', '4'))
+        forced = self.resolve(self.args(*options, '--max_batch', '4', '--moe_device_layers', '0'))
+        self.assertEqual((four['mode'], four['resident_layers'], four['max_batch']), ('tp', 4, 4))
+        self.assertEqual(four['workspace_bytes_per_device'], one['workspace_bytes_per_device'])
+        self.assertEqual(four['gpu_estimated_bytes'], forced['gpu_estimated_bytes'])
+        self.assertGreater(four['gpu_estimated_bytes'][0], one['gpu_estimated_bytes'][0])
+        # One more MiB of per-layer GDN state adds two rank-local copies per
+        # lane (live and rollback), regardless of the seven draft positions.
+        self.g.state = [2 * memory.MiB] * self.g.layers
+        larger = self.resolve(self.args(*options, '--max_batch', '4'))
+        self.assertEqual(larger['gpu_estimated_bytes'][0] - four['gpu_estimated_bytes'][0],
+                         self.g.layers * 4 * 2 * memory.MiB // 2)
+        self.g.vocab_size = 131072
+        sampled = self.resolve(self.args(*options, '--max_batch', '4'))
+        self.assertEqual(sampled['gpu_estimated_bytes'][0] - larger['gpu_estimated_bytes'][0],
+                         4 * 8 * self.g.vocab_size * 2 * 4)
+        self.assertEqual(sampled['gpu_estimated_bytes'][1], larger['gpu_estimated_bytes'][1])
+
     def test_kvmem_tp_prefers_one_lane_only_under_pressure(self):
         options = self.kvmem_tp_fixture()
         roomy = self.args(*options)
