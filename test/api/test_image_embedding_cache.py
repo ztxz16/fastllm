@@ -5,12 +5,15 @@ import io
 import os
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "tools")))
-from fastllm_pytools.qwen35_multimodal_native import build_qwen35_multimodal_payload
+from fastllm_pytools.qwen35_multimodal_native import (
+    _load_video_frames_from_path,
+    build_qwen35_multimodal_payload,
+)
 from fastllm_pytools.util import (
     apply_image_embedding_cache_env,
     apply_vision_device_env,
@@ -96,11 +99,41 @@ class ImageEmbeddingCacheTest(unittest.TestCase):
         ):
             self.assertNotIn("image_cache_keys", self.payload(self.inputs))
 
-    def test_video_only_does_not_get_image_keys(self):
-        self.assertNotIn("image_cache_keys", self.payload({
-            "video_arrays": [np.zeros((2, 4, 4, 3), dtype=np.uint8)],
-            "video_grid_thw": np.array([[1, 2, 2]], dtype=np.int32),
-        }))
+    @unittest.skipUnless(os.name == "posix", "FFmpeg fork behavior is POSIX-specific")
+    def test_video_reader_avoids_forcing_fork_and_respects_override(self):
+        flag = "IMAGEIO_FFMPEG_NO_PREVENT_SIGINT"
+        settings = []
+        reader = MagicMock()
+        reader.get_meta_data.return_value = {"fps": 2}
+        reader.__iter__.return_value = [np.zeros((4, 4, 3), dtype=np.uint8)]
+
+        def open_reader(path):
+            settings.append(os.environ.get(flag))
+            return reader
+
+        imageio = MagicMock()
+        imageio.v2.get_reader.side_effect = open_reader
+        with patch.dict(sys.modules, {"imageio": imageio, "imageio.v2": imageio.v2}):
+            os.environ.pop(flag, None)
+            _load_video_frames_from_path("test.mp4")
+            os.environ[flag] = "0"
+            _load_video_frames_from_path("test.mp4")
+        self.assertEqual(settings, ["1", "0"])
+
+    def test_video_keys_track_sampled_frame_order_independently(self):
+        clip = np.arange(192, dtype=np.uint8).reshape(4, 4, 4, 3)
+        inputs = {
+            "video_arrays": [clip, clip[::-1], clip.copy()],
+            "video_grid_thw": np.array([[2, 2, 2]] * 3, dtype=np.int32),
+        }
+        tensors = self.payload(inputs)
+        self.assertNotIn("image_cache_keys", tensors)
+        keys = tensors["video_cache_keys"][0]
+        self.assertEqual(keys.shape, (3, 8))
+        self.assertFalse(np.array_equal(keys[0], keys[1]))
+        np.testing.assert_array_equal(keys[0], keys[2])
+        with patch.dict(os.environ, {"FASTLLM_IMAGE_EMBEDDING_CACHE_BYTES": "0"}):
+            self.assertNotIn("video_cache_keys", self.payload(inputs))
 
     def test_text_only_does_not_hash_or_send_keys(self):
         with patch(

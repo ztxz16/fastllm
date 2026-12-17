@@ -4775,7 +4775,7 @@ namespace fastllm {
             const Data *gridThwData, bool isVideo,
             Data &features,
             std::vector<std::vector<int>> &gridThwList,
-            const Data *imageKeys, int cachedRows, bool warming) {
+            const Data *mediaKeys, int cachedRows, bool warming) {
         gridThwList.clear();
         features = Data();
         if (rawInputs.empty()) {
@@ -4827,8 +4827,8 @@ namespace fastllm {
         const int gpu = visionDevice == "cuda" ? FastllmCudaGetDevice() :
             Qwen4StartsWith(visionDevice, "cuda:") ? std::stoi(visionDevice.substr(5)) : -1;
 #endif
-        const bool keyed = !isVideo && imageKeys && imageKeys->cpuData && imageKeys->dataType == INT32 &&
-            imageKeys->dims == std::vector<int>({(int)rawInputs.size(), 8});
+        const bool keyed = mediaKeys && mediaKeys->cpuData && mediaKeys->dataType == INT32 &&
+            mediaKeys->dims == std::vector<int>({(int)rawInputs.size(), 8});
         if (keyed && !imageEmbeddingCache) imageEmbeddingCache = std::make_unique<ImageEmbeddingCache>();
         for (int media = 0; media < (int)rawInputs.size(); media++) {
             AssertInFastLLM(
@@ -4851,10 +4851,10 @@ namespace fastllm {
                 cachedRows -= rows;
                 continue;
             }
-            AssertInFastLLM(!cachedRows, "Qwen4 image checkpoint splits a visual item.");
+            AssertInFastLLM(!cachedRows, "Qwen4 checkpoint splits a visual item.");
             std::string cacheKey;
             if (keyed && imageEmbeddingCache->Capacity()) {
-                cacheKey.assign((const char *)imageKeys->cpuData + 32 * media, 32);
+                cacheKey.assign((const char *)mediaKeys->cpuData + 32 * media, 32);
                 cacheKey += std::to_string((int)visionDataType);
                 size_t count = imageEmbeddingCache->Append(cacheKey, allFeatures);
                 if (count) { featureCount += count / visionOutHiddenSize; continue; }
@@ -9602,7 +9602,7 @@ namespace fastllm {
     }
 
     bool Qwen4ExpModel::TryRestoreMultimodalHistoryCache(ResponseContext *context) {
-        context->SetImagePrefixKeys(imageTokenId);
+        if (context->prefixImages.empty()) context->SetMediaPrefixKeys(imageTokenId, videoTokenId);
         return !context->prefixImages.empty() &&
             FindHistoryForRequest(context->currentTokens, context->cacheLen, context->prefixImages);
     }
@@ -10067,24 +10067,18 @@ namespace fastllm {
         auto mropePositions = multimodalInput.find("mrope_position_ids");
         if (hasRawMedia) {
             std::vector<std::vector<int>> imageGrids, videoGrids;
-            const int cachedImageRows = restored ? std::count(requestState->processedTokens.begin(),
-                requestState->processedTokens.end(), imageTokenId) : 0;
-            const auto keys = multimodalInput.find("image_cache_keys");
-            EncodeVisualItems(
-                imageFrames == multimodalInput.end()
-                    ? std::vector<Data *>() : imageFrames->second,
-                imageGrid != multimodalInput.end() &&
-                        !imageGrid->second.empty()
-                    ? imageGrid->second[0] : nullptr,
-                false, imageFeatures, imageGrids,
-                keys != multimodalInput.end() && keys->second.size() == 1 ? keys->second[0] : nullptr, cachedImageRows);
-            EncodeVisualItems(
-                videoFrames == multimodalInput.end()
-                    ? std::vector<Data *>() : videoFrames->second,
-                videoGrid != multimodalInput.end() &&
-                        !videoGrid->second.empty()
-                    ? videoGrid->second[0] : nullptr,
-                true, videoFeatures, videoGrids);
+            auto encode = [&](auto frames, auto grid, bool video, Data &features, std::vector<std::vector<int>> &grids) {
+                if (frames == multimodalInput.end()) return;
+                const int cachedRows = restored ? std::count(requestState->processedTokens.begin(),
+                    requestState->processedTokens.end(), video ? videoTokenId : imageTokenId) : 0;
+                const auto keys = multimodalInput.find(video ? "video_cache_keys" : "image_cache_keys");
+                EncodeVisualItems(frames->second,
+                    grid != multimodalInput.end() && !grid->second.empty() ? grid->second[0] : nullptr,
+                    video, features, grids,
+                    keys != multimodalInput.end() && keys->second.size() == 1 ? keys->second[0] : nullptr, cachedRows);
+            };
+            encode(imageFrames, imageGrid, false, imageFeatures, imageGrids);
+            encode(videoFrames, videoGrid, true, videoFeatures, videoGrids);
 
             Data computedTypes, computedPositions, computedDelta;
             Data originalIds;
@@ -10152,7 +10146,7 @@ namespace fastllm {
         Data &weight = embeddingOwner.weight[languagePrefix + "embed_tokens.weight"];
         for (int start = 0; start < length;) {
             int end = std::min(start + chunk, length);
-            // Never split an image to create the last-token boundary.
+            // Never split a visual item to create the last-token boundary.
             if (PrefixCacheEnabled() && !requestState->prefixImages.empty() && end == length &&
                 end - start > 1 && restored + end - 1 >= requestState->mediaEnd) --end;
             Data ids, pos, tokenTypes, embedding, images, videos, mask;
@@ -13606,9 +13600,9 @@ namespace fastllm {
             return;
         }
         // Admission can defer the first prefix lookup until after this request state
-        // is created. The first (cold) forward still needs the image identity to publish.
+        // is created. The first (cold) forward still needs the media identity to publish.
         if (!context->multimodalInput.empty()) {
-            if (context->prefixImages.empty()) context->SetImagePrefixKeys(imageTokenId);
+            if (context->prefixImages.empty()) context->SetMediaPrefixKeys(imageTokenId, videoTokenId);
             // Stop-token masking compares physical KV length against the expanded
             // prompt, including visual placeholders, on every verification row.
             context->generationConfig.input_token_length = context->inputTokens;

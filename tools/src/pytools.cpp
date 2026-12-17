@@ -1333,7 +1333,7 @@ extern "C" {
         std::string error;
         auto multimodal_config = json11::Json::parse(multimodal_json, error);
         std::vector <float> imageInput;
-        std::map <std::string, std::vector <fastllm::Data*> > *multimodalInput = new std::map <std::string, std::vector <fastllm::Data*> > ();
+        std::map<std::string, std::vector<fastllm::Data *>> multimodalInput;
         std::string mode = multimodal_config["mode"].string_value();
         if (mode == "deepseek_v41" || mode == "inkling2") {
             // These models receive already-expanded image token spans. Speculative
@@ -1369,7 +1369,7 @@ extern "C" {
             memcpy(values.data(), multimodalFloat + offset, (size_t) length * sizeof(float));
             fastllm::Data *tensorData = new fastllm::Data();
             tensorData->CopyFrom(fastllm::Data(fastllm::DataType::FLOAT32, shape, values));
-            (*multimodalInput)[name].push_back(tensorData);
+            multimodalInput[name].push_back(tensorData);
         };
         auto parseDataType = [&](const std::string &dtype) {
             if (mode == "inkling2" && dtype == "uint8") return fastllm::DataType::INT8;
@@ -1413,7 +1413,7 @@ extern "C" {
             fastllm::Data *tensorData = new fastllm::Data(dataType, shape);
             tensorData->Allocate(false);
             memcpy(tensorData->cpuData, multimodal_data + offsetBytes, (size_t) nbytes);
-            (*multimodalInput)[name].push_back(tensorData);
+            multimodalInput[name].push_back(tensorData);
         };
 
         if (mode == "gemma4") {
@@ -1436,19 +1436,19 @@ extern "C" {
             memcpy(pixelValues.data(), multimodalFloat + pixelOffset, (size_t) pixelLength * sizeof(float));
             fastllm::Data *pixelValuesData = new fastllm::Data();
             pixelValuesData->CopyFrom(fastllm::Data(fastllm::DataType::FLOAT32, pixelShape, pixelValues));
-            (*multimodalInput)["pixel_values"].push_back(pixelValuesData);
+            multimodalInput["pixel_values"].push_back(pixelValuesData);
 
             std::vector<float> imagePositionIds(imagePosLength);
             memcpy(imagePositionIds.data(), multimodalFloat + imagePosOffset, (size_t) imagePosLength * sizeof(float));
             fastllm::Data *imagePositionIdsData = new fastllm::Data();
             imagePositionIdsData->CopyFrom(fastllm::Data(fastllm::DataType::FLOAT32, imagePosShape, imagePositionIds));
-            (*multimodalInput)["image_position_ids"].push_back(imagePositionIdsData);
+            multimodalInput["image_position_ids"].push_back(imagePositionIdsData);
 
             std::vector<float> mmTokenTypeIds(mmTypeLength);
             memcpy(mmTokenTypeIds.data(), multimodalFloat + mmTypeOffset, (size_t) mmTypeLength * sizeof(float));
             fastllm::Data *mmTokenTypeIdsData = new fastllm::Data();
             mmTokenTypeIdsData->CopyFrom(fastllm::Data(fastllm::DataType::FLOAT32, mmTypeShape, mmTokenTypeIds));
-            (*multimodalInput)["mm_token_type_ids"].push_back(mmTokenTypeIdsData);
+            multimodalInput["mm_token_type_ids"].push_back(mmTokenTypeIdsData);
         } else if (mode == "qwen35" || mode == "deepseek_v41" || mode == "inkling2") {
             if (multimodal_config["tensors"].is_array()) {
                 for (auto &tensorNode : multimodal_config["tensors"].array_items()) {
@@ -1501,11 +1501,10 @@ extern "C" {
 
             fastllm::Data *imageInputData = new fastllm::Data();
             imageInputData->CopyFrom(fastllm::Data(fastllm::DataType::FLOAT32, {1, image_channels, image_height, image_width}, imageInput));
-            (*multimodalInput)["images"].push_back(imageInputData);
+            multimodalInput["images"].push_back(imageInputData);
         }
 
-        int ret = model->LaunchResponseTokens(input, config, *multimodalInput);
-        return ret;
+        return model->LaunchResponseTokens(input, config, multimodalInput);
     }
 
     DLL_EXPORT int fetch_response_llm_model(int modelId, int handleId) {

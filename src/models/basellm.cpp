@@ -604,26 +604,50 @@ namespace fastllm {
     }
 
     void ResponseContext::SetImagePrefixKeys(int imageTokenId) {
+        SetMediaPrefixKeys(imageTokenId, -1);
+    }
+
+    void ResponseContext::SetMediaPrefixKeys(int imageTokenId, int videoTokenId) {
         prefixImages.clear();
-        auto keys = multimodalInput.find("image_cache_keys");
-        auto frames = multimodalInput.find("image_frames");
-        if (keys != multimodalInput.end() && keys->second.size() == 1 &&
-            frames != multimodalInput.end() && !frames->second.empty() &&
-            !multimodalInput.count("video_frames")) {
-            const Data *digest = keys->second[0];
-            if (digest && digest->cpuData && digest->dataType == DataType::INT32 &&
-                digest->dims == std::vector<int>({(int)frames->second.size(), 8})) {
-                std::vector<ResponseContext::PrefixImage> images;
-                for (int i = 0; i < (int)allTokens.size(); ++i) {
-                    if (allTokens[i] != imageTokenId || (i && allTokens[i - 1] == imageTokenId)) continue;
-                    if (images.size() == frames->second.size()) { images.clear(); break; }
-                    ResponseContext::PrefixImage image;
-                    image.first = i;
-                    memcpy(image.second.data(), digest->cpuData + 32 * images.size(), 32);
-                    images.push_back(image);
-                }
-                if (images.size() == frames->second.size()) prefixImages = std::move(images);
+        auto matrix = [&](const char *name, int rows, int cols) -> const int * {
+            auto it = multimodalInput.find(name);
+            if (it == multimodalInput.end() || it->second.size() != 1) return nullptr;
+            const Data *data = it->second.front();
+            if (!data || data->dataDevice != CPU || data->dataType != INT32 ||
+                data->dims != std::vector<int>({rows, cols})) return nullptr;
+            return reinterpret_cast<const int *>(data->cpuData);
+        };
+        std::vector<PrefixImage> media;
+        auto collect = [&](int token, bool video) {
+            auto frames = multimodalInput.find(video ? "video_frames" : "image_frames");
+            if (frames == multimodalInput.end()) {
+                return !multimodalInput.count(video ? "video_embeds" : "image_embeds") &&
+                       !multimodalInput.count(video ? "video_grid_thw" : "image_grid_thw");
             }
+            const int count = (int)frames->second.size();
+            if (token < 0 || !count) return false;
+            const int *keys = matrix(video ? "video_cache_keys" : "image_cache_keys", count, 8);
+            const int *grid = video ? matrix("video_grid_thw", count, 3) : nullptr;
+            if (!keys || (video && !grid)) return false;
+            // Each temporal patch group has its own timestamp and placeholder run.
+            // Bind the whole clip to the first run, before any of its KV can match.
+            int item = 0, remaining = 0;
+            for (int i = 0; i < (int)allTokens.size(); ++i) {
+                if (allTokens[i] != token || (i && allTokens[i - 1] == token)) continue;
+                if (remaining) { --remaining; continue; }
+                if (item >= count || (video && grid[3 * item] <= 0)) return false;
+                remaining = video ? grid[3 * item] - 1 : 0;
+                media.emplace_back();
+                auto &key = media.back();
+                key.first = i;
+                std::copy_n(keys + key.second.size() * item, key.second.size(), key.second.begin());
+                ++item;
+            }
+            return item == count && !remaining;
+        };
+        if (collect(imageTokenId, false) && collect(videoTokenId, true)) {
+            std::sort(media.begin(), media.end());
+            prefixImages = std::move(media);
         }
     }
 

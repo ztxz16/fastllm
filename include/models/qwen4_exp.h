@@ -804,7 +804,7 @@ namespace fastllm {
             bool isVideo,
             Data &features,
             std::vector<std::vector<int>> &gridThwList,
-            const Data *imageKeys = nullptr, int cachedRows = 0, bool warming = false);
+            const Data *mediaKeys = nullptr, int cachedRows = 0, bool warming = false);
         void BuildMultimodalPositionData(
             const Data &inputIds,
             const std::vector<std::vector<int>> &imageGridThwList,

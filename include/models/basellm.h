@@ -176,11 +176,12 @@ namespace fastllm {
         int originalCachedInputTokens = -1; // Preserve client accounting across KV replay.
         int pdCachedInputTokens = -1; // Usage reported by P, independent of D's local prefix.
 
-        // Native image preprocessing supplies SHA-256 over pixels, grid and processor.
+        // One SHA-256 per image or clip over sampled pixels, grid and processor.
         // Only models that can resume multimodal positions opt into paged publication.
         using PrefixImage = std::pair<int, std::array<int, 8>>;
         std::vector<PrefixImage> prefixImages;
         void SetImagePrefixKeys(int imageTokenId);
+        void SetMediaPrefixKeys(int imageTokenId, int videoTokenId);
         uint64_t HashPrefixPage(const std::vector<int> &tokens, size_t offset, int pageLen) const;
 
         ~ResponseContext();

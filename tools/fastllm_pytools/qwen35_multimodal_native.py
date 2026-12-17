@@ -179,6 +179,10 @@ def _load_video_frames_from_path(path: str) -> Tuple[List[np.ndarray], Optional[
             "Reading non-GIF video files requires `imageio`. Install it or use GIF input."
         ) from exc
 
+    if os.name == "posix":
+        # imageio-ffmpeg otherwise uses preexec_fn=os.setpgrp, forcing fork()
+        # to copy pinned model pages before exec. Allow subprocess to use vfork.
+        os.environ.setdefault("IMAGEIO_FFMPEG_NO_PREVENT_SIGINT", "1")
     reader = imageio.get_reader(path)
     try:
         meta = reader.get_meta_data()
@@ -809,29 +813,26 @@ def build_qwen35_multimodal_payload(
     offset = _append_payload_tensor(arrays, descriptors, "image_grid_thw", native_inputs.get("image_grid_thw"), np.int32, offset)
     offset = _append_payload_tensor(arrays, descriptors, "video_grid_thw", native_inputs.get("video_grid_thw"), np.int32, offset)
 
-    image_cache_keys = []
     cache_enabled = os.environ.get("FASTLLM_IMAGE_EMBEDDING_CACHE_BYTES", "").strip() != "0"
-    for image_index, image_array in enumerate(native_inputs.get("image_arrays", [])):
-        image_array = np.ascontiguousarray(image_array, dtype=np.float32)
-        if cache_enabled:
-            metadata = {
-                "version": 1,
-                "shape": list(image_array.shape),
-                "grid": native_inputs["image_grid_thw"][image_index].tolist(),
-                "processor": native_inputs.get("multimodal_config", {}),
-            }
-            digest = hashlib.sha256(json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode())
-            digest.update(memoryview(image_array).cast("B"))
-            image_cache_keys.append(np.frombuffer(digest.digest(), dtype=np.int32))
-        offset = _append_payload_tensor(arrays, descriptors, "image_frames", image_array, np.float32, offset)
-
-    if image_cache_keys:
-        offset = _append_payload_tensor(
-            arrays, descriptors, "image_cache_keys", np.stack(image_cache_keys), np.int32, offset
-        )
-
-    for video_array in native_inputs.get("video_arrays", []):
-        offset = _append_payload_tensor(arrays, descriptors, "video_frames", video_array, np.float32, offset)
+    for kind in ("image", "video"):
+        keys = []
+        for index, frames in enumerate(native_inputs.get(f"{kind}_arrays", [])):
+            frames = np.ascontiguousarray(frames, dtype=np.float32)
+            if cache_enabled:
+                metadata = {
+                    "version": 1,
+                    "shape": list(frames.shape),
+                    "grid": native_inputs[f"{kind}_grid_thw"][index].tolist(),
+                    "processor": native_inputs.get("multimodal_config", {}),
+                }
+                # Video timestamps are tokens in the prompt. The visual encoder
+                # sees the sampled frames in order and the grid for padding.
+                digest = hashlib.sha256(json.dumps(metadata, sort_keys=True, separators=(",", ":")).encode())
+                digest.update(memoryview(frames).cast("B"))
+                keys.append(np.frombuffer(digest.digest(), dtype=np.int32))
+            offset = _append_payload_tensor(arrays, descriptors, f"{kind}_frames", frames, np.float32, offset)
+        if keys:
+            offset = _append_payload_tensor(arrays, descriptors, f"{kind}_cache_keys", np.stack(keys), np.int32, offset)
 
     payload = b"".join(array.tobytes(order="C") for array in arrays)
     payload_config = {

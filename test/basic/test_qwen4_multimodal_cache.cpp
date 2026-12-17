@@ -424,6 +424,8 @@ struct Qwen4PrefixCacheTestAccess {
     static bool TestColdMediaAdmission() {
         Qwen4ExpModel model;
         Configure(model);
+        model.imageTokenId = 10;
+        model.videoTokenId = 20;
         ResponseContext ctx;
         ctx.Init(1, FLOAT32, FLOAT32);
         ctx.allTokens = {1, model.imageTokenId, model.imageTokenId, 2, 3};
@@ -442,6 +444,38 @@ struct Qwen4PrefixCacheTestAccess {
             state.prefixImages == ctx.prefixImages && state.hasMultimodalInput;
         model.OnResponseContextRemoved(&ctx);
         return valid;
+    }
+
+    static bool TestVideoPrefixKeys() {
+        ResponseContext ctx;
+        // Two timestamp groups in the first clip, then one image and a second clip.
+        ctx.allTokens = {1, 20, 20, 2, 20, 20, 3, 10, 10, 4, 20, 20, 5};
+        ctx.multimodalInput["video_frames"] = {new Data(FLOAT32), new Data(FLOAT32)};
+        ctx.multimodalInput["image_frames"] = {new Data(FLOAT32)};
+        auto add = [&](const char *name, int n, int width) {
+            auto *tensor = new Data(INT32, {n, width});
+            tensor->Allocate();
+            ctx.multimodalInput[name] = {tensor};
+            auto *values = reinterpret_cast<int *>(tensor->cpuData);
+            std::fill_n(values, n * width, 1);
+            return values;
+        };
+        int *grid = add("video_grid_thw", 2, 3);
+        grid[0] = 2;
+        add("image_cache_keys", 1, 8);
+        ctx.SetMediaPrefixKeys(10, 20);
+        if (!ctx.prefixImages.empty()) return false;
+        int *keys = add("video_cache_keys", 2, 8);
+        keys[8] = 7;
+        ctx.SetMediaPrefixKeys(10, 20);
+        if (ctx.prefixImages.size() != 3 || ctx.prefixImages[0].first != 1 ||
+            ctx.prefixImages[1].first != 7 || ctx.prefixImages[2].first != 10 ||
+            ctx.prefixImages[2].second[0] != 7) return false;
+        ctx.SetImagePrefixKeys(10);
+        if (!ctx.prefixImages.empty()) return false;
+        grid[0] = 3;
+        ctx.SetMediaPrefixKeys(10, 20);
+        return ctx.prefixImages.empty();
     }
 
     static bool TestMediaTextTail() {
@@ -625,6 +659,7 @@ int main() {
         if (!condition) { std::cerr << message << '\n'; ++failures; }
     };
     check(Qwen4PrefixCacheTestAccess::TestColdMediaAdmission(), "cold image prompt lost its length or cache identity");
+    check(Qwen4PrefixCacheTestAccess::TestVideoPrefixKeys(), "incorrect mixed image/video prefix keys");
     check(Qwen4PrefixCacheTestAccess::TestMediaTextTail(), "text positions changed after compact/restore");
     check(Qwen4PrefixCacheTestAccess::TestDraftPositionRollback(), "draft rollback lost image coordinates");
     check(Qwen4PrefixCacheTestAccess::TestImageIdentity(length),
