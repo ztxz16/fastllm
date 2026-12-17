@@ -189,8 +189,14 @@ namespace fastllm {
                     indirectQsaPack, indirectQsaMaxCap, {}, {}, forceIndexed);
             }
             FastllmQwen4QsaExchange exchange;
-            if (batch.size() == 1 && Qwen4GetKvMem(*batch.front().key)) {
-                const int owner = KvMemIndexOwner(layer, requests.front().state->kvMemTokens);
+            if (Qwen4GetKvMem(*batch.front().key)) {
+                // One selected-ID tensor covers all rows. Short lanes are replicated,
+                // so the owner of any sharded lane can select for the whole batch.
+                int owner = -1;
+                for (const auto &request : requests) {
+                    owner = KvMemIndexOwner(layer, request.state->kvMemTokens);
+                    if (owner >= 0) break;
+                }
                 if (owner >= 0) {
                     exchange.receive = owner != threadTpRank;
                     exchange.broadcast = [this, owner](Data &ids) { ThreadTpBroadcastFromRank(ids, owner); };

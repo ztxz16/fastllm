@@ -17,6 +17,7 @@ namespace fastllm {
         // Immutable after warmup. All ranks must enqueue the same broadcasts.
         int replicatedIndexTokens = 0;
         std::vector<int> indexOwners;
+        std::vector<std::shared_ptr<CudaWorkspace>> indexArenas;
         int nextDpOwner = 0;
         std::map<const Data *, int> dpOwners;
         int dpRows[2] = {};

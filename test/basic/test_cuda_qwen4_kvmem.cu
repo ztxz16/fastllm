@@ -185,6 +185,16 @@ static void CheckIndexPlacement() {
     SetGpuMemRatio(0.f);
     Check(!Qwen4KvMem::TryCreateDeviceIndex(0, blocks, dim),
           "optional QSA device reservation must not fall back to mapped host memory");
+    auto arena = std::make_shared<CudaWorkspace>(0, 2 * bytes);
+    auto first = Qwen4KvMem::TryCreateDeviceIndex(0, blocks, dim, workspace, arena);
+    auto second = Qwen4KvMem::TryCreateDeviceIndex(0, blocks, dim, workspace, arena);
+    Check(first && second && first->cudaData != second->cudaData &&
+          arena->LiveBytes() == 2 * bytes && workspace->LiveBytes() == 0,
+          "concurrent indices should use the reserved pool before prefill scratch");
+    Check(!Qwen4KvMem::TryCreateDeviceIndex(0, blocks, dim, {}, arena), "QSA pool capacity");
+    first.reset();
+    second.reset();
+    Check(arena->LiveBytes() == 0, "concurrent QSA index leak");
     auto hot = Qwen4KvMem::CreateIndex(0, blocks, dim, true, workspace);
     auto spill = Qwen4KvMem::CreateIndex(0, blocks, dim, true, workspace);
     SetGpuMemRatio(saved);

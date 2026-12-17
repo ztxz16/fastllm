@@ -238,7 +238,7 @@ static void Case(int count, int sequence, int heads, int kh, int dim, int ih, in
     Data peer(INT32);
     FastllmQwen4QsaExchange exchange;
     if (receive) {
-        Check(!indirect && count == 1 && resident && initialLength > budget, "peer QSA geometry");
+        Check(!indirect && resident && initialLength > budget, "peer QSA geometry");
         peer.Resize({total, budget + ratio - 1});
         Allocate(peer);
         exchange.receive = true;
@@ -252,14 +252,15 @@ static void Case(int count, int sequence, int heads, int kh, int dim, int ih, in
         for(auto &p:owned){auto&r=*p;std::vector<float>positions(r.rows);for(int j=0;j<r.rows;++j)positions[j]=r.previous+j;Upload(r.pos,positions);
             if (receive) {
                 const int width = budget + ratio - 1;
-                std::vector<int> ids(total * width, -1);
-                for (int row = 0; row < total; ++row) {
+                std::vector<int> ids(r.rows * width, -1);
+                for (int row = 0; row < r.rows; ++row) {
                     const int end = r.previous + row + 1;
                     auto dst = ids.begin() + row * width;
                     std::iota(dst, dst + budget, 0);
                     std::iota(dst + budget, dst + budget + end % ratio, end - end % ratio);
                 }
-                Cuda(cudaMemcpy(peer.cudaData, ids.data(), peer.GetBytes(), cudaMemcpyHostToDevice));
+                Cuda(cudaMemcpy(static_cast<int *>(peer.cudaData) + r.start * width, ids.data(),
+                                ids.size() * sizeof(int), cudaMemcpyHostToDevice));
             }
             if (pagedDecode) {
                 const auto meta = FastllmQwen4PagedDecodeMeta::ForToken(r.previous,budget,ratio);
@@ -503,9 +504,14 @@ int main(int argc,char**argv){try{
         Case(1,8,8,1,256,4,128,4,2048,false,2045,false,FLOAT16,2048);
         Case(2,7,8,1,256,4,128,4,128,false,161,false,FLOAT16,64);
         Case(1,1,8,1,256,4,128,4,128,false,161,false,FLOAT16,128);
-        for (auto type : {FLOAT16, FP8_E4M3})
-            for (int rows : {1, 3, 8})
+        for (auto type : {FLOAT16, FP8_E4M3}) {
+            // Independent refill tables, ragged positions and a mix of hot and cold rows.
+            Case(4,6,8,1,256,4,128,4,128,false,123,false,type,128);
+            for (int rows : {1, 3, 8}) {
                 Case(1,rows,8,1,256,4,128,4,128,false,161,false,type,128,GraphMode::Direct,true);
+                Case(3,rows,8,1,256,4,128,4,128,false,161,false,type,128,GraphMode::Direct,true);
+            }
+        }
     }
     if (tieredMma) {
         for (auto type : {FP8_E4M3, FP4_E2M1}) {

@@ -114,7 +114,8 @@ namespace fastllm {
     enum class Qwen4IndexPlacement { Host, PreferDevice, DeviceOnly };
 
     static std::shared_ptr<Data> CreateQwen4Index(int device, int blocks, int dim, Qwen4IndexPlacement placement,
-                                                  const std::shared_ptr<CudaWorkspace> &workspace = {}) {
+                                                  const std::shared_ptr<CudaWorkspace> &workspace,
+                                                  const std::shared_ptr<CudaWorkspace> &indexArena = {}) {
         const bool preferDevice = placement != Qwen4IndexPlacement::Host;
         Qwen4CudaDeviceGuard guard({device});
         auto backing = std::make_shared<Qwen4IndexBacking>();
@@ -130,7 +131,9 @@ namespace fastllm {
         // configured reserve or the runtime workspace. Keep a stable address
         // for both backings for the lifetime of the captured graph.
         uint64_t free = 0, total = 0;
-        if (preferDevice && FastllmCudaGetMemoryInfo(device, free, total)) {
+        if (preferDevice && indexArena && indexArena->Device() == device)
+            view.cudaData = AllocateCudaWorkspace(indexArena, view.expansionBytes, false);
+        if (preferDevice && !view.cudaData && FastllmCudaGetMemoryInfo(device, free, total)) {
             const uint64_t reserve = uint64_t(total * (1.0 - std::clamp(GetGpuMemRatio(), 0.f, 1.f)));
             const uint64_t headroom = std::max<uint64_t>(128ULL << 20, view.expansionBytes);
             if (free > reserve + headroom + view.expansionBytes) {
@@ -170,8 +173,9 @@ namespace fastllm {
     }
 
     std::shared_ptr<Data> Qwen4KvMem::TryCreateDeviceIndex(int device, int blocks, int dim,
-                                                           const std::shared_ptr<CudaWorkspace> &workspace) {
-        return CreateQwen4Index(device, blocks, dim, Qwen4IndexPlacement::DeviceOnly, workspace);
+                                                           const std::shared_ptr<CudaWorkspace> &workspace,
+                                                           const std::shared_ptr<CudaWorkspace> &indexArena) {
+        return CreateQwen4Index(device, blocks, dim, Qwen4IndexPlacement::DeviceOnly, workspace, indexArena);
     }
 
     void *Qwen4KvMem::HostIndex(const Data &index) {

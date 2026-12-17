@@ -312,8 +312,10 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
             if (g.reuseLayerScratch && (key.kvMemCache || Qwen4IsPagedIndex(*state.indexerBlockKeyTensors[layer]))) {
                 auto &ws = *g.targetWorkspace;
                 const int start = int(i) * a.rows;
-                if (!TargetWorkspace::Bind(scores, ws.scores[capacity], FLOAT32, device,
-                        int(plannedRows), start, {a.rows, capacity}) ||
+                const auto *owner = key.kvMemCache && maxBatch > 1 ? &state : nullptr;
+                const int scoreRows = owner ? servingCache->verifyLookahead + 1 : int(plannedRows);
+                if (!TargetWorkspace::Bind(scores, ws.scores[owner][capacity], FLOAT32, device,
+                        scoreRows, owner ? 0 : start, {a.rows, capacity}) ||
                     !TargetWorkspace::Bind(indices, ws.selected, INT32, device,
                         int(plannedRows), start, {a.rows, selected})) return false;
             } else if (!prepareGraphWs2D(scores, FLOAT32, a.rows, capacity) ||

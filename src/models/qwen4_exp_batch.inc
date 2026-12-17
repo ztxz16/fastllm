@@ -126,6 +126,7 @@ struct Qwen4ExpModel::RequestBatchState {
     std::map<int, std::shared_ptr<BatchGraph::TargetWorkspace>> targetWorkspaces;
     std::map<int, std::map<Key, Entry>> graphs;
     std::map<int, size_t> peakRows;
+    size_t tieredBatch = 0;
     uint64_t clock = 0;
     static size_t IndirectCapacity(int capacity) {
         return std::max<size_t>(64, size_t(std::max(1, capacity)) * 2);
@@ -142,8 +143,8 @@ struct Qwen4ExpModel::RequestBatchState {
             for (size_t i = 1; i < key.size(); i += 2) rows += key[i];
         }
         peakRows[phase] = std::max(peakRows[phase], rows);
-        // Single-slot tiered MTP shares target scratch like a paged graph,
-        // but must keep the owner in the key for its captured refill tables.
+        // Tiered MTP shares target scratch across widths. Bound the entire
+        // set of direct owner combinations, not each combination separately.
         if (isIndirect || tieredWidths > 0) {
             const size_t maxEntries = isIndirect ? IndirectCapacity(capacity) : tieredWidths;
             if (!variants.count(key)) {
@@ -194,6 +195,22 @@ struct Qwen4ExpModel::RequestBatchState {
         auto &entry = variants[key]; entry.used = ++clock; entry.rows = rows;
         return entry.Select(false);
     }
+    // Direct refill tables bind a graph to the exact active owners. As
+    // prefill admits another lane, release the old group's pins before
+    // preparing the next draft, keeping all widths for the current group.
+    void RetainTieredBatch(size_t batch) {
+        if (batch == tieredBatch) return;
+        tieredBatch = batch;
+        for (auto &phase : graphs) {
+            auto &variants = phase.second;
+            for (auto it = variants.begin(); it != variants.end();) {
+                if (!IsIndirect(it->first) && it->first.size() != 2 * batch)
+                    it = variants.erase(it);
+                else
+                    ++it;
+            }
+        }
+    }
     void Remove(const RequestState *state) {
         for (auto &phase : graphs) for (auto it = phase.second.begin(); it != phase.second.end();) {
             if (IsIndirect(it->first)) {
@@ -205,6 +222,8 @@ struct Qwen4ExpModel::RequestBatchState {
                 owns |= it->first[i] == uint64_t(uintptr_t(state));
             if (owns) it = phase.second.erase(it); else ++it;
         }
+        for (auto &ws : targetWorkspaces)
+            if (ws.second) ws.second->scores.erase(state);
     }
 #endif
     std::map<int, HybridMoeBatch> experts;
@@ -3211,6 +3230,10 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
     if (!pool) pool = std::make_shared<RequestBatchState>();
     auto batchState = pool;
     for (auto *r : requests) r->state->batchState = batchState;
+#ifdef USE_CUDA
+    if (kvMemConfig.enabled && maxBatch > 1 && UsesNativeMtpServingGraphs())
+        batchState->RetainTieredBatch(requests.size());
+#endif
     // All frames are stack-like RAII scopes. Destroy in reverse construction
     // order, including on exceptions, to restore thread-local dispatch state.
     struct Frames {
@@ -3980,7 +4003,13 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
             key.push_back(uint64_t(uintptr_t(requests[i]->state)));
             key.push_back(draftRows(i));
         }
-        auto &owned = pool.Select(requests.front()->state->mtpState->proposals.size(), key, maxBatch);
+        // The proposal destination and RNG are outside the graph. KVMem needs
+        // the request addresses in the key, but all continuation steps can
+        // replay the same one-row graph for this set of refill tables.
+        const bool tiered = kvMemConfig.enabled && UsesNativeMtpServingGraphs();
+        const int phase = tiered ? 0 : int(requests.front()->state->mtpState->proposals.size());
+        auto &owned = pool.Select(phase, key, maxBatch, nullptr, false,
+                                  tiered ? servingCache->verifyLookahead + 1 : 0);
         if (ThreadTpAllTrue(PrepareBatchGraph(owned, {}, requests, hidden))) graph = owned.get();
     }
     if (graph && threadTpOwner && !ThreadTpAllTrue(!graph->changed) && !graph->changed) graph->Reset();

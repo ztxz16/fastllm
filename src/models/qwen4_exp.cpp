@@ -5918,15 +5918,83 @@ namespace fastllm {
         return (KvMemPrefixCapacity(tokens) + KvMemLookahead() + indexerCompressRatio - 1) / indexerCompressRatio;
     }
 
+    // Each lane rounds its own page tail and carries its own lookup tables.
+    // Use the same upper bound at admission and when reserving QSA indices.
+    struct Qwen4KvPoolBudget {
+        int64_t hotTokens, mapBytes;
+        Qwen4KvPoolBudget(int64_t tokens, int64_t slots, int lookahead, int residentTokens) {
+            constexpr int page = Qwen4KvMem::pageTokens;
+            const int64_t logical = (tokens + slots * (lookahead + page - 1)) / page;
+            const int64_t hot = std::min(logical, slots * residentTokens / page);
+            hotTokens = hot * page;
+            mapBytes = (3 * logical + 2 * hot + 3 * slots) * sizeof(int) + 2 * slots * sizeof(uint64_t);
+        }
+    };
+
     void Qwen4ExpModel::ReserveKvMemIndices() {
         const auto &tp = threadTpState;
         if (tp) {
             tp->replicatedIndexTokens = 0;
             tp->indexOwners.clear();
+            tp->indexArenas.clear();
         }
         const int world = tp ? int(tp->ranks.size()) : 1;
         if (!world || indexerHeadDim <= 0 || indexerCompressRatio <= 0) return;
         const auto local = [&](int r) -> Qwen4ExpModel & { return tp ? *tp->ranks[r] : *this; };
+        if (maxBatch > 1) {
+            // Slots allocate their own storage on admission. Decide ownership once
+            // for the shared token pool, never from rank-local free space at replay.
+            if (world < 2 || tp->attentionDp2 || tp->hybrid.hostMoe) return;
+            const int64_t pool = KvMemPoolTokens(kvMemConfig);
+            const int64_t slots = maxBatch;
+            const int lookahead = KvMemLookahead();
+            const Qwen4KvPoolBudget budget(pool, slots, lookahead, kvMemConfig.residentTokens);
+            const int64_t blocks = (pool + slots * (lookahead + indexerCompressRatio - 1)) /
+                                   indexerCompressRatio;
+            // Each per-request index is aligned independently by CudaWorkspace.
+            constexpr int64_t alignment = 256;
+            const int64_t index = (blocks * indexerHeadDim * int64_t(sizeof(float)) +
+                                   slots * (alignment - 1)) / alignment * alignment;
+            int layers = 0;
+            for (int layer = 0; layer < block_cnt; ++layer) layers += !IsLinearAttentionLayer(layer);
+            std::vector<int64_t> arenaBytes(world);
+            bool share = false;
+            for (int r = 0; r < world; ++r) {
+                auto &rank = local(r);
+                if (!rank.servingCache || rank.threadTpRank != r || rank.executionMode != ExecutionMode::Gpu ||
+                    rank.deviceMap.size() != 1 || !rank.prefillReservation) return;
+                const int device = rank.prefillReservation->Device();
+                Qwen4CudaDeviceGuard guard({device});
+                const int draft = rank.servingCache->pageMetadata.size() > size_t(block_cnt);
+                const int64_t kv = 2 * GetDataBytes(kvCacheDataType, budget.hotTokens,
+                                                    rank.num_key_value_heads * head_dim);
+                const int64_t spare = Qwen4KvAvailableBytes(device) - (layers + draft) * (kv + budget.mapBytes);
+                share |= (layers + draft) * index > spare;
+                const int owned = (layers + world - 1 - r) / world + draft;
+                arenaBytes[r] = std::min(spare / alignment * alignment, owned * index);
+            }
+            if (!share) return;
+            tp->replicatedIndexTokens = Qwen4KvMem::deviceIndexTokens;
+            tp->indexOwners.assign(block_cnt, -1);
+            int ordinal = 0;
+            for (int layer = 0; layer < block_cnt; ++layer)
+                if (!IsLinearAttentionLayer(layer)) tp->indexOwners[layer] = ordinal++ % world;
+            // Reserve the sharded indices before earlier lanes capture their
+            // decode graphs. Charge one shared pool, not maxTokens per lane.
+            // Leave space for resident KV and page maps even for late arrivals.
+            tp->indexArenas.resize(world);
+            for (int r = 0; r < world; ++r) {
+                const auto bytes = arenaBytes[r];
+                if (bytes < index) continue;
+                const int device = local(r).prefillReservation->Device();
+                try {
+                    tp->indexArenas[r] = std::make_shared<CudaWorkspace>(device, bytes, bytes);
+                } catch (const CudaWorkspaceExhausted &) {
+                    // Optional. Individual indices can still use the ordinary fallback.
+                }
+            }
+            return;
+        }
         const auto &first = local(0).servingCache;
         if (!first || first->kvMemStorage.empty()) return;
         const int ratio = indexerCompressRatio;
@@ -5995,7 +6063,13 @@ namespace fastllm {
         // Do not replace valid mapped storage with another mapped allocation.
         // At a turn boundary it can be promoted if the previous graph released space.
         std::shared_ptr<Data> next;
-        if (local) next = Qwen4KvMem::TryCreateDeviceIndex(device, blocks, indexerHeadDim, prefillReservation);
+        if (local) {
+            std::shared_ptr<CudaWorkspace> arena;
+            if (threadTpOwner && size_t(threadTpRank) < threadTpOwner->indexArenas.size() &&
+                (owner >= 0 || layer == block_cnt))
+                arena = threadTpOwner->indexArenas[threadTpRank];
+            next = Qwen4KvMem::TryCreateDeviceIndex(device, blocks, indexerHeadDim, prefillReservation, arena);
+        }
         if (!next && capacity >= blocks) return previous;
         if (!next) next = Qwen4KvMem::CreateIndex(device, blocks, indexerHeadDim);
         if (previous && previous->dims[0]) {
@@ -6129,8 +6203,7 @@ namespace fastllm {
                     std::memcpy(storage->hostValue, layer.planes.data() + plane, plane);
                     if (!storage->StagePrefix(storage->deviceKey, storage->deviceValue,
                                               std::min(rows, storage->resident))) return false;
-                    index = Qwen4KvMem::CreateIndex(layer.device, (config.maxTokens + ratio - 1) / ratio,
-                                                     width, true, model.prefillReservation);
+                    index = model.AllocateKvMemIndex(layer.id, layer.device, reservation);
                     index->Resize({count, width});
                     if (count) {
                         const size_t size = layer.blocks.size() * sizeof(float);
@@ -10240,7 +10313,13 @@ namespace fastllm {
     void Qwen4ExpModel::RemoveDecodeServingRequest(const Data *key, bool reusable) {
         std::lock_guard<std::mutex> guard(decodeServingMutex);
         auto found = decodeServingSlots.find(key);
-        if (found == decodeServingSlots.end()) return;
+        if (found == decodeServingSlots.end()) {
+            // TP retires rank-local owners in ReleaseCache. Multi-slot KVMem
+            // on one device binds graphs directly to the scheduler request.
+            if (kvMemConfig.enabled && maxBatch > 1 && !threadTpState)
+                InvalidateServingBatchGraphs(key);
+            return;
+        }
         auto &slot = found->second;
         if (!slot) {
             decodeServingSlots.erase(found);
@@ -14406,11 +14485,7 @@ namespace fastllm {
                 if (tieredKv) {
                     // Only hot pages are device-resident. Each request also owns
                     // a page map, while staging is shared one layer at a time.
-                    constexpr int page = Qwen4KvMem::pageTokens;
-                    const long long logical = (tokens + speculativeSlots + linearSlots * (page - 1LL)) / page;
-                    const long long hot = std::min(logical, 1LL * linearSlots * kvMemConfig.residentTokens / page);
-                    const long long maps = (3 * logical + 2 * hot + 3LL * linearSlots) * sizeof(int) +
-                        2LL * linearSlots * sizeof(uint64_t);
+                    const Qwen4KvPoolBudget pool(tokens, linearSlots, lookahead, kvMemConfig.residentTokens);
                     const long long context = 1LL * kvMemConfig.maxTokens + lookahead;
                     const long long stage = kvCacheDataType == FP4_E2M1 ? context :
                         std::min<long long>(context, Qwen4KvMem::stageTokens);
@@ -14422,7 +14497,7 @@ namespace fastllm {
                         num_experts_per_tok * (embed_dim + 3 * inter);
                     const long long continuation = tokens > chunkRows && cacheNvfp4 ?
                         prefillRows * width * sizeof(float) + qsaWorkspace(tokens) : 0;
-                    const long long hotBytes = hot * page * budget.kv + maps * budget.kvLayers;
+                    const long long hotBytes = pool.hotTokens * budget.kv + pool.mapBytes * budget.kvLayers;
                     return rawAvailable - budget.fixed - std::max(0LL, hotBytes - budget.retainedKv) -
                         tokens * budget.additional - stage * budget.maxLayerKv - servingHeadroom(tokens) - continuation;
                 }
@@ -14546,12 +14621,11 @@ namespace fastllm {
         // The two-rank peer sampler can stage host embedding rows in the
         // verifier and draft graphs without a device copy of the full table.
         const bool stagedTpMtp = threadTpState && threadTpState->peerMtp && threadTpState->devices.size() == 2;
-        // A single KVMem slot owns stable refill tables on each rank.
-        // Direct QSA graph signatures include the local index and its owner.
-        const bool stableKv = !tieredKv || (linearSlots == 1 &&
-            (!threadTpState || !threadTpState->attentionDp2));
+        // Direct KVMem graphs key on the ordered request owners and validate
+        // each lane's backing, refill tables and QSA index before replay.
+        const bool tieredDp = tieredKv && threadTpState && threadTpState->attentionDp2;
         if (residentTopology && hasMtp && !dflash && !(threadTpState && threadTpState->hasDFlash) &&
-            executionMode == ExecutionMode::Gpu && dataType == FLOAT16 && stableKv &&
+            executionMode == ExecutionMode::Gpu && dataType == FLOAT16 && !tieredDp &&
             GetFastllmEnv().cudaGraph && (HasDeviceEmbedding() || stagedTpMtp)) {
             for (auto &target : targets) {
                 target.first->servingCache->nativeMtpVerifiers.resize(linearSlots);
@@ -15031,7 +15105,8 @@ namespace fastllm {
             if (tp) prefillReservation = threadTpState->ranks.front()->prefillReservation;
         }
         if (reservePrefillFirst) PreCaptureServingGraphs();
-        if (singleKv && kvMemConfig.maxTokens > Qwen4KvMem::deviceIndexTokens)
+        if ((singleKv || (gpu && tp && maxBatch > 1 && kvMemConfig.enabled && !GetKVCacheInCPU())) &&
+            kvMemConfig.maxTokens > Qwen4KvMem::deviceIndexTokens)
             ReserveKvMemIndices();
 #endif
         if (!threadTpState && threadTpRank < 0 && GetMoeCpuCacheBytes() &&

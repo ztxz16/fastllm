@@ -80,7 +80,9 @@ struct Qwen4ExpModel::BatchGraph {
     struct TargetWorkspace {
         Data logits, hidden, afterAttention, residual, input, injection, readInjection;
         Data readInput, finalRead;
-        std::map<int, Data> scores;
+        // Paged indices use a common slab (null owner). Direct KVMem
+        // indices can have a different capacity for every active request.
+        std::map<const RequestState *, std::map<int, Data>> scores;
         Data selected, pleHistoryIn, pleHistoryOut, pleEmbeddings;
         SamplerWorkspace sampler;
         const BatchGraph *pleHistoryOwner = nullptr;
@@ -380,8 +382,13 @@ struct Qwen4ExpModel::BatchGraph {
         // Local verification has different live temporaries for each captured shape.
         // Keep the explicit target slabs shared, and pin transient buffers to their own graph.
         const bool privateTemps = indirectVerify && (!tpModel || !tpModel->threadTpOwner) && qwen4::DecodeFusion::Current().privateGraphTemps();
-        recorder.RunPrefix(segment, body, true, tpModel, minWarmups,
-                           reuseLayerScratch && !privateTemps ? family : nullptr);
+        // Consecutive draft steps run serially on each TP rank. Share their
+        // transient allocations, separately from the target's live outputs.
+        const bool tieredDraft = tpModel && tpModel->threadTpOwner && firstLayer == tpModel->block_cnt &&
+            tpModel->kvMemConfig.enabled && tpModel->UsesNativeMtpServingGraphs();
+        const void *scratch = reuseLayerScratch && !privateTemps ? family : nullptr;
+        if (tieredDraft) scratch = &tpModel->threadTpOwner->draftShards;
+        recorder.RunPrefix(segment, body, true, tpModel, minWarmups, scratch);
         ready &= segment.captured;
         if (segment.captured) children.push_back(segment.graph);
     }

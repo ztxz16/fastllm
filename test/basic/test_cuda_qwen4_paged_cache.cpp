@@ -820,6 +820,36 @@ struct Qwen4PrefixCacheTestAccess {
         peer.get();
     }
 
+    static void TestTieredMtpSlots(int device, bool graphs) {
+#if !defined(USE_ROCM)
+        Qwen4ExpModel model;
+        model.block_cnt = 1;
+        model.linearLayers = {false};
+        model.maxBatch = 4;
+        model.dataType = FLOAT16;
+        model.executionMode = ExecutionMode::Gpu;
+        model.max_positions = model.tokensLimit = model.kvMemConfig.maxTokens = 4096;
+        model.kvMemConfig.enabled = true;
+        model.kvMemConfig.residentTokens = 128;
+        model.indexerHeadDim = model.head_dim = 128;
+        model.indexerCompressRatio = 4;
+        model.indexerKvHeads = 1;
+        std::vector<std::pair<Data, Data>> warmup(1);
+        Input(warmup[0].first, warmup[0].second, FLOAT16, 1, 8, 0, device);
+        auto &mtp = model.requestStates[&warmup[0].first].mtpState;
+        mtp = std::make_shared<Qwen4ExpModel::MtpRuntimeState>();
+        Input(mtp->key, mtp->value, FLOAT16, 1, 1, 0, device);
+        const bool previous = GetFastllmEnv().cudaGraph;
+        SetCudaGraph(graphs);
+        model.ReserveServingCache(warmup);
+        SetCudaGraph(previous);
+        Check(model.servingCache && model.servingCache->requestOwners.size() == 4,
+              "KVMem failed to reserve concurrent slots");
+        Check(model.UsesNativeMtpServingGraphs() == graphs &&
+              model.servingCache->nativeMtpVerifiers.size() == (graphs ? 4u : 0u),
+              "KVMem must bind one native MTP verifier per active lane with graphs enabled");
+#endif
+    }
     static void TestTieredPrefix(int device, DataType type, int batch) {
         Qwen4ExpModel model;
         model.block_cnt = 1;
@@ -1088,6 +1118,8 @@ int main() {
             Qwen4PrefixCacheTestAccess::TestTightAutoCapacity(device);
             Qwen4PrefixCacheTestAccess::TestPagedAdmission(device);
             Qwen4PrefixCacheTestAccess::TestPools(device);
+            for (bool graphs : {false, true})
+                Qwen4PrefixCacheTestAccess::TestTieredMtpSlots(device, graphs);
             for (DataType type : {FLOAT16, FP8_E4M3, FP4_E2M1})
                 for (int batch : {1, 2})
                     Qwen4PrefixCacheTestAccess::TestTieredPrefix(device, type, batch);

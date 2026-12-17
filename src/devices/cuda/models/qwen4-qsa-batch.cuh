@@ -3597,7 +3597,7 @@ bool FastllmCudaQwen4QSABatchGraph(
     // Only MMA and the dedicated tiered SIMT kernels resolve resident slots.
     // Reject unsupported layouts before mutating the index tail or the KV.
     if (exchange.receive && !exchange.broadcast) return false;
-    if (exchange.broadcast && (!tiered || requests.size() != 1 || pagedDecode)) return false;
+    if (exchange.broadcast && (!tiered || pagedDecode)) return false;
     const bool tieredSimt = tiered && !allowTC;
     if (tieredSimt && (FastllmCudaRuntimeArch() != 75 || headDim != 256 || heads != 8 * keyHeads ||
                        (kvType != FP8_E4M3 && kvType != FLOAT16))) return false;
