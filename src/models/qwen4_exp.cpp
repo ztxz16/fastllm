@@ -5914,6 +5914,28 @@ namespace fastllm {
         return std::min(kvMemConfig.maxTokens, Qwen4RoundUpCacheCapacity(tokens, quantum));
     }
 
+    int Qwen4ExpModel::KvMemIndexBlocks(int tokens) const {
+        return (KvMemPrefixCapacity(tokens) + KvMemLookahead() + indexerCompressRatio - 1) / indexerCompressRatio;
+    }
+
+    std::shared_ptr<Data> Qwen4ExpModel::AllocateKvMemIndex(
+            int device, int tokens, const std::shared_ptr<Data> &previous) {
+        const int blocks = KvMemIndexBlocks(tokens);
+        const int capacity = previous ? Qwen4AxisCapacity(*previous, 0) : 0;
+        if (capacity >= blocks && !previous->cudaDataBorrowed) return previous;
+        // Do not replace valid mapped storage with another mapped allocation.
+        // At a turn boundary it can be promoted if the previous graph released space.
+        auto next = Qwen4KvMem::TryCreateDeviceIndex(device, blocks, indexerHeadDim, prefillReservation);
+        if (!next && capacity >= blocks) return previous;
+        if (!next) next = Qwen4KvMem::CreateIndex(device, blocks, indexerHeadDim);
+        if (previous && previous->dims[0]) {
+            Qwen4KvMem::StageIndex(*previous, next->cudaData);
+            FastllmCudaSyncCurrentThreadStream();
+            next->Resize(previous->dims);
+        }
+        return next;
+    }
+
     // Dense cache copies cannot describe KVMem: cudaData contains only the
     // resident slots. A single serving lane can rewind its original backing.
     // Concurrent lanes instead fork from an immutable, budgeted host copy.
@@ -5963,7 +5985,12 @@ namespace fastllm {
             if (state.mtpState && !state.mtpState->key.dims.empty() && length > 1 &&
                 !add(model.block_cnt, state.mtpState->key, state.mtpState->value,
                      state.mtpState->attentionState, length - 1)) return false;
-            if (inplace) return true;
+            if (inplace) {
+                // Both prompt and output checkpoints rewind one exclusive lane.
+                // Holding the old index in each snapshot would pin it on growth.
+                for (auto &layer : layers) layer.backing->prefixIndex = std::move(layer.index);
+                return true;
+            }
 
             // Validate the complete checkpoint against the per-rank limit
             // before allocating any host copies. Never copy a resident slot.
@@ -5997,7 +6024,9 @@ namespace fastllm {
             const int width = model.indexerHeadDim, ratio = model.indexerCompressRatio;
             state.kvMemTokens = reservation;
             if (state.mtpState) state.mtpState->attentionState.kvMemTokens = reservation;
-            for (const auto &layer : layers) {
+            // Save appends the draft last. Restore it first when memory is tight.
+            for (auto it = layers.rbegin(); it != layers.rend(); ++it) {
+                const auto &layer = *it;
                 const bool draft = layer.id == model.block_cnt;
                 if (draft && !state.mtpState) return false;
                 auto &s = draft ? state.mtpState->attentionState : state;
@@ -6008,25 +6037,15 @@ namespace fastllm {
                 auto &index = s.indexerBlockKeyTensors[layer.id];
                 auto &mirror = s.indexerHostMirrorTransfers[layer.id];
                 if (layer.backing) {
+                    auto &current = layer.backing->prefixIndex;
                     if (model.maxBatch != 1 || layer.backing->capacity < reservation + model.KvMemLookahead() ||
-                        (count && (!layer.mirror->Covers(count * ratio, width) ||
-                                   layer.index->dims.size() != 2 || layer.index->dims[0] < count))) return false;
+                        (count && (!layer.mirror || !layer.mirror->Covers(count * ratio, width) ||
+                                   !current || current->dims.size() != 2 || current->dims[0] < count))) return false;
                     layer.backing->Attach(key, value, layer.backing);
-                    index = layer.index;
-                    if (index) index->Resize({count, width});
-                    // Never grow a mapped host allocation through Data::Expansion.
-                    // The restored request can cross a device/host threshold.
-                    const int blocks = (model.KvMemPrefixCapacity(reservation) + model.KvMemLookahead() + ratio - 1) / ratio;
-                    if (reservation > Qwen4KvMem::deviceIndexTokens &&
-                        (!index || Qwen4AxisCapacity(*index, 0) < blocks)) {
-                        auto grown = Qwen4KvMem::CreateIndex(layer.device, blocks, width, true, model.prefillReservation);
-                        if (count) {
-                            Qwen4KvMem::StageIndex(*index, grown->cudaData);
-                            FastllmCudaSyncCurrentThreadStream();
-                        }
-                        grown->Resize({count, width});
-                        index = std::move(grown);
-                    }
+                    if (current) current->Resize({count, width});
+                    if (reservation > Qwen4KvMem::deviceIndexTokens)
+                        current = model.AllocateKvMemIndex(layer.device, reservation, current);
+                    index = current;
                     mirror = layer.mirror;
                     if (mirror) mirror->Rollback(count * ratio);
                 } else {
@@ -10301,7 +10320,7 @@ namespace fastllm {
         for (int layer = 0; layer < block_cnt; ++layer) {
             if (IsLinearAttentionLayer(layer)) continue;
             auto it = stores.find(layer);
-            auto storage = it == stores.end() ? nullptr : std::dynamic_pointer_cast<Qwen4KvMem>(it->second);
+            auto storage = it == stores.end() ? nullptr : it->second;
             auto &kv = cache[layer];
             if (storage && storage->resident >= resident &&
                 Qwen4BindResidentPlane(kv.first, storage, false, pages, page, ratio, dim, kvCacheDataType) &&

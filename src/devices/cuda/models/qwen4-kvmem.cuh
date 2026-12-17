@@ -137,7 +137,12 @@ namespace fastllm {
                 // Persistent indices may borrow only through the capped
                 // workspace path below, not through the eager allocator.
                 CudaPrefillReservationScope noImplicitBorrow(nullptr);
-                const auto result = FastllmCudaTryMalloc(&view.cudaData, view.expansionBytes);
+                // Expanded prefix indices must return their bytes to the driver.
+                // The eager pool cannot reuse a smaller block for a larger index.
+                const auto result = placement == Qwen4IndexPlacement::DeviceOnly
+                    ? FastllmCudaTryDirectMalloc(&view.cudaData, view.expansionBytes)
+                    : FastllmCudaTryMalloc(&view.cudaData, view.expansionBytes);
+                view.directMemory = view.cudaData && placement == Qwen4IndexPlacement::DeviceOnly;
                 AssertInFastLLM(result != FASTLLM_CUDA_TRY_MALLOC_ERROR, "Qwen4 KVMem index allocation failed.");
             }
         }
@@ -164,8 +169,9 @@ namespace fastllm {
         return CreateQwen4Index(device, blocks, dim, placement, workspace);
     }
 
-    std::shared_ptr<Data> Qwen4KvMem::TryCreateDeviceIndex(int device, int blocks, int dim) {
-        return CreateQwen4Index(device, blocks, dim, Qwen4IndexPlacement::DeviceOnly);
+    std::shared_ptr<Data> Qwen4KvMem::TryCreateDeviceIndex(int device, int blocks, int dim,
+                                                           const std::shared_ptr<CudaWorkspace> &workspace) {
+        return CreateQwen4Index(device, blocks, dim, Qwen4IndexPlacement::DeviceOnly, workspace);
     }
 
     void *Qwen4KvMem::HostIndex(const Data &index) {
@@ -320,6 +326,7 @@ namespace fastllm {
         // One admitted request owns this slot. Abort/reuse may arrive from a
         // different worker stream; finish old launches before recycling it.
         Qwen4KvMemCheck(cudaDeviceSynchronize());
+        prefixIndex.reset();
         InitializeSlots();
     }
 

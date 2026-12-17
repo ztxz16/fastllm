@@ -31,6 +31,7 @@ struct FastllmMtpDraftOutput;
 namespace fastllm {
     namespace qwen4 { struct PrefillL2Policy; }
     class CudaWorkspace;
+    class Qwen4KvMem;
     class Qwen4PageTableBatch;
     class Qwen4PagedAppendBatch;
     class QwenDFlashRuntime;
@@ -442,7 +443,7 @@ namespace fastllm {
                 const std::vector<std::pair<Data, Data>> &cache, int chunkRows) const;
 #endif
             // Single-request KVMem can retain the backing store after warmup.
-            std::map<int, std::shared_ptr<KvMemCache>> kvMemStorage;
+            std::map<int, std::shared_ptr<Qwen4KvMem>> kvMemStorage;
             std::map<int, std::shared_ptr<Data>> kvMemIndices;
             // One layer per device. V can reuse the sparse prefill float arena.
             struct KvPrefillBuffer {
@@ -472,6 +473,11 @@ namespace fastllm {
         ServingCache *RequestAdmissionCache() const;
         int KvMemLookahead() const;
         int KvMemPrefixCapacity(int tokens) const;
+#ifdef USE_CUDA
+        int KvMemIndexBlocks(int tokens) const;
+        std::shared_ptr<Data> AllocateKvMemIndex(int device, int tokens,
+                                                 const std::shared_ptr<Data> &previous = {});
+#endif
         int ResidentKvTokens(int requestTokens) const;
         bool BindResidentPages(std::vector<std::pair<Data, Data>> &cache, int device, int resident) const;
         bool SupportsPagedQsaIndex(int page) const {

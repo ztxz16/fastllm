@@ -875,8 +875,16 @@ struct Qwen4PrefixCacheTestAccess {
             std::memset(Qwen4KvMem::HostIndex(*idx), 0, idx->GetBytes());
             mirror->Rollback(0);
         }
+        const float savedRatio = GetGpuMemRatio();
+        std::weak_ptr<Data> oldIndex = idx;
+        if (batch == 1) {
+            // Simulate a tight GPU during growth without allocating filler.
+            idx.reset();
+            SetGpuMemRatio(0.f);
+        }
         Check(model.RestorePrefixSnapshot(target, GenerationConfig(), snapshot, 32769),
               "failed to restore tiered prefix across index growth");
+        SetGpuMemRatio(savedRatio);
         auto *copy = Qwen4GetKvMem(target.front().first);
         Check(copy && (copy == backing.get()) == (batch == 1) &&
               copy == Qwen4GetKvMem(target.front().second), "incorrect writable tier ownership");
@@ -896,6 +904,19 @@ struct Qwen4PrefixCacheTestAccess {
         else FastllmCudaCopyFromDeviceToHost(saved.data(), blocks.cudaData, blocks.GetBytes());
         restored.indexerHostMirrorTransfers.at(0)->Materialize(keys, positions);
         Check(saved == index && keys == raw && positions == pos, "tiered QSA checkpoint changed");
+        if (batch == 1) {
+            Check(oldIndex.expired() && Qwen4KvMem::HostIndex(blocks), "expanded index still owns its old storage");
+            std::weak_ptr<Data> mapped = restored.indexerBlockKeyTensors.at(0);
+            model.requestStates.erase(&target.front().first);
+            std::vector<std::pair<Data, Data>> hotTurn(1);
+            Check(model.RestorePrefixSnapshot(hotTurn, GenerationConfig(), snapshot, 32769),
+                  "failed to restore after mapped growth");
+            auto &promoted = *model.requestStates.at(&hotTurn.front().first).indexerBlockKeyTensors.at(0);
+            Check(mapped.expired() && !Qwen4KvMem::HostIndex(promoted), "same-capacity index did not return to GPU");
+            FastllmCudaCopyFromDeviceToHost(saved.data(), promoted.cudaData, promoted.GetBytes());
+            Check(saved == index, "promoting an index changed compressed keys");
+            model.requestStates.erase(&hotTurn.front().first);
+        }
         model.RetireKvMemSuffix(rows - 1);
         Check(model.prefixSnapshots.empty() == (batch == 1), "incorrect suffix invalidation on rewind");
         if (batch > 1) {

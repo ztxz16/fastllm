@@ -19,8 +19,9 @@ public:
     static constexpr int stageTokens = 131072;
     static std::shared_ptr<Data> CreateIndex(int device, int blocks, int dim, bool preferDevice = false,
                                              const std::shared_ptr<CudaWorkspace> &workspace = {});
-    // Optional serving reservation. Never spill to host or consume prefill scratch.
-    static std::shared_ptr<Data> TryCreateDeviceIndex(int device, int blocks, int dim);
+    // Optional reservation. Only borrow prefill scratch when explicitly supplied.
+    static std::shared_ptr<Data> TryCreateDeviceIndex(int device, int blocks, int dim,
+                                                      const std::shared_ptr<CudaWorkspace> &workspace = {});
     static void StageIndex(const Data &index, void *destination);
     // Borrow the host alias of a mapped index for an exact checkpoint copy.
     static void *HostIndex(const Data &index);
@@ -31,6 +32,7 @@ public:
 
     void Attach(Data &key, Data &value, const std::shared_ptr<Qwen4KvMem> &owner);
     void Reset();
+    int Device() const { return device; }
     // Copy the token-major prefix on the given stream (default: current
     // thread), respecting host registration boundaries.
     bool StagePrefix(void *key, void *value, int length, void *stream = nullptr) const;
@@ -53,6 +55,9 @@ public:
     void FinishTransaction(int accepted, Data &key, Data &value) override;
     void Append(const Data &, const Data &, const Data &, const Data &, Data &, Data &) override;
 
+    // Single-lane snapshots rewind the same KV backing. Keep its current
+    // compressed index here so an expansion replaces it for every checkpoint.
+    std::shared_ptr<Data> prefixIndex;
     void *hostKey = nullptr, *hostValue = nullptr;
     void *mappedKey = nullptr, *mappedValue = nullptr;
     void *deviceKey = nullptr, *deviceValue = nullptr;

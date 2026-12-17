@@ -823,7 +823,7 @@ namespace fastllm {
         if (servingCache) {
             const auto found = servingCache->kvMemStorage.find(layer);
             if (found != servingCache->kvMemStorage.end())
-                storage = std::dynamic_pointer_cast<Qwen4KvMem>(found->second);
+                storage = found->second;
         }
         if (storage) storage->Reset();
         else {
@@ -849,7 +849,7 @@ namespace fastllm {
             auto storage = std::dynamic_pointer_cast<Qwen4KvMem>(owner);
             AssertInFastLLM(storage != nullptr, "Qwen4 KV storage type mismatch.");
             bytes += storage->gpuBytes;
-            reserved.kvMemStorage.emplace(layer, std::move(owner));
+            reserved.kvMemStorage.emplace(layer, std::move(storage));
         }
 #endif
         return bytes;

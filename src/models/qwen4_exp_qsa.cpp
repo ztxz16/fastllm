@@ -730,7 +730,9 @@ namespace fastllm {
             if (!paged && !previousLength && kvMemConfig.enabled &&
                 indexerHeadDim % 4 == 0 && currentKeysFloat.dataDeviceIds.size() == 1 &&
                 !FastllmCudaGraphIsCapturingFast()) {
-                if (servingCache && maxBatch == 1 && !autoWarmupRunning.load()) {
+                const bool warming = autoWarmupRunning.load();
+                const bool single = !warming && maxBatch == 1;
+                if (single && servingCache) {
                     auto it = servingCache->kvMemIndices.find(layer);
                     if (it != servingCache->kvMemIndices.end() && sameDevice(*it->second)) {
                         blockCache = it->second;
@@ -738,13 +740,23 @@ namespace fastllm {
                     }
                 }
                 if (indexTokens > Qwen4KvMem::deviceIndexTokens) {
-                    const int blocks = (KvMemPrefixCapacity(indexTokens) + KvMemLookahead() + ratio - 1) / ratio;
-                    if (!blockCache || !sameDevice(*blockCache) || !blockCache->cudaData ||
-                        Qwen4AxisCapacity(*blockCache, 0) < blocks) {
-                        // Warmup plans the whole logical window before serving allocations exist.
-                        blockCache = Qwen4KvMem::CreateIndex(currentKeysFloat.dataDeviceIds.front(),
-                            blocks, indexerHeadDim, !autoWarmupRunning.load(),
-                            prefillReservation);
+                    const int blocks = KvMemIndexBlocks(indexTokens);
+                    if (!blockCache || !sameDevice(*blockCache) || Qwen4AxisCapacity(*blockCache, 0) < blocks) {
+                        const int device = currentKeysFloat.dataDeviceIds.front();
+                        if (single) {
+                            // MTP reads its index on every proposal. Give it priority on its own device.
+                            if (state.mtpState && servingCache && !servingCache->kvMemIndices.count(block_cnt)) {
+                                auto it = servingCache->kvMemStorage.find(block_cnt);
+                                if (it != servingCache->kvMemStorage.end() && it->second->Device() == device) {
+                                    auto &draft = state.mtpState->attentionState.indexerBlockKeyTensors[block_cnt];
+                                    if (!draft) draft = AllocateKvMemIndex(device, indexTokens);
+                                }
+                            }
+                            blockCache = AllocateKvMemIndex(device, indexTokens);
+                        } else {
+                            blockCache = Qwen4KvMem::CreateIndex(device, blocks, indexerHeadDim,
+                                !warming, prefillReservation);
+                        }
                     }
                 } else if (blockCache && blockCache->cudaDataBorrowed) {
                     blockCache.reset();
