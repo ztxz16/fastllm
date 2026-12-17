@@ -2171,11 +2171,12 @@ namespace fastllm {
     }
 
     static void RestoreDeferredHistory(basellm *model, ResponseContext *ctx) {
-        // Rebuild image positions from the complete original prompt on replay.
+        // Rebuild media positions from the complete original prompt on replay.
         if (ctx->replayingKV && !ctx->multimodalInput.empty()) return;
         if (ctx->cacheLen == 0 &&
             ((model->ManagesPagedKVAdmission() && !model->IsPDDecode()) ||
-             (ctx->multimodalInput.empty() && model->DeferHistoryCacheRestore())) &&
+             (model->DeferHistoryCacheRestore() &&
+              (ctx->multimodalInput.empty() || model->SupportsKvMemVision()))) &&
             !ctx->intParams.count("deferred_history_checked")) {
             ctx->intParams["deferred_history_checked"] = 1;
             if (ctx->multimodalInput.empty() ? model->TryRestoreRequestHistory(ctx) :
@@ -3603,7 +3604,8 @@ namespace fastllm {
     }
 
     const char *basellm::MultimodalRequestError() const {
-        if (kvMemConfig.enabled) return "KVMem currently supports text-only requests";
+        if (kvMemConfig.enabled && !SupportsKvMemVision())
+            return "This model does not support multimodal input with KVMem.";
         const auto *layout = dynamic_cast<const parallel::AttentionParallelModel *>(this);
         return layout ? layout->AttentionParallelMediaError() : nullptr;
     }

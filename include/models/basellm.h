@@ -1088,6 +1088,8 @@ namespace fastllm {
         // Resolve device capabilities once per load, before sharding the weights.
         virtual std::function<bool(const std::string &)> GetHalfProjectionFilter(DataType) const { return {}; }
 
+        // Media positions and prefix identity must survive KV eviction and restore.
+        virtual bool SupportsKvMemVision() const { return false; }
         // Checked before request ownership or scheduler state changes.
         const char *MultimodalRequestError() const;
     };

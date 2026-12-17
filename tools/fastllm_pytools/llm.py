@@ -3786,13 +3786,14 @@ class model:
     def validate_multimodal_request(self, *, has_video=False):
         if has_video and getattr(self, "no_video", False):
             raise ValueError("Video input is disabled by --no_video.")
-        if getattr(self, "_attention_dp_size", 1) > 1:
+        kvmem = getattr(self, "kvmem_enabled", False)
+        if kvmem or getattr(self, "_attention_dp_size", 1) > 1:
             query = getattr(fastllm_lib, "get_multimodal_request_error", None)
+            if kvmem and not query:
+                raise ValueError("KVMem currently supports text-only requests")
             reason = query(self.model) if query else None
             if reason:
                 raise ValueError(reason.decode("utf-8", errors="replace"))
-        if getattr(self, "kvmem_enabled", False):
-            raise ValueError("KVMem currently supports text-only requests")
 
     def warmup(self, pd_prefill=False):
         if isinstance(pd_prefill, dict):

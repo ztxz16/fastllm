@@ -186,6 +186,10 @@ void TestPagedIndex(int device) {
     Tensor(norm, FLOAT32, {dim}, std::vector<float>(dim, 1.f), device);
     Allocate(tail, FLOAT32, {ratio, dim}, device);
     Allocate(positions, FLOAT32, {ratio, 3}, device);
+    auto flat = Qwen4KvMem::CreateIndex(device, total / ratio, dim);
+    Data flatTail, flatPositions;
+    Allocate(flatTail, FLOAT32, {ratio, dim}, device);
+    Allocate(flatPositions, FLOAT32, {ratio, 3}, device);
     std::shared_ptr<Data> index;
     std::vector<float> raw(total * dim);
     for (int i = 0; i < total * dim; ++i) raw[i] = std::sin(float(i) * 0.071f);
@@ -201,6 +205,9 @@ void TestPagedIndex(int device) {
         Tensor(pid, FLOAT32, {3, n}, pos, device);
         FastllmCudaQwen4AppendPagedIndex(keys, pid, norm, begin, 3, 11, 10, 1e-6f, 10000.f,
                                          tail, positions, *index);
+        FastllmCudaQwen4AppendPagedIndex(keys, pid, norm, begin, 3, 11, 10, 1e-6f, 10000.f,
+                                         flatTail, flatPositions, *flat);
+        flat->Resize({(begin + n) / ratio, dim});
         Qwen4ResizeKVCache(k, begin + n);
     };
     write(key, 0, 11);
@@ -224,6 +231,9 @@ void TestPagedIndex(int device) {
     Tensor(all, FLOAT32, {total, dim}, raw, device);
     std::vector<float> pages(pool->auxiliaryPages->Count(0));
     FastllmCudaCopyFromDeviceToHost(pages.data(), pool->auxiliaryPages->cudaData, pages.size() * sizeof(float));
+    FastllmCudaSyncCurrentThreadStream();
+    const auto *mapped = static_cast<const float *>(Qwen4KvMem::HostIndex(*flat));
+    Check(mapped != nullptr, "expected a mapped KVMem index");
     for (int axis = 0; axis < 3; ++axis) {
         Data pid, dense;
         std::vector<float> pos(total);
@@ -239,6 +249,7 @@ void TestPagedIndex(int device) {
                 int c = d % 32;
                 int a = d >= 64 ? 0 : c % 3 == 1 && c < 33 ? 1 : c % 3 == 2 && c < 30 ? 2 : 0;
                 if (a == axis) Check(pages[physical * dim+d] == expected[b * dim+d], "paged M-RoPE QSA differs");
+                if (a == axis) Check(mapped[b * dim+d] == expected[b * dim+d], "KVMem M-RoPE QSA differs");
             }
         }
     }
@@ -850,7 +861,7 @@ struct Qwen4PrefixCacheTestAccess {
               "KVMem must bind one native MTP verifier per active lane with graphs enabled");
 #endif
     }
-    static void TestTieredPrefix(int device, DataType type, int batch) {
+    static void TestTieredPrefix(int device, DataType type, int batch, bool image) {
         Qwen4ExpModel model;
         model.block_cnt = 1;
         model.linearLayers = {false};
@@ -864,6 +875,15 @@ struct Qwen4PrefixCacheTestAccess {
         cfg.enabled = true;
         cfg.maxTokens = 65536;
         cfg.residentTokens = 4;
+        if (image) {
+            model.executionMode = batch == 1 ? ExecutionMode::Hybrid : ExecutionMode::Gpu;
+            Check(model.MultimodalRequestError() != nullptr, "KVMem allowed a text-only model");
+            model.visionDepth = 1;
+            Check(model.MultimodalRequestError() == nullptr, "KVMem rejected a vision model");
+            model.indexerCompressRatio = 8;
+            Check(model.MultimodalRequestError() != nullptr, "KVMem accepted unsupported visual index geometry");
+            model.indexerCompressRatio = 4;
+        }
         Check(model.SupportsKvMemPrefixCache() && !model.SupportsSharedPagedKVPool() &&
               model.DeferHistoryCacheRestore(), "tiered prefix must stay request-local until admission");
 
@@ -888,12 +908,17 @@ struct Qwen4PrefixCacheTestAccess {
         idx->Resize({rows / 4, width});
         std::vector<float> index(rows / 4 * width, 17.f), raw(rows * width, 3.f), pos(rows, 4.f);
         std::memcpy(Qwen4KvMem::HostIndex(*idx), index.data(), idx->GetBytes());
-        auto mirror = model.GetQsaHostMirror(state, 0);
-        // Speculation can have materialized a group past the committed boundary.
-        auto extended = raw, extendedPos = pos;
-        extended.resize((rows + 4) * width, 5.f);
-        extendedPos.resize(rows + 4, 6.f);
-        mirror->Prepare(extended, extendedPos, rows + 4, width);
+        if (image) {
+            state.hasMultimodalInput = true;
+            state.mediaEnd = 8;
+            state.prefixImages.push_back({2, {42}});
+        } else {
+            // Speculation can have materialized a group past the committed boundary.
+            auto extended = raw, extendedPos = pos;
+            extended.resize((rows + 4) * width, 5.f);
+            extendedPos.resize(rows + 4, 6.f);
+            model.GetQsaHostMirror(state, 0)->Prepare(extended, extendedPos, rows + 4, width);
+        }
         model.MaybeRecordPrefixSnapshot(original, state, rows + 1);
         Check(model.prefixSnapshots.size() == 1, "missing tiered checkpoint");
         auto snapshot = model.prefixSnapshots.front();
@@ -903,7 +928,7 @@ struct Qwen4PrefixCacheTestAccess {
             std::memset(backing->hostKey, 0, bytes);
             std::memset(backing->hostValue, 0, bytes);
             std::memset(Qwen4KvMem::HostIndex(*idx), 0, idx->GetBytes());
-            mirror->Rollback(0);
+            if (!image) state.indexerHostMirrorTransfers.at(0)->Rollback(0);
         }
         const float savedRatio = GetGpuMemRatio();
         std::weak_ptr<Data> oldIndex = idx;
@@ -932,8 +957,17 @@ struct Qwen4PrefixCacheTestAccess {
         std::vector<float> saved(index.size()), keys, positions;
         if (void *host = Qwen4KvMem::HostIndex(blocks)) std::memcpy(saved.data(), host, blocks.GetBytes());
         else FastllmCudaCopyFromDeviceToHost(saved.data(), blocks.cudaData, blocks.GetBytes());
-        restored.indexerHostMirrorTransfers.at(0)->Materialize(keys, positions);
-        Check(saved == index && keys == raw && positions == pos, "tiered QSA checkpoint changed");
+        Check(saved == index, "tiered QSA checkpoint changed");
+        if (image) {
+            auto swapped = state.prefixImages;
+            ++swapped.front().second.front();
+            Check(restored.UsesMediaPositions() && snapshot->MatchesPrefix(state.processedTokens, state.prefixImages) &&
+                  !snapshot->MatchesPrefix(state.processedTokens, swapped) &&
+                  !snapshot->MatchesPrefix(state.processedTokens, {}), "tiered image prefix identity lost");
+        } else {
+            restored.indexerHostMirrorTransfers.at(0)->Materialize(keys, positions);
+            Check(keys == raw && positions == pos, "tiered raw QSA checkpoint changed");
+        }
         if (batch == 1) {
             Check(oldIndex.expired() && Qwen4KvMem::HostIndex(blocks), "expanded index still owns its old storage");
             std::weak_ptr<Data> mapped = restored.indexerBlockKeyTensors.at(0);
@@ -1122,7 +1156,8 @@ int main() {
                 Qwen4PrefixCacheTestAccess::TestTieredMtpSlots(device, graphs);
             for (DataType type : {FLOAT16, FP8_E4M3, FP4_E2M1})
                 for (int batch : {1, 2})
-                    Qwen4PrefixCacheTestAccess::TestTieredPrefix(device, type, batch);
+                    for (bool image : {false, true})
+                        Qwen4PrefixCacheTestAccess::TestTieredPrefix(device, type, batch, image);
         }
         if (devices.size() >= 2) Qwen4PrefixCacheTestAccess::TestPeerPressure();
         std::cout << "ALL_PASS\n";

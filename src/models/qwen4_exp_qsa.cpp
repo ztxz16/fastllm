@@ -635,13 +635,16 @@ namespace fastllm {
         auto existingIndex = state.indexerBlockKeyTensors.find(layer);
         const bool paged = existingIndex != state.indexerBlockKeyTensors.end() && existingIndex->second &&
             Qwen4IsPagedIndex(*existingIndex->second);
-        const int axes = paged && state.UsesMediaPositions() ? 3 : 1;
+        // Causal media serving keeps immutable, already rotated groups and
+        // the unfinished T/H/W tail. A scalar host mirror cannot recover them.
+        const bool directIndex = paged || UsesKvMemMediaIndex(state);
+        const int axes = directIndex && state.UsesMediaPositions() ? 3 : 1;
         const bool useDeviceQsa =
             deviceCompatibleMask &&
             query.dataDevice == DataDevice::CUDA &&
             currentRawKeys.dataDevice == DataDevice::CUDA &&
             positionIds.dataDevice == DataDevice::CUDA &&
-            (paged || (!state.hasMultimodalInput && !(previousLength > 0 &&
+            (directIndex || (!state.hasMultimodalInput && !(previousLength > 0 &&
               positionCache.size() == (size_t)previousLength * 3) &&
             !(positionIds.dims.size() == 2 && positionIds.dims[0] == 3)));
         if (useDeviceQsa) {
@@ -652,7 +655,7 @@ namespace fastllm {
             const int cachedBlocks = previousLength / ratio;
 #ifdef USE_CUDA
             std::shared_ptr<QsaHostMirrorTransfer> hostTransfer;
-            if (!paged) {
+            if (!directIndex) {
                 hostTransfer = GetQsaHostMirror(state, layer);
                 hostTransfer->Prepare(rawKeyCache, positionCache,
                     previousLength - oldTailCount, this->indexerHeadDim);
@@ -784,7 +787,7 @@ namespace fastllm {
             // still materialize from the established host representation.
             // Normal CUDA requests never enter this compatibility branch.
             if (!validTailKeys || !validTailPositions || !validBlocks) {
-                AssertInFastLLM(!paged, "Paged QSA lost its device tail or compressed pages.");
+                AssertInFastLLM(!directIndex, "QSA lost its device tail or compressed index.");
                 MaterializeQsaHostHistory(
                     layer, previousLength, state);
                 updateHostBlockCache(previousLength);
@@ -846,6 +849,11 @@ namespace fastllm {
 
             // Prefix snapshots store compact tails. Restore append capacity
             // before either the fused or generic path reuses those tensors.
+            // A recycled TP lane can switch between scalar text and T/H/W
+            // positions. An empty scalar buffer cannot hold a three-axis tail.
+            if (!oldTailCount && tailPositions && !tailPositions->dims.empty() &&
+                tailPositions->dims.size() != (axes == 3 ? 2u : 1u))
+                tailPositions.reset();
             if (tailKeys != nullptr) reserveFirstAxis(*tailKeys, ratio);
             if (tailPositions != nullptr) reserveFirstAxis(*tailPositions, ratio);
 
@@ -980,7 +988,16 @@ namespace fastllm {
             };
 
 #ifdef USE_CUDA
-            if (paged) {
+            if (directIndex) {
+                if (!paged) {
+                    // The same append kernel addresses a flat KVMem index when
+                    // there is no page table. Keep room for padded graph TopK.
+                    const int capacity = std::max(indexTokens, indexerBudget);
+                    if (!blockCache || Qwen4AxisCapacity(*blockCache, 0) < KvMemIndexBlocks(capacity))
+                        blockCache = AllocateKvMemIndex(layer, FastllmCudaGetDevice(), capacity, blockCache);
+                    AssertInFastLLM(keyLength / ratio <= Qwen4AxisCapacity(*blockCache, 0),
+                                    "Qwen4 KVMem media index capacity exceeded.");
+                }
                 auto prepareTail = [&](std::shared_ptr<Data> &tail, const std::vector<int> &capacity) {
                     if (!tail) tail = std::make_shared<Data>(FLOAT32);
                     if (!tail->cudaData) {

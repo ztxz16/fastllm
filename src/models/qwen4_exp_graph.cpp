@@ -627,12 +627,9 @@ namespace fastllm {
                 blockCache->Expansion({blockCapacity, this->indexerHeadDim});
             }
 
-            std::vector<float> &rawKeys = requestState.indexerRawKeys[layer];
-            std::vector<float> &positions = requestState.indexerPositions[layer];
-            std::shared_ptr<QsaHostMirrorTransfer> &hostTransfer =
-                GetQsaHostMirror(requestState, layer);
-            hostTransfer->Prepare(rawKeys, positions, previousLength - oldTailCount,
-                                  this->indexerHeadDim);
+            if (!UsesKvMemMediaIndex(requestState))
+                GetQsaHostMirror(requestState, layer)->Prepare(requestState.indexerRawKeys[layer],
+                    requestState.indexerPositions[layer], previousLength - oldTailCount, this->indexerHeadDim);
         }
 
         if (verificationCapture) {
@@ -1411,7 +1408,8 @@ namespace fastllm {
                 std::shared_ptr<Data> &tailPositions =
                     requestState.indexerTailPositionTensors[layer];
                 std::shared_ptr<Data> &blockCache = requestState.indexerBlockKeyTensors[layer];
-                if (!Qwen4IsPagedIndex(*blockCache) && mtpTargetGraph && newlyCompletedRows > 0) {
+                const bool mirror = !Qwen4IsPagedIndex(*blockCache) && !UsesKvMemMediaIndex(requestState);
+                if (mirror && mtpTargetGraph && newlyCompletedRows > 0) {
                     AssertInFastLLM(verificationCapture != nullptr,
                                     "Qwen4-Exp target graph lost its QSA capture state.");
                     std::shared_ptr<QsaHostMirrorTransfer> &transfer =
@@ -1437,7 +1435,7 @@ namespace fastllm {
                         transfer->Queue(rawKeys, candidatePositions, queuedRows, candidateRows,
                                         this->indexerHeadDim, &mirrorBatch);
                     }
-                } else if (!Qwen4IsPagedIndex(*blockCache) && !mtpTargetGraph && tailCount == 0) {
+                } else if (mirror && !mtpTargetGraph && tailCount == 0) {
                     const int previousRows = keyLength - this->indexerCompressRatio;
                     requestState.indexerHostMirrorTransfers[layer]->Queue(
                         *tailKeys, *tailPositions, previousRows, this->indexerCompressRatio,

@@ -64,6 +64,9 @@ namespace fastllm {
         void ConfigureKvMem(const KvMemConfig &config) override;
         bool SupportsKvMemBatch() const override { return SupportsKvMem() && maxBatch > 1; }
         bool SupportsKvMemPrefixCache() const override { return true; }
+        bool SupportsKvMemVision() const override {
+            return SupportsKvMem() && SupportsDirectQsaIndex() && visionDepth > 0;
+        }
         // KVMem has request-local refill tables, not a shared paged KV pool.
         bool SupportsSharedPagedKVPool() const override { return false; }
         bool DeferHistoryCacheRestore() const override { return kvMemConfig.enabled; }
@@ -484,9 +487,13 @@ namespace fastllm {
 #endif
         int ResidentKvTokens(int requestTokens) const;
         bool BindResidentPages(std::vector<std::pair<Data, Data>> &cache, int device, int resident) const;
-        bool SupportsPagedQsaIndex(int page) const {
-            return indexerCompressRatio == 4 && page % 4 == 0 && indexerKvHeads == 1 &&
+        bool SupportsDirectQsaIndex() const {
+            return indexerCompressRatio == 4 && indexerKvHeads == 1 &&
                    indexerHeadDim == 128 && rotary_dim == 64;
+        }
+        bool SupportsPagedQsaIndex(int page) const { return SupportsDirectQsaIndex() && page % 4 == 0; }
+        bool UsesKvMemMediaIndex(const RequestState &state) const {
+            return kvMemConfig.enabled && state.causalServingCache && state.hasMultimodalInput;
         }
         int64_t KvMemPoolTokens(const KvMemConfig &config) const;
         uint64_t CheckKvMemBudget(const KvMemConfig &config) const;
