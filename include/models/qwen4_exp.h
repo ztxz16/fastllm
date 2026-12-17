@@ -56,6 +56,8 @@ namespace fastllm {
         void SetMoeAtype(DataType type) override;
         void SetNvfp4PrefillMode(Nvfp4PrefillMode mode);
         void Prepare() override;
+        static size_t EstimateVisionWorkspace(int patches, int hidden, int heads, int intermediate,
+            int patchSize, int temporalPatchSize, bool fp32, int ranks, bool primaryRank);
         bool DeferDenseWeight(const std::string &name) const override;
         bool RetainCudaWorkspace() const override;
         ExecutionMode GetExecutionMode() const { return executionMode; }

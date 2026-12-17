@@ -370,6 +370,9 @@ class Geometry:
     gdn_verify_row_bytes: int = 0
     qsa_budget: int = 0
     fp8_projection_savings: int = 0
+    vision_config: dict = field(default_factory=dict)
+    vision_bytes: int = 0
+    vision_shard_bytes: int = 0
     paged_qsa: bool = False
     vocab_size: int = 0
 
@@ -601,6 +604,7 @@ def geometry(metadata, kv_dtype, mtp, dspark=0):
                       score_divisor, width, chunk, streamed_kv, dspark_block)
     if family == "qwen4":
         result.tp_kv_heads = heads
+        result.vision_config = metadata.get("vision_config") or {}
         result.vocab_size = int(config.get("vocab_size", 0))
         result.qsa_budget = qsa_budget
         # Match Qwen4ExpModel::SupportsPagedQsaIndex. Page alignment and
@@ -956,6 +960,40 @@ def _qwen_q8_weight_sizes(tensors, model, args):
     return sizes
 
 
+def _vision_device(args):
+    return getattr(args, "vision_device", None) or os.environ.get("FASTLLM_QWEN4_VISION_DEVICE") or "auto"
+
+
+def _vision_owner(args, mapping):
+    device = _vision_device(args)
+    return int(device[5:]) if device.startswith("cuda:") else next(iter(mapping))
+
+
+def _qwen_vision_budget(args, model, mapping, resident_tp, patches):
+    """Match PrepareVisionRanks. Host experts keep the encoder on the first device."""
+    if not model.vision_bytes:
+        return {}, {}
+    owner = _vision_owner(args, mapping)
+    config = model.vision_config
+    ranks = len(mapping)
+    heads, intermediate = int(config.get("num_heads", 0)), int(config.get("intermediate_size", 0))
+    shard = (resident_tp and ranks > 1 and args.atype == "float16" and _vision_device(args) in ("auto", "cuda")
+             and model.vision_shard_bytes and heads > 0 and intermediate > 0
+             and heads % ranks == 0 and intermediate % ranks == 0)
+    if shard:
+        per_rank = math.ceil(model.vision_shard_bytes / ranks)
+        weights = {d: model.vision_bytes - model.vision_shard_bytes + per_rank for d in mapping}
+    else:
+        ranks = 1
+        weights = {owner: model.vision_bytes}
+    workspace = {}
+    if patches:
+        from .llm import qwen4_vision_workspace_bytes
+        for d in weights:
+            workspace[d] = qwen4_vision_workspace_bytes(config, patches, args.atype == "float32", ranks, d == owner)
+    return weights, workspace
+
+
 def weight_costs(tensors, model, args):
     """Expert bytes by layer, replicated dense upper bounds and host tables."""
     expert = [0] * len(model.kv)
@@ -969,6 +1007,8 @@ def weight_costs(tensors, model, args):
     model.eager_expert_layers = set()
     model.compact_expert_savings.clear()
     model.fp8_projection_savings = 0
+    model.vision_bytes = model.vision_shard_bytes = 0
+    vision = _vision_device(args)
     model.tp_dense_shard_bytes = 0
     qwen_tp_weights = model.family == "qwen4"
     fp8_projections = qwen_tp_weights and getattr(args, "projection_type", None) in ("fp8", "fp8_e4m3")
@@ -1100,16 +1140,15 @@ def weight_costs(tensors, model, args):
                 model.compact_expert_savings[layer] = previous + compact_savings[name]
             expert[layer] += size
         elif model.family == "qwen4" and name.startswith("model.visual."):
-            # Qwen's text warmup leaves the visual tower on the host. The
-            # constrained hybrid policy also executes later media requests
-            # there; an explicit GPU vision choice keeps its reservation.
+            # Text warmup leaves the tower on the host until the first media request.
             host += size
-            vision = getattr(args, "vision_device", None)
-            if vision is None:
-                vision = os.environ.get("FASTLLM_QWEN4_VISION_DEVICE", "auto")
-            # KVMem is text-only. The vision tower stays on the host.
-            if vision != "cpu" and not getattr(args, "kvmem", None):
+            if vision != "cpu":
                 common += size
+                model.vision_bytes += size
+                if (name.startswith("model.visual.blocks.") and tensor.kind in ("F16", "BF16", "F32")
+                        and name.endswith((".attn.qkv.weight", ".attn.proj.weight",
+                                           ".mlp.linear_fc1.weight", ".mlp.linear_fc2.weight"))):
+                    model.vision_shard_bytes += size
         elif model.family == "deepseek_v41" and name in ("head.weight", "head.scale", "norm.weight"):
             # PP samples on its final stage. TP retains the conservative
             # replicated bound, as it does for other decoder projections.
@@ -1774,6 +1813,13 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
     resident_shortfall = None
     gguf_mmq = all(gpu[d].get("capability", 0) >= 75 for d in mapping)
     decode_rows = batch * max(speculative + 1, model.dspark_block_size)
+    patches = 0
+    if getattr(args, "multimodal", False) and model.vision_bytes:
+        from .util import vision_patch_limit
+        patches = vision_patch_limit(args)
+    # Replace the replicated weight estimate with the actual encoder placement.
+    common -= model.vision_bytes
+    vision_budgets = {}
     for chunk in chunks:
         if streaming:
             host_kv = kv_host_bytes + mirror_bytes + prefix_bytes
@@ -1845,7 +1891,20 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
             for kind, devices in standard_graph.items():
                 for d, size in devices.items():
                     runtime[kind][d] += size
+            if qwen_resident_tp not in vision_budgets:
+                weights, scratch = _qwen_vision_budget(args, model, mapping, qwen_resident_tp, patches)
+                for d in weights.keys() - mapping.keys():
+                    if d not in gpu:
+                        raise ValueError(f"Vision device cuda:{d} is not visible")
+                    required = weights[d] + scratch.get(d, 0)
+                    budget = gpu_budget(gpu[d], ratio, gpu_memory_limit)
+                    if required > budget:
+                        raise ValueError(f"Vision device cuda:{d} needs {required / MiB:.1f} MiB, "
+                                         f"budget {budget / MiB:.1f} MiB")
+                vision_budgets[qwen_resident_tp] = weights, scratch
+            vision_weights, vision_workspace = vision_budgets[qwen_resident_tp]
             used = {d: common + workspace + transport + guard +
+                    vision_weights.get(d, 0) + vision_workspace.get(d, 0) +
                     sum(values[d] for key, values in runtime.items() if key != "host_graphs") for d in mapping}
             sampling = 0
             if explicit_kvmem and native_mtp_tp and batch > 1 and not model.dflash:
@@ -2134,12 +2193,21 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
             if full_draft:
                 candidate["draft_gpu_resident"] = True
                 candidate["draft_gpu_reserved_bytes"] = draft_reserve
+            if vision_weights:
+                candidate["vision_weight_bytes_per_device"] = vision_weights
+            if vision_workspace:
+                candidate["vision_workspace_bytes_per_device"] = vision_workspace
             # Opt in only auto-sized host-backed caches. The backend can use
             # measured startup slack and temporarily borrow unused KV pages.
             if (cache_auto and args.moe_device in ("numa", "cpu")
                     and host_experts and cuda_cache > 0):
                 candidate["moe_cuda_cache_growth_reserve"] = {
                     d: gpu[d]["free"] - gpu_limit[d] for d in mapping if cache[d] > 0}
+                # Preloaded towers are already reflected in measured free memory.
+                if not patches:
+                    reserve = candidate["moe_cuda_cache_growth_reserve"]
+                    for d in reserve:
+                        reserve[d] += vision_weights.get(d, 0)
             if independent and host_experts:
                 candidate["moe_cuda_cache_per_device"] = cache
             if paged_tp_kv is not None or model.family == "deepseek_v41":
@@ -2201,12 +2269,12 @@ def validate_options(args, model=None, *, explicit_kvmem=False):
             mode not in ("auto", "hybrid") and not (model and model.dflash and mode == "gpu")):
         raise ValueError("Hybrid auto requires CUDA + --moe_device cpu/numa/disk in auto/hybrid execution mode")
     if ((args.kvmem and not explicit_kvmem) or args.kv_cache_limit not in ("", "auto") or
-            args.custom or args.lora or args.multimodal or args.rope_scaling or
+            args.custom or args.lora or args.rope_scaling or
             (getattr(args, "speculative_algorithm", "") not in ("", "off", "mtp", "dspark") and
              not (getattr(args, "speculative_algorithm", "") == "dflash" and model and model.dflash)) or
             (getattr(args, "speculative_algorithm", "") == "dspark" and
              (args.dspark <= 0 or (getattr(args, "speculative_draft_model_path", "") and not str(args.speculative_draft_model_path).lower().endswith(".gguf"))))):
-        raise ValueError("Hybrid auto does not yet budget KVMem, custom KV limits, weight overrides, adapters, vision or external speculative algorithms; use explicit parameters")
+        raise ValueError("Hybrid auto does not yet budget KVMem, custom KV limits, weight overrides, adapters or external speculative algorithms; use explicit parameters")
     if any(k.startswith("FASTLLM_MOE_CUDA_CACHE_BYTES_") for k in os.environ):
         raise ValueError("Hybrid auto cannot combine with per-device cache environment overrides; use explicit cache parameters")
 
@@ -2281,6 +2349,8 @@ def model_inputs(args):
 def prepare(args, metadata, tensors, model, mode, mapping, *, costs=None):
     """Validate backend capabilities and normalize budgets without mutating args."""
     from .util import _memory_size_bytes
+    if args.multimodal and (model.family != "qwen4" or not model.vision_config):
+        raise ValueError("--auto --multimodal requires a Qwen4 checkpoint with a vision configuration")
     planning_args = copy.copy(args)
     if args.moe_device == "cpu" and not hasattr(args, "_host_moe_shared"):
         from .env import env
@@ -2331,6 +2401,10 @@ def resolve(args, query_gpu):
     metadata, tensors, model = model_inputs(args)
     planning_args, costs, notes = prepare(args, metadata, tensors, model, mode, mapping)
     gpu = {d: query_gpu(d) for d in mapping}
+    if model.vision_bytes:
+        owner = _vision_owner(planning_args, mapping)
+        if owner not in gpu:
+            gpu[owner] = query_gpu(owner)
     result = plan(planning_args, model, costs, mode, mapping, gpu, host_memory())
     if notes:
         result["notes"] = notes

@@ -819,6 +819,19 @@ def get_cuda_memory_info(device: int):
         raise RuntimeError("Cannot measure memory on CUDA device %d" % device)
     return {"free": int(values[0]), "total": int(values[1])}
 
+def qwen4_vision_workspace_bytes(config, patches, fp32, ranks, primary):
+    query = getattr(fastllm_lib, "qwen4_vision_workspace_bytes", None)
+    if query is None:
+        raise RuntimeError("Qwen4 vision planning requires a matching native library")
+    query.argtypes = [ctypes.c_int] * 6 + [ctypes.c_bool, ctypes.c_int, ctypes.c_bool]
+    query.restype = ctypes.c_uint64
+    size = query(patches, int(config.get("hidden_size", 0)), int(config.get("num_heads", 0)),
+                 int(config.get("intermediate_size", 0)), int(config.get("patch_size", 16)),
+                 int(config.get("temporal_patch_size", 2)), fp32, ranks, primary)
+    if not size:
+        raise ValueError("Invalid Qwen4 vision dimensions or patch budget")
+    return size
+
 def cuda_supports_compact_nvfp4_moe(device: int):
     query = getattr(fastllm_lib, "cuda_supports_compact_nvfp4_moe", None)
     if query is None:

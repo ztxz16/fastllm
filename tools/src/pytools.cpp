@@ -201,6 +201,12 @@ extern "C" {
 #endif
     }
 
+    DLL_EXPORT uint64_t qwen4_vision_workspace_bytes(int patches, int hidden, int heads, int intermediate,
+            int patchSize, int temporalPatchSize, bool fp32, int ranks, bool primaryRank) {
+        return fastllm::Qwen4ExpModel::EstimateVisionWorkspace(patches, hidden, heads, intermediate,
+            patchSize, temporalPatchSize, fp32, ranks, primaryRank);
+    }
+
     DLL_EXPORT bool cuda_supports_compact_nvfp4_moe(int device) {
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         return FastllmCudaNVFP4E4M3GroupedMoeSupported(device);

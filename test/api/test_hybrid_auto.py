@@ -796,9 +796,56 @@ class HybridAutoTest(unittest.TestCase):
                     e, dense, common, host, _, _ = auto.weight_costs(tensors, g, args(vision_device=device))
                     cpu = (device or environment.get("FASTLLM_QWEN4_VISION_DEVICE")) == "cpu"
                     self.assertEqual(common, 0 if cpu else 416)
+                    self.assertEqual(g.vision_bytes, common)
                     self.assertEqual(host, 416)
                     self.assertEqual(sum(e), 64)
                     self.assertEqual(sum(dense), 0)
+                    tiered = auto.weight_costs(tensors, g, args(vision_device=device, kvmem=4096))
+                    self.assertEqual(tiered[2], common)
+                    self.assertEqual(g.vision_bytes, tiered[2])
+                    self.assertEqual(tiered[3], 416)
+
+    def test_lazy_vision_budget_survives_cache_growth(self):
+        g, costs, gpu, ram = fixture()
+        g.family, g.experts, g.vision_bytes = "qwen4", 256, 512 * MiB
+        costs = (*costs[:2], costs[2] + g.vision_bytes, *costs[3:])
+        for device, owner in (("cuda:1", 1), ("auto", 0)):
+            a = args(moe_device_layers=-1, moe_cuda_cache="auto", vision_device=device, gpu_mem_ratio=.875)
+            p = auto.plan(a, g, costs, "tp", {0: 1, 1: 1}, gpu, ram, per_device_cache=True)
+            reserve = p["moe_cuda_cache_growth_reserve"]
+            for rank in (0, 1):
+                self.assertEqual(reserve[rank], gpu[rank]["free"] // 8 +
+                                 (g.vision_bytes if rank == owner else 0))
+
+    def test_dedicated_vision_gpu_has_its_own_budget(self):
+        g, costs, gpu, ram = fixture()
+        g.family, g.experts, g.vision_bytes = "qwen4", 256, 512 * MiB
+        costs = (*costs[:2], costs[2] + g.vision_bytes, *costs[3:])
+        a = args(vision_device="cuda:1", multimodal=True, gpu_mem_ratio=.875)
+        native = types.SimpleNamespace(qwen4_vision_workspace_bytes=MagicMock(return_value=GiB))
+        with patch.dict(sys.modules, {"fastllm_pytools.llm": native}), \
+                patch("fastllm_pytools.util.vision_patch_limit", return_value=65536):
+            p = auto.plan(a, g, costs, "pp", {0: 1}, gpu, ram)
+            self.assertEqual(p["vision_weight_bytes_per_device"], {1: 512 * MiB})
+            self.assertEqual(p["vision_workspace_bytes_per_device"], {1: GiB})
+            gpu[1]["free"] = GiB
+            with self.assertRaisesRegex(ValueError, "Vision device cuda:1 needs"):
+                auto.plan(a, g, costs, "pp", {0: 1}, gpu, ram)
+            del gpu[1]
+            with self.assertRaisesRegex(ValueError, "cuda:1 is not visible"):
+                auto.plan(a, g, costs, "pp", {0: 1}, gpu, ram)
+
+    def test_vision_budget_respects_rank_ownership(self):
+        g, _, _, _ = fixture()
+        g.vision_config = {"num_heads": 16, "intermediate_size": 4304}
+        g.vision_bytes, g.vision_shard_bytes = 850 * MiB, 780 * MiB
+        mapping = {1: 1, 0: 1}
+        a = args(atype="float16", vision_device="auto")
+        self.assertEqual(auto._qwen_vision_budget(a, g, mapping, True, 0),
+                         ({1: 460 * MiB, 0: 460 * MiB}, {}))
+        self.assertEqual(auto._qwen_vision_budget(a, g, mapping, False, 0), ({1: 850 * MiB}, {}))
+        a.vision_device = "cuda:0"
+        self.assertEqual(auto._qwen_vision_budget(a, g, mapping, True, 0), ({0: 850 * MiB}, {}))
 
     def test_hf_integer_auxiliary_buffers_are_not_packed_weights(self):
         g, _, _, _ = fixture()

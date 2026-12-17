@@ -4393,19 +4393,29 @@ namespace fastllm {
     }
 
     size_t Qwen4ExpModel::VisionWorkspaceBytes(int patches, bool primaryRank) const {
-        constexpr size_t slab = 16ULL << 20;
-        const size_t rows = patches;
-        const size_t element = dataType == FLOAT32 ? 4 : 2;
-        const size_t hidden = rows * visionHiddenSize * element;
-        size_t ranks = 1;
+        int ranks = 1;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
         if (threadTpState && !threadTpState->visionRanks.empty()) ranks = threadTpState->devices.size();
 #endif
+        return EstimateVisionWorkspace(patches, visionHiddenSize, visionNumHeads, visionIntermediateSize,
+            visionPatchSize, visionTemporalPatchSize, dataType == FLOAT32, ranks, primaryRank);
+    }
+
+    size_t Qwen4ExpModel::EstimateVisionWorkspace(int patches, int visionHiddenSize, int visionNumHeads,
+            int visionIntermediateSize, int visionPatchSize, int visionTemporalPatchSize, bool fp32,
+            int ranks, bool primaryRank) {
+        if (patches <= 0 || visionHiddenSize <= 0 || visionNumHeads <= 0 || visionIntermediateSize <= 0 ||
+            visionPatchSize <= 0 || visionTemporalPatchSize <= 0 || ranks <= 0 ||
+            visionHiddenSize % visionNumHeads || visionNumHeads % ranks || visionIntermediateSize % ranks) return 0;
+        constexpr size_t slab = 16ULL << 20;
+        const size_t rows = patches;
+        const size_t element = fp32 ? 4 : 2;
+        const size_t hidden = rows * visionHiddenSize * element;
         // The residual and reduced FP32 projection stay full-width. Packed QKV,
         // padded attention tiles and MLP activations follow the local shard.
         size_t attnHidden = ranks == 1 ? 12 * hidden : 4 * hidden + 10 * hidden / ranks;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-        if (ranks > 1 && dataType == FLOAT16 && visionHeadDim == 72) {
+        if (ranks > 1 && !fp32 && visionHiddenSize / visionNumHeads == 72) {
             const size_t localHeads = visionNumHeads / ranks;
             const size_t staged = std::min(rows * localHeads,
                     std::max<size_t>(rows, FastllmVisionAttentionHeadRows));

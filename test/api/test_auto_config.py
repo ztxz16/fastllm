@@ -2032,8 +2032,7 @@ class NativeQwenMtpEmbeddingTest(unittest.TestCase):
         model = SimpleNamespace(family="qwen4", layers=48, hidden=2560, intermediate=640, experts=512, topk=10)
         tensors = [memory.Tensor("model.visual.blocks.0.attn.qkv.weight", (24,8),384,"F16")]
         hardware = {0: {"capability":75}}
-        self.assertEqual(auto._qwen_hybrid_defaults(args,model,tensors,hardware,True)["FASTLLM_QWEN4_VISION_DEVICE"], "cpu")
-        for device in ("auto", "cpu", "cuda", "cuda:0"):
+        for device in (None, "auto", "cpu", "cuda", "cuda:0"):
             args.vision_device = device
             self.assertNotIn("FASTLLM_QWEN4_VISION_DEVICE", auto._qwen_hybrid_defaults(args,model,tensors,hardware,True))
         args.vision_device = None

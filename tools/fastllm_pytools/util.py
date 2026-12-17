@@ -674,6 +674,10 @@ def apply_multimodal_warmup_env(args, supports_vision_workspace):
         return
     if not supports_vision_workspace:
         raise ValueError("--multimodal startup preallocation requires a supported Qwen3.5/Qwen3.8/Qwen4 vision model")
+    os.environ["FASTLLM_QWEN35_MM_MAX_PATCHES"] = str(vision_patch_limit(args))
+
+
+def vision_patch_limit(args):
     try:
         from .qwen35_multimodal_native import get_qwen35_multimodal_config
     except ImportError:
@@ -694,8 +698,7 @@ def apply_multimodal_warmup_env(args, supports_vision_workspace):
     if not getattr(args, "no_video", False):
         # Short clips are padded after resizing and can consume the full video pixel budget.
         max_pixels = max(max_pixels, config["video_max_pixels"])
-    max_patches = max((max_pixels + patch_area - 1) // patch_area, config["merge_size"] ** 2)
-    os.environ["FASTLLM_QWEN35_MM_MAX_PATCHES"] = str(max_patches)
+    return max((max_pixels + patch_area - 1) // patch_area, config["merge_size"] ** 2)
 
 
 def _vision_device(value):
