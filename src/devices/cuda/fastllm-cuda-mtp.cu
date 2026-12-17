@@ -1511,11 +1511,6 @@ struct VerifierState {
         }
         return true;
     }
-    bool PrepareDense() {
-        if (!distribution) distribution = FastllmCudaMtpCreateTargetDistribution(
-            shape.batch * (shape.drafts + 1), shape.vocab);
-        return distribution != nullptr;
-    }
     bool PrepareFast() {
         const int rows = shape.drafts + 1;
         const int tiles = (shape.vocab + FastVerifyTileSize - 1) / FastVerifyTileSize;
@@ -1529,11 +1524,7 @@ struct VerifierState {
     bool Prepare(const FastllmMtpProposalView *views, bool wantFast) {
         const int blocks = (shape.vocab + Tile - 1) / Tile;
         const size_t descriptorBytes = size_t(shape.batch) * sizeof(*views);
-        if (wantFast) {
-            if (!PrepareFast()) return false;
-        } else {
-            if (!PrepareDense()) return false;
-        }
+        if (wantFast && !PrepareFast()) return false;
         if (!ws.Prepare(size_t(shape.batch) * blocks,
                 size_t(shape.batch) * (shape.drafts + 2))) return false;
         if (!done && cudaEventCreateWithFlags(&done, cudaEventDisableTiming) != cudaSuccess) return false;
@@ -1605,6 +1596,21 @@ struct VerifierPlan {
     std::map<VerifierShape, std::unique_ptr<VerifierState>> shapes;
     VerifierState *active = nullptr;
     uint64_t peak = 0, clock = 0;
+    bool PrepareDense(VerifierState &state) {
+        if (state.distribution) return true;
+        // Only one shape in a plan can be in flight. Share its largest
+        // same-device scratch, keeping all graph pointers stable on eviction.
+        const auto &shape = state.shape;
+        const VerifierState *largest = nullptr;
+        for (const auto &entry : shapes) {
+            const auto *other = entry.second.get();
+            if (other && other->distribution && other->shape.device == shape.device &&
+                (!largest || other->shape.Weight() > largest->shape.Weight())) largest = other;
+        }
+        state.distribution = FastllmCudaMtpCreateGraphDistribution(shape.batch * (shape.drafts + 1),
+            shape.vocab, largest ? largest->distribution : nullptr);
+        return state.distribution != nullptr;
+    }
     void Trim(const VerifierShape &incoming) {
         peak = std::max(peak, incoming.Weight());
         uint64_t retained = incoming.Weight();
@@ -1674,7 +1680,7 @@ static bool MtpVerifierEnqueue(void *opaque, float *logits,
         }
     } else {
         bool distChanged = false;
-        if (!FastllmCudaMtpPrepareTargetDistribution(
+        if (!plan.PrepareDense(state) || !FastllmCudaMtpPrepareTargetDistribution(
                 state.distribution, temperatures, topKs, topPs, &distChanged)) return fail();
         changed |= distChanged;
     }
@@ -1730,7 +1736,7 @@ bool FastllmCudaMtpVerifierResolve(void *opaque, int *output, int *accepted) {
     const int batch = state.shape.batch, drafts = state.shape.drafts;
     if (completed == cudaSuccess && state.useFastTopK && state.ws.hostResults[drafts + 1] == -2) {
         bool distChanged = false;
-        const bool ok = state.PrepareDense() &&
+        const bool ok = plan.PrepareDense(state) &&
             FastllmCudaMtpPrepareTargetDistribution(state.distribution,
                 state.savedTemps.data(), state.savedTopKs.data(), state.savedTopPs.data(), &distChanged) &&
             state.RunDense(state.boundLogits) &&

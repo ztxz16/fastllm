@@ -6528,6 +6528,10 @@ static void *FastllmCudaMallocImpl(
     const bool graphRequest = capturePoolOnly || fastllmCudaGraphWorkspaceReserving;
     const bool sharingScratch = fastllmCudaGraphScratchGroup && graphRequest;
     const bool useAnyFittingPooledBuffer = capturePoolOnly || sharingScratch || frozen;
+    // Preflight can still allocate a matching block. Pinning an oversized
+    // eager block here can strand the next prefill's entire working set.
+    // Captures and frozen pools must retain the unrestricted fallback.
+    const bool sizingGraph = sharingScratch && !capturePoolOnly && !frozen;
     const bool large = size > 1024 * 1024;
     auto &bigBuffers = *view.bigBuffers;
     auto &smallBuffers = *view.smallBuffers;
@@ -6550,7 +6554,8 @@ retryPoolAllocation:
                     bigBuffers[i], captureIdentity.valid) &&
                 FastllmCudaGraphPoolPointerReusableLocked(
                     bigBuffers[i].data, captureIdentity) &&
-                FastllmCudaCanReusePooledBigBuffer(bigBuffers[i].size, size)) {
+                FastllmCudaCanReusePooledBigBuffer(bigBuffers[i].size, size) &&
+                (!sizingGraph || bigBuffers[i].graphPins || bigBuffers[i].size - size <= size / 2)) {
                 // Prefer a reusable block already pinned by this graph family.
                 // A closer-fitting eager block would stay pinned at every new shape.
                 const bool pinned = sharingScratch && bigBuffers[i].graphPins;
@@ -6611,6 +6616,7 @@ retryPoolAllocation:
                 FastllmCudaBufferReadyForReuseLocked(
                     bigBuffers[i], captureIdentity.valid) &&
                 bigBuffers[i].size >= size &&
+                (!sizingGraph || bigBuffers[i].graphPins) &&
                 FastllmCudaGraphPoolPointerReusableLocked(
                     bigBuffers[i].data, captureIdentity)) {
                 if (selId == -1 || bigBuffers[selId].size > bigBuffers[i].size) {
@@ -22857,8 +22863,12 @@ struct FastllmMtpSamplingWorkspace {
             need += FastllmCudaAlignBytes(bytes, 256);
             return offset;
         };
-        size_t ao = reserve((size_t)rows * vocab * sizeof(float));
-        size_t bo = reserve((size_t)rows * vocab * sizeof(float));
+        const size_t ao = reserve((size_t)rows * vocab * sizeof(float));
+        const size_t bo = reserve((size_t)rows * vocab * sizeof(float));
+        // Serialized graph shapes may reuse the two full-vocabulary planes.
+        // Their parameter uploads are cached independently across replays.
+        const size_t planeBytes = need;
+        if (resident) need = 0;
         // Keep scalar sampling parameters contiguous for a single host upload.
         size_t to = reserve(rows * (2 * sizeof(float) + sizeof(int)));
         size_t ko = to + rows * sizeof(float), po = ko + rows * sizeof(int);
@@ -22886,18 +22896,19 @@ struct FastllmMtpSamplingWorkspace {
         size_t tp = compactTopP ? reserve(rows * sizeof(FastllmMtpTopPState)) : 0;
         size_t tc = compactTopP ? reserve(rows * sizeof(float2)) : 0;
         size_t bytes = 0;
-        if (reuse && reuse->graphBytes >= need) {
-            graphStorage = reuse->graphStorage;
-            scratch = graphStorage.get();
-            bytes = graphBytes = reuse->graphBytes;
-        } else if (dedicated || resident) {
-            if (cudaMalloc(&scratch, need) == cudaSuccess) {
-                bytes = need;
-                if (resident) {
-                    graphStorage.reset(scratch, [](uint8_t *p) { FastllmCudaCheckedFree(p); });
-                    graphBytes = bytes;
-                }
+        if (resident) {
+            if (reuse && reuse->graphBytes >= planeBytes) {
+                graphStorage = reuse->graphStorage;
+                graphBytes = reuse->graphBytes;
+            } else {
+                uint8_t *planes = nullptr;
+                if (cudaMalloc(&planes, planeBytes) != cudaSuccess) return;
+                graphStorage.reset(planes, [](uint8_t *p) { FastllmCudaCheckedFree(p); });
+                graphBytes = planeBytes;
             }
+        }
+        if (dedicated || resident) {
+            if (cudaMalloc(&scratch, need) == cudaSuccess) bytes = need;
         } else {
             scratch = (uint8_t*)FastllmBorrowDequantScratch(need, &bytes, &own);
         }
@@ -22906,7 +22917,8 @@ struct FastllmMtpSamplingWorkspace {
             scratch = nullptr;
             return;
         }
-        a = bufferA = (float*)(scratch + ao); bufferB = (float*)(scratch + bo);
+        auto *planes = resident ? graphStorage.get() : scratch;
+        a = bufferA = (float*)(planes + ao); bufferB = (float*)(planes + bo);
         seed = dedicated ? (uint64_t*)(scratch + so) : nullptr;
         temperatures = (float*)(scratch + to); topKs = (int*)(scratch + ko);
         topPs = (float*)(scratch + po); output = (int*)(scratch + oo);
@@ -22920,8 +22932,8 @@ struct FastllmMtpSamplingWorkspace {
         }
     }
     ~FastllmMtpSamplingWorkspace() {
-        if (dedicated) FastllmCudaCheckedFree(scratch);
-        else if (!resident) FastllmReleaseDequantScratch(scratch, own);
+        if (dedicated || resident) FastllmCudaCheckedFree(scratch);
+        else FastllmReleaseDequantScratch(scratch, own);
         if (pinnedParameters) cudaFreeHost(pinnedParameters);
     }
     bool ReserveParameterUpload() {

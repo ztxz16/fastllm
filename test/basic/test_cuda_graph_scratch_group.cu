@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 #include <cstdio>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 static void Check(cudaError_t e) {
@@ -46,7 +47,14 @@ static void Run(size_t bytes) {
         Require(FastllmCudaGraphMemoryPoolEnd(g.pins),"pool end");
         Require(FastllmCudaGraphInstantiate(g.graph,&g.exec),"instantiate");
     };
+    void *prefill = nullptr;
+    if (bytes > (2U << 20)) {
+        prefill = FastllmCudaMalloc(4 * bytes);
+        Require(prefill, "prefill scratch allocation");
+        FastllmCudaFree(prefill);
+    }
     capture(a,&group,bytes,11);
+    Require(a.scratch != prefill, "graph preflight pinned oversized prefill storage");
     const size_t secondBytes = bytes > (2U << 20) ? bytes / 2 : bytes;
     if (secondBytes < bytes) {
         void *closerFit = FastllmCudaMalloc(secondBytes);
@@ -71,7 +79,8 @@ static void Run(size_t bytes) {
     for(int round=0;round<32;++round) {
         for(int i=0;i<256;++i)in[i]=i-round;
         Check(cudaMemcpy(input,in.data(),256*sizeof(int),cudaMemcpyHostToDevice));
-        for(auto item:{std::pair<Graph*,int>{&a,11},{&b,23},{&other,41},{&persistent,61}}) {
+        const std::pair<Graph*,int> replays[] = {{&a,11},{&b,23},{&other,41},{&persistent,61}};
+        for(auto item : replays) {
             Require(FastllmCudaGraphLaunch(item.first->exec),"replay");
             Check(cudaStreamSynchronize(cudaStreamPerThread));
             Check(cudaMemcpy(out.data(),output,256*sizeof(int),cudaMemcpyDeviceToHost));

@@ -304,6 +304,35 @@ void DrainShapeCache() {
     std::puts("verifier cache: geometric/odd maximum and repeated drain preserve hot graphs: PASS");
 }
 
+void AlternatingVerifierWidths() {
+    constexpr int batch = 2, maximum = 7, vocab = 257, rows = batch * (maximum + 1);
+    std::vector<float> logits(rows * vocab, -INFINITY), probabilities(batch * maximum * vocab);
+    for (int i = 0; i < rows; ++i) {
+        logits[i * vocab] = 1;
+        logits[i * vocab + 1] = 0;
+    }
+    for (int i = 0; i < batch * maximum; ++i) probabilities[i * vocab] = 1;
+    Buffer<float> p(logits), q(probabilities);
+    Buffer<int> ids(std::vector<int>(batch * maximum, 0));
+    FastllmMtpProposalView proposals[batch];
+    for (int b = 0; b < batch; ++b)
+        proposals[b] = {q.p + b * maximum * vocab, nullptr, ids.p + b * maximum};
+    std::unique_ptr<void, decltype(&FastllmCudaMtpDestroyVerifier)> plan(
+        FastllmCudaMtpCreateVerifier(), FastllmCudaMtpDestroyVerifier);
+    for (int drafts : {maximum, 2, maximum, 2, maximum}) {
+        // Both configurations force token 0, but mixing their cached parameters
+        // leaves two candidates. Replay the original shape after each switch.
+        const bool wide = drafts == maximum;
+        std::vector<float> temps(rows, wide ? 1.f : .5f), ps(rows, wide ? 1.f : .5f);
+        std::vector<int> ks(rows, wide ? 1 : vocab), output(rows), accepted(batch);
+        Require(FastllmCudaMtpVerifierEnqueueProbabilities(plan.get(), p.p, proposals,
+            temps.data(), ks.data(), ps.data(), batch, drafts, vocab, true), "alternating verifier enqueue");
+        Require(FastllmCudaMtpVerifierResolve(plan.get(), output.data(), accepted.data()), "alternating verifier resolve");
+        for (int n : accepted) Require(n == drafts, "stale verifier sampling parameters");
+        for (int i = 0; i < batch * (drafts + 1); ++i) Require(output[i] == 0, "wrong verifier token");
+    }
+}
+
 void ProbabilityPrefixes() {
     const int vocab=257, guard=7;
     std::unique_ptr<void,decltype(&FastllmCudaMtpDestroyVerifier)> plan(
@@ -424,6 +453,7 @@ int main() {
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) return 77;
     try {
         Check(cudaSetDevice(0)); ProposalCase();
+        AlternatingVerifierWidths();
         ChainCase("p=q", {.6f,.3f,.1f}, {.6f,.3f,.1f});
         ChainCase("loop exit", {.6f,.3f,.1f}, {.95f,.04f,.01f});
         ChainCase("different support", {.1f,.2f,.7f}, {.6f,.3f,.1f});
