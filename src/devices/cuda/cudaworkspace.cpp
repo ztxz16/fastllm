@@ -84,6 +84,12 @@ CudaPrefillReservationScope::CudaPrefillReservationScope(const std::shared_ptr<C
     : previous(std::exchange(prefillReservation, workspace)) {}
 CudaPrefillReservationScope::~CudaPrefillReservationScope() { prefillReservation = previous; }
 
+std::shared_ptr<CudaWorkspace> CudaPrefillReservationScope::ForWorker(int device) {
+    if (!prefillReservation || !*prefillReservation) return {};
+    const auto &workspace = *prefillReservation;
+    return workspace->Device() == device && workspace->Borrowed() ? workspace : nullptr;
+}
+
 void *TryAllocatePrefillTemporary(int device, size_t bytes) {
     if (!prefillReservation || !*prefillReservation || (*prefillReservation)->Device() != device)
         return nullptr;

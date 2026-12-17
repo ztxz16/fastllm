@@ -16,6 +16,8 @@ class CudaPrefillReservationScope {
 public:
     explicit CudaPrefillReservationScope(const std::shared_ptr<CudaWorkspace> *workspace);
     ~CudaPrefillReservationScope();
+    // Pass only stream-ordered storage to workers on the same GPU.
+    static std::shared_ptr<CudaWorkspace> ForWorker(int device);
     CudaPrefillReservationScope(const CudaPrefillReservationScope &) = delete;
     CudaPrefillReservationScope &operator=(const CudaPrefillReservationScope &) = delete;
 private:

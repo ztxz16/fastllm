@@ -6525,13 +6525,24 @@ static void *FastllmCudaMallocImpl(
         return nullptr;
     }
     const bool frozen = FastllmCudaPoolFrozen(id);
-    const bool sharingScratch = fastllmCudaGraphScratchGroup &&
-        (capturePoolOnly || fastllmCudaGraphWorkspaceReserving);
+    const bool graphRequest = capturePoolOnly || fastllmCudaGraphWorkspaceReserving;
+    const bool sharingScratch = fastllmCudaGraphScratchGroup && graphRequest;
     const bool useAnyFittingPooledBuffer = capturePoolOnly || sharingScratch || frozen;
+    const bool large = size > 1024 * 1024;
+    auto &bigBuffers = *view.bigBuffers;
+    auto &smallBuffers = *view.smallBuffers;
     std::lock_guard<std::mutex> lock(*view.lock);
+    auto useBigBlock = [&](int index) {
+        auto &buffer = bigBuffers[index];
+        buffer.busy = true;
+        FastllmCudaGraphPoolAfterAllocLocked(buffer.data, captureIdentity);
+#ifdef CUDA_MEM_DEBUG
+        CudaMemDebugRecord(buffer.data, size);
+#endif
+        return allocationSucceeded(buffer.data);
+    };
 retryPoolAllocation:
-    if (size > 1024 * 1024) {
-        auto &bigBuffers = *view.bigBuffers;
+    if (large) {
         int selId = -1;
         for (int i = 0; i < bigBuffers.size(); i++) {
             if (!bigBuffers[i].busy && FastllmCudaGraphScratchReusable(bigBuffers[i]) &&
@@ -6552,127 +6563,48 @@ retryPoolAllocation:
         // During Volta prefill, a smaller GDN temporary can otherwise occupy
         // the only block large enough for the next expert projection until
         // its release event completes. Try the stream-ordered arena first.
-        const bool eager = !useAnyFittingPooledBuffer && !fastllmCudaGraphWorkspaceReserving &&
-                           !FastllmCudaGraphMemoryPoolActive();
-        if (selId >= 0 && eager && size <= bigBuffers[selId].size / 2 &&
-            FastllmCudaRuntimeArch() == 70) {
+        if (selId >= 0 && !frozen && !graphRequest && size <= bigBuffers[selId].size / 2 &&
+            !FastllmCudaGraphMemoryPoolActive() && FastllmCudaRuntimeArch() == 70) {
             if (void *slice = fastllm::TryAllocatePrefillTemporary(id, size)) return allocationSucceeded(slice);
         }
-        if (selId != -1) {
-            bigBuffers[selId].busy = true;
-            FastllmCudaGraphPoolAfterAllocLocked(
-                bigBuffers[selId].data, captureIdentity);
-#ifdef CUDA_MEM_DEBUG
-            CudaMemDebugRecord(bigBuffers[selId].data, size);
-#endif
-            return allocationSucceeded(bigBuffers[selId].data);
-        }
-        if (useAnyFittingPooledBuffer) {
-            for (int i = 0; i < bigBuffers.size(); i++) {
-                if (!bigBuffers[i].busy && FastllmCudaGraphScratchReusable(bigBuffers[i]) &&
-                    FastllmCudaBufferReadyForReuseLocked(
-                        bigBuffers[i], captureIdentity.valid) &&
-                    bigBuffers[i].size >= size &&
-                    FastllmCudaGraphPoolPointerReusableLocked(
-                        bigBuffers[i].data, captureIdentity)) {
-                    if (selId == -1 || bigBuffers[selId].size > bigBuffers[i].size) {
-                        selId = i;
-                    }
+        if (selId != -1) return useBigBlock(selId);
+    } else {
+        int selectedSmall = -1;
+        for (int i = fastllmCudaGraphScratchGroup ? 0 : *view.minId; i < smallBuffers.size(); i++) {
+            if (smallBuffers[i].size >= size && !smallBuffers[i].busy &&
+                FastllmCudaGraphScratchReusable(smallBuffers[i]) &&
+                FastllmCudaBufferReadyForReuseLocked(
+                    smallBuffers[i], captureIdentity.valid) &&
+                FastllmCudaGraphPoolPointerReusableLocked(
+                    smallBuffers[i].data, captureIdentity)) {
+                if (selectedSmall < 0 || smallBuffers[i].size < smallBuffers[selectedSmall].size) {
+                    selectedSmall = i;
                 }
+                // Preflight and capture need the same best fit. Keep first fit for eager requests.
+                if (!graphRequest || smallBuffers[i].size == size) break;
             }
-            if (selId != -1) {
-                bigBuffers[selId].busy = true;
-                FastllmCudaGraphPoolAfterAllocLocked(
-                    bigBuffers[selId].data, captureIdentity);
+        }
+        if (selectedSmall >= 0) {
+            auto &buffer = smallBuffers[selectedSmall];
+            buffer.busy = true;
+            FastllmCudaGraphPoolAfterAllocLocked(buffer.data, captureIdentity);
+            if (buffer.graphPins == 0) *view.noBusy -= buffer.size;
+            while (*view.minId < smallBuffers.size() &&
+                   (smallBuffers[*view.minId].busy || smallBuffers[*view.minId].graphPins > 0)) {
+                (*view.minId)++;
+            }
 #ifdef CUDA_MEM_DEBUG
-                CudaMemDebugRecord(bigBuffers[selId].data, size);
+            CudaMemDebugRecord(buffer.data, size);
 #endif
-                return allocationSucceeded(bigBuffers[selId].data);
-            }
-        }
-
-        if (capturePoolOnly && FastllmCudaGraphRelaxParallelScratch(captureIdentity))
-            goto retryPoolAllocation;
-        void * ret = nullptr;
-        if (tryResult != nullptr &&
-            (capturePoolOnly || frozen)) {
-            *tryResult = FASTLLM_CUDA_TRY_MALLOC_CAPACITY_FAILURE;
-            return nullptr;
-        }
-        if (useAnyFittingPooledBuffer) {
-            FastllmCudaPrintPoolRejectStateLocked(id, size, view.bigBuffers, view.smallBuffers);
-        }
-        if (capturePoolOnly) {
-            fastllmCudaGraphLastError = "capture workspace exhausted: " + std::to_string(size) + " bytes on device " + std::to_string(id);
-            FastllmCudaSetThreadError();
-            return nullptr;
-        }
-        if (eager) {
-            if (void *slice = fastllm::TryAllocatePrefillTemporary(id, size)) return allocationSucceeded(slice);
-        }
-        state = FastllmCudaCheckedMallocRaw(&ret, size, __FILE__, __LINE__);
-        if (state == cudaErrorMemoryAllocation &&
-            FastllmCudaRetryMallocAfterReleasingIdle(
-                size, &ret, id, __FILE__, __LINE__, &state)) {
-            state = cudaSuccess;
-        }
-        if (cudaSuccess != state) {
-            if (tryResult != nullptr &&
-                state == cudaErrorMemoryAllocation &&
-                !FastllmCudaGetThreadError()) {
-                cudaGetLastError();
-                *tryResult = FASTLLM_CUDA_TRY_MALLOC_CAPACITY_FAILURE;
-                return nullptr;
-            }
-            size_t freeMem = 0, totalMem = 0;
-            cudaMemGetInfo(&freeMem, &totalMem);
-            fprintf(stderr, "Error: CUDA error when allocating %zu MB memory on device %d! "
-                   "gpuFree: %zu MB / %zu MB.\n",
-                   size >> 20, id, freeMem >> 20, totalMem >> 20);
-            checkCudaErrors("", state);
-            return nullptr;
-        }
-        bigBuffers.push_back(CudaMemoryBuffer(ret, size, true));
-        FastllmCudaGraphPoolAfterAllocLocked(ret, captureIdentity);
-#ifdef CUDA_MEM_DEBUG
-        CudaMemDebugRecord(ret, size);
-#endif
-        return allocationSucceeded(ret);
-    }
-    auto &cudaBuffers = *view.smallBuffers;
-    int selectedSmall = -1;
-    for (int i = fastllmCudaGraphScratchGroup ? 0 : *view.minId; i < cudaBuffers.size(); i++) {
-        if (cudaBuffers[i].size >= size && !cudaBuffers[i].busy &&
-            FastllmCudaGraphScratchReusable(cudaBuffers[i]) &&
-            FastllmCudaBufferReadyForReuseLocked(
-                cudaBuffers[i], captureIdentity.valid) &&
-            FastllmCudaGraphPoolPointerReusableLocked(
-                cudaBuffers[i].data, captureIdentity)) {
-            if (selectedSmall < 0 || cudaBuffers[i].size < cudaBuffers[selectedSmall].size) {
-                selectedSmall = i;
-            }
-            // Capture cannot allocate a new block. Preserve larger idle
-            // blocks for later temporaries instead of consuming the first fit.
-            // Keep eager allocation/reuse order unchanged.
-            if (!capturePoolOnly || cudaBuffers[i].size == size) break;
+            return allocationSucceeded(buffer.data);
         }
     }
-    if (selectedSmall >= 0) {
-        auto &buffer = cudaBuffers[selectedSmall];
-        buffer.busy = true;
-        FastllmCudaGraphPoolAfterAllocLocked(buffer.data, captureIdentity);
-        if (buffer.graphPins == 0) *view.noBusy -= buffer.size;
-        while (*view.minId < cudaBuffers.size() &&
-               (cudaBuffers[*view.minId].busy || cudaBuffers[*view.minId].graphPins > 0)) {
-            (*view.minId)++;
-        }
-#ifdef CUDA_MEM_DEBUG
-        CudaMemDebugRecord(buffer.data, size);
-#endif
-        return allocationSucceeded(buffer.data);
+    // Ordinary temporaries can borrow stream-ordered slices even when
+    // frozen. Graphs need stable pool addresses through the last replay.
+    if (!graphRequest && !FastllmCudaGraphMemoryPoolActive()) {
+        if (void *slice = fastllm::TryAllocatePrefillTemporary(id, size)) return allocationSucceeded(slice);
     }
     if (useAnyFittingPooledBuffer) {
-        auto &bigBuffers = *view.bigBuffers;
         int selId = -1;
         for (int i = 0; i < bigBuffers.size(); i++) {
             if (!bigBuffers[i].busy && FastllmCudaGraphScratchReusable(bigBuffers[i]) &&
@@ -6686,40 +6618,34 @@ retryPoolAllocation:
                 }
             }
         }
-        if (selId != -1) {
-            bigBuffers[selId].busy = true;
-            FastllmCudaGraphPoolAfterAllocLocked(
-                bigBuffers[selId].data, captureIdentity);
-#ifdef CUDA_MEM_DEBUG
-            CudaMemDebugRecord(bigBuffers[selId].data, size);
-#endif
-            return allocationSucceeded(bigBuffers[selId].data);
-        }
+        if (selId != -1) return useBigBlock(selId);
     }
     if (capturePoolOnly && FastllmCudaGraphRelaxParallelScratch(captureIdentity))
         goto retryPoolAllocation;
-    void * ret = nullptr;
-    if (tryResult != nullptr &&
-        (capturePoolOnly || frozen)) {
-        *tryResult = FASTLLM_CUDA_TRY_MALLOC_CAPACITY_FAILURE;
-        return nullptr;
-    }
-    if (useAnyFittingPooledBuffer) {
-        FastllmCudaPrintPoolRejectStateLocked(id, size, view.bigBuffers, view.smallBuffers);
-    }
-    if (capturePoolOnly) {
-        fastllmCudaGraphLastError = "capture workspace exhausted: " + std::to_string(size) + " bytes on device " + std::to_string(id);
-        FastllmCudaSetThreadError();
-        return nullptr;
-    }
-    if (!sharingScratch && !frozen && !fastllmCudaGraphWorkspaceReserving && !FastllmCudaGraphMemoryPoolActive()) {
-        if (void *slice = fastllm::TryAllocatePrefillTemporary(id, size)) return allocationSucceeded(slice);
-    }
-    state = FastllmCudaCheckedMallocRaw(&ret, size, __FILE__, __LINE__);
-    if (state == cudaErrorMemoryAllocation &&
-        FastllmCudaRetryMallocAfterReleasingIdle(
-            size, &ret, id, __FILE__, __LINE__, &state)) {
-        state = cudaSuccess;
+    void *ret = nullptr;
+    if (tryResult && (capturePoolOnly || frozen)) {
+        // Preflight may split already reserved memory. During capture
+        // even this is forbidden. Register the block in the usual pool
+        // below so graph pins and physical release track its lifetime.
+        if (capturePoolOnly || !fastllmCudaGraphWorkspaceReserving ||
+            !fastllm::TryAllocateCudaReservation(id, size, &ret) || !ret) {
+            *tryResult = FASTLLM_CUDA_TRY_MALLOC_CAPACITY_FAILURE;
+            return nullptr;
+        }
+    } else {
+        if (useAnyFittingPooledBuffer) {
+            FastllmCudaPrintPoolRejectStateLocked(id, size, view.bigBuffers, view.smallBuffers);
+        }
+        if (capturePoolOnly) {
+            fastllmCudaGraphLastError = "capture workspace exhausted: " + std::to_string(size) + " bytes on device " + std::to_string(id);
+            FastllmCudaSetThreadError();
+            return nullptr;
+        }
+        state = FastllmCudaCheckedMallocRaw(&ret, size, __FILE__, __LINE__);
+        if (state == cudaErrorMemoryAllocation &&
+            FastllmCudaRetryMallocAfterReleasingIdle(size, &ret, id, __FILE__, __LINE__, &state)) {
+            state = cudaSuccess;
+        }
     }
     if (cudaSuccess != state) {
         if (tryResult != nullptr &&
@@ -6731,13 +6657,13 @@ retryPoolAllocation:
         }
         size_t freeMem = 0, totalMem = 0;
         cudaMemGetInfo(&freeMem, &totalMem);
-        fprintf(stderr, "Error: CUDA error when allocating %zu KB memory on device %d! "
+        fprintf(stderr, "Error: CUDA error when allocating %zu bytes on device %d! "
                "gpuFree: %zu MB / %zu MB.\n",
-               size >> 10, id, freeMem >> 20, totalMem >> 20);
+               size, id, freeMem >> 20, totalMem >> 20);
         checkCudaErrors("", state);
         return nullptr;
     }
-    cudaBuffers.push_back(CudaMemoryBuffer(ret, size, true));
+    (large ? bigBuffers : smallBuffers).emplace_back(ret, size, true);
     FastllmCudaGraphPoolAfterAllocLocked(ret, captureIdentity);
 #ifdef CUDA_MEM_DEBUG
     CudaMemDebugRecord(ret, size);
@@ -6781,6 +6707,8 @@ bool FastllmCudaReserveGraphWorkspace(const std::vector<size_t> &requests) {
         if (!size) continue;
         void *ptr = nullptr;
         if (FastllmCudaTryMalloc(&ptr, size) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS) {
+            fastllmCudaGraphLastError = "graph workspace reservation failed: " +
+                std::to_string(size) + " bytes on device " + std::to_string(FastllmCudaGetDevice());
             ok = false;
             break;
         }

@@ -60,6 +60,7 @@
 
 #ifdef USE_CUDA
 #include "devices/cuda/fastllm-cuda.cuh"
+#include "devices/cuda/fastllm-prefill-workspace.h"
 #include "devices/cuda/cudadevice.h"
 #include "devices/cuda/naive-n05-cuda.cuh"
 #include "devices/multicuda/fastllm-multicuda.cuh"
@@ -11496,9 +11497,10 @@ namespace fastllm {
                     // 的 dims，避免与主线程的 CPU 分支并发访问同一个 Data。
                     const size_t workerInputBytes = input.GetBytes();
                     const size_t workerOutputBytes = outputBytes;
-                    auto gpuTask = [&, i, workerDevice,
-                         workerInputBytes, workerOutputBytes]() {
+                    auto gpuTask = [&, i, workerDevice, workerInputBytes, workerOutputBytes,
+                                    scratch = CudaPrefillReservationScope::ForWorker(workerDevice)]() {
                         FastllmCudaSetDevice(workerDevice);
+                        CudaPrefillReservationScope reservation(&scratch);
                         // 输入搬运：主线程只分配了副本缓冲，这里在本线程的
                         // per-thread stream 上排队，与 root 卡的专家计算和
                         // 主线程的 CPU 专家完全并行。后续 compute 走同一条
