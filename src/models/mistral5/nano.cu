@@ -93,7 +93,9 @@ struct Stream {
 // Only mutable sequence state is replicated. Weights, expert slots and
 // temporary projections belong to the same ordered execution stream.
 struct Sequence {
-    Graph decode[2][2], prefill[2][2]; // [hybrid][long context]
+    // [hybrid][context bucket]. The last prefill bucket bounds cold
+    // reads by the expert scratch size, irrespective of the KV budget.
+    Graph decode[2][3], prefill[2][4];
     std::vector<Layer> layers;
     int length = 0, reused = 0;
     int *position = nullptr, *tokens = nullptr;
@@ -459,7 +461,7 @@ class Nano {
                     DeltaProduct<false><<<Heads + int(routes != 0), Experts, 0, s>>>(w, mixer, 1);
                 } else {
                     Project<false><<<(Sparse + routes) / Warps, Threads, 0, s>>>(w, mixer);
-                    sparseAttention(w, mixer, 1, end, s);
+                    sparseAttention(w, mixer, 1, end, s, false, overlap && end > ParallelSelectionMin);
                 }
                 if (overlap)
                     caches[i].finishFill(s);
@@ -1070,8 +1072,29 @@ public:
     void execute(int rows, int end, bool last) {
         bool captureOK = last || (rows == chunk && warmed && (active == Experts || slots >= ProjectionRows));
         if (captureOK) {
-            Graph &graph = (last ? sequence().decode : sequence().prefill)[active < Experts][end > Top];
-            if (!graph.executable) capture(graph, end > Top ? capacity : Top, rows);
+            // Do not force the first captured chunk to gather every query
+            // from host just because the session reserves a large context.
+            int bucket = end > Top;
+            int bound = bucket ? capacity : Top;
+            if (last && bucket && tp && tp->splitDense) {
+                if (end <= ParallelSelectionMin)
+                    bound = std::min(capacity, ParallelSelectionMin);
+                else
+                    bucket = 2;
+            } else if (!last && bucket && hot < capacity && tp && tp->splitDense) {
+                int limit = hot + contiguousRows(rows);
+                int single = std::min(limit, IndexPipeline::SplitThreshold);
+                if (end <= single)
+                    bound = std::min(capacity, single);
+                else if (end <= limit) {
+                    bound = std::min(capacity, limit);
+                    bucket = 2;
+                } else
+                    bucket = 3;
+            }
+            Graph &graph =
+                last ? sequence().decode[active < Experts][bucket] : sequence().prefill[active < Experts][bucket];
+            if (!graph.executable) capture(graph, bound, rows);
             check(cudaGraphLaunch(graph.executable, stream.handle));
         } else {
             body(rows, end, nullptr, false);
