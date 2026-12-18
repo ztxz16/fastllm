@@ -36,7 +36,7 @@ __global__ void ExchangeRows(Work w, BF *dst, const BF *src, int first, int coun
         if (i >= *w.numJobs) return;
         const auto &job = w.jobs[i];
         if (blockIdx.z >= job.count) return;
-        i = job.slots[blockIdx.z];
+        i = w.order[job.first + blockIdx.z];
     }
     int col = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
     if (col >= count) return;
@@ -127,8 +127,10 @@ struct TensorParallel {
         }
         work.input = storage.make<BF>(4 * Hidden);
         work.latent = storage.make<BF>(chunk * Latent);
-        work.routes = storage.make<int>(chunk * Selected);
-        work.jobs = storage.make<Job>(chunk * Selected);
+        // Decode receives route IDs, Prefill receives a permutation.
+        // The peer consumes only one of these arrays in each projection.
+        work.routes = work.order = storage.make<int>(chunk * Selected);
+        work.jobs = storage.make<Job>(maxJobs(chunk * Selected));
         work.numJobs = storage.make<int>(1);
         work.expertUp = storage.make<BF>(chunk * Selected * ExpertDim);
         work.expertDown = storage.make<BF>(chunk * Selected * Latent);
@@ -230,7 +232,7 @@ struct TensorParallel {
         constexpr size_t half = width / 2 * sizeof(BF);
         const int rows = n * Selected;
         auto project = [&](int rank, Work r, cudaStream_t target) {
-            ShardedExperts<Up, Grouped><<<dim3(width / 8, jobs), 128, 0, target>>>(
+            ShardedExperts<Up, Grouped><<<dim3(width / (Grouped ? 2 * TensorColumns : 8), jobs), 128, 0, target>>>(
                 r, rank ? l.peerShard : l.localShard, l.expertStride, rank * (width / 2));
             if (Up || rank) {
                 BF *src = Up ? r.expertUp : r.expertDown;
@@ -260,19 +262,23 @@ struct TensorParallel {
             begin(s);
             Transfer inputs{w.latent, work.latent, size_t(n) * Latent * sizeof(BF)};
             if constexpr (Grouped)
-                exchange(s, {inputs, {w.numJobs, work.numJobs, sizeof(int)}, {w.jobs, work.jobs, jobs * sizeof(Job)}});
+                exchange(s, {inputs, {w.numJobs, work.numJobs, sizeof(int)},
+                             {w.jobs, work.jobs, jobs * sizeof(Job)},
+                             {w.order, work.order, size_t(n) * Selected * sizeof(int)}});
             else exchange(s, {inputs, {w.routes, work.routes, jobs * sizeof(int)}});
             ncclProjection<true, Grouped>(w, l, n, jobs, s);
             ncclProjection<false, Grouped>(w, l, n, jobs, s);
             finish(s);
             return;
         }
-        dim3 up(ExpertDim / 8, jobs), down(Latent / 8, jobs);
-        dim3 exchange(ExpertDim / 2 / (128 * 8), jobs, Grouped ? Group : 1);
-        dim3 gather(1, jobs, Grouped ? Group : 1);
+        constexpr int columns = Grouped ? 2 * TensorColumns : 8;
+        dim3 up(ExpertDim / columns, jobs), down(Latent / columns, jobs);
+        dim3 exchange(ExpertDim / 2 / (128 * 8), jobs, Grouped ? TensorGroup : 1);
+        dim3 gather(1, jobs, Grouped ? TensorGroup : 1);
         fork(s, [&] {
             copy(work.latent, w.latent, size_t(n) * Latent * sizeof(BF));
             if constexpr (Grouped) {
+                copy(work.order, w.order, size_t(n) * Selected * sizeof(int));
                 copy(work.jobs, w.jobs, jobs * sizeof(Job));
                 copy(work.numJobs, w.numJobs, sizeof(int));
             } else copy(work.routes, w.routes, jobs * sizeof(int));

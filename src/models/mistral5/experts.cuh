@@ -20,20 +20,18 @@ __device__ inline float e2m1(unsigned x) {
     return (x & 8) ? -.5f * twice : .5f * twice;
 }
 
-// Reuse unpacked weights across token rows while preserving the exact
-// single-token FMA chain, per-eight scaling and final warp reduction.
-template<int Dim, int Rows>
-__device__ inline void expertRows(const unsigned char *weight, const unsigned char *scale,
-                                  const BF *const (&input)[Rows], int row, float (&sum)[Rows]) {
+// Decode accumulates eight E2M1 products before applying the group scale.
+template<int Dim>
+__device__ inline float expertDot(const unsigned char *weight, const unsigned char *scale,
+                                  const BF *input, int row) {
     int lane = threadIdx.x & 31;
+    float sum = 0.f;
     #pragma unroll 2
     for (int i = lane * 8; i < Dim; i += 256) {
         unsigned packed = *reinterpret_cast<const unsigned *>(weight + (row * Dim + i) / 2);
         float factor = __uint_as_float(unsigned(scale[(row * Dim + i) / 32]) << 23);
-        Vec8 x[Rows];
-        float part[Rows] = {};
-        #pragma unroll
-        for (int t = 0; t < Rows; ++t) x[t] = *reinterpret_cast<const Vec8 *>(input[t] + i);
+        Vec8 x = *reinterpret_cast<const Vec8 *>(input + i);
+        float part = 0.f;
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
 #if CUDART_VERSION >= 12080 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
@@ -42,26 +40,12 @@ __device__ inline void expertRows(const unsigned char *weight, const unsigned ch
 #else
             float2 v = make_float2(e2m1(packed >> (8 * j)), e2m1(packed >> (8 * j + 4)));
 #endif
-            #pragma unroll
-            for (int t = 0; t < Rows; ++t) {
-                part[t] = fmaf(float(x[t].a[j * 2]), v.x, part[t]);
-                part[t] = fmaf(float(x[t].a[j * 2 + 1]), v.y, part[t]);
-            }
+            part = fmaf(float(x.a[j * 2]), v.x, part);
+            part = fmaf(float(x.a[j * 2 + 1]), v.y, part);
         }
-        #pragma unroll
-        for (int t = 0; t < Rows; ++t) sum[t] = fmaf(part[t], factor, sum[t]);
+        sum = fmaf(part, factor, sum);
     }
-    #pragma unroll
-    for (int t = 0; t < Rows; ++t) sum[t] = warpSum(sum[t]);
-}
-
-template<int Dim>
-__device__ inline float expertDot(const unsigned char *weight, const unsigned char *scale,
-                                  const BF *input, int row) {
-    const BF *inputs[] = {input};
-    float sum[1] = {};
-    expertRows<Dim>(weight, scale, inputs, row, sum);
-    return sum[0];
+    return warpSum(sum);
 }
 
 // Route from the original shortcut concurrently with the final mixer projection.
@@ -98,14 +82,17 @@ __global__ void SharedAndDown(Work batch, Layer l) {
     }
 }
 
-template<bool Activate = false>
+template<bool Activate>
 __global__ void PrepareDown(Work batch, const BF *norm) {
     const Work w = batch.row(blockIdx.z);
     if (blockIdx.x || !norm) {
         int i = (blockIdx.x - int(norm != nullptr)) * blockDim.x + threadIdx.x;
-        float x = float(w.sharedUp[i]);
+        // Prefill GEMMs use contiguous rows. Decode reserves the largest
+        // possible FFN width for each request in the shared workspace.
+        BF *data = Activate && norm ? batch.sharedUp + blockIdx.z * ExpertDim : w.sharedUp;
+        float x = float(data[i]);
         if constexpr (Activate) x = float(clampRelu2(x));
-        w.sharedUp[i] = activation8(x);
+        data[i] = activation8(x);
         return;
     }
     float value[3], ss = 0.f;

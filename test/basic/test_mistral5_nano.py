@@ -26,7 +26,7 @@ class NanoConfigTest(unittest.TestCase):
         self.assertEqual(model.get_max_input_len(), 8192)
         self.assertEqual(model.options["host_bytes"], (8192 - 1024) * 8192 * 4)
         self.assertEqual(model.options["prefix_bytes"], 512 << 20)
-        self.assertFalse(model.options["fast_prefill"])
+        self.assertEqual(model.options["prefill_tokens"], 4096)
         with self.assertRaisesRegex(ValueError, "host budget"):
             model.set_kvmem(resident_tokens=1024, host_mib=223)
         model.set_kvmem(resident_tokens=1024, host_mib=224)
@@ -106,24 +106,29 @@ def check_model(directory, device, check_chat, hybrid, elastic, runtime=False, p
     test = unittest.TestCase()
     for invalid in (dict(expert_slots=9), dict(expert_slots=513),
                     dict(kv_resident=2114), dict(gpu_budget_mib=-1), dict(tensor_device=device),
-                    dict(tensor_device=device+1, fast_prefill=True), dict(draft_min_p="auto"),
+                    dict(prefill_tokens=4160), dict(draft_min_p="auto"),
                     dict(tp_backend="nccl"), dict(tensor_device=device+1, tp_backend="unknown"),
                     dict(mtp=3, draft_min_p=1.1), dict(mtp=2, pipeline_device=device+1)):
         with test.assertRaises(ValueError):
             Nano(directory, device, max_context=2113, **invalid)
-    reference = {}
+
+    def evaluate(model, tokens, fresh, trace=False):
+        logits = (ct.c_float * 262144)()
+        states = (ct.c_ushort * (40 * 3 * 3072))() if trace else None
+        token = model._step(tokens, fresh, logits, states)
+        array = np.ctypeslib.as_array(logits)
+        test.assertTrue(np.isfinite(array).all())
+        test.assertEqual(token, array.argmax())
+        if trace:
+            residuals = (np.ctypeslib.as_array(states).astype("uint32") << 16).view("float32")
+            test.assertTrue(np.isfinite(residuals).all())
+        return array
+
+    lengths = (1, 65, 66, 512, 513, 514, 1026, 2048, 2113)
+    rng = np.random.default_rng(42)
+    ids = [1] + rng.integers(1000, 12000, size=2112).tolist()
+    prompts = [ids[:n] for n in (65, 29, 2048, 1)]
     with Nano(directory, device, max_context=2113) as model:
-        def evaluate(ids, fresh, trace=False):
-            logits = (ct.c_float * 262144)()
-            states = (ct.c_ushort * (40 * 3 * 3072))() if trace else None
-            token = model._step(ids, fresh, logits, states)
-            array = np.ctypeslib.as_array(logits)
-            test.assertTrue(np.isfinite(array).all())
-            test.assertEqual(token, array.argmax())
-            if trace:
-                residuals = (np.ctypeslib.as_array(states).astype("uint32") << 16).view("float32")
-                test.assertTrue(np.isfinite(residuals).all())
-            return array
 
         with test.assertRaises(RuntimeError):
             model._step([1], False)
@@ -135,26 +140,20 @@ def check_model(directory, device, check_chat, hybrid, elastic, runtime=False, p
         with test.assertRaises(ValueError):
             model._step([1], True, (ct.c_float * 1)())
 
-        rng = np.random.default_rng(42)
-        ids = [1] + rng.integers(1000, 12000, size=2112).tolist()
         original = model.generate(ids[:65], 8, eos_id=None)
-        if runtime or elastic or peer is not None:
-            prompts = [ids[:n] for n in (65, 29, 2048, 1)]
-            expected = [model.generate(prompt, 65, None) for prompt in prompts]
         # Keep the prefill partition identical between graph and uncaptured runs.
         # Decode 2048 -> 2049 with an explicit token, across the graph boundary.
-        for n in (1, 65, 66, 512, 513, 514, 1026, 2048, 2113):
-            graph = evaluate(ids[:n], True)
-            reference[n] = graph.copy()
+        for n in lengths:
+            graph = evaluate(model, ids[:n], True)
             if n == 2048:
-                extra = evaluate(ids[n:n + 1], False)
+                extra = evaluate(model, ids[n:n + 1], False)
             if n == 2113:
                 with test.assertRaises(RuntimeError):
                     model._step(None, False)
-            direct = evaluate(ids[:n], True, trace=True)
+            direct = evaluate(model, ids[:n], True, trace=True)
             np.testing.assert_array_equal(graph, direct)
             if n == 2048:
-                np.testing.assert_array_equal(extra, evaluate(ids[n:n + 1], False, trace=True))
+                np.testing.assert_array_equal(extra, evaluate(model, ids[n:n + 1], False, trace=True))
         test.assertEqual(original, model.generate(ids[:65], 8, eos_id=None))
         if check_chat:
             reply = model.chat("What is 23 + 19? Reply with just the number.", 256, "low")
@@ -162,6 +161,26 @@ def check_model(directory, device, check_chat, hybrid, elastic, runtime=False, p
     with test.assertRaises(RuntimeError):
         model.generate([1], 1)
     print("PASS Mistral 5 Nano graph, chunk boundaries, sequence reset and input checks")
+
+    # Compare deployments using identical GEMM shapes and snapshot boundaries.
+    # Reproduce the same request order so TP restores the same prefixes.
+    def baseline(chunk, sizes):
+        reference = {}
+        with Nano(directory, device, 2113, prefix_cache=True, prefill_tokens=chunk) as model:
+            expected = [model.generate(prompt, 65, None) for prompt in prompts]
+            if chunk > 64:
+                model.generate(prompts[0], 1, None)
+                test.assertEqual(model.generate(prompts[2], 65, None), expected[2])
+                test.assertEqual(model.stats["reused_tokens"], 64)
+            for n in sizes:
+                reference[n] = evaluate(model, ids[:n], True)
+                if n == 2048 and chunk == 64:
+                    reference[2049] = evaluate(model, ids[n:n + 1], False)
+        return expected, reference
+
+    tp_lengths = (1, 65, 514, 2048)
+    if runtime or peer is not None:
+        expected, reference = baseline(4096, tp_lengths if peer is not None else ())
 
     def verify_sampling(model):
         # Run the stochastic verifier with a point-mass target. A sampled
@@ -272,11 +291,13 @@ def check_model(directory, device, check_chat, hybrid, elastic, runtime=False, p
         print("PASS two-GPU split checkpoint, cold KV and cross-request prefix reuse")
         with Nano(directory, device, 2113, tensor_device=peer, mtp=3, draft_min_p="auto",
                   kv_resident=33, max_batch=4, prefix_cache=True, prefix_records=3) as model:
-            for n in (1, 65, 514, 2048):
-                np.testing.assert_array_equal(evaluate(ids[:n], True), reference[n])
+            for n in tp_lengths:
+                np.testing.assert_array_equal(evaluate(model, ids[:n], True), reference[n])
             verify_batch(model)
             verify_sampling(model)
         print("PASS tensor-parallel Prefill, adaptive MTP, sampling and batch resize")
+    if hybrid or elastic:
+        expected, reference = baseline(64, lengths)
     if hybrid:
         with Nano(directory, device, max_context=2113, prefix_cache=True,
                   kv_resident=33, gpu_budget_mib=32768) as model:
@@ -284,17 +305,16 @@ def check_model(directory, device, check_chat, hybrid, elastic, runtime=False, p
             test.assertLess(stats["expert_slots"], 512)
             test.assertLess(stats["gpu_bytes"], 32768 << 20)
             test.assertGreater(stats["host_bytes"], 0)
-            # The baseline groups 512 rows, while the budget path uses 64.
             # Cover both single-row tails and a prefix between group boundaries.
             for n, skip in ((65, 0), (65, 64), (66, 64), (512, 64), (513, 448),
                             (514, 512), (1026, 512), (2113, 1024), (2113, 2112), (2048, 0)):
-                np.testing.assert_array_equal(evaluate(ids[:n], True), reference[n])
+                np.testing.assert_array_equal(evaluate(model, ids[:n], True), reference[n])
                 test.assertEqual(model.stats["reused_tokens"], skip)
-            np.testing.assert_array_equal(extra, evaluate(ids[2048:2049], False))
+            np.testing.assert_array_equal(reference[2049], evaluate(model, ids[2048:2049], False))
             other = ids[:65]
             other[1] += 1
-            evaluate(other, True)
-            test.assertEqual(original, model.generate(ids[:65], 8, eos_id=None))
+            evaluate(model, other, True)
+            test.assertEqual(expected[0][:8], model.generate(ids[:65], 8, eos_id=None))
             test.assertEqual(model.stats["reused_tokens"], 0)
             test.assertGreater(model.stats["hits"], 0)
             test.assertGreater(model.stats["misses"], 0)
@@ -306,7 +326,7 @@ def check_model(directory, device, check_chat, hybrid, elastic, runtime=False, p
                   gpu_budget_mib=56442) as model:
             test.assertEqual(model.stats["base_slots"], 511)
             for n, active in ((65, 512), (2113, 511), (65, 512), (2113, 511)):
-                np.testing.assert_array_equal(evaluate(ids[:n], True), reference[n])
+                np.testing.assert_array_equal(evaluate(model, ids[:n], True), reference[n])
                 test.assertEqual(model.stats["expert_slots"], active)
             test.assertGreater(model.stats["misses"], 0)
         print("PASS elastic full-resident and hybrid graph transitions")

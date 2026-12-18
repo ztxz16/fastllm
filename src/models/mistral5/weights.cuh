@@ -190,7 +190,7 @@ public:
                 "expected NemoChonk Nano 95B A7B Preview consolidated weights");
         for (int i = 1; i <= 4; ++i)
             open(dir + "/consolidated-0000" + std::to_string(i) + "-of-00004.safetensors");
-        scales = scratch.make<float>(12288 * Hidden / 32);
+        scales = scratch.make<float>(DenseDim * Hidden / 32);
     }
 
     BF *bf(const std::string &name, int rows, int cols = 0) {
@@ -270,7 +270,7 @@ public:
             if (draft) l.ffn.norm = bf(p + "ffn_norm.weight", Hidden);
             else l.ffn = connection(p, "ffn");
             auto base = p + (moe ? "shared_experts." : "ffn.ffn.");
-            int d = moe ? ExpertDim : 12288;
+            int d = moe ? ExpertDim : DenseDim;
             l.up = gpu.make<BF>(Hidden * d);
             l.down = gpu.make<BF>(Hidden * d);
             matrix(base + "w1", l.up, d, Hidden, true);

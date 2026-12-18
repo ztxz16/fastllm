@@ -1156,7 +1156,7 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
                         help='接纳请求时为后续输出预估的 token 数。Qwen4 纯 GPU 多请求默认随 KV 池大小调整，Naive 独立 TP 纯 GPU 无草稿分块攒批默认 4096。设为 0 按完整输出上限预留')
     fast_prefill = parser.add_mutually_exclusive_group()
     fast_prefill.add_argument('--fast_prefill', '--fast-prefill', action='store_true',
-                             help='开启快速 prefill。DeepSeek-V4.1 的 --auto 默认开启。Nano 可选 BF16 MMA，归约顺序变化可能改变输出')
+                             help='开启快速 prefill。DeepSeek-V4.1 的 --auto 默认开启')
     fast_prefill.add_argument('--no_fast_prefill', '--no-fast-prefill', dest='fast_prefill',
                              action='store_false', help='关闭快速 prefill，可覆盖--auto默认的开启设置')
     parser.add_argument('--device', type = str, help = '使用的设备')

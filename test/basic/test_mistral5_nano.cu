@@ -122,14 +122,14 @@ static void testExpert() {
     expect(*y == ref, "MXFP4 packing or scale");
 }
 
-static void testGrouped(bool tensor) {
+static void testGrouped(bool direct) {
     Buffers b;
     // Two distinct experts, a full tile plus a tail, and non-contiguous slots.
     constexpr int n = 13, routes = n * Selected;
     Work w{};
     Layer l{};
     w.routes = b.make<int>(routes);
-    w.jobs = b.make<Job>(routes);
+    w.jobs = b.make<Job>(maxJobs(routes));
     w.numJobs = b.make<int>(1);
     w.latent = b.make<BF>(n * Latent);
     w.expertUp = b.make<BF>(routes * ExpertDim);
@@ -151,19 +151,16 @@ static void testGrouped(bool tensor) {
         for (auto &v : rec.s1) v = 120 + rng() % 3;
         for (auto &v : rec.s2) v = 120 + rng() % 3;
     }
-    SortRoutes<<<1, Experts>>>(w, routes, resident);
-    GroupRoutes<<<1, Experts>>>(w.sorted, routes, w.jobs, w.numJobs, w.order, tensor ? TensorGroup : Group);
-    if (tensor) {
-        TensorExpert<true><<<dim3(ExpertDim / 64, routes), 128>>>(w, l);
-        TensorExpert<false><<<dim3(Latent / 64, routes), 128>>>(w, l);
-    } else {
-        GroupedExpert<true><<<dim3(ExpertDim / 4, routes), 128>>>(w, l);
-        GroupedExpert<false><<<dim3(Latent / 4, routes), 128>>>(w, l);
-    }
+    SortRoutes<<<1, Experts>>>(w, routes, direct ? nullptr : resident);
+    if (!direct) GroupRoutes<<<1, Experts>>>(w.sorted, routes, w.jobs, w.numJobs, 0);
+    TensorExpert<true><<<dim3(ExpertDim / TensorColumns, maxJobs(routes)), 128>>>(w, l);
+    TensorExpert<false><<<dim3(Latent / TensorColumns, maxJobs(routes)), 128>>>(w, l);
     check(cudaDeviceSynchronize());
-    expect(std::is_sorted(w.sorted, w.sorted + routes, std::greater<int>()), "cache hit ordering");
-    for (int i = 0; i < routes; ++i)
-        expect(w.sorted[i] == w.routes[w.order[i]], "route permutation");
+    if (!direct) {
+        expect(std::is_sorted(w.sorted, w.sorted + routes, std::greater<int>()), "cache hit ordering");
+        for (int i = 0; i < routes; ++i)
+            expect(w.sorted[i] == w.routes[w.order[i]], "route permutation");
+    }
     const float lut[] = {0.f,.5f,1.f,1.5f,2.f,3.f,4.f,6.f};
     for (int slot = 0; slot < routes; ++slot) {
         for (bool up : {true, false}) {
@@ -190,7 +187,7 @@ static void testGrouped(bool tensor) {
 
 static void testRecurrence() {
     // Orthogonal one-hot keys turn the three updates into independent scalar
-    // recurrences. Decode the same sequence one row at a time and in one CTA.
+    // recurrences. Compare single-token Decode with whole and split Prefill.
     constexpr int tokens = 4;
     Buffers b;
     Work w{};
@@ -199,6 +196,12 @@ static void testRecurrence() {
     w.mix = b.make<BF>(tokens * Queries);
     w.parts = b.make<float>(tokens * Heads * V);
     w.expertUp = b.make<BF>(tokens * Selected * ExpertDim);
+    l.history = b.make<BF>(Conv * 3);
+    l.filter = b.make<BF>(Conv * 4);
+    // All projected samples are 0 or 1. The final tap maps both to
+    // themselves after SiLU and BF16 rounding.
+    std::fill_n(l.filter, Conv * 4, BF(0.f));
+    for (int i = 0; i < Conv; ++i) l.filter[i * 4 + 3] = BF(1.28125f);
     l.aLog = b.make<BF>(Heads);
     l.bias = b.make<BF>(Heads);
     l.oNorm = b.make<BF>(Heads * V);
@@ -206,7 +209,7 @@ static void testRecurrence() {
     std::fill_n(w.projected, tokens * GDP, BF(0.f));
     std::fill_n(l.aLog, Heads, BF(0.f));
     std::fill_n(l.bias, Heads, BF(0.f));
-    std::fill_n(l.oNorm, Heads * V, BF(1.f));
+    for (int i = 0; i < Heads * V; ++i) l.oNorm[i] = BF(i % 2 ? -1.f : 1.f);
     for (int i = 0; i < tokens; ++i) {
         auto p = w.projected + i * GDP;
         for (int h = 0; h < Heads; ++h) {
@@ -214,13 +217,14 @@ static void testRecurrence() {
             for (int j = 0; j < Steps; ++j) {
                 p[Q + (h * Steps + j) * K + j] = BF(1.f);
                 for (int v = 0; v < V; ++v) {
-                    p[Q + Keys + (h * Steps + j) * V + v] = BF(float(j + 1) * (v % 2 ? -1.f : 1.f));
+                    p[Q + Keys + (h * Steps + j) * V + v] = BF(1.f);
                     p[Conv + h * V + v] = BF(1.f);
                 }
             }
         }
     }
-    for (int n : {tokens, 1}) {
+    for (int n : {tokens, 2, 1}) {
+        std::fill_n(l.history, Conv * 3, BF(0.f));
         std::fill_n(l.state, Heads * V * K, 0.f);
         for (int i = 0; i < tokens; i += n) {
             Work row{};
@@ -232,22 +236,29 @@ static void testRecurrence() {
                 row.parts = w.parts;
                 row.expertUp = w.expertUp;
                 PrepareGDP<<<dim3(Heads, n), 32 * (Steps + 1)>>>(row, l);
-                DeltaProduct<true, false, true><<<dim3(Heads, V / RowsPerBlock), RowsPerBlock * 32>>>(row, l, n);
-                NormalizeHeads<<<dim3(Heads / 4, n), 128>>>(row, l.oNorm);
+                AdvanceHistory<<<(Conv + 255) / 256, 256>>>(row, l, n);
+                RecurrentGDP<<<dim3(Heads, V / RowsPerBlock), RowsPerBlock * GdpLanes>>>(row, l, n);
+                NormalizeHeads<true><<<dim3(Heads / 4, n), 128>>>(row, l.oNorm);
             }
         }
         check(cudaDeviceSynchronize());
+        if (n > 1) {
+            for (int c = 0; c < Conv; ++c)
+                for (int t = 0; t < 3; ++t)
+                    expect(float(l.history[c * 3 + t]) == float(w.projected[(tokens - 3 + t) * GDP + c]),
+                           "convolution history");
+        }
         float state = 0.f;
         for (int i = 0; i < tokens; ++i) {
             state = .25f * state + .5f;
-            float x = float(BF(state * (i % Steps + 1) / std::sqrt(float(K)))) / (1.f + std::exp(-1.f));
+            float x = float(BF(state / std::sqrt(float(K)))) / (1.f + std::exp(-1.f));
             float y = float(BF(x / std::sqrt(x * x + Eps)));
             for (int j = 0; j < Heads * V; ++j)
                 expect(float(w.mix[i * Queries + j]) == (j % 2 ? -y : y), "GDP readout, gate or norm");
         }
         for (int j = 0; j < Heads * V; ++j)
             for (int k = 0; k < K; ++k) {
-                float ref = k < Steps ? state * (k + 1) * (j % 2 ? -1.f : 1.f) : 0.f;
+                float ref = k < Steps ? state : 0.f;
                 expect(std::abs(l.state[j * K + k] - ref) < 5.e-6f, "GDP state");
             }
     }

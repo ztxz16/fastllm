@@ -68,9 +68,9 @@ __global__ void BatchFinish(Work w, Layer l) {
         row -= Hidden;
         dotRows<N, Latent>(l.raise + row * Latent, w.latent, Latent, w.extra + row, Hidden);
     } else if (l.gateDown) {
-        dotRows<N, ExpertDim>(l.down + row * ExpertDim, w.sharedUp, 12288, w.update + row, Hidden);
+        dotRows<N, ExpertDim>(l.down + row * ExpertDim, w.sharedUp, DenseDim, w.update + row, Hidden);
     } else {
-        dotRows<N, 12288>(l.down + row * 12288, w.sharedUp, 12288, w.update + row, Hidden);
+        dotRows<N, DenseDim>(l.down + row * DenseDim, w.sharedUp, DenseDim, w.update + row, Hidden);
     }
 }
 

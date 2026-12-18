@@ -45,6 +45,12 @@ __global__ void SparseCache(Work batch, Layer l) {
     }
 }
 
+// Radix selection compares unsigned keys. A common positive scale cancels.
+__device__ inline unsigned scoreKey(float score) {
+    unsigned bits = __float_as_uint(score);
+    return bits ^ ((bits >> 31) ? 0xffffffffu : 0x80000000u);
+}
+
 __global__ void IndexScores(Work batch, const BF *cache, int first) {
     int token = first + blockIdx.z;
     const Work w = batch.row(token);
@@ -64,9 +70,7 @@ __global__ void IndexScores(Work batch, const BF *cache, int first) {
             for (int i = lane; i < Index; i += 32) z += float(p[h * Index + i]) * float(k[i]);
             total += fmaxf(0.f, warpSum(z)) * float(p[5 * Index + h]);
         }
-        // Map signed scores to ordered unsigned keys. Positive common scale cancels.
-        unsigned bits = __float_as_uint(total);
-        if (!lane) w.scores[r] = bits ^ ((bits >> 31) ? 0xffffffffu : 0x80000000u);
+        if (!lane) w.scores[r] = scoreKey(total);
     }
 }
 
@@ -161,6 +165,11 @@ __global__ void GatherCold(Work batch, Layer l, int first) {
     reinterpret_cast<Vec8 *>(dst)[threadIdx.x] = reinterpret_cast<const Vec8 *>(src)[threadIdx.x];
 }
 
+__device__ inline const BF *attentionRow(const Work &w, const Layer &l, int n, int j) {
+    int pos = n <= Top ? j : w.indices[j];
+    return pos < l.hot ? l.kvRow(pos) : w.stage + (blockIdx.z * Top + j) * 2 * Head;
+}
+
 __global__ void AttentionTiles(Work batch, Layer l, int first) {
     int token = first + blockIdx.z;
     const Work w = batch.row(token);
@@ -170,11 +179,7 @@ __global__ void AttentionTiles(Work batch, Layer l, int first) {
     __shared__ float scores[Tile];
     __shared__ const BF *rows[Tile];
     int t = threadIdx.x;
-    if (t < len) {
-        int pos = n <= Top ? start + t : w.indices[start + t];
-        rows[t] = pos < l.hot ? l.kvRow(pos)
-                            : batch.stage + (blockIdx.z * Top + start + t) * 2 * Head;
-    }
+    if (t < len) rows[t] = attentionRow(w, l, n, start + t);
     __syncthreads();
     for (int j = t >> 5; j < len; j += 8) {
         float v = dot<Head>(w.projected + h * Head, rows[j]);
@@ -200,6 +205,145 @@ __global__ void AttentionTiles(Work batch, Layer l, int first) {
         dest[Head] = m;
         dest[Head + 1] = total;
     }
+}
+
+// One CTA owns all query heads of a 64-position tile. Reuse each K and
+// V vector across the 16 heads. QK uses the BF16 cache with FP32 MMA
+// accumulation. Split each FP32 softmax weight into two BF16 terms
+// for the V projection. Accumulate both terms and the denominator in FP32.
+__global__ void PrefillAttention(Work batch, Layer l, int first) {
+#if __CUDA_ARCH__ >= 800
+    static_assert(AttnHeads == 16 && Tile == 64 && Head == 256);
+    int token = first + blockIdx.z, start = blockIdx.x * Tile;
+    int n = *batch.position + token + 1, len = min(n - start, Tile);
+    if (len <= 0) return;
+    const Work w = batch.row(token);
+    __shared__ float scores[AttnHeads][Tile + 4];
+    __shared__ BF values[Tile][Head + 8];
+    int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, r = lane / 4, sub = lane % 4;
+    const BF *kv[2];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        int j = min(warp * 16 + 8 * i + r, len - 1) + start;
+        kv[i] = attentionRow(w, l, n, j);
+    }
+    float acc[2][4] = {};
+    #pragma unroll
+    for (int k = sub * 8; k < Head; k += 32) {
+        uint4 q0 = *reinterpret_cast<const uint4 *>(w.projected + r * Head + k);
+        uint4 q1 = *reinterpret_cast<const uint4 *>(w.projected + (r + 8) * Head + k);
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            uint4 x = *reinterpret_cast<const uint4 *>(kv[i] + k);
+            *reinterpret_cast<uint4 *>(values[warp * 16 + i * 8 + r] + k) =
+                *reinterpret_cast<const uint4 *>(kv[i] + Head + k);
+            mma16x8(acc[i], make_uint2(q0.x, q0.y), make_uint2(q1.x, q1.y), x.x, x.y);
+            mma16x8(acc[i], make_uint2(q0.z, q0.w), make_uint2(q1.z, q1.w), x.z, x.w);
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int col = warp * 16 + i * 8 + sub * 2 + j % 2;
+            scores[r + (j / 2) * 8][col] = col < len ? acc[i][j] * (1.f / 16.f) : -CUDART_INF_F;
+        }
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int h = warp; h < AttnHeads; h += 4) {
+        float a = scores[h][lane], b = scores[h][lane + 32];
+        float m = warpMax(fmaxf(a, b));
+        float p = __expf(a - m), q = __expf(b - m);
+        scores[h][lane] = p;
+        scores[h][lane + 32] = q;
+        float z = warpSum(p + q);
+        if (!lane) {
+            float *dst = w.parts + (h * Splits + blockIdx.x) * (Head + 2);
+            dst[Head] = m;
+            dst[Head + 1] = z;
+        }
+    }
+    __syncthreads();
+    // Each warp owns 64 output channels for all 16 heads.
+    float sum[8][4] = {};
+    #pragma unroll
+    for (int j = 0; j < Tile; j += 16) {
+        uint2 a[2], b[2];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float *src = scores[r + (i & 1) * 8] + j + sub * 2 + (i / 2) * 8;
+            float x = src[0], y = src[1];
+            #pragma unroll
+            for (int t = 0; t < 2; ++t) {
+                __nv_bfloat162_raw v = __floats2bfloat162_rn(x, y);
+                auto &dst = i & 1 ? b[t] : a[t];
+                (i < 2 ? dst.x : dst.y) = unsigned(v.x) | (unsigned(v.y) << 16);
+                x -= float(__ushort_as_bfloat16(v.x));
+                y -= float(__ushort_as_bfloat16(v.y));
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; i += 2) {
+            unsigned ptr = __cvta_generic_to_shared(values[j + lane % 16] +
+                                                   warp * 64 + i * 8 + (lane / 16) * 8);
+            uint4 v;
+            asm("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(ptr) : "memory");
+            #pragma unroll
+            for (int t = 0; t < 2; ++t) {
+                mma16x8(sum[i], a[t], b[t], v.x, v.y);
+                mma16x8(sum[i + 1], a[t], b[t], v.z, v.w);
+            }
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            float *dst = w.parts + ((r + h * 8) * Splits + blockIdx.x) * (Head + 2);
+            *reinterpret_cast<float2 *>(dst + warp * 64 + i * 8 + sub * 2) =
+                make_float2(sum[i][h * 2], sum[i][h * 2 + 1]);
+        }
+    }
+#endif
+}
+
+// One warp scores eight index keys against four queries of each of
+// four consecutive tokens. Share K reads and skip all fully masked tiles.
+__global__ void PrefillIndex(Work batch, const BF *cache, int first, int count) {
+#if __CUDA_ARCH__ >= 800
+    static_assert(Index == 128);
+    int token = first + blockIdx.y * 4;
+    int pos = *batch.position + token;
+    int key = rowId() * 8;
+    int last = min(3, first + count - 1 - token);
+    if (pos + last < Top || key > pos + last) return;
+    int lane = threadIdx.x % 32, r = lane / 4, sub = lane % 4;
+    const BF *q = batch.projected + (token + min(r / 4, last)) * GDP + QKV;
+    const BF *q1 = batch.projected + (token + min(r / 4 + 2, last)) * GDP + QKV;
+    for (; key <= pos + last; key += gridDim.x * 32) {
+        const BF *k = cache + min(key + r, pos + last) * Index;
+        float a[4] = {};
+        #pragma unroll
+        for (int i = sub * 8; i < Index; i += 32) {
+            uint4 x = *reinterpret_cast<const uint4 *>(q + (r % 4) * Index + i);
+            uint4 y = *reinterpret_cast<const uint4 *>(q1 + (r % 4) * Index + i);
+            uint4 z = *reinterpret_cast<const uint4 *>(k + i);
+            mma16x8(a, make_uint2(x.x, x.y), make_uint2(y.x, y.y), z.x, z.y);
+            mma16x8(a, make_uint2(x.z, x.w), make_uint2(y.z, y.w), z.z, z.w);
+        }
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float v = fmaxf(0.f, a[i]) * float((i < 2 ? q : q1)[5 * Index + r % 4]);
+            v += __shfl_xor_sync(0xffffffff, v, 4);
+            v += __shfl_xor_sync(0xffffffff, v, 8);
+            int t = r / 4 + (i / 2) * 2, id = key + sub * 2 + i % 2;
+            if (r % 4 == 0 && t <= last && pos + t >= Top && id <= pos + t)
+                batch.row(token + t).scores[id] = scoreKey(v);
+        }
+    }
+#endif
 }
 
 __global__ void AttentionMerge(Work batch, int first) {

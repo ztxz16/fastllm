@@ -39,10 +39,11 @@ struct Draft {
     }
 };
 
-__global__ void DraftInput(Work batch, Draft d, const BF *embedding, const BF *hidden, const int *proposal = nullptr) {
+__global__ void DraftInput(Work batch, Draft d, const BF *embedding, const BF *hidden,
+                           const int *proposal = nullptr, int tail = 0) {
     Work w = batch.row(blockIdx.z);
     int lane = threadIdx.x;
-    int token = proposal ? *proposal : batch.tokens[*batch.position - gridDim.z + blockIdx.z + 1];
+    int token = proposal ? *proposal : batch.tokens[*batch.position - tail - gridDim.z + blockIdx.z + 1];
     const BF *src = blockIdx.x ? hidden + blockIdx.z * Hidden :
                     token < 0 ? (*w.images) + size_t(-token - 1) * Hidden : embedding + token * Hidden;
     const BF *norm = blockIdx.x ? d.hiddenNorm : d.embeddingNorm;

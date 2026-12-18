@@ -133,7 +133,6 @@ class Nano {
     std::unique_ptr<TensorParallel> tp;
     int rank = 0;
     int depth = 0;
-    bool tensor = false;
     Draft draft{};
     Sampler sampler;
     AdaptiveDraftWindow windows[2][4];
@@ -207,9 +206,10 @@ class Nano {
         });
     }
 
-    void vocabulary(int n, cudaStream_t s) {
+    void vocabulary(int n, cudaStream_t s, int first = 0) {
         const int blocks = (tp ? Vocab / 2 : Vocab) / Warps;
         tiles(n, [&](Work row, int count) {
+            row.input += first * Hidden;
             auto launch = [&](Work part, BF *weight, cudaStream_t stream, int stride) {
                 if (count == 1) BatchVocabulary<1><<<blocks, Threads, 0, stream>>>(part, weight, stride);
                 else if (count == 2) BatchVocabulary<2><<<blocks, Threads, 0, stream>>>(part, weight, stride);
@@ -310,11 +310,13 @@ class Nano {
 
     // Shift token embeddings by one against the target activations. Populate
     // draft KV for all prompt rows except the final one, which starts round 1.
-    void draftPrefill(int n, const BF *hidden) {
+    void draftPrefill(int n, const BF *hidden, int tail = 0) {
         Layer l = draftLayer(current);
         Work d = w;
         auto s = stream.handle;
-        DraftInput<<<dim3(2, 1, n), 768, 0, s>>>(w, draft, embedding, hidden);
+        // The combined prompt has advanced the target past the last
+        // hidden row. Only rows with a known next embedding enter draft KV.
+        DraftInput<<<dim3(2, 1, n), 768, 0, s>>>(w, draft, embedding, hidden, nullptr, tail);
         blas.gemm(n, Hidden, 2 * Hidden, draft.linear, w.shortcut, w.residual);
         DraftNorm<0><<<dim3(1, 1, n), 768, 0, s>>>(w, l, l.mixer.norm);
         blas.gemm(n, Head * 2, Hidden, l.project + Queries * Hidden, w.input,
@@ -322,7 +324,7 @@ class Nano {
         blas.gemm(n, Index, Hidden, l.project + (QKV + 4 * Index) * Hidden, w.shortcut + Hidden,
                   w.projected + QKV + 4 * Index, 2 * Hidden, GDP);
         d.position = draft.position;
-        DraftCachePosition<<<1, 1, 0, s>>>(d.position, w.position, n);
+        DraftCachePosition<<<1, 1, 0, s>>>(d.position, w.position, n + tail);
         SparseCache<<<dim3(9, 1, n), Experts, 0, s>>>(d, l);
     }
 
@@ -364,6 +366,7 @@ class Nano {
         int batch = lanes ? int(lanes->size()) : 1;
         int width = n / batch;
         if (lanes && depth && !verify) advanceDraft(*lanes);
+        const BF *lastResidual = trace ? w.residual + (n - 1) * Streams * Hidden : nullptr;
         bool extra = rank == 2;
         if (rank == 2) PipelineBoundary<false><<<dim3(Boundary / 256, n), 256, 0, s>>>(w, wire);
         for (size_t i = 0; i < layers.size(); ++i) {
@@ -385,7 +388,7 @@ class Nano {
                 WideRead<false, true, true><<<rows, 768, 0, s>>>(w, prev, l.mixer, l.shortcut,
                     nullptr, l.indexQNorm, l.indexQBias, extra);
             }
-            if (trace && i) check(cudaMemcpyAsync(trace + (i-1) * Streams * Hidden, w.residual,
+            if (trace && i) check(cudaMemcpyAsync(trace + (i-1) * Streams * Hidden, lastResidual,
                 Streams * Hidden * sizeof(BF), cudaMemcpyDeviceToDevice, s));
             int routes = moe ? Experts + Latent : 0;
             int outRows = Hidden + (moe && !tp ? Selected * ExpertDim : 0);
@@ -404,7 +407,7 @@ class Nano {
                         size_t offset = (j * 32 + stateIndex) * (depth + 1);
                         Convolve<<<(Conv + 255) / 256, 256, 0, s>>>(row, layer, width, draft.histories + offset * Conv * 3);
                         if (moe) Router<<<width, Experts, 0, s>>>(row, layer);
-                        DeltaProduct<true, true><<<dim3(Heads, V / RowsPerBlock), RowsPerBlock * 32, 0, s>>>(
+                        DeltaProduct<true><<<dim3(Heads, V / RowsPerBlock), RowsPerBlock * 32, 0, s>>>(
                             row, layer, width, draft.states + offset * Heads * V * K);
                         NormalizeHeads<<<dim3(Heads / 4, width), 128, 0, s>>>(row, layer.oNorm);
                     } else {
@@ -433,9 +436,9 @@ class Nano {
             if (l.up) {
                 WideRead<false, true, false><<<rows, 768, 0, s>>>(w, l.mixer, l.ffn, {}, nullptr, nullptr, nullptr, false);
                 if (n > 1 && !lanes)
-                    prefillFFN(blas, w, l, n, s, caches[i], active == Experts ? Experts : slots, tensor, tp.get());
+                    prefillFFN(blas, w, l, n, s, caches[i], active == Experts ? Experts : slots, tp.get());
                 else if (moe) ffn<ExpertDim>(l, s, n);
-                else ffn<12288>(l, s, n);
+                else ffn<DenseDim>(l, s, n);
             }
             prev = l.up ? l.ffn : l.mixer;
             extra = moe;
@@ -455,7 +458,7 @@ class Nano {
                 WideRead<false, false, false><<<dim3(1, 1, width), 768, 0, s>>>(row, prev, final, {}, nullptr, nullptr, nullptr, extra);
             }
         } else WideRead<false, false, false><<<rows, 768, 0, s>>>(w, prev, final, {}, nullptr, nullptr, nullptr, extra);
-        if (trace) check(cudaMemcpyAsync(trace + (layers.size()-1) * Streams * Hidden, w.residual,
+        if (trace) check(cudaMemcpyAsync(trace + (layers.size()-1) * Streams * Hidden, lastResidual,
             Streams * Hidden * sizeof(BF), cudaMemcpyDeviceToDevice, s));
         if (lanes) {
             vocabulary(n, s);
@@ -469,10 +472,13 @@ class Nano {
                 }
             }
         } else if (withHead) {
-            vocabulary(1, s);
+            vocabulary(1, s, n - 1);
             Greedy<<<1, 1024, 0, s>>>(w);
-            if (depth) check(cudaMemcpyAsync(draft.hidden + current * Hidden, w.input,
-                                              Hidden * sizeof(BF), cudaMemcpyDeviceToDevice, s));
+            if (depth) {
+                check(cudaMemcpyAsync(draft.hidden + current * Hidden, w.input + (n - 1) * Hidden,
+                                      Hidden * sizeof(BF), cudaMemcpyDeviceToDevice, s));
+                if (n > 1) draftPrefill(n - 1, w.input, 1);
+            }
         } else if (depth) draftPrefill(n, w.input);
         check(cudaGetLastError());
     }
@@ -530,7 +536,7 @@ public:
     std::mutex lock;
     Nano(int dev, const std::string &dir, const KvMemConfig &kv, int expertSlots,
          bool savePrefix, size_t budget, int batch, int records, size_t prefixBytes,
-         int stage, int mtp, bool fast, int tensorPeer, int backend)
+         int stage, int mtp, int tensorPeer, int backend)
         : capacity(kv.maxTokens), slots(expertSlots), hot(kv.enabled ? kv.residentTokens : capacity), device(dev) {
         size_t freeBytes, totalBytes;
         check(cudaMemGetInfo(&freeBytes, &totalBytes));
@@ -542,27 +548,24 @@ public:
         require(size_t(capacity - hot) * batch * kvRowBytes <= kv.hostBytes,
                 "KVMem host budget cannot hold all cold rows");
         require(kv.prefillTokens >= ProjectionRows && kv.prefillTokens <= MaxPrefill &&
-                kv.prefillTokens % ProjectionRows == 0, "prefill_tokens must be a multiple of 64 up to 512");
+                kv.prefillTokens % ProjectionRows == 0, "invalid prefill_tokens");
         sequences.resize(batch);
         reserved.resize(batch);
         rank = stage;
         if (tensorPeer >= 0) {
-            require(!rank && !fast && tensorPeer != device, "TP requires distinct devices and strict Prefill");
+            require(!rank && tensorPeer != device, "TP requires distinct devices and no pipeline parallelism");
             tp = std::make_unique<TensorParallel>(device, tensorPeer, backend);
         }
         require(mtp >= 0 && mtp <= 3 && !(mtp && rank), "MTP supports depth 1-3 without pipeline parallelism");
         depth = mtp;
-        tensor = fast;
         prefixRecords = records;
         prefixBudget = prefixBytes;
         cudaDeviceProp prop{};
         check(cudaGetDeviceProperties(&prop, device));
         require(prop.major >= 8, "requires SM80 or newer");
-        if (tensor) {
-            cudaFuncAttributes attr{};
-            check(cudaFuncGetAttributes(&attr, TensorExpert<true>));
-            require(attr.binaryVersion >= 80 && attr.ptxVersion >= 80, "build fast Prefill for SM80 or newer");
-        }
+        cudaFuncAttributes attr{};
+        check(cudaFuncGetAttributes(&attr, TensorExpert<true>));
+        require(attr.binaryVersion >= 80 && attr.ptxVersion >= 80, "build Nano for SM80 or newer");
         check(cudaStreamCreateWithFlags(&stream.handle, cudaStreamNonBlocking));
         stats = gpu.make<unsigned long long>(2);
         check(cudaMemset(stats, 0, 2 * sizeof(unsigned long long)));
@@ -593,15 +596,15 @@ public:
         if (hot < capacity) w.stage = gpu.make<BF>(size_t(StageRows) * Top * 2 * Head);
         // Keep the original workspace for tight budgets and small sessions.
         chunk = budget || expertSlots < Experts ? ProjectionRows :
-                std::clamp((capacity - 1) / ProjectionRows * ProjectionRows, ProjectionRows, kv.prefillTokens);
+                std::clamp(capacity / ProjectionRows * ProjectionRows, ProjectionRows, kv.prefillTokens);
         int maxRoutes = chunk * Selected;
         if (rank) wire = gpu.make<BF>(chunk * Boundary);
-        w.jobs = gpu.make<Job>(maxRoutes);
+        w.jobs = gpu.make<Job>(maxJobs(maxRoutes));
         w.numJobs = gpu.make<int>(1);
         w.images = gpu.make<const BF *>(1);
         w.routes = gpu.make<int>(maxRoutes);
         w.order = gpu.make<int>(maxRoutes);
-        w.sorted = gpu.make<int>(maxRoutes);
+        if (budget || tp || expertSlots < Experts) w.sorted = gpu.make<int>(maxRoutes);
         w.indices = gpu.make<int>(chunk * Top);
         w.residual = gpu.make<BF>(chunk * Streams * Hidden);
         w.input = gpu.make<BF>(chunk * Hidden);
@@ -614,7 +617,7 @@ public:
         w.latent = gpu.make<BF>(chunk * Latent);
         w.expertUp = gpu.make<BF>(chunk * Selected * ExpertDim);
         w.expertDown = gpu.make<BF>(chunk * Selected * Latent);
-        w.sharedUp = gpu.make<BF>(chunk * 12288);
+        w.sharedUp = gpu.make<BF>(chunk * DenseDim);
         w.router = gpu.make<float>(chunk * Experts);
         w.weights = gpu.make<float>(chunk * Selected);
         w.scores = gpu.make<unsigned>(size_t(capacity) * ProjectionRows);
@@ -623,6 +626,8 @@ public:
         if (batch > 1) batchChoices = gpu.make<int>(4);
         w.capacity = capacity;
         blas.init(stream.handle);
+        if (!tp && !budget && expertSlots == Experts)
+            blas.overlap(gpu.make<BF>(chunk * Heads * sizeof(GdpInputs) / sizeof(BF)));
         kvBytes = (layers.size() - recurrent) * 2 * Head * sizeof(BF);
         if (tp) tp->init(ckpt, chunk, budget, gpu);
         slotBytes = moeLayers * (tp ? sizeof(Shard) : ExpertBytes);
@@ -696,10 +701,15 @@ public:
                 if (tp && tp->nccl) caches[i].transport = tp.get();
             }
         }
+        if (prop.major == 12 && !budget && slots == Experts && chunk >= 128)
+            blas.prepareDense(gpu, layers, chunk);
         for (int lane = 1; lane < batch; ++lane) {
             for (size_t i = 0; i < layers.size(); ++i) {
                 auto &l = sequences[lane].layers[i];
                 auto &base = layers[i];
+                l.up8 = base.up8;
+                l.down8 = base.down8;
+                l.out8 = base.out8;
                 l.records = base.records;
                 l.localShard = base.localShard;
                 l.peerShard = base.peerShard;
@@ -1030,8 +1040,7 @@ public:
         if (fresh) {
             seq.reused = 0;
             if (seq.snapshot && !imageRows) {
-                // Reuse whole chunks only. Changing the cuBLAS row count
-                // would change the reduction order at the checkpoint.
+                // Keep checkpoints aligned even when projection chunks are larger.
                 saveAt = (count - 1) / ProjectionRows * ProjectionRows;
                 // The last draft KV row depends on the following embedding.
                 int follow = depth != 0;
@@ -1079,8 +1088,10 @@ public:
         if (ids) check(cudaMemcpyAsync(w.tokens + end - count + skip, ids + skip,
                                        (count - skip) * sizeof(int), cudaMemcpyHostToDevice, s));
         if (depth && !fresh) advanceDraft({lane});
-        // Leave the last token for the regular decode graph and vocabulary head.
-        int remaining = count - skip - 1;
+        // Use identical target projections with or without MTP. Only
+        // project the vocabulary for the final hidden row of the chunk.
+        int tail = !rank && !saveAt && count <= chunk ? count : 1;
+        int remaining = count - skip - tail;
         while (remaining > 0) {
             int n = std::min(chunk, remaining);
             // Snapshot on the same 64-row boundary, and preserve single-row
@@ -1106,8 +1117,10 @@ public:
         if (residuals) {
             size_t n = seq.layers.size() * Streams * Hidden;
             BF *debug = scratch.make<BF>(n);
-            body(1, end, debug);
+            body(tail, end, debug);
             check(cudaMemcpyAsync(residuals, debug, n * sizeof(BF), cudaMemcpyDeviceToHost, s));
+        } else if (tail > 1) {
+            body(tail, end, nullptr);
         } else {
             execute(1, end, true);
         }
@@ -1167,10 +1180,10 @@ using namespace fastllm::mistral5;
 
 const char *fastllm_nano_error() { return lastError.c_str(); }
 
-void *fastllm_nano_open_v2(const char *directory, int device, int capacity, int slots, int hot,
+void *fastllm_nano_open_v3(const char *directory, int device, int capacity, int slots, int hot,
                         int prefix, unsigned long long budget, int batch, int records,
                         unsigned long long prefixBytes, unsigned long long hostBytes, int prefill,
-                        int peer, int mtp, int fast, int tensorPeer, int backend) {
+                        int peer, int mtp, int tensorPeer, int backend) {
     try {
         require(directory, "missing model directory");
         fastllm::KvMemConfig kv;
@@ -1183,7 +1196,7 @@ void *fastllm_nano_open_v2(const char *directory, int device, int capacity, int 
         require(peer != device, "duplicate pipeline device");
         auto create = [&](int id, int rank) {
             return new Nano(id, directory, kv, slots, prefix, budget, batch, records,
-                            rank ? prefixBytes / 2 : prefixBytes, rank, mtp, fast, tensorPeer, backend);
+                            rank ? prefixBytes / 2 : prefixBytes, rank, mtp, tensorPeer, backend);
         };
         std::unique_ptr<Nano> main(create(device, peer < 0 ? 0 : 1));
         if (peer >= 0) {

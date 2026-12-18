@@ -11,6 +11,7 @@ from threading import RLock
 
 
 VOCAB_SIZE = 262144
+MAX_PREFILL = 4096
 TP_BACKENDS = ("auto", "p2p", "nccl")
 REASONING_EFFORTS = ("low", "high", "max")
 
@@ -51,19 +52,19 @@ def _batch(lanes, sampling, minimum, max_batch):
 def _library():
     from .llm import fastllm_lib as lib
 
-    if not hasattr(lib, "fastllm_nano_open_v2"):
+    if not hasattr(lib, "fastllm_nano_open_v3"):
         raise RuntimeError("Rebuild fastllm_tools for this version of Mistral 5 Nano with Linux CUDA 12 or newer")
     lib.fastllm_nano_error.argtypes = []
     lib.fastllm_nano_error.restype = ct.c_char_p
     int_ptr = ct.POINTER(ct.c_int)
-    lib.fastllm_nano_open_v2.argtypes = ([ct.c_char_p] + [ct.c_int] * 5 + [ct.c_ulonglong] +
-                                        [ct.c_int] * 2 + [ct.c_ulonglong] * 2 + [ct.c_int] * 6)
+    lib.fastllm_nano_open_v3.argtypes = ([ct.c_char_p] + [ct.c_int] * 5 + [ct.c_ulonglong] +
+                                        [ct.c_int] * 2 + [ct.c_ulonglong] * 2 + [ct.c_int] * 5)
     lib.fastllm_nano_speculate.argtypes = [ct.c_void_p, ct.c_int, int_ptr, ct.c_int,
                                          ct.c_float, int_ptr, int_ptr, ct.POINTER(_Sampling)]
     lib.fastllm_nano_speculate.restype = ct.c_int
     lib.fastllm_nano_batch.argtypes = [ct.c_void_p, ct.c_int, int_ptr, int_ptr, ct.POINTER(_Sampling)]
     lib.fastllm_nano_batch.restype = ct.c_int
-    lib.fastllm_nano_open_v2.restype = ct.c_void_p
+    lib.fastllm_nano_open_v3.restype = ct.c_void_p
     lib.fastllm_nano_release.argtypes = [ct.c_void_p, ct.c_int]
     lib.fastllm_nano_release.restype = ct.c_int
     lib.fastllm_nano_stats.argtypes = [ct.c_void_p, ct.POINTER(ct.c_ulonglong)]
@@ -78,14 +79,19 @@ def _library():
     return lib
 
 
+def _check_prefill_tokens(value):
+    if type(value) is not int or not 64 <= value <= MAX_PREFILL or value % 64:
+        raise ValueError(f"Nano prefill_tokens must be a multiple of 64 in [64, {MAX_PREFILL}]")
+
+
 class Nano:
     """One CUDA session. Each generate call starts a new sequence."""
 
     def __init__(self, directory, device=0, max_context=8192, *, expert_slots=512,
                  kv_resident=0, prefix_cache=False, gpu_budget_mib=0, max_batch=1,
                  prefix_records=0, prefix_bytes=512 << 20, host_bytes=(1 << 64) - 1,
-                 prefill_tokens=512, pipeline_device=None, tensor_device=None, mtp=0, draft_min_p=0,
-                 fast_prefill=False, tp_backend="auto"):
+                 prefill_tokens=MAX_PREFILL, pipeline_device=None, tensor_device=None, mtp=0, draft_min_p=0,
+                 tp_backend="auto"):
         self._lock = RLock()
         self._handle = None
         self._tokenizer = None
@@ -103,8 +109,8 @@ class Nano:
             raise ValueError("tp_backend must be auto, or p2p/nccl with two TP devices")
         tensor_peer = -1 if tensor_device is None else operator.index(tensor_device)
         if tensor_device is not None and (not 0 <= tensor_peer < 2**31 or tensor_peer == device
-                                          or pipeline_device is not None or fast_prefill):
-            raise ValueError("Nano TP needs two distinct GPUs, strict Prefill and no pipeline parallelism")
+                                          or pipeline_device is not None):
+            raise ValueError("Nano TP needs two distinct GPUs and no pipeline parallelism")
         peer = -1 if pipeline_device is None else operator.index(pipeline_device)
         if not -1 <= peer < 2**31 or peer == device:
             raise ValueError("Invalid pipeline peer")
@@ -114,8 +120,8 @@ class Nano:
             raise ValueError("Invalid batch size or prefix cache limits")
         if not 0 <= prefix_bytes < 2**64 or not 0 <= host_bytes < 2**64:
             raise ValueError("Invalid host memory limit")
-        if not 64 <= prefill_tokens <= 512 or prefill_tokens % 64:
-            raise ValueError("Prefill tokens must be a multiple of 64 in [64, 512]")
+        prefill_tokens = operator.index(prefill_tokens)
+        _check_prefill_tokens(prefill_tokens)
         if not 0 < self.max_context <= 1048576 or not 0 <= device < 2**31:
             raise ValueError("Invalid CUDA device or context length")
         slots, hot = operator.index(expert_slots), operator.index(kv_resident)
@@ -125,10 +131,10 @@ class Nano:
         if not 10 <= slots <= 512 or not 0 <= hot <= self.max_context:
             raise ValueError("Invalid expert slot count or KV length")
         self._lib = _library()
-        self._handle = self._lib.fastllm_nano_open_v2(
+        self._handle = self._lib.fastllm_nano_open_v3(
             os.fsencode(self.path), device, self.max_context, slots, hot,
             bool(prefix_cache), budget << 20, self.max_batch, prefix_records if prefix_cache else 0,
-            prefix_bytes, host_bytes, prefill_tokens, peer, self.mtp, bool(fast_prefill), tensor_peer,
+            prefix_bytes, host_bytes, prefill_tokens, peer, self.mtp, tensor_peer,
             TP_BACKENDS.index(tp_backend))
         if not self._handle:
             raise RuntimeError(self._lib.fastllm_nano_error().decode())
@@ -389,7 +395,7 @@ class NanoModel:
 
     def set_kvmem(self, *, enabled=True, max_tokens=None, resident_tokens=None,
                   sink_tokens=128, recent_tokens=2048, retrieval_tokens=4096,
-                  prefill_tokens=512, host_mib="auto", retrieval_interval=64, sliding_host_tokens=0):
+                  prefill_tokens=MAX_PREFILL, host_mib="auto", retrieval_interval=64, sliding_host_tokens=0):
         """Exact per-position selection. As in QSA, sparse page policy knobs do not apply."""
         if self.engines:
             raise RuntimeError("Configure KVMem before loading the checkpoint")
@@ -415,8 +421,7 @@ class NanoModel:
             raise ValueError("Invalid KVMem resident_tokens")
         if host_mib != "auto" and (type(host_mib) is not int or not 0 < host_mib < 2**44):
             raise ValueError("Invalid KVMem host_mib")
-        if type(prefill_tokens) is not int or not 64 <= prefill_tokens <= 512 or prefill_tokens % 64:
-            raise ValueError("Nano KVMem prefill_tokens must be a multiple of 64 in [64, 512]")
+        _check_prefill_tokens(prefill_tokens)
         # All eight target KV layers use one BF16 key and value of width 256.
         host = (max_tokens - resident_tokens) * 8192 * self.max_batch
         if host_mib != "auto" and host > host_mib << 20:
@@ -503,7 +508,6 @@ def from_args(args):
         tp_backend=backend,
         mtp=args.mtp,
         draft_min_p=_draft_probability(args.mtp_min_p or 0),
-        fast_prefill=_arg_enabled(args.fast_prefill),
         gpu_budget_mib=limit >> 20 if isinstance(limit, int) else 0,
         prefix_cache=_arg_enabled(prefix_enabled),
         prefix_records=8 if args.prefix_cache_snapshot_max_records < 0 else args.prefix_cache_snapshot_max_records,
@@ -527,7 +531,6 @@ def main(argv=None):
     parser.add_argument("--top-p", "--top_p", type=float, default=1)
     parser.add_argument("--mtp", type=int, choices=range(4), default=0)
     parser.add_argument("--draft-min-p", "--mtp-min-p", type=_draft_probability, default=0)
-    parser.add_argument("--fast-prefill", action="store_true", help="BF16 MMA, different FP32 reduction order")
     parser.add_argument("--device", type=int, default=0, help="Visible CUDA device index")
     parser.add_argument("--max-context", type=int, default=8192)
     parser.add_argument("--expert-slots", type=int, default=512, help="GPU slots per MoE layer (10-512)")
@@ -540,8 +543,7 @@ def main(argv=None):
     with Nano(args.model, args.device, args.max_context, expert_slots=args.expert_slots,
               kv_resident=args.kv_resident,
               gpu_budget_mib=args.gpu_budget_mib, pipeline_device=args.pipeline_device, tensor_device=args.tensor_device,
-              tp_backend=args.tp_backend, mtp=args.mtp, draft_min_p=args.draft_min_p,
-              fast_prefill=args.fast_prefill) as model:
+              tp_backend=args.tp_backend, mtp=args.mtp, draft_min_p=args.draft_min_p) as model:
         print(model.chat(args.prompt, args.max_new_tokens, args.reasoning_effort,
                          temperature=args.temperature, top_k=args.top_k, top_p=args.top_p))
 
