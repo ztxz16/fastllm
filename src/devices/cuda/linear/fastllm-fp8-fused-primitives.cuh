@@ -315,7 +315,7 @@ __device__ __forceinline__ void DotRowMajorBlock128Half(
 
 // Compute 128-K block dot product for SubsW * 16 output rows (SubsW = 1 or 2)
 // from Marlin-packed FP8 weight. Requires baseRow % (SubsW * 16) == 0, k % 64 == 0, m % 128 == 0.
-template <typename InT, int MTiles, int SubsW>
+template <typename InT, int MTiles, int SubsW, bool Streaming = false>
 __device__ __forceinline__ void DotMarlinBlock128Half(
     const uint32_t *wMarlin,
     int nTiles, int nTile, int subBase,
@@ -353,7 +353,8 @@ __device__ __forceinline__ void DotMarlinBlock128Half(
                 MmaHalfF32(acc[0][mt], wf, x0v[mt], x1v[mt]);
             }
         } else {
-            const uint4 wq = __ldg(reinterpret_cast<const uint4 *>(wMarlin + tileOff));
+            const auto *words = reinterpret_cast<const uint4 *>(wMarlin + tileOff);
+            const uint4 wq = Streaming ? __ldcs(words) : __ldg(words);
             const uint32_t wf0[4] = {
                 DecodeMarlinLowPairU32(wq.x),
                 DecodeMarlinLowPairU32(wq.y),
