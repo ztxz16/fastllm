@@ -939,6 +939,7 @@ void Qwen4ExpModel::FinishBatchGraph(BatchGraph &g, const std::vector<ForwardSta
                 }
             }
             Qwen4ResizeKVCache(key, length); Qwen4ResizeKVCache(value, length);
+            if (auto *storage = Qwen4GetKvMem(key)) storage->NoteGraphAppend(length);
             state.geometricCacheGrowthReadyLayers.insert(layer);
             state.indexerTailKeyTensors[layer]->Resize({length % indexerCompressRatio, indexerHeadDim});
             state.indexerTailPositionTensors[layer]->Resize({length % indexerCompressRatio});

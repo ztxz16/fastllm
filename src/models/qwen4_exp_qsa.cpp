@@ -90,11 +90,20 @@ namespace fastllm {
 #endif
     }
 
+    // Workspace planning and both prefill entry points must agree on whether
+    // sparse attention can address the resident slots directly.
+    static bool Qwen4CanUsePrefillSlots(int resident, int headDim) {
+        return resident >= Qwen4KvMem::minPrefillResident && headDim == 256 && FastllmCudaRuntimeArch() >= 75;
+    }
+
     void Qwen4ExpModel::ReserveKvMemPrefill(int device, int tokens) {
         if (tokens <= kvMemConfig.residentTokens || kvCacheDataType == FP4_E2M1) return;
         const int page = std::max(1, GetPageLen());
         const int64_t rows = ((int64_t)tokens + page - 1) / page * page;
         Qwen4CudaDeviceGuard deviceGuard({device});
+        // Sparse prefill resolves the resident page table directly. There is
+        // no contiguous copy to prefetch or keep alongside the QSA indices.
+        if (Qwen4CanUsePrefillSlots(kvMemConfig.residentTokens, head_dim)) return;
         const auto stagingBytes = [&](int64_t count) {
             const size_t plane = GetDataBytes(kvCacheDataType, count, num_key_value_heads * head_dim);
             const size_t required = Qwen4PrefillValueTail(plane) ? plane : 2 * plane;
@@ -151,13 +160,13 @@ namespace fastllm {
             std::shared_ptr<CudaWorkspace> workspace;
             void *lease = nullptr;
             bool borrowsFlash = false;
-            const Qwen4KvMem *tileSource = nullptr;
+            Qwen4KvMem *tileSource = nullptr;
             Data rowTable{INT32};
 
             // Lease the entire per-device slot when sharing the attention
             // arena. Prefer a single contiguous transfer per plane. Only
             // degrade to per-tile gathers when the full prefix cannot fit.
-            void TryStage(const Qwen4KvMem &storage, DataType type, int64_t rows, bool sparse) {
+            void TryStage(Qwen4KvMem &storage, DataType type, int64_t rows, bool sparse) {
                 if (!workspace) return;
                 const bool large = rows > Qwen4KvMem::stageTokens;
                 const int width = storage.heads * storage.dim;
@@ -190,14 +199,27 @@ namespace fastllm {
                 const bool hot = storage.HasResidentPrefix(length) &&
                                  pages * int64_t(pageLen) <= storage.resident;
                 const int64_t rows = int64_t(pages) * pageLen;
-                if (prefetch) {
+                // Capture retires the contiguous-prefix shortcut even when all
+                // selected pages are resident. Reuse the live slot table on a
+                // suffix too, including turns without a prefill staging lease.
+                const bool refill = !hot && !prefetch && sparse &&
+                    Qwen4CanUsePrefillSlots(storage.resident, source.dims[2]);
+                if (refill) {
+                    tileSource = &storage;
+                    pools[0].cudaData = storage.deviceKey;
+                    pools[1].cudaData = storage.deviceValue;
+                    pools[0].cudaDataBorrowed = pools[1].cudaDataBorrowed = true;
+                } else if (prefetch) {
                     pools[0].cudaData = prefetch->lease;
                     pools[1].cudaData = static_cast<uint8_t *>(prefetch->lease) + prefetch->plane;
                     pools[0].cudaDataBorrowed = pools[1].cudaDataBorrowed = true;
                 } else if (!hot) TryStage(storage, source.dataType, rows, sparse);
                 int allocatedPages = pages;
                 bool staged = lease != nullptr || prefetch;
-                if (tileSource) {
+                if (refill) {
+                    pageLen = Qwen4KvMem::pageTokens;
+                    allocatedPages = storage.resident / pageLen;
+                } else if (tileSource) {
                     pageLen = 1;
                     allocatedPages = Qwen4KvMem::stageTokens;
                     rowTable.dataDevice = CUDA;
@@ -220,7 +242,7 @@ namespace fastllm {
                     }
                     if (!staged) for (auto &pool : pools) pool.FreeSpace();
                 }
-                if (!hot && !staged) {
+                if (!hot && !staged && !refill) {
                     // Mapped fallback must not address beyond the final page.
                     if (rows > storage.capacity) pageLen = std::gcd(pageLen, storage.capacity);
                     allocatedPages = pages = (length - 1) / pageLen + 1;
@@ -234,13 +256,14 @@ namespace fastllm {
                     pool.pageLen = pageLen;
                     pool.maxPages = allocatedPages;
                     pool.Resize({allocatedPages, pageLen, storage.heads, storage.dim});
-                    if (!staged) {
+                    if (!staged && !refill) {
                         pool.cudaData = hot ? (i == 0 ? storage.deviceKey : storage.deviceValue)
                                             : (i == 0 ? storage.mappedKey : storage.mappedValue);
                         pool.cudaDataBorrowed = true;
                     }
                     auto &view = kv[i];
-                    Qwen4AttachPagedCache(pool, view, i == 0 ? rowTable.cudaData : kv[0].cudaData);
+                    Qwen4AttachPagedCache(pool, view, refill ? storage.pageSlots :
+                                          (i == 0 ? rowTable.cudaData : kv[0].cudaData));
                     view.Resize({storage.heads, length, storage.dim});
                     if (tileSource) continue;  // Each tile builds its own device table.
                     view.pageIndex.resize(pages);
@@ -1974,7 +1997,8 @@ namespace fastllm {
             if (auto *storage = Qwen4GetKvMem(pastKey)) {
                 tieredView = std::make_unique<Qwen4TieredPrefillView>();
                 if (servingCache) tieredView->workspace = servingCache->KvPrefillWorkspace(pastKey);
-                const bool sparse = batch == 1 && sequence >= 32 && !qsaIndices.dims.empty() &&
+                const bool slots = Qwen4CanUsePrefillSlots(storage->resident, head_dim);
+                const bool sparse = batch == 1 && (sequence >= 32 || slots) && !qsaIndices.dims.empty() &&
                     query.dataDevice == CUDA && query.dataType == FLOAT16 &&
                     previousLength >= std::max(indexerBudget, kQwen4SparsePrefillMinContext);
                 tieredView->Bind(*storage, pastKey, sparse);

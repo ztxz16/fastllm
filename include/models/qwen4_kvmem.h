@@ -17,6 +17,9 @@ public:
     // spill individual layers to a mapped FP32 index if device space is tight.
     static constexpr int deviceIndexTokens = 32768;
     static constexpr int stageTokens = 131072;
+    // Slot-backed prefill needs the distinct pages of a query tile, not
+    // a full contiguous staging plane. PreparePrefill splits on overflow.
+    static constexpr int minPrefillResident = 65536;
     static std::shared_ptr<Data> CreateIndex(int device, int blocks, int dim, bool preferDevice = false,
                                              const std::shared_ptr<CudaWorkspace> &workspace = {});
     // Optional reservation. Only borrow prefill scratch when explicitly supplied.
@@ -41,13 +44,16 @@ public:
     // the first refill. Copy the packed rows straight from the prefill view.
     bool CanStageAppend(int previous, int count) const;
     bool StoreStagedAppend(const void *key, const void *value, int previous, int count) const;
-    // A non-null source supplies only the selected rows for each query tile.
+    // A non-null source can refill hot pages or stage selected rows per tile.
     static bool SparsePrefill(const Data &query, const Data &key, const Data &value,
                               const Data &indices, Data &output, int groups, float scale,
-                              const Qwen4KvMem *source);
+                              Qwen4KvMem *source);
     void Prepare(const Data &indices, int rowStart, int rows, int length,
                  const int32_t *decodeMeta = nullptr, int appended = 1);
     bool HasResidentPrefix(int length) const { return prefixResident && length <= resident; }
+    // A replay can run the captured refill kernels after Reset(), without
+    // entering Prepare() on the host.
+    void NoteGraphAppend(int length) { if (length > resident) prefixResident = false; }
     // Explicit stats reads synchronize; the inference path only updates the
     // logical length and device-local counters.
     const KvMemStats &Stats() const override;
@@ -67,6 +73,10 @@ public:
     size_t gpuBytes = 0;
 
 private:
+    void SelectPages(const int *ids, int count, int length, const int32_t *decodeMeta, int appended);
+    void RefillPages(unsigned *plan = nullptr, int pages = 0, int group = 0);
+    static constexpr int planGroups = 32, planCounts = 5;
+    int PreparePrefill(const int *ids, int rows, int width, int length);
     void StageSelected(const int *ids, int count, const Data &key, const Data &value) const;
     std::unique_ptr<cuda::MappedHostBuffer> keyStorage, valueStorage;
     void InitializeSlots();

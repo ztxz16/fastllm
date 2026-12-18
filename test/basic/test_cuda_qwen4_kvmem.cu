@@ -484,6 +484,19 @@ static void Run(int device, int heads, int dim, int rows, int resident, int grou
         // table. Dense attention can use a different reduction order.
         std::vector<int> identity(length);
         for (int i = 0; i < length; ++i) identity[i] = i;
+        if (rows >= 2048 && length >= 3 * resident && resident >= Qwen4KvMem::minPrefillResident) {
+            // Alternate groups whose working sets fit in the resident slots
+            // with groups that overflow. A different subset is reused at
+            // each distance, exercising planned eviction and the retry path
+            // in the same window. Keep the final partial group random.
+            for (int start = 0; start + 64 <= rows; start += 64) {
+                if ((start / 64) % 5 == 4) continue;
+                for (int i = 20; i < 64; ++i)
+                    std::copy_n(selected.data() + size_t(start + i % 20) * width, width,
+                                selected.data() + size_t(start + i) * width);
+            }
+            C(cudaMemcpy(ids.cudaData, selected.data(), selected.size() * sizeof(int), cudaMemcpyHostToDevice));
+        }
         C(cudaMemcpy(table.cudaData, identity.data(), length * sizeof(int), cudaMemcpyHostToDevice));
         Check(owner->StagePrefix(pools[0].cudaData, pools[1].cudaData, length), "paged reference copy");
         run(views[0], views[1], a);
@@ -494,6 +507,51 @@ static void Run(int device, int heads, int dim, int rows, int resident, int grou
         Check(Qwen4KvMem::SparsePrefill(q, views[0], views[1], ids, b, group, scale, owner.get()),
               "tiled KVMem sparse prefill rejected");
         Equal(a, b);
+        if (resident >= Qwen4KvMem::minPrefillResident && length > resident && rows >= 128 &&
+            dim == 256 && FastllmCudaRuntimeArch() >= 75) {
+            Check(owner->Stats().restoredPages > 0, "sparse prefill did not refill cold pages");
+            // Check a short append against the same rows in the bulk identity
+            // run. Both use the same MMA/softmax order, despite page eviction.
+            const int append = cacheType == FLOAT16 ? 17 : 76;
+            Data prefixQ(FLOAT16, {heads * group, append, dim}), expected(FLOAT16, prefixQ.dims),
+                 actual(FLOAT16, prefixQ.dims), prefixIds(INT32);
+            GPU(prefixQ, device); GPU(expected, device); GPU(actual, device);
+            prefixIds.FakeFrom(ids, 0);
+            prefixIds.Resize({append, width});
+            const size_t pitch = append * dim * sizeof(half);
+            for (auto pair : {std::make_pair(&q, &prefixQ), std::make_pair(&a, &expected)})
+                C(cudaMemcpy2D(pair.second->cudaData, pitch, pair.first->cudaData, rows * dim * sizeof(half),
+                               pitch, heads * group, cudaMemcpyDeviceToDevice));
+            for (auto &view : views) {
+                view.cudaData = owner->pageSlots;
+                view.pageLen = Qwen4KvMem::pageTokens;
+                view.pagedKVCacheData->maxPages = resident / view.pageLen;
+            }
+            Check(Qwen4KvMem::SparsePrefill(prefixQ, views[0], views[1], prefixIds, actual, group, scale, owner.get()),
+                  "short KVMem slot prefill rejected");
+            Equal(expected, actual);
+            for (auto &view : views) {
+                view.cudaData = table.cudaData;
+                view.pageLen = 1;
+            }
+            // Repeat one working set across tiles and check both the result and reuse.
+            for (int i = 1; i < rows; ++i)
+                std::copy_n(selected.data(), width, selected.data() + size_t(i) * width);
+            C(cudaMemcpy(ids.cudaData, selected.data(), selected.size() * sizeof(int), cudaMemcpyHostToDevice));
+            C(cudaMemcpy(table.cudaData, identity.data(), length * sizeof(int), cudaMemcpyHostToDevice));
+            for (auto &p : pools) p.maxPages = length;
+            run(views[0], views[1], a);
+            for (auto &p : pools) p.maxPages = tile;
+            uint64_t restored = 0;
+            for (int pass = 0; pass < 2; ++pass) {
+                Check(Qwen4KvMem::SparsePrefill(q, views[0], views[1], ids, b, group, scale, owner.get()),
+                      "repeated KVMem sparse prefill rejected");
+                Equal(a, b);
+                const auto now = owner->Stats().restoredPages;
+                Check(pass == 0 || restored == now, "prefill copied a resident page again");
+                restored = now;
+            }
+        }
     }
     const auto &stats = owner->Stats();
     Check(stats.tokens == length && stats.residentPages == resident / 4, "incorrect cache length stats");
@@ -624,6 +682,11 @@ int main(int argc, char **argv) {
         Run(0, 2, 256, 1, 4);
         Run(0, 2, 256, 1, 4096, 4, 262144);
         Run(0, 2, 256, 32, 4096, 4, 262144);
+        for (auto type : {FLOAT16, FP8_E4M3})
+            Run(0, 1, 256, 257, Qwen4KvMem::stageTokens, 4, 196608, false, type);
+        // Random groups overflow; the repeated-ID pass fits. Cross a plan
+        // window and leave a partial final group in both paths.
+        Run(0, 1, 256, 2053, Qwen4KvMem::minPrefillResident, 8, 196608, false, FP8_E4M3);
         puts("PASS exact QSA host/device storage, overflow, eviction, graph append and rollback");
         return 0;
     } catch (const std::exception &e) { fprintf(stderr, "FAIL %s\n", e.what()); return 1; }

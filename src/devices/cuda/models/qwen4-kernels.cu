@@ -13074,7 +13074,7 @@ static int Qwen4PageShift(int pageLen) {
 
 bool fastllm::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, const Data &value,
                                         const Data &indices, Data &output, int groups, float scale,
-                                        const Qwen4KvMem *tileSource) {
+                                        Qwen4KvMem *tileSource) {
 #if defined(USE_ROCM) || defined(CUDA_NO_TENSOR_CORE)
     return false;
 #else
@@ -13084,7 +13084,8 @@ bool fastllm::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, cons
         key.dims.size() != 3 || value.dims != key.dims || indices.dims.size() != 2 || groups <= 0 ||
         int64_t(query.dims[0]) != int64_t(key.dims[0]) * groups || query.dims[1] != indices.dims[0] ||
         query.dims[2] != key.dims[2] || query.dims[2] % 16 || query.dims[2] <= 0 ||
-        query.dims[2] > 256 || key.dims[0] <= 0 || key.dims[1] <= 0 || query.dims[1] < 32 ||
+        query.dims[2] > 256 || key.dims[0] <= 0 || key.dims[1] <= 0 ||
+        query.dims[1] < (tileSource && key.cudaData == tileSource->pageSlots ? 2 : 32) ||
         query.dims[1] > 65535 || indices.dims[1] <= 0 || indices.dims[1] > 3072 ||
         query.dataDevice != CUDA || key.dataDevice != CUDA || value.dataDevice != CUDA ||
         indices.dataDevice != CUDA || output.dataDevice != CUDA || !query.cudaData ||
@@ -13123,15 +13124,17 @@ bool fastllm::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, cons
         return false;
     const auto *tiered = Qwen4GetKvMem(key);
     int tileRows = std::min(rows, 512);
+    const bool usesSlots = tileSource && key.cudaData == tileSource->pageSlots;
     if (tileSource) {
         if (tiered || !Qwen4IsPagedKV(key) || !Qwen4IsPagedKV(value) ||
-            key.pageLen != 1 || value.pageLen != 1 || key.cudaData != value.cudaData ||
+            key.pageLen != (usesSlots ? Qwen4KvMem::pageTokens : 1) ||
+            value.pageLen != key.pageLen || key.cudaData != value.cudaData ||
             key.dataType != tileSource->type || key.dataType == FP4_E2M1 ||
             key.dims[0] != tileSource->heads || dim != tileSource->dim ||
             key.dims[1] > tileSource->capacity || device != tileSource->device ||
             key.pagedKVCacheData->maxPages != value.pagedKVCacheData->maxPages)
             return false;
-        tileRows = std::min(tileRows, key.pagedKVCacheData->maxPages / width);
+        if (!usesSlots) tileRows = std::min(tileRows, key.pagedKVCacheData->maxPages / width);
         if (tileRows <= 0) return false;
     }
     const auto address = Qwen4GetCacheAddress(key, value);
@@ -13248,6 +13251,7 @@ bool fastllm::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, cons
             }
         }
     }
+    if (usesSlots && arch < 75) return false;
     if (arch == 70 && dim == 256 && groups <= 16 && width > 0) {
         static thread_local int spCarveoutDev = -1;
         if (spCarveoutDev != device) {
@@ -13334,7 +13338,11 @@ bool fastllm::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, cons
         return true;
     }
 
-    const bool bulkShape = !tiered && arch >= 75 && dim == 256 && rows >= 128 && width >= 512;
+    // A live KVMem slot table is meaningful only after resolving and
+    // refilling it. Use the same bulk path for short appended prompts;
+    // otherwise the caller falls back to reading mapped K/V over PCIe.
+    const bool bulkShape = !tiered && arch >= 75 && dim == 256 && width >= 512 &&
+                           (rows >= 128 || usesSlots);
     // Older PTX can run on newer GPUs without containing the SM75 MMA body.
     static thread_local int bulkDevice = -1;
     static thread_local bool hasBulkImage = false;
@@ -13397,6 +13405,18 @@ bool fastllm::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, cons
             return true;
         }
     }
+    // Reuse resident pages across query tiles, evicting only pages outside
+    // the current selection. Keep the bounded gather for small KV caches.
+    const bool refill = tileSource && resolvePages && tileSource->resident >= Qwen4KvMem::minPrefillResident;
+    if (usesSlots && !refill) return false;
+    auto pageAddress = address;
+    if (refill) {
+        pageAddress.keyPages = pageAddress.valuePages = tileSource->pageSlots;
+        pageAddress.pageLen = Qwen4KvMem::pageTokens;
+        keyData = tileSource->deviceKey;
+        valueData = tileSource->deviceValue;
+        tileRows = std::min(rows, 512);
+    }
     // Round only the temporary score/page rows. Padded logits are -infinity
     // and padded values are zero, so they contribute nothing to softmax or PV.
     const int pitch = resolvePages ? (width + 15) / 16 * 16 : width;
@@ -13414,9 +13434,44 @@ bool fastllm::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, cons
     output.Resize(query.dims);
     output.Allocate(false);
     const float roundedScale = __half2float(__float2half_rn(scale));
-    for (int start = 0; start < rows; start += tileRows) {
-        const int n = std::min(tileRows, rows - start);
-        if (tileSource)
+    // K and V share the exact same slot table on the refill path. Borrow
+    // the second ID plane for a bounded look-ahead, including its counters.
+    const int length = key.dims[1], pages = (length - 1) / Qwen4KvMem::pageTokens + 1;
+    const size_t plane = size_t(tileRows) * pitch;
+    auto *plan = refill && rows >= 512 && pages >= tileSource->residentPages + tileSource->residentPages / 2 &&
+                 size_t(pages) + planGroups + planCounts + tileSource->residentPages <= plane
+        ? static_cast<unsigned *>(resolved.cudaData) + plane : nullptr;
+    const int groupRows = plan && length / tileSource->resident >= 3 ? 64 : 128;
+    unsigned groupSizes[planGroups];
+    int ready = 0, probeRows = rows;
+    for (int start = 0; start < rows;) {
+        if (refill && start == ready) {
+            const auto *ids = static_cast<const int *>(indices.cudaData) + size_t(start) * width;
+            const int group = start / groupRows % planGroups;
+            if (plan && start % (planGroups * groupRows) == 0) {
+                const int n = std::min(rows - start, planGroups * groupRows);
+                Qwen4KvMemCheck(cudaMemsetAsync(plan, 0, sizeof(unsigned) * (pages + planGroups), cudaStreamPerThread));
+                Qwen4KvMemPlan<<<dim3((width + 255) / 256, n), 256, 0, cudaStreamPerThread>>>(
+                    ids, width, length, groupRows, plan, plan + pages);
+                Qwen4KvMemCheck(cudaMemcpyAsync(groupSizes, plan + pages, sizeof(groupSizes),
+                                               cudaMemcpyDeviceToHost, cudaStreamPerThread));
+                Qwen4KvMemCheck(cudaStreamSynchronize(cudaStreamPerThread));
+            }
+            const int limit = plan ? std::min(rows - start, groupRows - start % groupRows) : rows - start;
+            if (plan && groupSizes[group] <= unsigned(tileSource->residentPages)) {
+                tileSource->RefillPages(plan, pages, group);
+                ready = start + limit;
+            } else {
+                // On overflow retry a smaller range without evicting live
+                // pages. Grow the probe cautiously between adjacent tiles.
+                const int count = tileSource->PreparePrefill(ids, std::min(limit, probeRows), width, length);
+                if (!count) return false;
+                ready = start + count;
+                probeRows = count + std::max(1, count / 4);
+            }
+        }
+        const int n = std::min(tileRows, (refill ? ready : rows) - start);
+        if (tileSource && !refill)
             tileSource->StageSelected(static_cast<const int *>(indices.cudaData) + size_t(start) * width,
                                       n * width, key, value);
         scores.Resize({n, heads, pitch});
@@ -13428,10 +13483,10 @@ bool fastllm::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, cons
             const auto *valueIds = keyIds;
             if constexpr (resolvedPages) {
                 auto *k = static_cast<int*>(resolved.cudaData);
-                auto *v = k + size_t(tileRows) * pitch;
+                auto *v = plan ? k : k + plane;
                 const int count = n * pitch;
                 Qwen4ResolvePages<<<(count - 1) / 256 + 1, 256, 0, cudaStreamPerThread>>>(
-                    keyIds + size_t(start) * width, k, v, count, key.dims[1], width, pitch, address);
+                    keyIds + size_t(start) * width, k, v, count, key.dims[1], width, pitch, pageAddress);
                 keyIds = k;
                 valueIds = v;
             }
@@ -13481,6 +13536,7 @@ bool fastllm::Qwen4KvMem::SparsePrefill(const Data &query, const Data &key, cons
         if (address.fp4Blocks) dispatch(std::integral_constant<int, 2>{});
         else if (address.fp8) dispatch(std::true_type{});
         else dispatch(std::false_type{});
+        start += n;
     }
     AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen4 sparse prefill launch failed.");
 

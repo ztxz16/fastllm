@@ -5941,7 +5941,7 @@ namespace fastllm {
             const int64_t logical = (tokens + slots * (lookahead + page - 1)) / page;
             const int64_t hot = std::min(logical, slots * residentTokens / page);
             hotTokens = hot * page;
-            mapBytes = (3 * logical + 2 * hot + 3 * slots) * sizeof(int) + 2 * slots * sizeof(uint64_t);
+            mapBytes = (3 * logical + 2 * hot + 4 * slots) * sizeof(int) + 2 * slots * sizeof(uint64_t);
         }
     };
 
