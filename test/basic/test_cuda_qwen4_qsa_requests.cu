@@ -504,6 +504,17 @@ int main(int argc,char**argv){try{
         Case(1,8,8,1,256,4,128,4,2048,false,2045,false,FLOAT16,2048);
         Case(2,7,8,1,256,4,128,4,128,false,161,false,FLOAT16,64);
         Case(1,1,8,1,256,4,128,4,128,false,161,false,FLOAT16,128);
+        // Exercise the long-context selector with non-aligned lengths, independent
+        // histories, graph replay, and a working set much larger than hot KV.
+        if (arch == 75) {
+            Case(1,3,8,1,256,4,128,4,2048,false,4093,false,FP8_E4M3,2048,GraphMode::Indexed);
+            Case(2,1,8,1,256,4,128,4,2048,false,21819,false,FLOAT16,4096);
+            Case(1,4,8,1,256,4,128,4,2048,false,32769,false,FP8_E4M3,4096,GraphMode::Indexed);
+            Case(1,3,8,1,256,4,128,4,2048,false,98531,false,FP8_E4M3,8192);
+            Case(2,1,8,1,256,4,128,4,2048,false,98311,false,FLOAT16,4096);
+            Case(1,3,8,1,256,4,128,4,2048,false,98531,false,FP8_E4M3,8192,GraphMode::Indexed);
+            Case(1,1,8,1,256,4,128,4,128,false,161,false,FLOAT16,128,GraphMode::Indexed);
+        }
         for (auto type : {FLOAT16, FP8_E4M3}) {
             // Independent refill tables, ragged positions and a mix of hot and cold rows.
             Case(4,6,8,1,256,4,128,4,128,false,123,false,type,128);

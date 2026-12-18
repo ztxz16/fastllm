@@ -5212,16 +5212,18 @@ namespace {
     }
 
     // Multi-SM (SM75+) Tensor Core HMMA QSA score prefill:
-    // BQ=64 queries (256 head-rows) x BK=64 compressed keys, 8 warps (256 threads).
+    // Four query heads per row, 8 warps (256 threads).
     // Uses m16n8k8 on SM75 and m16n8k16 on SM80+ with FP32 accumulation and
     // warp-shuffle 4-head ReLU reduction (zero SMEM reduction traffic).
     // Split each FP32 compressed key into a leading half and a half residual.
+    template<int BQ, int BK>
     __global__ __launch_bounds__(256, 2) void Qwen4QSAScorePrefillHmmaKernel(
             const half * __restrict__ query, const float * __restrict__ compressedKeys,
             Qwen4IndexPages pages, float * __restrict__ scores,
             int rows, int blocks, int queryStart, int compressRatio) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
-        constexpr int BQ = 64, BK = 64, HEADS = 4;
+        static_assert(BQ % 16 == 0 && BK % 32 == 0 && BK <= 256);
+        constexpr int HEADS = 4;
         constexpr int BM = BQ * HEADS;
         constexpr int DIM = 128;
         constexpr int KD = 32;
@@ -5445,6 +5447,15 @@ namespace {
                 v3 += __shfl_xor_sync(0xffffffffu, v3, 8);
                 if (headSub == 0) {
                     const int key0 = firstKey + warpN * (WN_TILES * 8) + n * 8 + tidInGroup * 2;
+                    if constexpr (BQ != 64) {
+                        // Keep the small Turing tiles within the register budget
+                        // even when the score pitch is an odd number of floats.
+                        if (key0 < valid0) scores[uint64_t(row0) * blocks + key0] = v0 * invSqrtDim;
+                        if (key0 + 1 < valid0) scores[uint64_t(row0) * blocks + key0 + 1] = v1 * invSqrtDim;
+                        if (key0 < valid2) scores[uint64_t(row2) * blocks + key0] = v2 * invSqrtDim;
+                        if (key0 + 1 < valid2) scores[uint64_t(row2) * blocks + key0 + 1] = v3 * invSqrtDim;
+                        continue;
+                    }
                     if (key0 + 1 < valid0) {
                         float *dst0 = scores + uint64_t(row0) * blocks + key0;
                         if ((reinterpret_cast<uintptr_t>(dst0) & 7u) == 0u) {
@@ -6902,12 +6913,18 @@ namespace {
             return;
         }
 
-        constexpr int BINS = 2048;
+        // On Turing keep two CTAs in 64 KiB. Use finer bins for ordinary
+        // positive scores, then resolve the remaining bits exactly. Clamped
+        // end bins always take the full 32-bit selection path.
+        constexpr bool fine = __CUDA_ARCH__ == 750;
+        constexpr int BINS = 2048, candidates = fine ? 3072 : MAX_CAND;
+        constexpr int tagShift = fine ? 16 : 20;
+        constexpr uint32_t tagBase = fine ? 0xbc00u : 0x800u;
         union SharedMem {
             uint32_t hist[BINS];
             struct {
-                uint32_t candKey[MAX_CAND];
-                int32_t  candIdx[MAX_CAND];
+                uint32_t candKey[candidates];
+                int32_t  candIdx[candidates];
             } cand;
         };
         __shared__ SharedMem sm;
@@ -6929,6 +6946,7 @@ namespace {
         uint32_t localNeg = 0u;
 
         auto bin11 = [&](uint32_t o) -> uint32_t {
+            if constexpr (fine) return min(BINS - 1, max(0, int(o >> tagShift) - int(tagBase)));
             if (o < 0x80000000u) { localNeg = 1u; return 0u; }
             return (o >> 20) & 0x7FFu;
         };
@@ -7012,8 +7030,9 @@ namespace {
             }
         };
 
-        if (bucketCount <= (uint32_t)MAX_CAND && (pivotBin > 0 || !shHasNeg)) {
-            const uint32_t pivTag = 0x800u | pivotBin;
+        const bool exactBin = fine ? pivotBin > 0 && pivotBin < BINS - 1 : pivotBin > 0 || !shHasNeg;
+        if (bucketCount <= candidates && exactBin) {
+            const uint32_t pivTag = tagBase + pivotBin;
             if (aligned16) {
                 const int fullIters = (vecCount + THREADS - 1) / THREADS;
                 for (int it = 0; it < fullIters; ++it) {
@@ -7025,10 +7044,10 @@ namespace {
                         Qwen4QSAOrderedFloatBits(v.x), Qwen4QSAOrderedFloatBits(v.y),
                         Qwen4QSAOrderedFloatBits(v.z), Qwen4QSAOrderedFloatBits(v.w)
                     };
-                    const uint32_t t0 = o[0] >> 20;
-                    const uint32_t t1 = o[1] >> 20;
-                    const uint32_t t2 = o[2] >> 20;
-                    const uint32_t t3 = o[3] >> 20;
+                    const uint32_t t0 = o[0] >> tagShift;
+                    const uint32_t t1 = o[1] >> tagShift;
+                    const uint32_t t2 = o[2] >> tagShift;
+                    const uint32_t t3 = o[3] >> tagShift;
                     const uint32_t tMax = max(max(t0, t1), max(t2, t3));
                     if (__any_sync(0xffffffffu, ok && (tMax >= pivTag))) {
                         const uint32_t t[4] = {t0, t1, t2, t3};
@@ -7042,7 +7061,7 @@ namespace {
                 if (tailBase < rowBlocks) {
                     const bool ok = tailBase + tid < rowBlocks;
                     const uint32_t o = ok ? Qwen4QSAOrderedFloatBits(row[tailBase + tid]) : 0u;
-                    const uint32_t tg = o >> 20;
+                    const uint32_t tg = o >> tagShift;
                     if (__any_sync(0xffffffffu, ok && (tg >= pivTag))) {
                         emitBallotHi(ok && (tg > pivTag), tailBase + tid);
                         emitBallotCand(ok && (tg == pivTag), o, tailBase + tid);
@@ -7054,9 +7073,9 @@ namespace {
                     const int idx = tid + it * THREADS;
                     const bool ok = idx < rowBlocks;
                     const uint32_t o = ok ? Qwen4QSAOrderedFloatBits(row[idx]) : 0u;
-                    const uint32_t b = (o < 0x80000000u) ? 0u : ((o >> 20) & 0x7FFu);
-                    emitBallotHi(ok && (b > pivotBin), idx);
-                    emitBallotCand(ok && (b == pivotBin), o, idx);
+                    const uint32_t tg = o >> tagShift;
+                    emitBallotHi(ok && (tg > pivTag), idx);
+                    emitBallotCand(ok && (tg == pivTag), o, idx);
                 }
             }
             __syncthreads();
@@ -7067,13 +7086,13 @@ namespace {
                 for (uint32_t i = tid; i < candN; i += THREADS)
                     outBuf[shHiCount + i] = sm.cand.candIdx[i];
             } else {
-                if (tid == 0) { shPrefix = (0x800u | pivotBin) << 20; shRem = need; }
+                if (tid == 0) { shPrefix = pivTag << tagShift; shRem = need; }
                 __syncthreads();
                 constexpr int shifts[3] = {16, 8, 0};
                 constexpr uint32_t masks[3] = {0xfff00000u, 0xffff0000u, 0xffffff00u};
                 constexpr uint32_t bitMask[3] = {0x0fu, 0xffu, 0xffu};
 #pragma unroll
-                for (int r = 0; r < 3; ++r) {
+                for (int r = fine ? 1 : 0; r < 3; ++r) {
                     const int nb = (r == 0) ? 16 : 256;
                     if (tid < nb) subHist[tid] = 0;
                     __syncthreads();
@@ -7156,7 +7175,7 @@ namespace {
                 }
             }
         } else {
-            // Streaming 4-pass 8-bit fallback for >MAX_CAND tied/zero or negative pivot bin.
+            // Streaming radix fallback for overflow and saturated bins.
             if (tid == 0) { shPrefix = 0; shRem = (uint32_t)selectedK; }
             __syncthreads();
             for (int r = 0; r < 4; ++r) {
@@ -7167,7 +7186,11 @@ namespace {
                 const uint32_t cp = shPrefix, cr = shRem;
                 for (int i = tid; i < rowBlocks; i += THREADS) {
                     const uint32_t o = Qwen4QSAOrderedFloatBits(row[i]);
-                    if ((o & msk) == cp) atomicAdd(&subHist[(o >> sh) & 0xffu], 1u);
+                    if ((o & msk) == cp) {
+                        const unsigned tag = (o >> sh) & 0xffu;
+                        const unsigned match = __match_any_sync(__activemask(), tag);
+                        if (lane == __ffs(match) - 1) atomicAdd(&subHist[tag], __popc(match));
+                    }
                 }
                 __syncthreads();
                 const int b = 255 - tid;
@@ -7180,7 +7203,6 @@ namespace {
                 __syncthreads();
             }
             const uint32_t pivot = shPrefix;
-            const uint32_t tiesNeeded = shRem;
             const int fullIters = (rowBlocks + THREADS - 1) / THREADS;
             for (int it = 0; it < fullIters; ++it) {
                 const int idx = tid + it * THREADS;
@@ -7189,34 +7211,21 @@ namespace {
                 emitBallotHi(ok && (o > pivot), idx);
             }
             __syncthreads();
-            if (tiesNeeded > 0) {
-                if (tid == 0) { shPrefix = 0; shRem = tiesNeeded; }
+            // Walk ties in ascending logical order. The exclusive scan
+            // includes one count per warp; the last lane sees the total.
+            for (int it = 0; it < fullIters; ++it) {
+                const int idx = tid + it * THREADS;
+                const bool eq = idx < rowBlocks && Qwen4QSAOrderedFloatBits(row[idx]) == pivot;
+                const unsigned bits = __ballot_sync(0xffffffffu, eq);
+                const unsigned less = Qwen4QsaBlockScanExcl<THREADS>(lane == 0 ? __popc(bits) : 0,
+                                                                     warpTotals, tid);
+                const unsigned rank = __shfl_sync(0xffffffffu, less, 0) + __popc(bits & laneMaskLt);
+                const unsigned base = shHiCount;
+                if (eq && base + rank < selectedK) outBuf[base + rank] = idx;
                 __syncthreads();
-                for (int r = 0; r < 4; ++r) {
-                    const int sh = 24 - r * 8;
-                    const uint32_t msk = (r == 0) ? 0u : (~0u << (32 - r * 8));
-                    if (tid < 256) subHist[tid] = 0;
-                    __syncthreads();
-                    const uint32_t cp = shPrefix, cr = shRem;
-                    for (int i = tid; i < rowBlocks; i += THREADS) {
-                        if (Qwen4QSAOrderedFloatBits(row[i]) == pivot && (((uint32_t)i) & msk) == cp)
-                            atomicAdd(&subHist[(i >> sh) & 0xffu], 1u);
-                    }
-                    __syncthreads();
-                    const uint32_t c = (tid < 256) ? subHist[tid] : 0u;
-                    const uint32_t lo = Qwen4QsaBlockScanExcl<THREADS>(c, warpTotals, tid);
-                    if (tid < 256 && lo < cr && lo + c >= cr) {
-                        shPrefix = cp | (uint32_t(tid) << sh);
-                        shRem = cr - lo;
-                    }
-                    __syncthreads();
-                }
-                const int32_t cutoff = (int32_t)shPrefix;
-                for (int it = 0; it < fullIters; ++it) {
-                    const int idx = tid + it * THREADS;
-                    const bool ok = idx < rowBlocks;
-                    emitBallotHi(ok && Qwen4QSAOrderedFloatBits(row[idx]) == pivot && idx <= cutoff, idx);
-                }
+                if (tid == THREADS - 1) shHiCount += less;
+                __syncthreads();
+                if (shHiCount >= selectedK) break;
             }
         }
         __syncthreads();
@@ -9533,12 +9542,27 @@ static bool FastllmCudaQwen4QSASelectLaunch(
                         }
                     }
                 }
-                if (Qwen4HasKernelImage<Qwen4QSAScorePrefillHmmaKernel, 75>() && (uintptr_t(typedQuery) & 15u) == 0u &&
+                if (Qwen4HasKernelImage<Qwen4QSAScorePrefillHmmaKernel<64, 64>, 75>() && (uintptr_t(typedQuery) & 15u) == 0u &&
                     (uintptr_t(Qwen4IndexPayload(compressedKeys)) & 15u) == 0u) {
-                    const dim3 grid((rows + 63) / 64, (activeBlocks + 63) / 64);
-                    Qwen4QSAScorePrefillHmmaKernel<<<grid, 256, 0, cudaStreamPerThread>>>(
-                        typedQuery, Qwen4IndexPayload(compressedKeys), Qwen4IndexMapping(compressedKeys), scores,
-                        rows, scoreCapacity, queryStart, compressRatio);
+                    auto run = [&](auto q, auto k) {
+                        constexpr int bq = decltype(q)::value, bk = decltype(k)::value;
+                        const dim3 grid((rows + bq - 1) / bq, (activeBlocks + bk - 1) / bk);
+                        Qwen4QSAScorePrefillHmmaKernel<bq, bk><<<grid, 256, 0, cudaStreamPerThread>>>(
+                            typedQuery, Qwen4IndexPayload(compressedKeys), Qwen4IndexMapping(compressedKeys), scores,
+                            rows, scoreCapacity, queryStart, compressRatio);
+                    };
+                    // At 1M the bounded score arena fits only 48 queries.
+                    // Match the last tile without enlarging the workspace,
+                    // changing the key split or reordering the accumulations.
+                    using Tile64 = std::integral_constant<int, 64>;
+                    if (FastllmCudaRuntimeArch() == 75 && activeBlocks >= 1024) {
+                        if (rows > 32 && rows <= 48)
+                            run(std::integral_constant<int, 48>{}, Tile64{});
+                        else
+                            run(std::integral_constant<int, 32>{}, std::integral_constant<int, 128>{});
+                    } else {
+                        run(Tile64{}, Tile64{});
+                    }
                     const cudaError_t error = cudaGetLastError();
                     if (error == cudaSuccess) return true;
                     if (error != cudaErrorInvalidConfiguration && error != cudaErrorLaunchOutOfResources &&

@@ -21,10 +21,10 @@ __global__ __launch_bounds__(128, 3) void AttentionFp8Sm75(
     if (tid < Chunk) {
         const int id = start + tid < width ? indices[uint64_t(row) * width + start + tid] : -1;
         const bool live = id >= 0 && id < length;
-        keys[tid] = live ? reinterpret_cast<const uint8_t *>(r.key) +
-            r.address.Offset(false, head, id, r.keyStride) : nullptr;
-        values[tid] = live ? reinterpret_cast<const uint8_t *>(r.value) +
-            r.address.Offset(true, head, id, r.valueStride) : nullptr;
+        keys[tid] = live ? r.address.Read(false, reinterpret_cast<const uint8_t *>(r.key),
+                                         head, id, r.keyStride) : nullptr;
+        values[tid] = live ? r.address.Read(true, reinterpret_cast<const uint8_t *>(r.value),
+                                           head, id, r.valueStride) : nullptr;
     }
     __syncthreads();
     const int cell = warp * 16 + lane / 4, offset = (lane % 4) * 8;

@@ -135,10 +135,12 @@ __global__ void DecodePageOffsets(DecodeRequests batch, int *qptr) {
         pptr[batch.count] = carry;
     }
 }
+struct LongSelectRow;
 struct Geometry {
     int heads, keyHeads, dim, indexHeads, indexDim, ratio, budget, rotary;
     float theta, eps;
     bool pagedDecode;
+    LongSelectRow *longSelect = nullptr;
 };
 struct QsaInvFreq {
     float inv[64];
@@ -670,6 +672,81 @@ static void LaunchScores(Batch batch, Geometry g, const T *query, int first, int
         ScoresFast128<Batch, T><<<grid, 64, 0, cudaStreamPerThread>>>(batch, g, query, first);
     } else {
         Scores<Batch, T><<<grid, 256, 0, cudaStreamPerThread>>>(batch, g, query, first);
+    }
+}
+
+// The same compressed key is used by all four heads and every verifier row.
+// Stage the query once per CTA and interleave independent dot products. Each
+// accumulator follows the same 16 FMAs and XOR tree as ScoresFast128.
+template<class Batch>
+__global__ void ScoresSm75(Batch batch, Geometry g, const half *__restrict__ query) {
+    constexpr int Keys = 4, Warps = 4, Rows = 8;
+    const Request &r = batch.items[blockIdx.y];
+    const int valid = r.valid ? min(r.rows, max(0, *r.valid)) : r.rows;
+    const int base = r.meta[0];
+    const int capacity = min((base + valid) / 4, r.capacity);
+    constexpr int threads = Warps * 32, stride = threads / 8;
+    const int start = blockIdx.x * (stride * Keys);
+    if (valid <= 0 || capacity <= g.budget / 4 || start >= capacity) return;
+    __shared__ __align__(16) float4 sq[Rows * 4 * 32];
+    const half *q = query + uint64_t(r.start) * 512;
+    for (int i = threadIdx.x; i < valid * 128; i += threads) {
+        const half2 *p = reinterpret_cast<const half2 *>(q) + 2 * i;
+        float2 a = __half22float2(p[0]), b = __half22float2(p[1]);
+        sq[i] = make_float4(a.x, a.y, b.x, b.y);
+    }
+    __syncthreads();
+    const int lane = threadIdx.x & 7;
+    const int first = start + threadIdx.x / 8;
+    if (first >= capacity) return;
+    float4 kv[Keys][4];
+    #pragma unroll
+    for (int k = 0; k < Keys; ++k) {
+        const int b = min(first + k * stride, capacity - 1);
+        const float *p = r.blocks + uint64_t(r.indexPages.Row(b)) * 128;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float *v = p + (j * 8 + lane) * 4;
+            kv[k][j] = (uintptr_t(v) & 15u)
+                ? make_float4(v[0], v[1], v[2], v[3]) : __ldg(reinterpret_cast<const float4 *>(v));
+        }
+    }
+    const unsigned mask = 0xffu << (threadIdx.x & 24);
+    #pragma unroll 1
+    for (int row = 0; row < valid; ++row) {
+        float score[Keys] = {};
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            float dot[Keys];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float4 x = sq[row * 128 + h * 32 + j * 8 + lane];
+                #pragma unroll
+                for (int k = 0; k < Keys; ++k) {
+                    const auto &y = kv[k][j];
+                    if (j == 0) dot[k] = x.x * y.x + x.y * y.y + x.z * y.z + x.w * y.w;
+                    else {
+                        dot[k] = fmaf(x.x, y.x, dot[k]); dot[k] = fmaf(x.y, y.y, dot[k]);
+                        dot[k] = fmaf(x.z, y.z, dot[k]); dot[k] = fmaf(x.w, y.w, dot[k]);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int k = 0; k < Keys; ++k) {
+                float d = dot[k];
+                d += __shfl_xor_sync(mask, d, 4);
+                d += __shfl_xor_sync(mask, d, 2);
+                d += __shfl_xor_sync(mask, d, 1);
+                score[k] += fmaxf(d, 0.f);
+            }
+        }
+        const int n = (base + row + 1) / 4;
+        #pragma unroll
+        for (int k = 0; k < Keys; ++k) {
+            const int b = first + stride * k;
+            if (!lane && n > g.budget / 4 && b < min(n, r.capacity))
+                r.scores[uint64_t(row) * r.capacity + b] = score[k] * rsqrtf(128.0f);
+        }
     }
 }
 
@@ -1697,9 +1774,318 @@ __global__ __launch_bounds__(256, 3) void SelectExpandFast1Pass(
 #endif
 }
 
+// Sparse decode selects only 512 blocks even when a row spans hundreds of
+// thousands of scores. Build a distributed histogram, then compact in index
+// order. The histogram is only a conservative filter: the final selection
+// still compares all 32 bits and breaks ties by the original block ID.
+struct alignas(16) LongSelectRow {
+    static constexpr int bins = 1024, parts = 32, limit = 4096;
+    int histogram[parts][bins];
+    int offset[parts], threshold, size;
+    float scores[limit];
+    int ids[limit];
+};
+
+__device__ __forceinline__ int LongSelectKeyBin(uint32_t key) {
+    // Six mantissa bits, with one catch-all bin at either end. Monotone
+    // for the full ordered-float domain, including zero and negative keys.
+    return min(1023, max(0, int(key >> 17) - ((256 + 120) << 6)));
+}
+
+__device__ __forceinline__ int LongSelectBin(float score) {
+    return LongSelectKeyBin(Qwen4QSAOrderedFloatBits(score));
+}
+
+// The SM75 tiered decode path selects 512 groups of four tokens.
+// Keep a short score row in registers. Only values in the cutoff bin
+// need an exact rank. Emit by input position, including ties.
+template<class Batch, int Items>
+__global__ __launch_bounds__(512) void SelectShortSm75(Batch batch, Geometry g, int first, int *indices) {
+    const int row = first + blockIdx.x;
+    const Request &r = batch.Find(row);
+    const int token = row - r.start;
+    const int length = r.valid && token >= *r.valid ? 0 : r.meta[0] + token + 1;
+    const int n = length / 4;
+    int *blocks = r.selected + uint64_t(token) * 512;
+    int *out = indices + uint64_t(row) * 2051;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    if (n <= 512) {
+        blocks[tid] = tid < n ? tid : -1;
+        for (int i = tid; i < 2051; i += 512) out[i] = i < length ? i : -1;
+        return;
+    }
+    const float *score = r.scores + uint64_t(token) * r.capacity;
+    const int base = warp * 32 * Items + lane;
+    using Scan = cub::BlockScan<int, 512>;
+    __shared__ typename Scan::TempStorage scan;
+    __shared__ unsigned hist[1024], threshold, need, size, pos, pivot, ties, boundary[128];
+    __shared__ int counts[16], ids[512];
+    hist[tid] = hist[tid + 512] = 0;
+    if (!tid) pos = 0;
+    __syncthreads();
+    unsigned keys[Items];
+    int low = 0;
+#pragma unroll
+    for (int i = 0; i < Items; ++i) {
+        const int j = base + i * 32;
+        const float v = j < n ? score[j] : 0.f;
+        keys[i] = j < n ? Qwen4QSAOrderedFloatBits(v) : 0;
+        const int bin = LongSelectBin(v);
+        if (bin) atomicAdd(&hist[bin], 1u);
+        else low += j < n;
+    }
+#pragma unroll
+    for (int i = 16; i; i >>= 1) low += __shfl_down_sync(0xffffffff, low, i);
+    if (!lane && low) atomicAdd(hist, low);
+    __syncthreads();
+    const int bin = 1023 - tid * 2;
+    const int a = hist[bin], b = hist[bin - 1];
+    int prefix;
+    Scan(scan).ExclusiveSum(a + b, prefix);
+    if (prefix < 512 && prefix + a + b >= 512) {
+        const bool second = prefix + a < 512;
+        threshold = bin - second;
+        need = 512 - prefix - (second ? a : 0);
+        size = second ? b : a;
+    }
+    __syncthreads();
+    if (size > 128) {
+        // Repeated or tightly clustered scores. Fall back to full 32-bit radix selection.
+        Qwen4QSARadixSelectRow<Items, 512>(score, blocks, n, 512);
+        __syncthreads();
+        WriteSelectedIndices(batch, g, r, row, length, blocks, indices, nullptr);
+        return;
+    }
+#pragma unroll
+    for (int i = 0; i < Items; ++i) {
+        if (base + 32 * i < n && LongSelectKeyBin(keys[i]) == threshold)
+            boundary[atomicAdd(&pos, 1u)] = keys[i];
+    }
+    __syncthreads();
+    for (int i = warp; i < size; i += 16) {
+        const unsigned v = boundary[i];
+        int hi = 0, eq = 0;
+        bool firstEqual = true;
+        for (int j = 0; j < size; j += 32) {
+            const unsigned q = j + lane < size ? boundary[j + lane] : 0;
+            hi += __popc(__ballot_sync(0xffffffff, q > v));
+            eq += __popc(__ballot_sync(0xffffffff, q == v && j + lane < size));
+            if (__any_sync(0xffffffff, q == v && j + lane < i)) firstEqual = false;
+        }
+        if (!lane && firstEqual && hi < need && hi + eq >= need) {
+            pivot = v;
+            ties = need - hi;
+        }
+    }
+    __syncthreads();
+    // Pack the counts of strictly higher and equal scores into two 16-bit lanes.
+    unsigned high[Items], equal[Items];
+    unsigned total = 0;
+#pragma unroll
+    for (int i = 0; i < Items; ++i) {
+        high[i] = __ballot_sync(0xffffffff, keys[i] > pivot);
+        equal[i] = __ballot_sync(0xffffffff, keys[i] == pivot && base + 32 * i < n);
+        total += (__popc(high[i]) << 16) + __popc(equal[i]);
+    }
+    if (!lane) counts[warp] = total;
+    __syncthreads();
+    unsigned prior = 0;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) if (i < warp) prior += counts[i];
+    const unsigned before = (1u << lane) - 1;
+#pragma unroll
+    for (int i = 0; i < Items; ++i) {
+        const unsigned p = prior + (__popc(high[i] & before) << 16) + __popc(equal[i] & before);
+        if (((high[i] | ((p & 65535) < ties ? equal[i] : 0)) >> lane) & 1)
+            ids[(p >> 16) + min(p & 65535u, ties)] = base + i * 32;
+        prior += (__popc(high[i]) << 16) + __popc(equal[i]);
+    }
+    __syncthreads();
+    blocks[tid] = ids[tid];
+#pragma unroll
+    for (int i = tid; i < 2048; i += 512) out[i] = ids[i / 4] * 4 + (i & 3);
+    if (tid < 3) out[2048 + tid] = tid < (length & 3) ? n * 4 + tid : -1;
+}
+
+template<class Batch>
+__global__ void LongSelectHistogram(Batch batch, int first, LongSelectRow *work) {
+    const int row = first + blockIdx.y;
+    const Request &r = batch.Find(row);
+    const int token = row - r.start;
+    const int n = r.valid && token >= *r.valid ? 0 : (r.meta[0] + token + 1) / 4;
+    if (n <= 512) return;
+    const float *in = r.scores + uint64_t(token) * r.capacity;
+    const int step = ((n + gridDim.x * 32 - 1) / (gridDim.x * 32)) * 32;
+    const int begin = blockIdx.x * step, end = min(begin + step, n);
+    __shared__ int hist[LongSelectRow::bins];
+    const int tid = threadIdx.x;
+    for (int i = tid; i < LongSelectRow::bins; i += 256) hist[i] = 0;
+    __syncthreads();
+    int zero = 0;
+    for (int i = begin + tid; i < end; i += 256) {
+        const int b = LongSelectBin(in[i]);
+        if (b) atomicAdd(hist + b, 1);
+        else ++zero;
+    }
+    for (int i = 16; i; i >>= 1) zero += __shfl_down_sync(0xffffffff, zero, i);
+    if (!(tid & 31) && zero) atomicAdd(hist, zero);
+    __syncthreads();
+    int *out = work[blockIdx.y].histogram[blockIdx.x];
+    for (int i = tid; i < LongSelectRow::bins; i += 256) out[i] = hist[i];
+}
+
+template<class Batch>
+__global__ void LongSelectCut(Batch batch, int first, LongSelectRow *work, int parts) {
+    const int row = first + blockIdx.x;
+    const Request &r = batch.Find(row);
+    const int token = row - r.start;
+    const int n = r.valid && token >= *r.valid ? 0 : (r.meta[0] + token + 1) / 4;
+    if (n <= 512) return;
+    auto &w = work[blockIdx.x];
+    const int tid = threadIdx.x;
+    int bins[4] = {};
+    for (int p = 0; p < parts; ++p) {
+        const int4 v = reinterpret_cast<const int4 *>(w.histogram[p])[255 - tid];
+        bins[0] += v.w; bins[1] += v.z; bins[2] += v.y; bins[3] += v.x;
+    }
+    using Scan = cub::BlockScan<int, 256>;
+    __shared__ typename Scan::TempStorage scan;
+    __shared__ int threshold;
+    int prefix;
+    Scan(scan).ExclusiveSum(bins[0] + bins[1] + bins[2] + bins[3], prefix);
+    for (int i = 0; i < 4; ++i) {
+        if (prefix < 512 && prefix + bins[i] >= 512) {
+            threshold = 1023 - (tid * 4 + i);
+            w.threshold = threshold;
+            w.size = prefix + bins[i];
+        }
+        prefix += bins[i];
+    }
+    __syncthreads();
+    // Each warp sums the retained bins for one contiguous input segment.
+    const int lane = tid & 31;
+    for (int p = tid / 32; p < parts; p += 8) {
+        int sum = 0;
+        for (int i = threshold + lane; i < LongSelectRow::bins; i += 32) sum += w.histogram[p][i];
+        for (int i = 16; i; i >>= 1) sum += __shfl_down_sync(0xffffffff, sum, i);
+        if (!lane) w.offset[p] = sum;
+    }
+    __syncthreads();
+    if (tid < 32) {
+        int v = tid < parts ? w.offset[tid] : 0;
+        int sum = v;
+        for (int i = 1; i < 32; i *= 2) {
+            int x = __shfl_up_sync(0xffffffff, sum, i);
+            if (tid >= i) sum += x;
+        }
+        w.offset[tid] = sum - v;
+    }
+}
+
+template<class Batch>
+__global__ void LongSelectCompact(Batch batch, int first, LongSelectRow *work) {
+    const int row = first + blockIdx.y;
+    const Request &r = batch.Find(row);
+    const int token = row - r.start;
+    const int n = r.valid && token >= *r.valid ? 0 : (r.meta[0] + token + 1) / 4;
+    if (n <= 512) return;
+    auto &w = work[blockIdx.y];
+    if (w.size > LongSelectRow::limit) return;
+    const int threshold = w.threshold;
+    const float *in = r.scores + uint64_t(token) * r.capacity;
+    const int step = ((n + gridDim.x * 32 - 1) / (gridDim.x * 32)) * 32;
+    const int begin = blockIdx.x * step, end = min(begin + step, n);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int span = ((end - begin + 511) / 512) * 32;
+    const int lo = begin + warp * span, hi = min(end, lo + span);
+    // Most warps have only a few survivors. Keep the first 32 IDs in
+    // shared memory and write them together, in original index order.
+    __shared__ int counts[16], ids[16][32];
+    int total = 0;
+#pragma unroll 8
+    for (int i = lo; i < hi; i += 32) {
+        const bool keep = i + lane < hi && LongSelectBin(in[i + lane]) >= threshold;
+        const unsigned mask = __ballot_sync(0xffffffff, keep);
+        if (keep) {
+            const int pos = total + __popc(mask & ((1u << lane) - 1u));
+            if (pos < 32) ids[warp][pos] = i + lane;
+        }
+        total += __popc(mask);
+    }
+    if (!lane) counts[warp] = total;
+    __syncthreads();
+    if (!total) return;
+    int dst = w.offset[blockIdx.x];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) if (i < warp) dst += counts[i];
+    if (lane < total) {
+        const int id = ids[warp][lane];
+        w.scores[dst + lane] = in[id];
+        w.ids[dst + lane] = id;
+    }
+    if (total <= 32) return;
+    // A concentrated cluster or tied scores can overflow the warp buffer.
+    // Rescan only those spans, without truncating or duplicating the prefix.
+    int skipped = 0;
+    for (int i = lo; i < hi; i += 32) {
+        const int id = i + lane;
+        const float value = id < hi ? in[id] : 0;
+        const bool keep = id < hi && LongSelectBin(value) >= threshold;
+        const unsigned mask = __ballot_sync(0xffffffff, keep);
+        const int pos = skipped + __popc(mask & ((1u << lane) - 1u));
+        if (keep && pos >= 32) {
+            w.scores[dst + pos] = value;
+            w.ids[dst + pos] = id;
+        }
+        skipped += __popc(mask);
+    }
+}
+
+template<class Batch>
+__global__ __launch_bounds__(512) void LongSelectFinish(Batch batch, Geometry g, int first,
+        LongSelectRow *work, int *indices) {
+    const int row = first + blockIdx.x;
+    const Request &r = batch.Find(row);
+    const int token = row - r.start;
+    const int length = r.valid && token >= *r.valid ? 0 : r.meta[0] + token + 1;
+    const int n = length / 4;
+    auto &w = work[blockIdx.x];
+    int *blocks = r.selected + uint64_t(token) * 512;
+    if (n <= 512 || w.size > LongSelectRow::limit) {
+        Qwen4QSARadixSelectFast2PassRow<512, 2048>(r.scores + uint64_t(token) * r.capacity, blocks, n, 512);
+    } else {
+        Qwen4QSARadixSelectRow<8, 512>(w.scores, blocks, w.size, 512);
+        __syncthreads();
+        blocks[threadIdx.x] = w.ids[blocks[threadIdx.x]];
+    }
+    __syncthreads();
+    WriteSelectedIndices(batch, g, r, row, length, blocks, indices, nullptr);
+}
+
 template<class Batch>
 static void LaunchSelectExpand(Batch batch, Geometry g, int32_t *indices, int32_t *meta,
                                int first, int count, int capacity) {
+    if constexpr (std::is_same_v<Batch, Requests> || std::is_same_v<Batch, IndirectRequests>) {
+        if (g.longSelect) {
+            const int parts = count <= 2 || (count <= 8 && capacity >= 196608) ? 32 : 16;
+            const dim3 grid(parts, count);
+            LongSelectHistogram<<<grid, 256, 0, cudaStreamPerThread>>>(batch, first, g.longSelect);
+            LongSelectCut<<<count, 256, 0, cudaStreamPerThread>>>(batch, first, g.longSelect, parts);
+            LongSelectCompact<<<grid, 512, 0, cudaStreamPerThread>>>(batch, first, g.longSelect);
+            LongSelectFinish<<<count, 512, 0, cudaStreamPerThread>>>(batch, g, first, g.longSelect, indices);
+            return;
+        }
+        // Include the partial stripe reserved for speculative lookahead
+        // at a 32K context, without rounding down the actual score bound.
+        if (!g.pagedDecode && g.ratio == 4 && g.budget == 2048 && capacity <= 17 * 512 &&
+            FastllmCudaRuntimeArch() == 75) {
+            if (capacity <= 4096)
+                SelectShortSm75<Batch, 8><<<count, 512, 0, cudaStreamPerThread>>>(batch, g, first, indices);
+            else
+                SelectShortSm75<Batch, 17><<<count, 512, 0, cudaStreamPerThread>>>(batch, g, first, indices);
+            return;
+        }
+    }
     if (g.ratio == 4 && g.budget / g.ratio <= 512) {
         if (capacity <= 2560 && Qwen4HasKernelImage<SelectExpandFast1Pass<Batch, 10>, 80>()) {
             SelectExpandFast1Pass<Batch, 10><<<count, 256, 0, cudaStreamPerThread>>>(batch, g, indices, meta, first);
@@ -3065,7 +3451,8 @@ void LaunchAttention(const AttentionCase &c) {
                 const int count = std::min(65535, pack.first + pack.rows - first);
                 const dim3 grid(splits, count, c.g.keyHeads * tiles);
 #ifndef CUDA_NO_TENSOR_CORE
-                if constexpr (kernel == SimtKernel::Fp8Lookup && D == 256 && H == 8 && Chunk == 64 &&
+                if constexpr ((kernel == SimtKernel::Fp8Lookup || kernel == SimtKernel::TieredFp8Lookup) &&
+                              D == 256 && H == 8 && Chunk == 64 &&
                               std::is_same_v<T, half>) {
                     if (FastllmCudaRuntimeArch() == 75 && c.g.heads == H * c.g.keyHeads &&
                         !(uintptr_t(qPtr) & 15u) && !(uintptr_t(c.scratch) & 7u) &&
@@ -3349,11 +3736,12 @@ static void PrepareQsaRequestsTyped(const std::vector<Batch> &batches,
         }
         return;
     }
-    // With all projections ready, the SM89 indirect graph can use the same
+    // With all projections ready, tiered SM75 and SM89 graphs can use the same
     // per-request Q/K/V tiles as the direct path. Load row bounds from the
     // live descriptors on replay and keep score selection dynamic.
     const bool jointLayout = std::is_same_v<Batch, Requests> ||
-        (std::is_same_v<Batch, IndirectRequests> && FastllmCudaRuntimeArch() == 89);
+        (std::is_same_v<Batch, IndirectRequests> && (FastllmCudaRuntimeArch() == 89 ||
+            (FastllmCudaRuntimeArch() == 75 && requests.front().key->kvMemCache)));
     const bool joint = jointLayout && !projectIndex && !projectQkv &&
         maxRequestRows > 1 && maxRequestRows <= 16 && g.dim == 256 && g.indexDim == 128 && g.ratio == 4 &&
         g.rotary <= 128 && !(g.rotary & 1) &&
@@ -3403,7 +3791,12 @@ static void PrepareQsaRequestsTyped(const std::vector<Batch> &batches,
                     g.indexDim == 128 && g.indexHeads > 0 && g.indexHeads <= 8 &&
                     maxRequestRows >= 2 && maxRequestRows <= 8) {
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
-                    if (g.indexHeads == 4 &&
+                    if (FastllmCudaRuntimeArch() == 75 && g.indexHeads == 4 && g.ratio == 4 &&
+                        std::is_same_v<T, half> && !(uintptr_t(indexQuery.cudaData) & 3u) &&
+                        Qwen4HasKernelImage<ScoresSm75<Batch>, 75>()) {
+                        ScoresSm75<<<dim3((capacity + 63) / 64, p.count), 128, 0, cudaStreamPerThread>>>(
+                            p, g, static_cast<const half*>(indexQuery.cudaData));
+                    } else if (g.indexHeads == 4 &&
                         ((uintptr_t(indexQuery.cudaData) & 15u) == 0u) &&
                         Qwen4HasKernelImage<ScoresMultiRowMmaTf32<Batch, 4, T>, 80>()) {
                         const int gridMma = (capacity + 31) / 32;
@@ -3471,6 +3864,39 @@ static void PrepareQsaRequests(const std::vector<Batch> &batches,
             indexProjection, queryNorm, keyNorm, indexQueryNorm, indexKeyNorm, query, indexQuery, indices,
             pagedBatchMeta, capacity, maxRequestRows, enableFused, projectIndex, projectQkv);
     }
+}
+
+static void BindTieredSelector(fastllm_qsa_batch::Geometry &g, fastllm::Data &scratch, int rows, int capacity) {
+    using namespace fastllm_qsa_batch;
+    // Selection and attention execute serially. Reuse the split-K partials.
+    if (g.ratio == 4 && g.budget == 2048 && rows <= 32 && capacity >= 24576 &&
+        FastllmCudaRuntimeArch() == 75 && scratch.GetBytes() >= rows * sizeof(LongSelectRow))
+        g.longSelect = static_cast<LongSelectRow *>(scratch.cudaData);
+}
+
+static void PrepareTieredPages(const std::vector<FastllmCudaQwen4QSARequest> &requests,
+                               const fastllm::Data &indices, int ratio, int graphCapacity = 0) {
+    int start = 0;
+    for (const auto &r : requests) {
+        auto *cache = Qwen4GetKvMem(*r.key);
+        // A rebound graph may have a larger launch bound than today's score
+        // matrix. Include an incomplete compression group at the upper bound.
+        const int64_t bound = (int64_t(graphCapacity ? graphCapacity : r.scores->dims[1]) + 1) * ratio - 1;
+        if (bound > cache->resident || !cache->HasResidentPrefix(int(bound)))
+            cache->Prepare(indices, start, r.rows, r.key->dims[1],
+                           static_cast<const int32_t *>(r.meta->cudaData), r.rows);
+        start += r.rows;
+    }
+}
+
+static bool RunTieredSimt(fastllm_qsa_batch::AttentionCase &operation, fastllm::DataType kvType) {
+    using namespace fastllm_qsa_batch;
+    if (kvType == fastllm::FLOAT16)
+        LaunchAttention<256, 8, 64, SimtKernel::TieredHalf>(operation);
+    else
+        LaunchAttention<256, 8, 64, SimtKernel::TieredFp8Lookup>(operation);
+    fastllm::AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen tiered QSA graph launch failed");
+    return true;
 }
 
 bool FastllmCudaQwen4QSABatchGraph(
@@ -3611,6 +4037,7 @@ bool FastllmCudaQwen4QSABatchGraph(
         d->ToDevice(CUDA,std::vector<int>{device},false);d->Allocate(false);
     }
     Geometry g{heads,keyHeads,headDim,indexHeads,indexDim,ratio,budget,rotaryDim,theta,eps,pagedDecode};
+    if (tiered && !exchange.receive) BindTieredSelector(g, scratch, rows, capacity);
     Data table(INT32);
     std::vector<DecodeRequests> decode;
     if (pagedDecode && pagedBatchMeta) {
@@ -3694,22 +4121,8 @@ bool FastllmCudaQwen4QSABatchGraph(
     // once, while every candidate reads the same frozen state and selection.
     AttentionCase operation{&packs,g,query.cudaData,queryGate.cudaData,
         (const int32_t*)indices.cudaData,(float*)scratch.cudaData,output.cudaData,rows,allowTC,nullptr,kvType,actType};
-    if (tiered) {
-        int start = 0;
-        for (const auto &r : requests) {
-            Qwen4GetKvMem(*r.key)->Prepare(indices, start, r.rows, r.key->dims[1],
-                static_cast<const int32_t *>(r.meta->cudaData), r.rows);
-            start += r.rows;
-        }
-    }
-    if (tieredSimt) {
-        if (kvType == FLOAT16)
-            LaunchAttention<256, 8, 64, SimtKernel::TieredHalf>(operation);
-        else
-            LaunchAttention<256, 8, 64, SimtKernel::TieredFp8Lookup>(operation);
-        AssertInFastLLM(cudaGetLastError() == cudaSuccess, "Qwen tiered QSA graph launch failed");
-        return true;
-    }
+    if (tiered) PrepareTieredPages(requests, indices, ratio);
+    if (tieredSimt) return RunTieredSimt(operation, kvType);
     int selected = allowTC ? 3 : (Qwen4IsQuantizedKV(kvType) ? 2 : 0);
     if (tune) {
         kernels::Signature signature{{15,FastllmCudaRuntimeArch(),device,rows,heads,keyHeads,headDim,width,
@@ -3785,6 +4198,7 @@ bool FillBatchQsaPack(void *hostOut, const std::vector<FastllmCudaQwen4QSAReques
         return true;
     };
     auto *dstItems = static_cast<Request *>(hostOut);
+    const bool tiered = requests.front().key && Qwen4GetKvMem(*requests.front().key);
     int itemCount = 0;
     maxCap = 0;
     cacheLayouts = 0;
@@ -3795,7 +4209,7 @@ bool FillBatchQsaPack(void *hostOut, const std::vector<FastllmCudaQwen4QSAReques
     for (const auto &r : requests) {
         if (!r.key || !r.value || !r.tailKeys || !r.tailPositions || !r.blocks ||
             !r.positions || !r.meta || !r.scores || !r.selected || r.rows <= 0) return false;
-        if (!Qwen4ValidBatchKV(r, requests.front().key->dataType, keyHeads, headDim, onDevice, owners)) return false;
+        if (!Qwen4ValidBatchKV(r, requests.front().key->dataType, keyHeads, headDim, onDevice, owners, tiered)) return false;
         const Data *fp32Check[5] = {r.tailKeys, r.tailPositions, r.blocks, r.positions, r.scores};
         for (const Data *d : fp32Check)
             if (!onDevice(*d, FLOAT32)) return false;
@@ -3836,13 +4250,14 @@ bool FillBatchQsaPack(void *hostOut, const std::vector<FastllmCudaQwen4QSAReques
     if (requests.front().key->dataType == FP8_E4M3) cacheLayouts |= 8;
     if (requests.front().key->dataType == FP4_E2M1) cacheLayouts |= 16;
     if (requests.front().key->dataType == BFLOAT16) cacheLayouts |= 32;
+    if (tiered) cacheLayouts |= 1 << 7;
     // A replacement request can change the alignment required by the captured SM75 decode kernel.
     constexpr int alignedDecodeLayout = 1 << 2;
     if (rows == int(requests.size()) && FastllmCudaRuntimeArch() == 75 && AlignedFp16QsaDecodeRequests(requests))
         cacheLayouts |= alignedDecodeLayout;
     // The short graph omits selection and cannot serve an over-budget row.
     constexpr int denseShortLayout = 1 << 6;
-    if (!forceIndexed && CanFuseShortQsa(requests, keyHeads, headDim, indexDim, ratio, budget)) {
+    if (!tiered && !forceIndexed && CanFuseShortQsa(requests, keyHeads, headDim, indexDim, ratio, budget)) {
         cacheLayouts |= denseShortLayout;
     }
     return true;
@@ -3890,11 +4305,15 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
         const int cap = r.blocks->expansionDims.size() == 2 ? r.blocks->expansionDims[0] : r.blocks->dims[0];
         capacity = std::max(capacity, cap);
     }
-    const bool shortQsa = !forceIndexed && actType == FLOAT16 && (heads == 4 || heads == 8 || heads == 16) &&
+    const bool tiered = Qwen4GetKvMem(*requests.front().key) != nullptr;
+    if (tiered && (pagedBatchMeta || actType != FLOAT16 || FastllmCudaRuntimeArch() != 75 ||
+                   headDim != 256 || heads != 8 * keyHeads || (kvType != FP8_E4M3 && kvType != FLOAT16)))
+        return false;
+    const bool shortQsa = !tiered && !forceIndexed && actType == FLOAT16 && (heads == 4 || heads == 8 || heads == 16) &&
         CanFuseShortQsa(requests, keyHeads, headDim, indexDim, ratio, budget);
     // A backend without joint QKV/index projection can still use the same
     // short attention. Materialize both inputs exactly once before the fused CTA.
-    if (shortQsa && deferredProj) {
+    if ((shortQsa || tiered) && deferredProj) {
         const int region = projectIndex && projectQkv ? FastllmCudaGraphBeginIndependentRegion() : 0;
         if (projectIndex) projectIndex();
         if (region) {
@@ -3904,7 +4323,7 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
         if (projectQkv) projectQkv();
         if (region) FastllmCudaGraphMarkParallelJoin(region);
     }
-    if (!deferredProj || shortQsa) {
+    if (!deferredProj || shortQsa || tiered) {
         if (!projectionsReady() || queryGate.Count(0) != uint64_t(rows) * heads * headDim * 2 ||
             key.Count(0) != uint64_t(rows) * keyHeads * headDim || value.Count(0) != key.Count(0) ||
             indexProjection.Count(0) != uint64_t(rows) * (indexHeads + 1) * indexDim) return false;
@@ -3928,6 +4347,20 @@ bool RunQsaBatchGraphIndirect(const std::vector<FastllmCudaQwen4QSARequest> &req
 
     const auto *dItems = static_cast<const Request *>(devicePack);
     std::vector<IndirectRequests> indirectPacks{IndirectRequests{dItems, int(requests.size()), 0, rows}};
+    if (tiered) {
+        Data scratch(FLOAT32, {rows, QsaScratchSplits(width, heads / keyHeads, kvType, false), heads, headDim + 2});
+        scratch.ToDevice(CUDA, {device}, false);
+        scratch.Allocate(false);
+        BindTieredSelector(g, scratch, rows, capacity);
+        PrepareQsaRequests(indirectPacks, requests, g, invFreqs, queryGate, key, value, indexProjection,
+                queryNorm, keyNorm, indexQueryNorm, indexKeyNorm, query, indexQuery,
+                static_cast<int32_t *>(indices.cudaData), nullptr, capacity, maxRequestRows, false);
+        PrepareTieredPages(requests, indices, ratio, capacity);
+        AttentionCase operation{nullptr, g, query.cudaData, queryGate.cudaData,
+            (const int32_t*)indices.cudaData, (float*)scratch.cudaData, output.cudaData,
+            rows, false, &indirectPacks, kvType, actType};
+        return RunTieredSimt(operation, kvType);
+    }
 
     // Dense eligibility is part of the graph key. Preserve the index cache
     // and rollback capture even when scoring and selection can be skipped.

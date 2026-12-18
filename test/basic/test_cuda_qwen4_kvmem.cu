@@ -258,6 +258,35 @@ static void CheckMappedIndex() {
     }
 }
 
+// Exercise the streaming selector with unaligned row strides, a saturated
+// histogram and many more ties than shared memory can hold. For equal
+// scores the smallest logical IDs win, followed by the visible partial page.
+static void CheckStreamingTies() {
+    constexpr int blocks = 16387, rows = 17, dim = 128, heads = 4;
+    constexpr int ratio = 4, length = blocks * ratio + 3;
+    Data query(FLOAT16, {rows, 1, heads, dim}), keys(FLOAT32, {blocks, dim});
+    GPU(query, 0);
+    GPU(keys, 0);
+    C(cudaMemset(query.cudaData, 0, query.GetBytes()));
+    C(cudaMemset(keys.cudaData, 0, keys.GetBytes()));
+    for (int budget : {68, 2048}) {
+        const int width = budget + ratio - 1;
+        Data ids(INT32, {rows, width});
+        GPU(ids, 0);
+        Check(FastllmCudaQwen4QSASelect(query, keys, ids, length, heads, dim, budget, ratio,
+                                       length - rows), "streaming QSA tie dispatch");
+        std::vector<int> out(rows * width);
+        C(cudaMemcpy(out.data(), ids.cudaData, ids.GetBytes(), cudaMemcpyDeviceToHost));
+        for (int r = 0; r < rows; ++r) {
+            const int end = length - rows + r + 1, tail = end / ratio * ratio;
+            for (int col = 0; col < width; ++col) {
+                const int id = col < budget ? col : tail + col - budget;
+                Check(out[r * width + col] == (id < end ? id : -1), "unstable streaming QSA tie");
+            }
+        }
+    }
+}
+
 static void PrefillAcrossHotWindow(DataType type) {
     constexpr int rows = 64, heads = 2, dim = 256;
     const std::vector<int> shape{heads, rows, dim};
@@ -578,6 +607,7 @@ int main(int argc, char **argv) {
         CheckSparseWorkspace();
         CheckIndexPlacement();
         CheckMappedIndex();
+        CheckStreamingTies();
         ModelPolicy();
         ModelPolicy(FP8_E4M3);
         PrefillAcrossHotWindow(FLOAT16);
