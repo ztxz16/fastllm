@@ -56,6 +56,80 @@ static void testSelection() {
     }
 }
 
+static void testDensePack() {
+    // Include a partial 128-row tile, zero blocks and all finite E4M3 magnitudes.
+    constexpr int rows = 193, cols = 768;
+    Buffers b;
+    BF *x = b.make<BF>(rows * cols);
+    auto *packed = b.make<unsigned char>(packedBytes(rows, cols));
+    for (int i = 0; i < rows * cols; ++i) {
+        __nv_fp8_e4m3 q;
+        q.__x = (i % 127) | ((i / 127 % 2) << 7);
+        float s = std::ldexp(1.f, (i / 32) % 22 - 16);
+        x[i] = i / 32 % 13 ? BF(float(q) * s) : BF(0.f);
+    }
+    PackDense<<<(rows * cols / 8 + 255) / 256, 256>>>(x, packed, rows, cols);
+    check(cudaDeviceSynchronize());
+    for (int i = 0; i < rows * cols; ++i) {
+        int r = i / cols, k = i % cols / 32;
+        int tile = r / 128 * (cols / 128) + k / 4;
+        int pos = ((tile * 32 + r % 32) * 4 + r % 128 / 32) * 4 + k % 4;
+        __nv_fp8_e4m3 q;
+        q.__x = packed[i];
+        expect(std::ldexp(float(q), packed[rows * cols + pos] - 127) == float(x[i]), "MXFP8 round trip");
+    }
+}
+
+static void testPrefillAttention() {
+    // Cross the Top boundary mid-warp, then leave an incomplete query group.
+    constexpr int n = 7, capacity = Top + n;
+    Buffers b;
+    Work w{};
+    Layer l{};
+    w.position = b.make<int>(1);
+    *w.position = Top - 2;
+    w.capacity = capacity;
+    w.projected = b.make<BF>(n * GDP);
+    w.indices = b.make<int>(n * Top);
+    w.scores = b.make<unsigned>(n * capacity);
+    w.parts = b.make<float>(n * AttnHeads * Splits * (Head + 2));
+    w.mix = b.make<BF>(n * Queries);
+    l.index = b.make<BF>(capacity * Index);
+    l.kvStride = 2 * Head;
+    l.hot = capacity;
+    l.kv = b.make<BF>(capacity * l.kvStride) + (capacity - 1) * l.kvStride;
+    std::mt19937 rng(503);
+    auto fill = [&](BF *p, int size) {
+        for (int i = 0; i < size; ++i) p[i] = BF(float(int(rng() % 9) - 4) / 8.f);
+    };
+    fill(w.projected, n * GDP);
+    fill(l.index, capacity * Index);
+    fill(l.kv - (capacity - 1) * l.kvStride, capacity * l.kvStride);
+    auto run = [&](bool tensor) {
+        check(cudaMemset(w.scores, 0, n * capacity * sizeof(unsigned)));
+        if (tensor) PrefillIndex<<<dim3(5, (n + 3) / 4), 128>>>(w, l.index, 0, n);
+        else IndexScores<<<dim3(5, 1, n), 128>>>(w, l.index, 0);
+        SelectPositions<<<dim3(1, 1, n), 256>>>(w);
+        if (tensor) PrefillAttention<<<dim3(Splits, 1, n), 128>>>(w, l, 0);
+        else AttentionTiles<<<dim3(Splits, AttnHeads, n), Head>>>(w, l, 0);
+        AttentionMerge<<<dim3(AttnHeads, 1, n), Head>>>(w, 0);
+        check(cudaDeviceSynchronize());
+    };
+    run(false);
+    std::vector<unsigned> scores(w.scores, w.scores + n * capacity);
+    std::vector<BF> mix(w.mix, w.mix + n * Queries);
+    run(true);
+    expect(std::equal(scores.begin(), scores.end(), w.scores), "tensor index or causal mask");
+    double error = 0, power = 0;
+    for (int i = 0; i < n * Queries; ++i) {
+        double delta = float(mix[i]) - float(w.mix[i]);
+        error += delta * delta;
+        power += double(float(mix[i])) * float(mix[i]);
+    }
+    std::cout << "Sparse attention relative L2 " << std::sqrt(error / power) << '\n';
+    expect(power > 0 && error < 1.e-5 * power, "tensor sparse attention");
+}
+
 static void testRouterAndCache() {
     Buffers b;
     Work w{};
@@ -120,6 +194,24 @@ static void testExpert() {
     expertRow<<<1, 32>>>(w, s, x, y);
     check(cudaDeviceSynchronize());
     expect(*y == ref, "MXFP4 packing or scale");
+}
+
+static void testJobCapacity() {
+    // The worst case puts one row on every expert and all extras on one.
+    Buffers b;
+    constexpr int rows = MaxPrefill * Selected;
+    Work w{};
+    w.routes = b.make<int>(rows);
+    w.order = b.make<int>(rows);
+    w.jobs = b.make<Job>(maxJobs(rows));
+    w.numJobs = b.make<int>(1);
+    std::iota(w.routes, w.routes + Experts, 0);
+    std::fill(w.routes + Experts, w.routes + rows, 0);
+    for (int n : {1, Experts - 1, Experts, Experts + TensorGroup - 1, Experts + TensorGroup, rows}) {
+        SortRoutes<<<1, Experts>>>(w, n, nullptr);
+        check(cudaDeviceSynchronize());
+        expect(*w.numJobs == maxJobs(n), "expert job capacity");
+    }
 }
 
 static void testGrouped(bool direct) {
@@ -274,8 +366,11 @@ int main() try {
     check(cudaGetDeviceProperties(&prop, 0));
     if (prop.major < 8) return 77;
     testSelection();
+    testDensePack();
+    testPrefillAttention();
     testRouterAndCache();
     testExpert();
+    testJobCapacity();
     testGrouped(false);
     testGrouped(true);
     testRecurrence();

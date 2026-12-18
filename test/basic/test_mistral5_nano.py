@@ -34,6 +34,14 @@ class NanoConfigTest(unittest.TestCase):
         self.assertFalse(model.kvmem_enabled)
         self.assertNotIn("kv_resident", model.options)
 
+    def test_prefill_limits(self):
+        model = self.parse("--kvmem", "1024", "--chunked_prefill_size", "64")
+        self.assertEqual(model.options["prefill_tokens"], 64)
+        for invalid in (0, 129, 4160, 128.0):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "prefill_tokens"):
+                model.set_kvmem(prefill_tokens=invalid)
+        self.assertEqual(model.options["prefill_tokens"], 64)
+
     def test_tensor_and_adaptive_mtp(self):
         model = self.parse("--tp", "0,1", "--tp-backend", "nccl", "--mtp", "3", "--draft_min_p", "auto")
         self.assertEqual(model.options["tp_backend"], "nccl")
@@ -161,6 +169,21 @@ def check_model(directory, device, check_chat, hybrid, elastic, runtime=False, p
     with test.assertRaises(RuntimeError):
         model.generate([1], 1)
     print("PASS Mistral 5 Nano graph, chunk boundaries, sequence reset and input checks")
+
+    if runtime:
+        outputs = {}
+        with Nano(directory, device, max_context=4226) as model:
+            # Whole prompts use a combined head. Longer prompts also exercise
+            # capture and replay with the parallel expert stream.
+            for n in (2, 65, 2049, 4096, 4161):
+                prompt = (ids * 2)[:n]
+                outputs[n] = model.generate(prompt, 8, None)
+                for _ in range(2):
+                    test.assertEqual(model.generate(prompt, 8, None), outputs[n])
+        with Nano(directory, device, max_context=4226, mtp=3) as model:
+            for n, tokens in outputs.items():
+                test.assertEqual(model.generate((ids * 2)[:n], 8, None), tokens)
+        print("PASS Prefill, sparse attention boundary and parallel expert graph replay")
 
     # Compare deployments using identical GEMM shapes and snapshot boundaries.
     # Reproduce the same request order so TP restores the same prefixes.
