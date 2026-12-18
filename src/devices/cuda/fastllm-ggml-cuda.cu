@@ -502,12 +502,17 @@ static void DenseSoa32DequantGemm(
     }
 }
 
+static bool SoaDecodeRows(int rows) {
+    return rows > 0 && (rows <= MMVQ_MAX_BATCH_SIZE ||
+           (rows <= 2 * MMVQ_MAX_BATCH_SIZE && fastllm::GgufVerifyScope::Active()));
+}
+
 template <typename InT, typename OutT, int StoreMode = 0, bool Permuted = false>
 static bool TryDenseSoa32Project(
     const InT *input, fastllm::Data &weight, OutT *output,
     int n, int m, int k, cudaStream_t stream,
     int keyHeads = 0, int groups = 0, int headDim = 0) {
-    if (n < 1 || n > MMVQ_MAX_BATCH_SIZE) return false;
+    if (!SoaDecodeRows(n)) return false;
     if (!TryEnsureDenseSoa32Weight(weight, n, m, k, stream)) return false;
     void *qBuf = nullptr;
     if (FastllmCudaTryMalloc(&qBuf, fastllm_gguf_soa_sm75::SoaQ8Bytes(n, m)) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS) {
@@ -629,8 +634,7 @@ bool FastllmCudaMatMulFloatGGUF(const fastllm::Data &input, fastllm::Data &weigh
     ggml_type ggufType = (ggml_type)weight.ggmlType;
     cudaStream_t stream = cudaStreamPerThread;
 #if !defined(USE_ROCM)
-    if (n >= 1 && n <= MMVQ_MAX_BATCH_SIZE &&
-        TryDenseSoa32Project<float, float, 0, false>(cudaInput, weight, cudaOutput, n, m, k, stream)) {
+    if (TryDenseSoa32Project<float, float, 0, false>(cudaInput, weight, cudaOutput, n, m, k, stream)) {
         if (cudaBiasData) {
             FastllmCudaBiasKernel <<< n, 256, 0, stream >>> (cudaOutput, cudaBiasData, k);
         }
@@ -1020,8 +1024,7 @@ bool FastllmCudaHalfMatMulGGUF(const fastllm::Data &input, fastllm::Data &weight
     const ggml_type ggufType = (ggml_type)weight.ggmlType;
     const bool prefillDequant = FastllmGGUFPrefillDequant(n) && ggml_get_to_fp16_cuda(ggufType);
 #if !defined(USE_ROCM)
-    if (n >= 1 && n <= MMVQ_MAX_BATCH_SIZE &&
-        TryDenseSoa32Project<half, half, 0, false>(cudaInput, weight, cudaOutput, n, m, k, stream)) {
+    if (TryDenseSoa32Project<half, half, 0, false>(cudaInput, weight, cudaOutput, n, m, k, stream)) {
         if (cudaBiasData) {
             FastllmCudaBiasKernel <<< n, 256, 0, stream >>> (cudaOutput, cudaBiasData, k);
         }
@@ -1457,7 +1460,7 @@ static bool TryDenseSoaGroup(const fastllm::Data &input, fastllm::Data *const *w
         fastllm::Data *const *outputs, int count, int rows, int columns,
         const FastllmCudaGGUFProjectionHooks &hooks = {}) {
     if (FastllmCudaRuntimeArch() != 75) return false;
-    const bool decode = rows <= MMVQ_MAX_BATCH_SIZE;
+    const bool decode = SoaDecodeRows(rows);
     bool anyPacked = false, allPacked = true;
     for (int i = 0; i < count; ++i) {
         auto &w = *weights[i];
@@ -1906,8 +1909,7 @@ bool FastllmCudaBFloat16MatMulGGUF(const fastllm::Data &input, fastllm::Data &we
 
     const ggml_type ggufType = (ggml_type)weight.ggmlType;
 #if !defined(USE_ROCM)
-    if (n >= 1 && n <= MMVQ_MAX_BATCH_SIZE &&
-        TryDenseSoa32Project<__nv_bfloat16, __nv_bfloat16, 0, false>(cudaInput, weight, cudaOutput, n, m, k, stream)) {
+    if (TryDenseSoa32Project<__nv_bfloat16, __nv_bfloat16, 0, false>(cudaInput, weight, cudaOutput, n, m, k, stream)) {
         if (cudaBiasData) {
             FastllmCudaBiasKernel <<<n, 256, 0, stream>>>(cudaOutput, cudaBiasData, k);
         }

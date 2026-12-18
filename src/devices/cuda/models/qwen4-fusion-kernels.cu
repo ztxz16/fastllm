@@ -1,5 +1,6 @@
 #include "../moe/fastllm-moe-gguf-resident.h"
 #include "../moe/fastllm-moe-gguf-reduce.cuh"
+#include "devices/cuda/fastllm-cuda-gguf-projections.h"
 #include "devices/cuda/fastllm-cuda-graph-api.cuh"
 #include "devices/cuda/fastllm-cuda-graph-workspace.h"
 // SM70, SM75, SM89 and SM120 fused CUDA kernels for Qwen4-35B-A3B speculative decoding and verification.
@@ -6748,11 +6749,12 @@ void Qwen4Sm70FusedHyperMixLocalKernel(
     }
 
     // Phase 1: Local HyperCombine + GroupedRMSNorm stats + sXNorm
+    constexpr bool packedAtomic = sm75 && Q8 && Packed && !Ordered && !reduceMoe;
     if (warp >= 3 && warp < 7) {
         const int g = warp - 3;
         sNormW[g][lane] = __ldg(normWeight + g * kHidden + cBase + lane);
     }
-    __syncthreads();
+    if constexpr (!packedAtomic) __syncthreads();
 
     float4 hv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     if (warp >= 8 && (warp - 8) < rows) {
@@ -6795,7 +6797,16 @@ void Qwen4Sm70FusedHyperMixLocalKernel(
             }
             sLocalRms[rr][g] = localRmsSq * invL;
         }
-        const float4 nw = *reinterpret_cast<const float4 *>(&sNormW[g][v4 * 4]);
+        // For packed Q8 read the four contiguous weights directly while
+        // the other warps populate the table for the final up projection.
+        float4 nw;
+        if constexpr (packedAtomic) {
+            const float *p = normWeight + g * kHidden + cBase + v4 * 4;
+            nw = (uintptr_t(p) & 15u) ? make_float4(p[0], p[1], p[2], p[3])
+                                      : *reinterpret_cast<const float4 *>(p);
+        } else {
+            nw = *reinterpret_cast<const float4 *>(&sNormW[g][v4 * 4]);
+        }
         *reinterpret_cast<half2 *>(&sXNorm[rr][g][v4 * 4 + 0]) =
             __floats2half2_rn(hv.x * invL * nw.x, hv.y * invL * nw.y);
         *reinterpret_cast<half2 *>(&sXNorm[rr][g][v4 * 4 + 2]) =
@@ -6888,7 +6899,21 @@ void Qwen4Sm70FusedHyperMixLocalKernel(
     if constexpr (Packed) FetchHyperPacked(wuP0, wuWeight, bid, 0, warp, lane);
     else if constexpr (sm75) FetchHyperPair<32>(wuP0, wuBase0, lane);
     if constexpr (HasInject) {
-        if (warp >= 8 && (warp - 8) < rows) {
+        if constexpr (packedAtomic) {
+            // Give each (output, stream) pair a warp, reusing its weights
+            // across all rows while retaining the FP32 XOR reduction tree.
+            const int j = warp >> 2, g = warp & 3;
+            const float w = __half2float(__ldg(injWeight + j * 8192 + g * 2048 + cBase + lane));
+#pragma unroll
+            for (int rr = 0; rr < 8; ++rr) {
+                if (rr < rows) {
+                    float sum = __half2float(sXNorm[rr][g][lane]) * w;
+#pragma unroll
+                    for (int d = 16; d > 0; d >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, d);
+                    if (!lane) atomicAdd(&ws->injF32Local[slot][j][g][rr], sum * sLocalRms[rr][g]);
+                }
+            }
+        } else if (warp >= 8 && (warp - 8) < rows) {
             const int rr = warp - 8;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -7638,7 +7663,10 @@ bool TryFusedDecodeHyperMix(
         return false;
     }
     const uint64_t rows64 = hyperInput.Count(0) / 8192;
-    if (rows64 < 1 || (rows64 > 8 && (allowPeerShard || FastllmCudaRuntimeArch() != 120))) return false;
+    const bool q8Mix = downWeight.dataType == DATA_GGUF_FORMAT && upWeight.dataType == DATA_GGUF_FORMAT &&
+        injectWeight && !allowPeerShard && !outProjWeight && !arPrepushed && FastllmCudaRuntimeArch() == 75;
+    const bool splitQ8 = q8Mix && rows64 > 8 && rows64 <= 16 && GgufVerifyScope::Active();
+    if (rows64 < 1 || (rows64 > 8 && !splitQ8 && (allowPeerShard || FastllmCudaRuntimeArch() != 120))) return false;
     const int rows = int(rows64);
 
     if (bool(blockInput) != bool(prevInjection) || bool(blockInput) != bool(residualOut) ||
@@ -7656,8 +7684,6 @@ bool TryFusedDecodeHyperMix(
         fp8_fused::ValidBlock128Fp8RowMajor(downWeight, deviceId, 8192, 256) &&
         fp8_fused::ValidBlock128Fp8RowMajor(upWeight, deviceId, 256, 8192) &&
         fp8_fused::ValidBlock128Fp8RowMajor(*injectWeight, deviceId, 8192, 4);
-    const bool q8Mix = downWeight.dataType == DATA_GGUF_FORMAT && upWeight.dataType == DATA_GGUF_FORMAT &&
-        injectWeight && !allowPeerShard && !outProjWeight && !arPrepushed && FastllmCudaRuntimeArch() == 75;
     auto checkHcWeight = [&](const Data &w, int r0, int r1) {
         const auto type = q8Mix && &w != injectWeight ? DATA_GGUF_FORMAT : (fp8Mix ? FP8_E4M3 : FLOAT16);
         return w.dataDevice == CUDA && w.dataType == type && w.cudaData && !w.multiDeviceData &&
@@ -7682,7 +7708,7 @@ bool TryFusedDecodeHyperMix(
 
     // The output precision of the expert backend is independent of HC
     // weight packing. Both FP8 and hybrid experts can produce FP32 here.
-    const bool localDraft = !allowPeerShard && !arPrepushed && (arch == 70 || (arch == 75 && rows >= 1 && rows <= 8));
+    const bool localDraft = !allowPeerShard && !arPrepushed && (arch == 70 || arch == 75);
     const bool floatBlock = (local || localDraft) && blockInput && !outProjWeight && blockInput->dataType == FLOAT32;
     if (sharedBlock && (!local || !floatBlock || sharedBlock->dataDevice != CUDA || sharedBlock->dataType != FLOAT32 ||
         !sharedBlock->cudaData || sharedBlock->Count(0) != uint64_t(rows) * 2048 ||
@@ -7919,7 +7945,7 @@ bool TryFusedDecodeHyperMix(
         if (q8Mix && !hcPacked) return false;
 #if !defined(USE_ROCM) && CUDART_VERSION >= 11030
         fastllm_moe_soa_sm75::CapturedReduction reduction;
-        if (arch == 75 && ordered && hcPacked && floatBlock && reduction.match(blockInput->cudaData, rows)) {
+        if (arch == 75 && ordered && hcPacked && floatBlock && !splitQ8 && reduction.match(blockInput->cudaData, rows)) {
             auto fuse = [&](auto hiTag, auto *out) {
                 auto replace = [&](auto q8Tag) {
                     return reduction.replace(Qwen4Sm70FusedHyperMixLocalKernel<true, false, decltype(hiTag)::value,
@@ -7955,10 +7981,17 @@ bool TryFusedDecodeHyperMix(
                 }
                 auto run = [&](auto packedTag, auto q8Tag) {
                     auto launch = [&](auto *out, auto tile) {
-                        Qwen4Sm70FusedHyperMixLocalKernel<HB, HO, HI, std::remove_pointer_t<decltype(out)>,
-                            Ordered, Block, decltype(packedTag)::value, decltype(q8Tag)::value, decltype(tile)::value>
-                            <<<64, 512, 0, stream>>>(hIn, block, opP, pInj, nW, wdP, wuP, iW,
-                                                    rOut, out, iOut, ws, rows, outProjK, eps, opScales);
+                        // Packed verification may combine two eight-row tiles.
+                        // Stream order lets them share the HC reduction scratch.
+                        auto kernel = Qwen4Sm70FusedHyperMixLocalKernel<HB, HO, HI, std::remove_pointer_t<decltype(out)>,
+                            Ordered, Block, decltype(packedTag)::value, decltype(q8Tag)::value, decltype(tile)::value>;
+                        kernel<<<64, 512, 0, stream>>>(hIn, block, opP, pInj, nW, wdP, wuP, iW,
+                            rOut, out, iOut, ws, splitQ8 ? 8 : rows, outProjK, eps, opScales);
+                        if constexpr (decltype(q8Tag)::value) {
+                            if (splitQ8) kernel<<<64, 512, 0, stream>>>(hIn + 8 * 8192, HB ? block + 8 * 2048 : nullptr,
+                                opP, HB ? pInj + 8 * 4 : nullptr, nW, wdP, wuP, iW, HB ? rOut + 8 * 8192 : nullptr,
+                                out + 8 * 2048, iOut + 8 * 4, ws, rows - 8, outProjK, eps, opScales);
+                        }
                     };
                     if constexpr (HO && HI) {
                         if (tiledOutput) return launch(static_cast<half *>(mixedOut.cudaData), std::true_type{});

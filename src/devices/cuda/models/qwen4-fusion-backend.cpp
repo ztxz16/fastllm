@@ -723,7 +723,8 @@ bool TryHyperRead(const Data &input, const Data *block, const Data *previousInje
           input.Count(0) / 8192 <= 64 && FastllmCudaRuntimeArch() == 120) ||
          (down.isGGUFData && (down.dataType == FLOAT16 ||
           (down.dataType == DATA_GGUF_FORMAT && down.ggmlType == GGML_TYPE_Q8_0)) && FastllmCudaRuntimeArch() == 75 &&
-          input.Count(0) >= 8192 && input.Count(0) <= 8 * 8192))) {
+          input.Count(0) >= 8192 && (input.Count(0) <= 8 * 8192 ||
+          (down.dataType == DATA_GGUF_FORMAT && input.Count(0) <= 16 * 8192 && GgufVerifyScope::Active()))))) {
         CudaDeviceScope guard(input.dataDeviceIds);
         DirectVerifyWeights direct(true);
         if (TryFusedDecodeHyperMix(input, block, nullptr, previousInjection, norm, down, up, inject,

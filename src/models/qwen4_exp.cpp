@@ -15,6 +15,7 @@
 #include "qwen4_exp.h"
 #ifdef USE_CUDA
 #include "devices/cuda/qwen4-decode-fusion.h"
+#include "devices/cuda/fastllm-cuda-gguf-projections.h"
 #endif
 #include "utils/dflash_sampling.h"
 #include "utils/adaptive_draft.h"

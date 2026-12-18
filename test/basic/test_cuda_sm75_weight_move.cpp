@@ -141,6 +141,45 @@ static void TestSharedProjection(DataType type) {
     CheckMove(gate, a);
 }
 
+// Packing verification requests must preserve the exact per-tile decode path
+// for both the body and the full-precision accumulation of the vocabulary.
+static void TestPackedVerification() {
+    constexpr int cols = 2048, rows = 512;
+    Data gate, up, head, bias;
+    MakeWeight(gate, GGML_TYPE_Q5_K, rows, cols);
+    MakeWeight(up, GGML_TYPE_Q5_K, 2 * rows, cols);
+    MakeWeight(head, GGML_TYPE_Q6_K, rows, cols);
+    auto project = [&](int start, int count) {
+        Data x(FLOAT16, {count, cols}), f(FLOAT32, {count, cols});
+        Data y(FLOAT16, {count, rows}), z(FLOAT16, {count, 2 * rows}), logits(FLOAT32, {count, rows});
+        x.Allocate(false);
+        f.Allocate(false);
+        for (int i = 0; i < count * cols; ++i) {
+            const int j = start * cols + i;
+            reinterpret_cast<uint16_t *>(x.cpuData)[i] = uint16_t(0x2800 + j % 4087);
+            reinterpret_cast<float *>(f.cpuData)[i] = float(j % 337 - 168) / 251;
+        }
+        for (auto *data : {&x, &f, &y, &z, &logits}) {
+            data->ToDevice(CUDA, std::vector<int>{0});
+            data->Allocate(false);
+        }
+        Data *weights[]{&gate, &up}, *outputs[]{&y, &z};
+        Require(FastllmCudaGGUFLinearShared(x, weights, outputs, 2), "packed pair");
+        Require(FastllmCudaMatMulFloatGGUF(f, head, bias, logits, count, cols, rows), "packed logits");
+        return std::vector<Bytes>{ReadDevice(y), ReadDevice(z), ReadDevice(logits)};
+    };
+    const auto first = project(0, 8);
+    for (int n = 9; n <= 16; ++n) {
+        auto expected = first;
+        auto tail = project(8, n - 8);
+        for (size_t i = 0; i < tail.size(); ++i)
+            expected[i].insert(expected[i].end(), tail[i].begin(), tail[i].end());
+        GgufVerifyScope verify(true);
+        Require(project(0, n) == expected, "packed GGUF verification differs from separate tiles");
+    }
+    Require(!GgufVerifyScope::Active(), "scope leaked into prefill");
+}
+
 static void TestExperts(int type) {
     // Keep the full routing range but populate only the eight active experts.
     constexpr int n = 4, topK = 8;
@@ -211,6 +250,7 @@ int main() {
                   GGML_TYPE_IQ2_S, GGML_TYPE_IQ1_M, GGML_TYPE_Q4_K}) TestExperts(t);
     TestSharedProjection(FLOAT16);
     TestSharedProjection(BFLOAT16);
+    TestPackedVerification();
     TestHyperConnection(GGML_TYPE_F16);
     TestHyperConnection(GGML_TYPE_Q8_0);
     std::cout << "SM75 packed weight transfer tests passed" << std::endl;

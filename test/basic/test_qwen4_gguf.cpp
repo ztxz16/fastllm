@@ -12,6 +12,7 @@
 #ifdef USE_CUDA
 #include "devices/cuda/fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-cuda-mtp.cuh"
+#include "devices/cuda/fastllm-cuda-gguf-projections.h"
 #include "devices/cuda/fastllm-cuda-graph-workspace.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "devices/cuda/qwen4-decode-fusion.h"
@@ -447,6 +448,37 @@ int TestSm75Hc() {
         compare(r);
         compare(m);
         compare(inj);
+    }
+    for (int rows : {9, 12, 16}) {
+        Data x, block, prev, r, m, inj;
+        fill(x, rows, 8192, 0, FLOAT32);
+        fill(block, rows, 2048, 0.1f, FLOAT32);
+        fill(prev, rows, 4, 0.7f, FLOAT32);
+        GgufVerifyScope packed(true);
+        Check(TryFusedDecodeHyperMix(x, &block, nullptr, &prev, norm, qd, qu,
+                                    &inject, &r, m, &inj, FLOAT16, 4, 1e-6f, 0), "packed Q8 HC verification missed");
+        for (Data *data : {&r, &m, &inj}) data->ToDevice(CPU);
+        for (int offset : {0, 8}) {
+            const int n = std::min(8, rows - offset);
+            auto slice = [&](Data &out, Data &in) {
+                out.FakeFrom(in, size_t(offset) * in.dims.back() * in.unitSize);
+                out.Resize({n, in.dims.back()});
+            };
+            Data a, b, c, refR, refM, refInj;
+            slice(a, x);
+            slice(b, block);
+            slice(c, prev);
+            Check(TryFusedDecodeHyperMix(a, &b, nullptr, &c, norm, qd, qu, &inject,
+                                        &refR, refM, &refInj, FLOAT16, 4, 1e-6f, 0), "Q8 HC reference missed");
+            auto checkTile = [&](Data &out, Data &tile) {
+                tile.ToDevice(CPU);
+                Check(!memcmp(out.cpuData + size_t(offset) * out.dims.back() * out.unitSize,
+                              tile.cpuData, tile.GetBytes()), "packed Q8 HC tile differs");
+            };
+            checkTile(r, refR);
+            checkTile(m, refM);
+            checkTile(inj, refInj);
+        }
     }
     for (int rows : {32, 512}) {
         Data x, block, prev, residual, scales, proj, m[2], inj[2];

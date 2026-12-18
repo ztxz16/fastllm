@@ -5,6 +5,19 @@
 
 namespace fastllm {
 class Data;
+
+// Verification packs several short sequences along the row axis. Keep
+// per-row decode quantization even when their combined height exceeds MMVQ.
+class GgufVerifyScope {
+    inline static thread_local bool enabled = false;
+    const bool previous = enabled;
+public:
+    explicit GgufVerifyScope(bool verify) { enabled = verify; }
+    ~GgufVerifyScope() { enabled = previous; }
+    GgufVerifyScope(const GgufVerifyScope &) = delete;
+    GgufVerifyScope &operator=(const GgufVerifyScope &) = delete;
+    static bool Active() { return enabled; }
+};
 }
 
 // Project packed Q8_0 weights with float activations and caller-owned Q8_1

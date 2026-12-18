@@ -930,6 +930,9 @@ std::vector<std::vector<int>> Qwen4ExpModel::ForwardTargetBatch(
     constexpr bool independentDecode = false;
 #endif
     Qwen4MtpGdnModeGuard mtpMode(true, independentDecode);
+#ifdef USE_CUDA
+    GgufVerifyScope ggufVerification(allVerifying && frames.size() > 1);
+#endif
     // Captured pointers never migrate between devices. Each PP stage owns its
     // input/output and cache capture; only the residual crosses stage boundaries.
     std::vector<std::unique_ptr<Data>> stageInputs;

@@ -1395,7 +1395,13 @@ template <typename OutT, int StoreMode = 0>
 inline bool LaunchSingleQ8(
     int ty, const void *w_soa, const SoaQ8Block *x, OutT *y,
     int n_in, int n_out, int ncols, cudaStream_t st) {
-    if (!IsSupportedShape(ty, n_in, n_out) || ncols < 1 || ncols > 8 || !w_soa || !x || !y) return false;
+    if (!IsSupportedShape(ty, n_in, n_out) || ncols < 1 || ncols > 16 || !w_soa || !x || !y) return false;
+    if (ncols > 8) {
+        if (!LaunchSingleQ8<OutT, StoreMode>(ty, w_soa, x, y, n_in, n_out, 8, st)) return false;
+        x += 8 * (n_in >> 5);
+        y += size_t(8) * n_out;
+        ncols -= 8;
+    }
 #define DISPATCH_M(T) \
     switch (ncols) { \
         case 1: LaunchSingleQ8TypedM<T, 1, OutT, StoreMode>(w_soa, x, y, n_in, n_out, st); return true; \
@@ -1423,7 +1429,14 @@ inline bool LaunchPairQ8(
     int ty, const void *w0_soa, const void *w1_soa, const SoaQ8Block *x, OutT *y0, OutT *y1,
     int n_in, int n_out0, int n_out1, int ncols, cudaStream_t st) {
     if (!IsSupportedShape(ty, n_in, n_out0) || !IsSupportedShape(ty, n_in, n_out1) ||
-        n_in > 2048 || ncols < 1 || ncols > 8 || !w0_soa || !w1_soa || !x || !y0 || !y1) return false;
+        n_in > 2048 || ncols < 1 || ncols > 16 || !w0_soa || !w1_soa || !x || !y0 || !y1) return false;
+    if (ncols > 8) {
+        if (!LaunchPairQ8<OutT>(ty, w0_soa, w1_soa, x, y0, y1, n_in, n_out0, n_out1, 8, st)) return false;
+        x += 8 * (n_in >> 5);
+        y0 += size_t(8) * n_out0;
+        y1 += size_t(8) * n_out1;
+        ncols -= 8;
+    }
 #define DISPATCH_PM(T) \
     switch (ncols) { \
         case 1: LaunchPairQ8TypedM<T, 1, OutT>(w0_soa, w1_soa, x, y0, y1, n_in, n_out0, n_out1, st); return true; \
