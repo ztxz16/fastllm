@@ -2938,11 +2938,12 @@ bool FastllmCudaHalfMatMulBFloat16(const fastllm::Data &input, fastllm::Data &we
         cublasStatus_t status;
 
         // Tiny output projections otherwise select a severely underfilled
-        // BF16 GEMM at eight verification rows. Retain the GEMM path's BF16
+        // BF16 GEMM at verification widths. Retain the GEMM path's BF16
         // input/output rounding and post-conversion bias semantics.
-        if (n == 8 && k <= 1024) {
-            LaunchFastllmGemmBf16Bf16(cudaBF16Input, weightPtr, cudaBF16Output,
-                                     nullptr, n, m, k);
+        if (k <= 1024 && (n == 8 || (n > 8 && n <= 16 && m == 2048 && FastllmCudaRuntimeArch() == 75))) {
+            for (int row = 0; row < n; row += 8)
+                LaunchFastllmGemmBf16Bf16(cudaBF16Input + row * m, weightPtr, cudaBF16Output + row * k,
+                                         nullptr, std::min(8, n - row), m, k);
             status = CUBLAS_STATUS_SUCCESS;
         } else {
             status = cublasGemmEx(fastllmCublasHandle,

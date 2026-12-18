@@ -531,6 +531,25 @@ namespace {
         // Warps 0..3 invert four 16x16 diagonal blocks || Warps 4..7 scale shK by beta * exp(G).
         if (warp < 4) {
             const int b = warp * 16;
+#if __CUDA_ARCH__ == 750
+            // Solve a column in registers. sh1.wy.a remains the original A
+            // throughout, so no inter-lane synchronization is necessary.
+            if (lane < 16) {
+                float column[16];
+#pragma unroll
+                for (int i = 0; i < 16; ++i)
+                    column[i] = -sh1.wy.a[b + i][b + lane];
+#pragma unroll
+                for (int m = 1; m < 15; ++m) {
+#pragma unroll
+                    for (int i = m + 1; i < 16; ++i)
+                        if (lane < m) column[i] = fmaf(-sh1.wy.a[b + i][b + m], column[m], column[i]);
+                }
+#pragma unroll
+                for (int i = 0; i < 16; ++i)
+                    sh1.wy.l[b + i][b + lane] = __float2half_rn(i > lane ? column[i] : float(i == lane));
+            }
+#else
             for (int i = 1; i < 16; ++i) {
                 float s = 0.0f;
                 if (lane < i) {
@@ -548,6 +567,7 @@ namespace {
                 const int r = idx >> 4, c = idx & 15;
                 sh1.wy.l[b + r][b + c] = __float2half_rn(sh1.wy.a[b + r][b + c]);
             }
+#endif
         } else {
             const int w4 = warp - 4;
             for (int r = w4; r < 64; r += 4) {
@@ -3048,8 +3068,7 @@ namespace {
         const float4 hv = *history4;
         float s0 = hv.x, s1 = hv.y, s2 = hv.z, s3 = hv.w;
         float *outBase = output + uint64_t(rowBase) * channels + channel;
-        for (int token = 0; token < sequence; ++token) {
-            const T raw = x[uint64_t(token) * channels];
+        auto apply = [&](int token, T raw) {
             if (cap) cap[uint64_t(token) * channels] = raw;
             const float d = Qwen4CudaToFloat(raw);
             float value = fastllm::cuda_conv::Accumulate<T, false>(0.f, s1, wv.x);
@@ -3058,6 +3077,22 @@ namespace {
             value = fastllm::cuda_conv::Accumulate<T, false>(value, d, wv.w);
             outBase[uint64_t(token) * channels] = fastllm::cuda_conv::SiluPromoted(value);
             s0 = s1; s1 = s2; s2 = s3; s3 = d;
+        };
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+        // Issue the independent input loads before the serial four-tap update.
+        if (sequence <= 8) {
+            T values[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                if (i < sequence) values[i] = x[uint64_t(i) * channels];
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                if (i < sequence) apply(i, values[i]);
+        } else
+#endif
+        {
+            for (int token = 0; token < sequence; ++token)
+                apply(token, x[uint64_t(token) * channels]);
         }
         *history4 = make_float4(s0, s1, s2, s3);
     }
@@ -3158,39 +3193,61 @@ namespace {
         const int rowBase = specArg.StartRow(req);
         const int sequence = specArg.SeqLen(req);
 
+        constexpr int WARPS = VTILE * KGROUPS / 32;
+        __shared__ __align__(16) float sQ[8][KEY_DIM];
+        __shared__ __align__(16) float sK[8][KEY_DIM];
+        __shared__ float sG[8];
         float s[KPER];
 #pragma unroll
         for (int r = 0; r < KPER; ++r) {
             s[r] = headState[(uint64_t)(kBase + r) * VALUE_DIM + valueChannel];
         }
         if (pendingCommitted > 0 && pendingUpdates) {
-            for (int pt = 0; pt < pendingCommitted; ++pt) {
-                const float *u = pendingUpdates + ((uint64_t)pt * valueHeads + valueHead) * (KEY_DIM + VALUE_DIM + 1);
-                const float decay = __ldg(&u[KEY_DIM + VALUE_DIM]);
-                const float delta = __ldg(&u[KEY_DIM + valueChannel]);
-#pragma unroll
-                for (int r = 0; r < KPER; ++r) {
-                    const float k = __ldg(&u[kBase + r]);
-                    // Exact match to verifier & Qwen4CommitLinearUpdatesKernel: rounded decay then FMA rank-one update.
-                    s[r] = fmaf(k, delta, __fmul_rn(s[r], decay));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+            // The commit and the new verifier use the same scratch in
+            // disjoint phases. Read each accepted update once per CTA.
+            const bool staged = VTILE == 32 && pendingCommitted <= 8;
+            if (staged) {
+                for (int pt = warp; pt < pendingCommitted; pt += WARPS) {
+                    const float *u = pendingUpdates + ((uint64_t)pt * valueHeads + valueHead) * (KEY_DIM + VALUE_DIM + 1);
+                    for (int j = lane; j < KEY_DIM; j += 32) sK[pt][j] = __ldg(u + j);
+                    sQ[pt][lane] = __ldg(u + KEY_DIM + tile * VTILE + lane);
+                    if (!lane) sG[pt] = __ldg(u + KEY_DIM + VALUE_DIM);
                 }
+                __syncthreads();
             }
+#else
+            constexpr bool staged = false;
+#endif
+            auto commit = [&](auto buffered) {
+                constexpr bool useScratch = decltype(buffered)::value;
+                for (int pt = 0; pt < pendingCommitted; ++pt) {
+                    const float *u = pendingUpdates + ((uint64_t)pt * valueHeads + valueHead) * (KEY_DIM + VALUE_DIM + 1);
+                    const float decay = useScratch ? sG[pt] : __ldg(&u[KEY_DIM + VALUE_DIM]);
+                    const float delta = useScratch ? sQ[pt][tx] : __ldg(&u[KEY_DIM + valueChannel]);
+#pragma unroll
+                    for (int r = 0; r < KPER; ++r) {
+                        const float k = useScratch ? sK[pt][kBase + r] : __ldg(&u[kBase + r]);
+                        // Same rounded decay and rank-one FMA as the verifier.
+                        s[r] = fmaf(k, delta, __fmul_rn(s[r], decay));
+                    }
+                }
+            };
+            if (staged) commit(std::true_type{});
+            else commit(std::false_type{});
 #pragma unroll
             for (int r = 0; r < KPER; ++r) {
                 headState[(uint64_t)(kBase + r) * VALUE_DIM + valueChannel] = s[r];
             }
+            if (staged) __syncthreads();
         }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
         if constexpr (PDL) cudaGridDependencySynchronize();
 #endif
 
-        constexpr int WARPS = VTILE * KGROUPS / 32;
         constexpr int reductionRows = VTILE == 16 ? WARPS : KGROUPS;
         constexpr int RED_STRIDE = (VTILE == 32) ? 32 : (VTILE + 1);
-        __shared__ __align__(16) float sQ[8][KEY_DIM];
-        __shared__ __align__(16) float sK[8][KEY_DIM];
         __shared__ float sB[8];
-        __shared__ float sG[8];
         __shared__ float warpQ[4];
         __shared__ float warpK[4];
         __shared__ float red1[reductionRows][RED_STRIDE];
@@ -3540,6 +3597,18 @@ namespace {
                         (uintptr_t(y) & yAlignMask) == 0u &&
                         (uintptr_t(w) & 15u) == 0u) {
                         const int vecCols = channels >> 2;
+                        // A 64-token tile only launches 16 CTAs on a typical
+                        // short append. Expose time parallelism on Turing.
+                        if (FastllmCudaRuntimeArch() == 75) {
+                            constexpr int vecThreads = 64;
+                            const int vecTiles = (sequence - 1) / 4 + 1;
+                            if (uint64_t(input.dims[0]) * vecTiles <= 65535) {
+                                const dim3 vgrid((vecCols - 1) / vecThreads + 1, input.dims[0] * vecTiles);
+                                CausalDepthwiseConv1DPrefillHalfVec4Kernel<4, OutputT>
+                                    <<<vgrid, vecThreads, 0, cudaStreamPerThread>>>(x, w, history, y, sequence, channels, vecTiles);
+                                return;
+                            }
+                        }
                         const bool voltaHalf = std::is_same_v<OutputT, half> && (FastllmCudaRuntimeArch() == 70 || FastllmCudaRuntimeArch() == 120);
                         if (voltaHalf && channels <= 4096 && sequence >= 1024) {
                             constexpr int vecTile32 = 32;
@@ -9216,7 +9285,7 @@ bool TrySm75UpMix(const Data &residual, const Data &scales, const Data &weight,
                   const Data &lowRank, const Data &up, Data &mixed) {
 #if !defined(CUDA_NO_TENSOR_CORE)
     const int rows = scales.dims[0];
-    if (rows < 512 || rows % 512 || mixed.dataType != FLOAT16 ||
+    if (rows < 512 || mixed.dataType != FLOAT16 ||
         lowRank.dims.back() != 256 || residual.dims.back() != 8192 ||
         (uintptr_t(residual.cudaData) | uintptr_t(weight.cudaData) | uintptr_t(lowRank.cudaData) |
          uintptr_t(up.cudaData) | uintptr_t(mixed.cudaData)) % 16 ||
@@ -9228,10 +9297,10 @@ bool TrySm75UpMix(const Data &residual, const Data &scales, const Data &weight,
     const float *table = Qwen4PromotedSigmoidTable(&arithmetic);
     if (!table || !arithmetic) return false;
     auto launch = [&](auto q8) {
-        qwen4_sm75::UpMix<decltype(q8)::value><<<dim3(64, rows / 64), 128, 0, cudaStreamPerThread>>>(
+        qwen4_sm75::UpMix<decltype(q8)::value><<<dim3(64, ((rows + 511) / 512) * 8), 128, 0, cudaStreamPerThread>>>(
             static_cast<const uint4 *>(lowRank.cudaData), static_cast<const uint4 *>(up.cudaData),
             static_cast<const float4 *>(residual.cudaData), static_cast<const float *>(scales.cudaData),
-            static_cast<const float4 *>(weight.cudaData), table, static_cast<ushort4 *>(mixed.cudaData));
+            static_cast<const float4 *>(weight.cudaData), table, static_cast<ushort4 *>(mixed.cudaData), rows);
     };
     if (up.dataType == DATA_GGUF_FORMAT) launch(std::true_type{});
     else launch(std::false_type{});

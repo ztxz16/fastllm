@@ -6273,13 +6273,21 @@ __global__ __launch_bounds__(256) void Qwen4RouteSharedUp(
         half *hidden, float *gates, float *logits, int *counter, int *ids, float *scores,
         int inter, int rows, float scale) {
     const int sharedTiles = inter / 8 + 1;
-    if (blockIdx.x < sharedTiles) {
-        Qwen4SharedTile(
-            input, up, hidden, gate, gates, rows, 2048, 2 * inter, blockIdx.x);
-    } else {
-        Qwen4RouterPairs<8, false, 2>(
-            blockIdx.x - sharedTiles, input, router, logits, counter, ids, scores, rows, 2048, scale);
+    int tile = blockIdx.x;
+    bool isRouter = tile >= sharedTiles;
+    if (isRouter) tile -= sharedTiles;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    // Interleave the two independent projections. Starting the router in
+    // the first wave hides its last-CTA top-8 reduction behind shared work.
+    if (inter == 512 && rows > 3) {
+        tile = blockIdx.x / 2;
+        isRouter = blockIdx.x & 1;
     }
+#endif
+    if (isRouter)
+        Qwen4RouterPairs<8, false, 2>(tile, input, router, logits, counter, ids, scores, rows, 2048, scale);
+    else
+        Qwen4SharedTile(input, up, hidden, gate, gates, rows, 2048, 2 * inter, tile);
 }
 
 template <typename InT, typename OutT, int WARPS, bool HAS_GATE, bool APPLY_SIGMOID>

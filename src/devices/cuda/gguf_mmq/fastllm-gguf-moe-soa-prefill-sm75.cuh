@@ -1,7 +1,7 @@
 #pragma once
 
-// Resident SM75 SoA prefill. A CTA produces 64 channels for one compact
-// route tile. Staging only half a GGUF superblock keeps two CTAs resident.
+// Resident SM75 SoA prefill. A CTA produces 64 or 128 channels for one compact
+// route tile. Long tiles reuse the same input loads across twice as many channels.
 // The input is the same D4 Q8 tile used by the general MMQ path.
 namespace soa_prefill {
 
@@ -103,7 +103,7 @@ __device__ __forceinline__ void Dot16(int &x, int &y, unsigned a, unsigned b) {
 }
 
 template<ggml_type Type, int Rows>
-__global__ void __launch_bounds__(256, Rows == 32 ? 3 : 2)
+__global__ void __launch_bounds__(Rows == 128 ? 512 : 256, Rows == 128 ? 1 : Rows == 32 ? 3 : 2)
 SoaMma128(const uint8_t *const *weights, const block_q8_1_mmq *input, half *output,
           const int *counts, const int *offsets, const int *list, const int *tileMeta,
           int part, int capacity, const int *routes) {
@@ -117,46 +117,46 @@ SoaMma128(const uint8_t *const *weights, const block_q8_1_mmq *input, half *outp
     const int first = offsets[e] + start;
     const int live = min(Rows, counts[e] - start);
     const char *base = reinterpret_cast<const char *>(weights[2*e+part]);
-    const int column = int(blockIdx.x)*64;
+    constexpr int channels = Rows == 128 ? 128 : 64;
+    constexpr int inputRows = channels / 2;
+    constexpr int loads = Rows / inputRows;
+    const int column = int(blockIdx.x)*channels;
     const int width = part ? kDModel : 2*kDFf;
     const int steps = part ? 2*kNbDown : 2*kNbGU;
     constexpr int slices = Rows / 32;
     constexpr int scales = splitScale<Type> ? 2 : 1;
     constexpr int pitch = scales == 2 ? 9 : 4;
     constexpr int gridSize = gguf_cache_q8::Format<Type>::gridSize;
-    constexpr bool stageGrid = gridSize <= 256 || (Rows < 128 && gridSize <= 512) ||
-                               (Rows == 64 && gridSize <= 1024);
+    constexpr bool stageGrid = gridSize <= 1024;
     __shared__ uint64_t codebook[stageGrid ? gridSize : 1];
-    __shared__ uint4 wTile[64][8], xTile[Rows][8];
-    __shared__ float weightScale[64][pitch];
+    __shared__ uint4 wTile[channels][8], xTile[Rows][8];
+    __shared__ float weightScale[channels][pitch];
     __shared__ __align__(8) float xScale[4][Rows+4];
     const uint64_t *grid = codebook;
     if constexpr (stageGrid) gguf_cache_q8::StageGrid<Type>(codebook);
-    else if constexpr (Type == GGML_TYPE_IQ2_XS) grid = iq2xs_grid;
-    else if constexpr (Type == GGML_TYPE_IQ2_S) grid = iq2s_grid;
     const int tid = threadIdx.x;
     const int wr = tid / 4, wg = tid % 4;
     const int xr = tid / 8, xg = tid % 8;
     const int lane = tid % 32, warp = tid / 32;
-    const int channel = (warp%2)*32;
-    const int token = (warp/2)*8;
+    const int channel = (warp % (channels / 32))*32;
+    const int token = (warp / (channels / 32))*8;
     float sum[slices][4][2] = {};
     SoaSubblock b;
-    uint4 x[slices];
+    uint4 x[loads];
     // Each token participates in eight experts. Reuse one Q8 input tile
     // for all of them instead of materializing a copy per route.
-    int activation[slices];
+    int activation[loads];
 #pragma unroll
-    for (int t = 0; t < slices; ++t) {
-        const int r = first + (xr + 32*t < live ? xr + 32*t : 0);
+    for (int t = 0; t < loads; ++t) {
+        const int r = first + (xr + inputRows*t < live ? xr + inputRows*t : 0);
         activation[t] = routes ? routes[r] / 8 : r;
     }
-    float dx[slices];
+    float dx[loads];
     auto fetch = [&](int k) {
         b = ReadWeight<Type>(base, column + wr, part, k, 4*(k%2) + wg);
         const auto *src = input + size_t(k)*capacity;
 #pragma unroll
-        for (int t = 0; t < slices; ++t) {
+        for (int t = 0; t < loads; ++t) {
             x[t] = reinterpret_cast<const uint4 *>(src[activation[t]].qs)[xg];
             dx[t] = src[activation[t]].d4[wg];
         }
@@ -170,10 +170,10 @@ SoaMma128(const uint8_t *const *weights, const block_q8_1_mmq *input, half *outp
         wTile[wr][(2*wg) ^ (wr%8)] = make_uint4(q[0],q[1],q[2],q[3]);
         wTile[wr][(2*wg+1) ^ (wr%8)] = make_uint4(q[4],q[5],q[6],q[7]);
 #pragma unroll
-        for (int t = 0; t < slices; ++t) xTile[xr+32*t][xg ^ (xr%8)] = x[t];
+        for (int t = 0; t < loads; ++t) xTile[xr+inputRows*t][xg ^ (xr%8)] = x[t];
 #pragma unroll
-        for (int t = 0; t < slices; ++t)
-            if (xg < 4) xScale[wg][xr + 32*t] = dx[t];
+        for (int t = 0; t < loads; ++t)
+            if (xg < 4) xScale[wg][xr + inputRows*t] = dx[t];
         __syncthreads();
         if (k+1 < steps) fetch(k+1);
 
@@ -192,7 +192,9 @@ SoaMma128(const uint8_t *const *weights, const block_q8_1_mmq *input, half *outp
 #pragma unroll
             for (int t = 0; t < slices; ++t) {
                 const int r = token + t*32;
-                if (r >= live) break;
+                // BuildStreamKTiles guarantees more than half a tile for
+                // 64/128-row buckets. Only the last slices can be partial.
+                if (t * 32 >= Rows / 2 && r >= live) break;
                 unsigned v[2];
                 const auto *p = &xTile[r + lane%8][(2*g + (lane/8)%2) ^ (lane%8)];
                 asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
@@ -234,12 +236,13 @@ static void Matrix(int type, const uint8_t *const *weights, int part, Workspace 
     // BuildStreamKTiles puts 128-row tasks first and 32-row tasks at
     // the back. Each 128-row task owns at least 65 live routes.
     const int tiles = w.capacity / kTile;
-    const int panels = (part ? fastllm_moe_soa_sm75::kDModel : 2*fastllm_moe_soa_sm75::kDFf) / 64;
+    const int width = part ? fastllm_moe_soa_sm75::kDModel : 2*fastllm_moe_soa_sm75::kDFf;
     auto launch = [&](auto tag) {
         constexpr ggml_type ty = decltype(tag)::value;
         auto bucket = [&](auto size, const int *tasks, int blocks) {
             constexpr int rows = decltype(size)::value;
-            SoaMma128<ty, rows><<<dim3(panels, blocks), 256, 0, stream>>>(
+            constexpr int channels = rows == 128 ? 128 : 64;
+            SoaMma128<ty, rows><<<dim3(width / channels, blocks), 4 * channels, 0, stream>>>(
                 weights, w.quantized, out, w.counts, w.offsets, tasks, w.tileMeta, part,
                 part ? w.capacity : w.inputRows, part ? nullptr : w.groupRoutes);
         };

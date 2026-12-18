@@ -4,11 +4,13 @@ namespace qwen4_sm75 {
 template<bool Q8>
 __global__ __launch_bounds__(128, 2) void UpMix(
         const uint4 *low, const uint4 *packed, const float4 *residual,
-        const float *scales, const float4 *weight, const float *table, ushort4 *output) {
+        const float *scales, const float4 *weight, const float *table, ushort4 *output, int rows) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
     const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
-    // Traverse 8 x 8 CTA tiles for L2 reuse. The caller checks for complete 512-row tiles.
+    // Traverse 8 x 8 CTA tiles for L2 reuse. A prefix hit or the final
+    // prompt chunk can end anywhere inside the last group of eight tiles.
     const int base = (blockIdx.y / 8 * 8 + blockIdx.x / 8) * 64;
+    if (base >= rows) return;
     const int stripe = blockIdx.y % 8 * 8 + blockIdx.x % 8;
     __shared__ uint4 a[4][64], b[4][128];
     unsigned acc[16][2] = {};
@@ -17,8 +19,10 @@ __global__ __launch_bounds__(128, 2) void UpMix(
         // The packed format interleaves the four gates every four columns.
         uint4 av[2], bv[4];
         #pragma unroll
-        for (int i = 0; i < 2; ++i)
-            av[i] = low[(base + i * 32 + tid / 4) * 32 + k * 4 + tid % 4];
+        for (int i = 0; i < 2; ++i) {
+            const int r = base + i * 32 + tid / 4;
+            av[i] = low[(r < rows ? r : base) * 32 + k * 4 + tid % 4];
+        }
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int group = ((stripe * 4 + i) * 8 + k) * 32;
@@ -66,6 +70,7 @@ __global__ __launch_bounds__(128, 2) void UpMix(
     #pragma unroll
     for (int m = 0; m < 2; ++m) {
         const int row = base + warp * 16 + lane / 4 + m * 8;
+        if (row >= rows) continue;
         #pragma unroll
         for (int j = 0; j < 2; ++j) {
             const int col = stripe * 8 + j * 4 + lane % 4;
