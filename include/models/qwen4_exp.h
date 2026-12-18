@@ -469,6 +469,11 @@ namespace fastllm {
             // One request credit per physical GDN slot, shared across TP ranks.
             std::vector<const ResponseContext *> requestOwners;
             int verifyLookahead = 0;
+            // Full-pool KVMem can rewind idle lanes without a second host
+            // copy. Access to these owners and checkpoints uses prefixCacheMutex.
+            std::vector<const Data *> kvPrefixOwners;
+            std::shared_ptr<CudaWorkspace> kvIndexArena;
+            int kvIndexSlotBlocks = 0;
         };
         std::shared_ptr<ServingCache> servingCache;
         int64_t PagedIndexTokenLimit() const {
@@ -492,8 +497,11 @@ namespace fastllm {
                    indexerHeadDim == 128 && rotary_dim == 64;
         }
         bool SupportsPagedQsaIndex(int page) const { return SupportsDirectQsaIndex() && page % 4 == 0; }
-        bool UsesKvMemMediaIndex(const RequestState &state) const {
-            return kvMemConfig.enabled && state.causalServingCache && state.hasMultimodalInput;
+        bool UsesDirectKvMemIndex(const RequestState &state) const {
+            // Causal CUDA requests never regroup completed keys. As with paged
+            // QSA, only a partial group needs raw keys for append and rollback.
+            return kvMemConfig.enabled && state.causalServingCache &&
+                (state.hasMultimodalInput || (executionMode == ExecutionMode::Gpu && SupportsDirectQsaIndex()));
         }
         int64_t KvMemPoolTokens(const KvMemConfig &config) const;
         uint64_t CheckKvMemBudget(const KvMemConfig &config) const;
@@ -1262,6 +1270,8 @@ namespace fastllm {
             const std::shared_ptr<PrefixSnapshot> &snapshot);
         bool CanRecordPrefixSnapshot() const;
         void RetireKvMemSuffix(int length);
+        bool ClaimKvMemPrefixLane(const Data *key, const std::shared_ptr<PrefixSnapshot> &snapshot);
+        void ReleaseKvMemPrefixLane(const Data *key, bool discard);
         bool ShouldRecordPrefixSnapshot(
             const std::vector<std::pair<Data, Data>> &pastKeyValues,
             const RequestState &state, int &cachedLen, int promptLength = 0, bool outputEnd = false) const;

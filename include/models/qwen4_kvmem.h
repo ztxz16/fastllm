@@ -25,7 +25,8 @@ public:
     // Optional reservation. Only borrow prefill scratch when explicitly supplied.
     static std::shared_ptr<Data> TryCreateDeviceIndex(int device, int blocks, int dim,
                                                       const std::shared_ptr<CudaWorkspace> &workspace = {},
-                                                      const std::shared_ptr<CudaWorkspace> &indexArena = {});
+                                                      const std::shared_ptr<CudaWorkspace> &indexArena = {},
+                                                      int slotBlocks = 0);
     static void StageIndex(const Data &index, void *destination);
     // Borrow the host alias of a mapped index for an exact checkpoint copy.
     static void *HostIndex(const Data &index);

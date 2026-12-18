@@ -658,9 +658,9 @@ namespace fastllm {
         auto existingIndex = state.indexerBlockKeyTensors.find(layer);
         const bool paged = existingIndex != state.indexerBlockKeyTensors.end() && existingIndex->second &&
             Qwen4IsPagedIndex(*existingIndex->second);
-        // Causal media serving keeps immutable, already rotated groups and
-        // the unfinished T/H/W tail. A scalar host mirror cannot recover them.
-        const bool directIndex = paged || UsesKvMemMediaIndex(state);
+        // Causal serving keeps completed, rotated groups and the unfinished
+        // tail, including all three position axes for media requests.
+        const bool directIndex = paged || UsesDirectKvMemIndex(state);
         const int axes = directIndex && state.UsesMediaPositions() ? 3 : 1;
         const bool useDeviceQsa =
             deviceCompatibleMask &&
@@ -772,7 +772,7 @@ namespace fastllm {
                             // MTP reads its index on every proposal. Give it priority on its own device.
                             if (state.mtpState && servingCache && !servingCache->kvMemIndices.count(block_cnt)) {
                                 auto it = servingCache->kvMemStorage.find(block_cnt);
-                                if (KvMemIndexOwner(layer, indexTokens) >= 0 ||
+                                if (servingCache->kvIndexArena || KvMemIndexOwner(layer, indexTokens) >= 0 ||
                                     (it != servingCache->kvMemStorage.end() && it->second->Device() == device)) {
                                     auto &draft = state.mtpState->attentionState.indexerBlockKeyTensors[block_cnt];
                                     if (!draft) draft = AllocateKvMemIndex(block_cnt, device, indexTokens);
@@ -1019,7 +1019,7 @@ namespace fastllm {
                     if (!blockCache || Qwen4AxisCapacity(*blockCache, 0) < KvMemIndexBlocks(capacity))
                         blockCache = AllocateKvMemIndex(layer, FastllmCudaGetDevice(), capacity, blockCache);
                     AssertInFastLLM(keyLength / ratio <= Qwen4AxisCapacity(*blockCache, 0),
-                                    "Qwen4 KVMem media index capacity exceeded.");
+                                    "Qwen4 KVMem index capacity exceeded.");
                 }
                 auto prepareTail = [&](std::shared_ptr<Data> &tail, const std::vector<int> &capacity) {
                     if (!tail) tail = std::make_shared<Data>(FLOAT32);
@@ -1031,8 +1031,12 @@ namespace fastllm {
                 };
                 prepareTail(tailKeys, {ratio, indexerHeadDim});
                 prepareTail(tailPositions, axes == 3 ? std::vector<int>{ratio, 3} : std::vector<int>{ratio});
+                auto &norm = this->weight[indexer + "k_layernorm.weight"];
+                if (!sameDevice(norm)) norm.ToDevice(CUDA, currentKeysFloat.dataDeviceIds);
+                AssertInFastLLM(sameDevice(norm) && norm.dataType == FLOAT32 && norm.Count(0) == indexerHeadDim,
+                                "Qwen4 direct QSA requires a device FP32 key norm.");
                 FastllmCudaQwen4AppendPagedIndex(currentKeysFloat, currentPositionsFloat,
-                    this->weight[indexer + "k_layernorm.weight"], previousLength, axes,
+                    norm, previousLength, axes,
                     mropeSections[1], mropeSections[2], rms_norm_eps, rope_base, *tailKeys, *tailPositions, *blockCache);
                 const int remaining = keyLength % ratio;
                 tailKeys->Resize({remaining, indexerHeadDim});
@@ -1783,6 +1787,10 @@ namespace fastllm {
         const int batch = input.dims[0];
         const int sequence = input.dims[1];
         const int previousLength = pastKey.dims.empty() ? 0 : pastKey.dims[1];
+#ifdef USE_CUDA
+        if (kvMemConfig.enabled && !previousLength && stateLayer == kvCacheId && !Qwen4IsPagedKV(pastKey))
+            RetireKvMemSuffix(0);
+#endif
         Data typedInput;
         Qwen4PrefillTemporaries({&typedInput});
         Qwen4AttentionInput(input, typedInput, this->dataType);
@@ -1854,12 +1862,9 @@ namespace fastllm {
             pastValue.UpdateUnitSize();
         }
         if (kvMemConfig.enabled && previousLength == 0 && !Qwen4IsPagedKV(pastKey)) {
-            // Invalidate at the first write, including requests that bypass
-            // text prefix lookup (e.g. images) and failed restores.
-            if (stateLayer == kvCacheId) RetireKvMemSuffix(0);
             const bool requestOwned = maxBatch > 1 || autoWarmupRunning.load();
             PrepareQsaKvMemCache(stateLayer, key, keyCacheDesc.dims[0],
-                                 requestOwned ? state.kvMemTokens : 0, pastKey, pastValue);
+                                 requestOwned ? KvMemPrefixCapacity(state.kvMemTokens) : 0, pastKey, pastValue);
         }
         const int unitLength = !GetKVCacheInCPU() &&
             keyCacheDesc.dataDevice == DataDevice::CUDA ? 128 : 64;

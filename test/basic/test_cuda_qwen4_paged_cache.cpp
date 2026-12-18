@@ -892,13 +892,63 @@ struct Qwen4PrefixCacheTestAccess {
               "KVMem must bind one native MTP verifier per active lane with graphs enabled");
 #endif
     }
-    static void TestTieredPrefix(int device, DataType type, int batch, bool image) {
+    static void TestTieredPromptRewrite() {
+        Qwen4ExpModel model;
+        model.block_cnt = 1;
+        model.linearLayers = {false};
+        model.servingCache = std::make_shared<Qwen4ExpModel::ServingCache>();
+        model.kvMemConfig.enabled = true;
+        const int chunk = model.kvMemConfig.prefillTokens = 4 * GetPageLen();
+        std::vector<std::pair<Data, Data>> kv(1);
+        Qwen4ExpModel::RequestState state;
+        state.causalServingCache = true;
+        for (int turn : {1, 2}) {
+            const int prompt = 4 * turn * chunk + 10, anchor = prompt - chunk - 10;
+            auto due = [&](int n) {
+                state.processedTokens.resize(n, 11);
+                kv.front().first.Resize({1, n, 1});
+                kv.front().second.Resize({1, n, 1});
+                int length = 0;
+                return model.ShouldRecordPrefixSnapshot(kv, state, length, prompt, false);
+            };
+            model.maxBatch = 2;
+            Check(!due(anchor), "shared lanes would duplicate KV for an intermediate checkpoint");
+            model.maxBatch = 1;
+            Check(!due(anchor - chunk) && due(anchor) && !due(anchor + chunk),
+                  "wrong checkpoint for a rewritten chat tail");
+            // Exercise eviction across two turns without allocating the KV planes.
+            for (int n : {anchor, prompt - 1, prompt + 16}) {
+                auto s = std::make_shared<Qwen4ExpModel::PrefixSnapshot>();
+                s->requestId = turn;
+                s->cachedLen = n;
+                s->tokens.resize(n, 11);
+                model.OfferPrefixSnapshotLocked({s, "session", n == prompt - 1, false, {}});
+            }
+            std::vector<int> tokens(prompt + 32, 11);
+            auto match = [&] { return model.FindPrefixSnapshotLocked(tokens, tokens.size(), -1); };
+            Check(model.prefixSnapshots.size() == 3 && match() && match()->cachedLen == prompt + 16,
+                  "lost the output checkpoint");
+            tokens[prompt - 1] = 22;
+            Check(match() && match()->cachedLen == prompt - 1, "lost the exact prompt checkpoint");
+            tokens[prompt - 7] = 33;
+            Check(match() && match()->cachedLen == anchor, "lost the checkpoint before the template tail");
+            tokens[anchor - 1] = 44;
+            Check(!match(), "accepted a mismatch inside the checkpoint");
+        }
+    }
+
+    static void TestTieredPrefix(int device, DataType type, int batch, bool image, bool direct = false,
+                                 bool exclusive = false) {
         Qwen4ExpModel model;
         model.block_cnt = 1;
         model.linearLayers = {false};
         model.maxBatch = batch;
         model.kvCacheDataType = type;
         model.head_dim = model.indexerHeadDim = 128;
+        if (direct) {
+            model.executionMode = ExecutionMode::Gpu;
+            model.rotary_dim = 64;
+        }
         model.indexerKvHeads = 1;
         model.indexerCompressRatio = 4;
         model.servingCache = std::make_shared<Qwen4ExpModel::ServingCache>();
@@ -943,23 +993,37 @@ struct Qwen4PrefixCacheTestAccess {
             state.hasMultimodalInput = true;
             state.mediaEnd = 8;
             state.prefixImages.push_back({2, {42}});
-        } else {
+        } else if (!direct) {
             // Speculation can have materialized a group past the committed boundary.
             auto extended = raw, extendedPos = pos;
             extended.resize((rows + 4) * width, 5.f);
             extendedPos.resize(rows + 4, 6.f);
             model.GetQsaHostMirror(state, 0)->Prepare(extended, extendedPos, rows + 4, width);
         }
+        if (exclusive) {
+            Check(model.KvMemPrefixCapacity(4608) == 4608, "rounded a shared KV reservation");
+            model.servingCache->kvPrefixOwners.resize(batch);
+            Check(model.KvMemPrefixCapacity(4608) >= 6800 && model.KvMemPrefixCapacity(4608) <= cfg.maxTokens,
+                  "first short turn left no headroom for a cached continuation");
+            Check(model.ClaimKvMemPrefixLane(&kv.first, nullptr), "failed to take cold lane");
+        }
         model.MaybeRecordPrefixSnapshot(original, state, rows + 1);
         Check(model.prefixSnapshots.size() == 1, "missing tiered checkpoint");
         auto snapshot = model.prefixSnapshots.front();
         Check(snapshot->tiered && snapshot->layers.front().first.dims.empty(),
               "tiered checkpoint tried to copy a dense tensor");
-        if (batch > 1) {
+        if (exclusive) {
+            auto *key = &target.front().first;
+            Check(!model.ClaimKvMemPrefixLane(key, snapshot), "rewound a still active KV lane");
+            model.ReleaseKvMemPrefixLane(&kv.first, false);
+            Check(model.ClaimKvMemPrefixLane(key, snapshot), "failed to claim idle KV lane");
+            Check(!model.ClaimKvMemPrefixLane(&kv.first, snapshot), "concurrent fork reused a writable KV lane");
+            Check(model.ClaimKvMemPrefixLane(&kv.first, nullptr), "sibling did not get a private KV lane");
+        } else if (batch > 1) {
             std::memset(backing->hostKey, 0, bytes);
             std::memset(backing->hostValue, 0, bytes);
             std::memset(Qwen4KvMem::HostIndex(*idx), 0, idx->GetBytes());
-            if (!image) state.indexerHostMirrorTransfers.at(0)->Rollback(0);
+            if (!image && !direct) state.indexerHostMirrorTransfers.at(0)->Rollback(0);
         }
         const float savedRatio = GetGpuMemRatio();
         std::weak_ptr<Data> oldIndex = idx;
@@ -972,7 +1036,7 @@ struct Qwen4PrefixCacheTestAccess {
               "failed to restore tiered prefix across index growth");
         SetGpuMemRatio(savedRatio);
         auto *copy = Qwen4GetKvMem(target.front().first);
-        Check(copy && (copy == backing.get()) == (batch == 1) &&
+        Check(copy && (copy == backing.get()) == (batch == 1 || exclusive) &&
               copy == Qwen4GetKvMem(target.front().second), "incorrect writable tier ownership");
         auto filled = [](void *p, size_t n, uint8_t value) {
             auto *b = static_cast<uint8_t *>(p);
@@ -995,6 +1059,8 @@ struct Qwen4PrefixCacheTestAccess {
             Check(restored.UsesMediaPositions() && snapshot->MatchesPrefix(state.processedTokens, state.prefixImages) &&
                   !snapshot->MatchesPrefix(state.processedTokens, swapped) &&
                   !snapshot->MatchesPrefix(state.processedTokens, {}), "tiered image prefix identity lost");
+        } else if (direct) {
+            Check(restored.indexerHostMirrorTransfers.empty(), "causal restore duplicated raw index history");
         } else {
             restored.indexerHostMirrorTransfers.at(0)->Materialize(keys, positions);
             Check(keys == raw && positions == pos, "tiered raw QSA checkpoint changed");
@@ -1039,7 +1105,30 @@ struct Qwen4PrefixCacheTestAccess {
         }
         model.RetireKvMemSuffix(rows - 1);
         Check(model.prefixSnapshots.empty() == (batch == 1), "incorrect suffix invalidation on rewind");
-        if (batch > 1) {
+        if (exclusive) {
+            // A full set of prompt records must not block the new output
+            // boundary when an older turn on this very lane can be retired.
+            using Record = Qwen4ExpModel::PrefixSnapshot;
+            snapshot->priority = Record::Priority::LatestPrompt;
+            auto next = std::make_shared<Record>();
+            next->tiered = snapshot->tiered;
+            next->requestId = snapshot->requestId + 1;
+            next->cachedLen = rows + 4;
+            for (int i = 1; i < 2 * batch; ++i) {
+                auto other = std::make_shared<Record>();
+                other->priority = Record::Priority::LatestPrompt;
+                model.prefixSnapshots.push_back(other);
+            }
+            restored.borrowedPrefixSnapshot.reset(); // first append has detached the borrowed state
+            snapshot.reset();
+            model.OfferPrefixSnapshotLocked({next, {}, false, false, {}});
+            Check(model.prefixSnapshots.size() == 2 * batch && model.prefixSnapshots.back() == next,
+                  "previous turn displaced the latest output boundary");
+            model.prefixSnapshots.erase(model.prefixSnapshots.begin(), model.prefixSnapshots.end() - 1);
+            model.ReleaseKvMemPrefixLane(&target.front().first, true);
+            Check(model.prefixSnapshots.empty() && !model.ClaimKvMemPrefixLane(&target.front().first, next),
+                  "cancelled KV lane remained visible");
+        } else if (batch > 1) {
             std::memset(copy->hostValue, 0, bytes);
             std::vector<std::pair<Data, Data>> other(1);
             Check(model.RestorePrefixSnapshot(other, GenerationConfig(), snapshot, rows),
@@ -1156,6 +1245,7 @@ int main() {
         setenv("FASTLLM_QWEN4_ENABLE_MTP", "0", 1);
         auto devices = FastllmCudaGetTotalSizes();
         Check(!devices.empty(), "CUDA device required");
+        Qwen4PrefixCacheTestAccess::TestTieredPromptRewrite();
         for (int device = 0; device < std::min(2, (int)devices.size()); ++device) {
             FastllmCudaSetDevice(device);
             Executor executor;
@@ -1187,9 +1277,13 @@ int main() {
             for (bool graphs : {false, true})
                 Qwen4PrefixCacheTestAccess::TestTieredMtpSlots(device, graphs);
             for (DataType type : {FLOAT16, FP8_E4M3, FP4_E2M1})
-                for (int batch : {1, 2})
+                for (int batch : {1, 2}) {
+                    Qwen4PrefixCacheTestAccess::TestTieredPrefix(device, type, batch, false, true);
+                    if (batch > 1)
+                        Qwen4PrefixCacheTestAccess::TestTieredPrefix(device, type, batch, false, true, true);
                     for (bool image : {false, true})
                         Qwen4PrefixCacheTestAccess::TestTieredPrefix(device, type, batch, image);
+                }
         }
         if (devices.size() >= 2) Qwen4PrefixCacheTestAccess::TestPeerPressure();
         std::cout << "ALL_PASS\n";

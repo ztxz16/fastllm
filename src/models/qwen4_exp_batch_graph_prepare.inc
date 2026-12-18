@@ -324,7 +324,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
             // Only completed blocks are copied into the host mirror after
             // replay. An incomplete tail remains in its original device
             // storage, so snapshotting it every token serves no reader.
-            if (tail && a.validRows >= indexerCompressRatio - tail && !UsesKvMemMediaIndex(state) &&
+            if (tail && a.validRows >= indexerCompressRatio - tail && !UsesDirectKvMemIndex(state) &&
                 !Qwen4IsPagedIndex(*state.indexerBlockKeyTensors[layer])) {
                 auto &keys = graph.qsaTailKeySnapshots[layer], &positions = graph.qsaTailPositionSnapshots[layer];
                 prepareGraphWs(keys, FLOAT32, {indexerCompressRatio, indexerHeadDim});
@@ -921,7 +921,7 @@ void Qwen4ExpModel::FinishBatchGraph(BatchGraph &g, const std::vector<ForwardSta
             if (!draft && IsLinearAttentionLayer(layer)) continue;
             auto &key = draft ? drafts[i]->state->mtpState->key : frames[i]->work->pastKeyValues[layer].first;
             auto &value = draft ? drafts[i]->state->mtpState->value : frames[i]->work->pastKeyValues[layer].second;
-            if (completed && !UsesKvMemMediaIndex(state) &&
+            if (completed && !UsesDirectKvMemIndex(state) &&
                 !Qwen4IsPagedIndex(*state.indexerBlockKeyTensors[layer])) {
                 int queued = a.previous - oldTail;
                 auto &transfer = state.indexerHostMirrorTransfers[layer];

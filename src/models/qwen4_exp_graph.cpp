@@ -627,7 +627,7 @@ namespace fastllm {
                 blockCache->Expansion({blockCapacity, this->indexerHeadDim});
             }
 
-            if (!UsesKvMemMediaIndex(requestState))
+            if (!UsesDirectKvMemIndex(requestState))
                 GetQsaHostMirror(requestState, layer)->Prepare(requestState.indexerRawKeys[layer],
                     requestState.indexerPositions[layer], previousLength - oldTailCount, this->indexerHeadDim);
         }
@@ -1408,7 +1408,7 @@ namespace fastllm {
                 std::shared_ptr<Data> &tailPositions =
                     requestState.indexerTailPositionTensors[layer];
                 std::shared_ptr<Data> &blockCache = requestState.indexerBlockKeyTensors[layer];
-                const bool mirror = !Qwen4IsPagedIndex(*blockCache) && !UsesKvMemMediaIndex(requestState);
+                const bool mirror = !Qwen4IsPagedIndex(*blockCache) && !UsesDirectKvMemIndex(requestState);
                 if (mirror && mtpTargetGraph && newlyCompletedRows > 0) {
                     AssertInFastLLM(verificationCapture != nullptr,
                                     "Qwen4-Exp target graph lost its QSA capture state.");

@@ -195,6 +195,21 @@ static void CheckIndexPlacement() {
     first.reset();
     second.reset();
     Check(arena->LiveBytes() == 0, "concurrent QSA index leak");
+    // Leave the second short request alive while admitting the long one.
+    // Neither the graph bounds nor the fallback allocation should be padded.
+    first = Qwen4KvMem::TryCreateDeviceIndex(0, blocks / 3, dim, {}, arena, blocks);
+    second = Qwen4KvMem::TryCreateDeviceIndex(0, blocks / 2, dim, {}, arena, blocks);
+    Check(first && second && arena->LiveBytes() == 2 * bytes &&
+          second->expansionDims[0] == blocks / 2 && second->expansionBytes == bytes / 2,
+          "reserved QSA pitch changed the logical graph capacity");
+    first.reset();
+    first = Qwen4KvMem::TryCreateDeviceIndex(0, blocks, dim, {}, arena, blocks);
+    Check(first && first->cudaData != second->cudaData, "short QSA turn fragmented the last full slot");
+    auto fallback = Qwen4KvMem::TryCreateDeviceIndex(0, blocks / 2, dim, workspace, arena, blocks);
+    Check(fallback && workspace->LiveBytes() == bytes / 2, "oversized fallback QSA allocation");
+    fallback.reset();
+    first.reset();
+    second.reset();
     auto hot = Qwen4KvMem::CreateIndex(0, blocks, dim, true, workspace);
     auto spill = Qwen4KvMem::CreateIndex(0, blocks, dim, true, workspace);
     SetGpuMemRatio(saved);
