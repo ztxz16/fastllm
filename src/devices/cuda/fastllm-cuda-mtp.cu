@@ -1623,7 +1623,7 @@ struct VerifierPlan {
         auto retainedShape = [&](const VerifierShape &s) {
             return (s.batch & (s.batch - 1)) == 0 || s.Weight() == peak;
         };
-        while (retained > 4 * peak && !shapes.empty()) {
+        while (retained > FastllmMtpVerifierShapeLimit(peak) && !shapes.empty()) {
             auto oldest = std::min_element(shapes.begin(), shapes.end(), [&](const auto &a, const auto &b) {
                 const bool keepA = retainedShape(a.first), keepB = retainedShape(b.first);
                 return keepA != keepB ? !keepA : a.second->lastUse < b.second->lastUse;

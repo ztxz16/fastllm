@@ -55,6 +55,21 @@ namespace fastllm {
         std::atomic<uint64_t> draftLaunchEpoch{0};
         uint64_t rankDraftEpoch[16] = {};
 #ifdef USE_CUDA
+        static int64_t MtpLogitBytes(int vocab, int world, int rank, int64_t slots, int drafts) {
+            if (vocab <= 0 || drafts <= 0) return 0;
+            const auto shard = qwen4_tp::VocabRange(vocab, world, rank);
+            const int64_t rows = slots * (drafts + 1LL);
+            int64_t elements = rows * (shard.second - shard.first);
+            if (rank == 0) {
+                // Gathered target logits and proposals coexist until verification.
+                // A wider shape can allocate two new distribution planes while
+                // previous graphs still pin smaller pairs.
+                const int64_t target = rows * vocab;
+                elements += target + slots * drafts * vocab + 2 * FastllmMtpVerifierShapeLimit(target);
+            }
+            return elements * sizeof(float);
+        }
+
         std::vector<const FastllmCudaTopKCandidate *> verifyTopKHostPtrs;
         std::vector<int> verifyTopKBaseOffsets;
 #endif

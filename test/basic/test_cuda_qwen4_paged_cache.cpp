@@ -862,6 +862,21 @@ struct Qwen4PrefixCacheTestAccess {
         peer.get();
     }
 
+    static void TestTpMtpBudget() {
+        using TP = Qwen4ExpModel::ThreadTpState;
+        constexpr int vocab = 248320, slots = 4, drafts = 7;
+        constexpr int64_t rows = slots * (drafts + 1);
+        const int64_t local = rows * (vocab / 2) * sizeof(float);
+        const int64_t gathered = rows * vocab * sizeof(float);
+        const int64_t proposed = slots * drafts * vocab * sizeof(float);
+        Check(TP::MtpLogitBytes(vocab, 2, 0, slots, drafts) == local + 9 * gathered + proposed,
+              "TP sampler budget missed retained verifier shapes or proposals");
+        Check(TP::MtpLogitBytes(vocab, 2, 1, slots, drafts) == local &&
+              TP::MtpLogitBytes(vocab + 1, 2, 1, slots, drafts) == local + rows * sizeof(float),
+              "TP peer must only budget its aligned vocabulary shard");
+        Check(TP::MtpLogitBytes(vocab, 2, 0, slots, 0) == 0, "charged inactive MTP verifier");
+    }
+
     static void TestTieredMtpSlots(int device, bool graphs) {
 #if !defined(USE_ROCM)
         Qwen4ExpModel model;
@@ -1274,6 +1289,7 @@ int main() {
             Qwen4PrefixCacheTestAccess::TestTightAutoCapacity(device);
             Qwen4PrefixCacheTestAccess::TestPagedAdmission(device);
             Qwen4PrefixCacheTestAccess::TestPools(device);
+            Qwen4PrefixCacheTestAccess::TestTpMtpBudget();
             for (bool graphs : {false, true})
                 Qwen4PrefixCacheTestAccess::TestTieredMtpSlots(device, graphs);
             for (DataType type : {FLOAT16, FP8_E4M3, FP4_E2M1})

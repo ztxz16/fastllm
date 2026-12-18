@@ -5977,6 +5977,7 @@ namespace fastllm {
             for (int layer = 0; layer < block_cnt; ++layer) layers += !IsLinearAttentionLayer(layer);
             std::vector<int64_t> arenaBytes(world);
             bool share = false;
+            bool nativeMtp = false;
             for (int r = 0; r < world; ++r) {
                 auto &rank = local(r);
                 if (!rank.servingCache || (tp && rank.threadTpRank != r) || rank.executionMode != ExecutionMode::Gpu ||
@@ -5986,7 +5987,26 @@ namespace fastllm {
                 const int draft = rank.servingCache->pageMetadata.size() > size_t(block_cnt) || (!tp && lookahead);
                 const int64_t kv = 2 * GetDataBytes(kvCacheDataType, budget.hotTokens,
                                                     rank.num_key_value_heads * head_dim);
-                const int64_t spare = Qwen4KvAvailableBytes(device) - (layers + draft) * (kv + budget.mapBytes);
+                int64_t spare = Qwen4KvAvailableBytes(device) - (layers + draft) * (kv + budget.mapBytes);
+                if (tp && !rank.servingCache->nativeMtpVerifiers.empty()) {
+                    // Rollback and verification buffers are allocated lazily,
+                    // after the index arena has been carved out of free memory.
+                    nativeMtp = true;
+                    for (const auto &layer : rank.servingCache->layers) {
+                        if (layer.first && layer.second && layer.first->isLinearAttention)
+                            spare -= int64_t(layer.first->GetBytes() + layer.second->GetBytes());
+                    }
+                    const int64_t rows = slots * (lookahead + 1LL);
+                    // Both deferred GDN update slots may still be in flight.
+                    spare -= 2 * rows * (block_cnt - layers) * rank.num_v_heads *
+                             (rank.head_k_dim + rank.head_v_dim + 1) * int64_t(sizeof(float));
+                    // Interleaved prefill can run while all verifier slots are
+                    // live. Charge one tiled QSA workspace per rank, not per lane.
+                    const int64_t chunk = std::max(0, rank.GetChunkedPrefillSize());
+                    spare -= qwen4::QsaPrefillWorkspaceBound(chunk + 1, kvMemConfig.maxTokens,
+                                                             indexerBudget, indexerCompressRatio, true);
+                    spare -= ThreadTpState::MtpLogitBytes(tp->vocabSize, world, r, slots, lookahead);
+                }
                 share |= (layers + draft) * index > spare;
                 const int owned = (layers + world - 1 - r) / world + draft;
                 arenaBytes[r] = std::clamp(spare / alignment * alignment, int64_t(0), owned * index);
@@ -6019,10 +6039,17 @@ namespace fastllm {
             // Reserve the sharded indices before earlier lanes capture their
             // decode graphs. Charge one shared pool, not maxTokens per lane.
             // Leave space for resident KV and page maps even for late arrivals.
+            // MTP uses the same arena for short replicated and long sharded
+            // indices. Reserve only the common working set up front. Each rank
+            // can still grow individual indices from its remaining free space.
+            const int64_t limit = nativeMtp ? *std::min_element(arenaBytes.begin(), arenaBytes.end()) : INT64_MAX;
+            const int64_t shortIndex = int64_t(KvMemIndexBlocks(tp->replicatedIndexTokens)) *
+                                       indexerHeadDim * int64_t(sizeof(float));
+            const int64_t minimum = nativeMtp ? std::min(index, shortIndex) : index;
             tp->indexArenas.resize(world);
             for (int r = 0; r < world; ++r) {
-                const auto bytes = arenaBytes[r];
-                if (bytes < index) continue;
+                const auto bytes = std::min(arenaBytes[r], limit);
+                if (bytes < minimum) continue;
                 const int device = local(r).prefillReservation->Device();
                 try {
                     tp->indexArenas[r] = std::make_shared<CudaWorkspace>(device, bytes, bytes);
@@ -6103,7 +6130,7 @@ namespace fastllm {
         if (local) {
             auto arena = servingCache ? servingCache->kvIndexArena : nullptr;
             if (threadTpOwner && size_t(threadTpRank) < threadTpOwner->indexArenas.size() &&
-                (owner >= 0 || layer == block_cnt))
+                (owner >= 0 || layer == block_cnt || (servingCache && !servingCache->nativeMtpVerifiers.empty())))
                 arena = threadTpOwner->indexArenas[threadTpRank];
             const int slot = servingCache && !threadTpOwner ? servingCache->kvIndexSlotBlocks : 0;
             next = Qwen4KvMem::TryCreateDeviceIndex(device, blocks, indexerHeadDim, prefillReservation, arena, slot);

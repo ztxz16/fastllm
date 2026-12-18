@@ -176,6 +176,12 @@ bool FastllmCudaMtpSingletonRelay(const float *targetProbs, const float *proposa
     const int *hostDraftTokens, int *deviceResults, int drafts, int vocab,
     const float *fallbackTargetProbs = nullptr, const void *topPCuts = nullptr,
     const int *caps = nullptr);
+// Bound the sum of the shapes retained by one verifier, in vocabulary
+// elements. Use the same limit when budgeting the two distribution planes.
+inline constexpr uint64_t FastllmMtpVerifierShapeLimit(uint64_t peakElements) {
+    return 4 * peakElements;
+}
+
 // Request-owned target sampling, with stable normalization/scratch storage.
 // Enqueue borrows logits/proposals until Resolve and may replay a CUDA graph.
 // Resolve is the only host-result fence. A plan must not have overlapping calls;
