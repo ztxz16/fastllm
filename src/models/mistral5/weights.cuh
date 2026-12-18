@@ -85,13 +85,26 @@ class Checkpoint {
         }
     }
 
-    void matrix(const std::string &name, BF *out, int rows, int cols, bool mx) {
-        copy(name + ".weight", out, "BF16", rows, cols);
-        if (mx) {
-            copy(name + ".qscale_weight", scales, "F32", rows, cols / 32);
-            ConvertMX8<<<(rows * cols + 255) / 256, 256>>>(out, scales, rows * cols);
-            check(cudaGetLastError());
-        }
+    void matrix(const std::string &name, BF *out, int rows, int cols, bool mx, int part = -1,
+                float *scratchScales = nullptr) {
+        copy(name + ".weight", out, "BF16", rows, cols, false, part);
+        if (!mx) return;
+        float *scale = scratchScales ? scratchScales : scales;
+        int count = (part < 0 ? rows : rows / 2) * cols;
+        copy(name + ".qscale_weight", scale, "F32", rows, cols / 32, false, part);
+        ConvertMX8<<<(count + 255) / 256, 256>>>(out, scale, count);
+        check(cudaGetLastError());
+    }
+
+    // Split complete output rows, including the original scale groups.
+    void ffnMatrix(const std::string &name, int rows, int cols, BF *&local, BF *&remote, Storage &peer, int other) {
+        size_t count = size_t(rows / 2) * cols;
+        local = gpu.make<BF>(count);
+        matrix(name, local, rows, cols, true, 0);
+        DeviceGuard guard(other);
+        Storage tmp;
+        remote = peer.make<BF>(count);
+        matrix(name, remote, rows, cols, true, 1, tmp.make<float>(count / 32));
     }
 
     Connection connection(const std::string &prefix, const std::string &branch) {
@@ -124,21 +137,30 @@ public:
         return connection("layers." + std::to_string(layer) + ".", "ffn");
     }
 
+    BF *mappedEmbedding() {
+        auto &table = gpu.host(size_t(Vocab) * Hidden * sizeof(BF));
+        copy("tok_embeddings.weight", table.Host(), "BF16", Vocab, Hidden, true);
+        return static_cast<BF *>(table.Device());
+    }
+
     // Read each tensor once. TP splits complete output rows into adjacent
     // records, ready for a cache miss without further repacking.
-    void experts(Layer &l, int layer, bool hybrid) {
+    void experts(Layer &l, int layer, bool hybrid, const int *order = nullptr) {
         std::string p = layer < 0 ? "mtp_layers.0.experts." : "layers." + std::to_string(layer) + ".experts.";
-        Expert *host = nullptr;
+        Expert *cold = nullptr;
         if (hybrid) {
-            auto &records = gpu.host(Experts * ExpertBytes);
-            host = static_cast<Expert *>(records.Host());
-            l.backing = static_cast<const Expert *>(records.Device());
+            auto &records = gpu.host((Experts - l.residentSlots) * ExpertBytes);
+            cold = static_cast<Expert *>(records.Host());
+            l.backing = static_cast<Expert *>(records.Device());
         }
         std::unique_ptr<Expert> staging;
-        if (l.localShard) staging = std::make_unique<Expert>();
+        if (l.localShard.data) staging = std::make_unique<Expert>();
         for (int i = 0; i < Experts; ++i) {
-            auto base = p + std::to_string(i);
-            Expert &rec = staging ? *staging : host ? host[i] : l.expert(i);
+            auto base = p + std::to_string(order ? order[i] : i);
+            // Seed permanent GPU slots directly. Borrowed slots never own
+            // the only copy, as KV growth can invalidate them at any time.
+            Expert *host = cold && i >= l.residentSlots ? cold + (i - l.residentSlots) : nullptr;
+            Expert &rec = staging ? *staging : host ? *host : l.expert(i);
             bool onHost = staging || host;
             copy(base + ".w1.weight", rec.w1, "U8", ExpertDim, Latent / 2, onHost);
             copy(base + ".w2.weight", rec.w2, "U8", Latent, ExpertDim / 2, onHost);
@@ -146,17 +168,21 @@ public:
             copy(base + ".w2.weight_scale", rec.s2, "U8", Latent, ExpertDim / 32, onHost);
             if (!staging) continue;
             for (int r = 0; r < 2; ++r) {
-                auto *target = host ? reinterpret_cast<Shard *>(host + i) + r
-                                    : (r ? l.peerShard : l.localShard) + i * l.expertStride;
-                auto split = [&](auto &dst, auto &src) {
-                    const auto *from = src + r * sizeof(dst);
-                    if (host) std::copy_n(from, sizeof(dst), dst);
-                    else check(cudaMemcpy(dst, from, sizeof(dst), cudaMemcpyDefault));
+                const auto &part = r ? l.peerShard : l.localShard;
+                auto *target = host ? reinterpret_cast<unsigned char *>(host) + r * l.localShard.bytes()
+                                    : part.at(i * l.expertStride);
+                auto split = [&](auto &src, size_t bytes) {
+                    const auto *from = src + (r ? sizeof(src) - bytes : 0);
+                    if (host)
+                        std::copy_n(from, bytes, target);
+                    else
+                        check(cudaMemcpy(target, from, bytes, cudaMemcpyDefault));
+                    target += bytes;
                 };
-                split(target->w1, rec.w1);
-                split(target->w2, rec.w2);
-                split(target->s1, rec.s1);
-                split(target->s2, rec.s2);
+                split(rec.w1, part.up * Latent / 2);
+                split(rec.w2, part.down * ExpertDim / 2);
+                split(rec.s1, part.up * Latent / 32);
+                split(rec.s2, part.down * ExpertDim / 32);
             }
         }
     }
@@ -205,7 +231,8 @@ public:
         return out;
     }
 
-    Layer load(int i, int capacity, int hot, int sparseLayers, int indexBatch = 1) {
+    Layer load(int i, int capacity, int hot, int sparseLayers, int indexBatch = 1, Storage *denseOwner = nullptr,
+               int other = -1) {
         Layer l{};
         bool draft = i == -1;
         std::string p = draft ? "mtp_layers.0." : "layers." + std::to_string(i) + ".";
@@ -213,7 +240,7 @@ public:
         if (draft) l.mixer.norm = bf(p + "attention_norm.weight", Hidden);
         else l.mixer = connection(p, "attention");
         bool delta = !draft && pattern[i] == 'M';
-        l.project = gpu.make<BF>((delta ? GDP : Sparse) * Hidden);
+        l.project = gpu.make<BF>((delta ? GDP - (denseOwner ? Keys : 0) : Sparse) * Hidden);
         BF *next = l.project;
         auto proj = [&](const char *name, int n, bool mx = false) {
             matrix(a + name, next, n, Hidden, mx);
@@ -221,7 +248,12 @@ public:
         };
         if (delta) {
             proj("wq", Q);
-            proj("wk", Keys);
+            if (denseOwner) {
+                DeviceGuard guard(other);
+                l.peerKeys = denseOwner->make<BF>(Keys * Hidden);
+                matrix(a + "wk", l.peerKeys, Keys, Hidden, false);
+            } else
+                proj("wk", Keys);
             proj("wv", Values);
             proj("wo_gate", Heads * V);
             proj("w_decay", Heads);
@@ -271,10 +303,15 @@ public:
             else l.ffn = connection(p, "ffn");
             auto base = p + (moe ? "shared_experts." : "ffn.ffn.");
             int d = moe ? ExpertDim : DenseDim;
-            l.up = gpu.make<BF>(Hidden * d);
-            l.down = gpu.make<BF>(Hidden * d);
-            matrix(base + "w1", l.up, d, Hidden, true);
-            matrix(base + "w2", l.down, Hidden, d, true);
+            if (denseOwner) {
+                ffnMatrix(base + "w1", d, Hidden, l.up, l.peerUp, *denseOwner, other);
+                ffnMatrix(base + "w2", Hidden, d, l.down, l.peerDown, *denseOwner, other);
+            } else {
+                l.up = gpu.make<BF>(Hidden * d);
+                l.down = gpu.make<BF>(Hidden * d);
+                matrix(base + "w1", l.up, d, Hidden, true);
+                matrix(base + "w2", l.down, Hidden, d, true);
+            }
         }
         return l;
     }

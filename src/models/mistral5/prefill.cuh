@@ -1,7 +1,6 @@
 #pragma once
 
 #include "batch.cuh"
-#include "sm75.cuh"
 #include "attention.cuh"
 #include "grouped.cuh"
 #include "cache.cuh"
@@ -218,18 +217,18 @@ inline void sparseAttention(Work w, Layer l, int n, int maxPosition, cudaStream_
     }
 }
 
-inline void tensorExperts(Work w, Layer l, int jobs, cudaStream_t s) {
-    TensorExpert<true><<<dim3(ExpertDim / TensorColumns, jobs), 128, 0, s>>>(w, l);
-    TensorExpert<false><<<dim3(Latent / TensorColumns, jobs), 128, 0, s>>>(w, l);
+inline void tensorExperts(Work w, Layer l, int jobs, cudaStream_t s, bool turing = false) {
+    int columns = turing ? TuringColumns : TensorColumns;
+    TensorExpert<true><<<dim3(ExpertDim / columns, jobs), 128, 0, s>>>(w, l);
+    TensorExpert<false><<<dim3(Latent / columns, jobs), 128, 0, s>>>(w, l);
 }
 
-inline void prefillMixer(Blas &blas, Work w, Layer l, int n, int end, cudaStream_t s) {
-    if (l.gateDown) {
-        blas.gemm(n, Experts, Hidden, l.gateDown, w.shortcut, w.router, 2 * Hidden);
-        blas.gemm(n, Latent, Hidden, l.gateDown + Experts * Hidden, w.shortcut, w.latent, 2 * Hidden);
-    }
+inline void prefillMixer(Blas &blas, Work w, Layer l, int n, int end, cudaStream_t s, TensorParallel *tp) {
     if (l.state) {
-        blas.gemm(n, GDP, Hidden, l.project, w.input, w.projected);
+        if (l.peerKeys) {
+            tp->prefillProject(w, l, n, s);
+        } else
+            blas.gemm(n, GDP, Hidden, l.project, w.input, w.projected);
         if (l.gateDown) Router<<<n, Experts, 0, s>>>(w, l);
         if (l.gateDown && blas.side) {
             // The router reads the pre-mixer shortcut. Experts can run
@@ -237,7 +236,7 @@ inline void prefillMixer(Blas &blas, Work w, Layer l, int n, int end, cudaStream
             check(cudaEventRecord(blas.ready, s));
             check(cudaStreamWaitEvent(blas.side, blas.ready));
             SortRoutes<<<1, Experts, 0, blas.side>>>(w, n * Selected, nullptr);
-            tensorExperts(w, l, maxJobs(n * Selected), blas.side);
+            tensorExperts(w, l, maxJobs(n * Selected), blas.side, blas.turing);
             check(cudaEventRecord(blas.done, blas.side));
             w.expertUp = blas.gdpScratch;
         }
@@ -252,16 +251,38 @@ inline void prefillMixer(Blas &blas, Work w, Layer l, int n, int end, cudaStream
                   w.projected + QKV, Hidden, GDP);
         blas.gemm(n, Index + 4, Hidden, l.project + (QKV + 4 * Index) * Hidden,
                   w.shortcut + Hidden, w.projected + QKV + 4 * Index, 2 * Hidden, GDP);
-        sparseAttention(w, l, n, end, s, true);
+        sparseAttention(w, l, n, end, s, !blas.turing);
         blas.dense(n, Hidden, Queries, l.output, w.mix, w.update, l.out8, s);
     }
+}
+
+inline void prefillWithCache(Blas &blas, Work w, Layer l, int n, int end, cudaStream_t s, TensorParallel *tp,
+                             const Cache &cache) {
+    const bool pipeline = l.gateDown && cache.canPipeline(l, n);
+    // Split GDP normally includes the shortcut. Project it here instead
+    // when we need the routes before the mixer starts.
+    if (l.gateDown && (pipeline || !l.peerKeys)) {
+        blas.gemm(n, Experts, Hidden, l.gateDown, w.shortcut, w.router, 2 * Hidden);
+        blas.gemm(n, Latent, Hidden, l.gateDown + Experts * Hidden, w.shortcut, w.latent, 2 * Hidden);
+    }
+    if (pipeline) {
+        // Once the victims' results are in expertDown, the mixer can
+        // borrow expertUp while both ranks fetch the cold shards.
+        Router<<<n, Experts, 0, s>>>(w, l);
+        cache.pipeline(w, l, n, s, [&]() {
+            l.routerBias = nullptr;
+            l.gateDown = nullptr;
+            prefillMixer(blas, w, l, n, end, s, tp);
+        });
+    } else
+        prefillMixer(blas, w, l, n, end, s, tp);
 }
 
 inline void prefillFFN(Blas &blas, Work w, Layer l, int n, cudaStream_t s, const Cache &cache, int active,
                        TensorParallel *tp) {
     bool moe = l.gateDown != nullptr;
     int d = moe ? ExpertDim : DenseDim;
-    bool early = moe && l.state && blas.side;
+    bool early = moe && ((l.state && blas.side) || cache.canPipeline(l, n));
     if (moe && !early) {
         bool hybrid = active < Experts;
         SortRoutes<<<1, Experts, 0, s>>>(w, n * Selected, hybrid ? cache.view.keyToSlot : nullptr);
@@ -273,12 +294,21 @@ inline void prefillFFN(Blas &blas, Work w, Layer l, int n, cudaStream_t s, const
                 GroupRoutes<<<1, Experts, 0, s>>>(w.sorted + first, rows, w.jobs, w.numJobs, first);
             }
             int jobs = maxJobs(rows);
-            if (tp) tp->experts<true>(w, l, n, jobs, s);
-            else tensorExperts(w, l, jobs, s);
+            if (tp)
+                tp->experts<true>(w, l, n, jobs, s, false, first == 0);
+            else
+                tensorExperts(w, l, jobs, s, blas.turing);
         }
     }
+    if (l.peerUp) {
+        if (moe)
+            tp->sharedFFN<ExpertDim>(w, l, n, s);
+        else
+            tp->sharedFFN<DenseDim>(w, l, n, s);
+        return;
+    }
     blas.dense(n, d, Hidden, l.up, w.input, w.sharedUp, l.up8, s);
-    if (early) check(cudaStreamWaitEvent(s, blas.done));
+    if (early && blas.side) check(cudaStreamWaitEvent(s, blas.done));
     PrepareDown<true><<<dim3(d / 256 + int(moe), 1, n), 256, 0, s>>>(w, l.latentNorm);
     blas.dense(n, Hidden, d, l.down, w.sharedUp, w.update, l.down8, s);
     if (moe) blas.gemm(n, Hidden, Latent, l.raise, w.latent, w.extra);

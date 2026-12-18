@@ -103,13 +103,20 @@ __device__ inline float expertDot(const unsigned char *weight, const unsigned ch
 
 // Route from the original shortcut concurrently with the final mixer projection.
 // The top-10 rows directly address the packed experts; no token sort or padding.
-template<int Dim>
+template <int Dim, bool Sharded = false>
 __global__ void OutputAndExperts(Work batch, Layer l) {
     const Work w = batch.row(blockIdx.z);
     int row = rowId();
     if (row < Hidden) {
         float x = dot<Dim>(l.output + row * Dim, w.mix);
         if (!(threadIdx.x & 31)) w.update[row] = BF(x);
+    } else if constexpr (Sharded) {
+        row -= Hidden;
+        int slot = row / l.localShard.up;
+        int localRow = row - slot * l.localShard.up;
+        auto rec = l.localShard[w.routes[slot] * l.expertStride];
+        float x = expertDot<Latent>(rec.w1, rec.s1, w.latent, localRow);
+        if (!(threadIdx.x & 31)) w.expertUp[slot * ExpertDim + localRow] = clampRelu2(x);
     } else {
         row -= Hidden;
         int e = w.routes[row / ExpertDim];
@@ -135,14 +142,14 @@ __global__ void SharedAndDown(Work batch, Layer l) {
     }
 }
 
-template<bool Activate>
+template <bool Activate, bool Split = false>
 __global__ void PrepareDown(Work batch, const BF *norm) {
     const Work w = batch.row(blockIdx.z);
     if (blockIdx.x || !norm) {
         int i = (blockIdx.x - int(norm != nullptr)) * blockDim.x + threadIdx.x;
         // Prefill GEMMs use contiguous rows. Decode reserves the largest
         // possible FFN width for each request in the shared workspace.
-        BF *data = Activate && norm ? batch.sharedUp + blockIdx.z * ExpertDim : w.sharedUp;
+        BF *data = Activate && !Split && norm ? batch.sharedUp + blockIdx.z * ExpertDim : w.sharedUp;
         float x = float(data[i]);
         if constexpr (Activate) x = float(clampRelu2(x));
         data[i] = activation8(x);
