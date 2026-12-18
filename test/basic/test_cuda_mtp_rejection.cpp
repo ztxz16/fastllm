@@ -386,10 +386,11 @@ void MarkovGraphCase() {
     }
     std::printf("MARKOV_FILTER_GRAPH_PASS %d replays; 3 dtypes; block 1/2/3/5/7/8/9/16/31\n", checks);
 }
+template<int batch = 16384>
 void ChainCase(const char *name, std::vector<float> p, std::vector<float> qdist,
                int drafts, int vocab, float targetTemperature = 1.f,
                int targetK = 0, float targetP = 1.f, bool topKFirst = false) {
-    const int batch = 16384, qRows = batch * drafts, pRows = batch * (drafts + 1);
+    const int qRows = batch * drafts, pRows = batch * (drafts + 1);
     std::vector<float> qLogits(qRows * vocab, -INFINITY), pLogits(pRows * vocab, -INFINITY);
     const float bonus[] = {.1f, .2f, .7f};
     for (int b = 0; b < batch; ++b) {
@@ -1104,7 +1105,9 @@ int main() {
                   1, 32, .8f, 2, 1.f, true);
         ChainCase("identical", {.6f,.3f,.1f}, {.6f,.3f,.1f}, 3, 32);
         ChainCase("different", {.6f,.3f,.1f}, {.3f,.5f,.2f}, 3, 17);
-        ChainCase("seven drafts", {.6f,.3f,.1f}, {.3f,.5f,.2f}, 7, 32);
+        // Only 0.7^7 of the chains reach the bonus draw. Collect about 5,400
+        // such draws so the 3 percentage point tolerance exceeds four sigma.
+        ChainCase<65536>("seven drafts", {.6f,.3f,.1f}, {.3f,.5f,.2f}, 7, 32);
         ChainCase("two-wide", {.6f,.3f,.1f}, {.3f,.5f,.2f}, 3, 18);
         ChainCase("loop exit", {.6f,.3f,.1f}, {.95f,.04f,.01f}, 1, 32);
         ChainCase("disjoint", {0,1,0}, {1,0,0}, 3, 32);
