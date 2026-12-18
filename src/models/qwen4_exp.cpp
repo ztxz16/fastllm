@@ -8469,40 +8469,12 @@ namespace fastllm {
         Data localAttentionOutput;
         Data &attentionOutput = draftGraphSegment == nullptr
             ? localAttentionOutput : draftGraphSegment->attentionOutput;
-        const int previousMtpLength =
-            state.key.dims.size() > 1 ? state.key.dims[1] : 0;
-        Data emptyAttentionMask;
-        std::unique_ptr<Data> denseAttentionMask;
-        const Data *mtpAttentionMask = &emptyAttentionMask;
-        // CUDA QSA enforces causality through its selected indices above the
-        // budget, including on each TP rank. Short dense attention still
-        // consumes the explicit mask for multi-row input.
-        const bool implicitQsaMask = attentionInput.dataDevice == DataDevice::CUDA &&
-            mtpPositionIds.dataDevice == DataDevice::CUDA &&
-            previousMtpLength + sequence > this->indexerBudget;
-        if (sequence > 1 && !implicitQsaMask) {
-            const int mtpKeyLength = previousMtpLength + sequence;
-            std::vector<float> mtpMaskValues(
-                (size_t)sequence * mtpKeyLength, 0.0f);
-            for (int query = 0; query < sequence; query++) {
-                for (int key = previousMtpLength + query + 1;
-                     key < mtpKeyLength; key++) {
-                    // FastLLM's dense Attention mask uses 1 for masked
-                    // entries.  A single decode row has no future entries,
-                    // so the standard empty-mask path avoids a redundant
-                    // allocation and host-to-device transfer.
-                    mtpMaskValues[(size_t)query * mtpKeyLength + key] = 1.0f;
-                }
-            }
-            denseAttentionMask = std::make_unique<Data>(
-                DataType::FLOAT32,
-                std::vector<int>{1, sequence, mtpKeyLength},
-                mtpMaskValues);
-            mtpAttentionMask = denseAttentionMask.get();
-        }
+        // MTP rows are contiguous. The same empty mask as target prefill
+        // selects bottom-right causal attention below the QSA budget too.
+        Data mtpAttentionMask;
         RunFullAttentionWithPrefix(
             this->block_cnt, layerPrefix + "self_attn.",
-            attentionInput, *mtpAttentionMask, mtpPositionIds, true,
+            attentionInput, mtpAttentionMask, mtpPositionIds, true,
             state.key, state.value, state.attentionState,
             attentionOutput);
 

@@ -150,6 +150,17 @@ static void CheckAdaptiveDraftWindow() {
     policy.BeginSequence(2, 0);
     Require(policy.Step(0, peaks, 20) == Action::Finish, "Do not ignore the cost of another draft");
 
+    // A cold continuation graph must not permanently lock MTP to one proposal.
+    policy.Reset(2);
+    observe(1, 10);
+    for (int i = 0; i < 3; ++i) {
+        policy.BeginSequence(1, 0);
+        Require(policy.Step(0, peaks, 1) == Action::Continue, "Retry a cold continuation");
+        policy.Step(1, peaks, 24);
+    }
+    policy.BeginSequence(1, 0);
+    Require(policy.Step(0, peaks, 1) == Action::Finish, "Respect sustained high continuation cost");
+
     // An intermediate verification shape is slower than both neighbors.
     // Never have to retract a previous draw to reach the cheaper shape.
     policy.Reset(3);

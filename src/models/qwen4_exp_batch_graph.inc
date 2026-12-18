@@ -59,23 +59,26 @@ struct Qwen4ExpModel::BatchGraph {
     // Per-rank target batches execute serially. Verification records have
     // additional asynchronous readers; DFlash features remain graph-owned.
     struct Records { Data conv, alpha, beta, rawKeys, updates; };
-    struct SamplerWorkspace {
-        Data scratch, candidates;
-        int reservedRows = 0;
+    struct PinnedBuffer {
         void *pinnedHost = nullptr;
         size_t pinnedBytes = 0;
-        ~SamplerWorkspace() {
-            if (pinnedHost) { FastllmCudaHostFree(pinnedHost); pinnedHost = nullptr; }
-        }
+        PinnedBuffer() = default;
+        PinnedBuffer(const PinnedBuffer &) = delete;
+        PinnedBuffer &operator=(const PinnedBuffer &) = delete;
+        ~PinnedBuffer() { if (pinnedHost) FastllmCudaHostFree(pinnedHost); }
         void *EnsurePinnedHost(size_t bytes) {
             if (bytes > pinnedBytes) {
                 if (FastllmCudaGraphIsCapturingFast()) return nullptr;
-                if (pinnedHost) { FastllmCudaHostFree(pinnedHost); pinnedHost = nullptr; pinnedBytes = 0; }
+                if (pinnedHost) FastllmCudaHostFree(pinnedHost);
                 pinnedHost = FastllmCudaTryHostMalloc(bytes);
-                if (pinnedHost) pinnedBytes = bytes;
+                pinnedBytes = pinnedHost ? bytes : 0;
             }
             return pinnedHost;
         }
+    };
+    struct SamplerWorkspace : PinnedBuffer {
+        Data scratch, candidates;
+        int reservedRows = 0;
     };
     struct TargetWorkspace {
         Data logits, hidden, afterAttention, residual, input, injection, readInjection;

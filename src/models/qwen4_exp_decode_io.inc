@@ -219,24 +219,10 @@ void Qwen4ExpModel::BatchGraph::SampleCandidates(const std::vector<ForwardState*
     for (size_t b = 0; b < batch && !anyEligible; ++b) anyEligible = eligible(b);
     if (!anyEligible) return;
     const size_t totalCands = batch * FastllmCudaLogitsTopKCapacity;
-    struct PinnedDecodeTopKHost {
-        FastllmCudaTopKCandidate *ptr = nullptr;
-        size_t cap = 0;
-        ~PinnedDecodeTopKHost() { if (ptr) FastllmCudaHostFree(ptr); }
-        FastllmCudaTopKCandidate *Get(size_t n) {
-            if (n > cap) {
-                if (ptr) { FastllmCudaHostFree(ptr); ptr = nullptr; cap = 0; }
-                ptr = static_cast<FastllmCudaTopKCandidate *>(
-                    FastllmCudaTryHostMalloc(n * sizeof(FastllmCudaTopKCandidate)));
-                if (ptr) cap = n;
-            }
-            return ptr;
-        }
-    };
-    static thread_local PinnedDecodeTopKHost pinnedHost;
+    static thread_local PinnedBuffer pinnedHost;
     std::vector<FastllmCudaTopKCandidate> fallbackHost;
     const size_t copyBytes = totalCands * sizeof(FastllmCudaTopKCandidate);
-    FastllmCudaTopKCandidate *hostPtr = pinnedHost.Get(totalCands);
+    auto *hostPtr = static_cast<FastllmCudaTopKCandidate *>(pinnedHost.EnsurePinnedHost(copyBytes));
     if (hostPtr && FastllmCudaCopyFromDeviceToHostAsyncCurrentThread(hostPtr, sampler.candidates.cudaData, copyBytes)) {
         FastllmCudaSyncCurrentThreadStream();
     } else {

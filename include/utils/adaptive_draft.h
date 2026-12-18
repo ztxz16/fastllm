@@ -288,7 +288,11 @@ public:
         const double drop = index ? expected / (VerifyCost(index) + spent) : 0;
         const Action stop = index && drop >= keep ? Action::Discard : Action::Finish;
         expected += added;
-        const double step = nextDraft.value ? nextDraft.value : firstDraft.value;
+        // The first continuation may capture a graph. Pricing every future
+        // step at that one cold sample can prevent a second observation forever.
+        // Use the first step as a ceiling only until continuations warm up.
+        const double step = nextDraft.Known() ? nextDraft.value :
+            (nextDraft.value > 0 ? std::min(firstDraft.value, nextDraft.value) : firstDraft.value);
         if (ShouldContinue(index, Limit(), expected, next, added, std::max(keep, drop), spent, step))
             return Action::Continue;
         return stop;
