@@ -257,6 +257,8 @@ bool FastllmTryTP2DirectP2PExchangeSlices(void *fullBuf, size_t rank0OffsetBytes
                                           size_t rank1OffsetBytes, size_t rank1Bytes, int deviceId);
 bool FastllmTryTP2DirectP2PReduceScatter(const void *src, void *dst, int totalCount,
                                          int dataType, int deviceId);
+bool FastllmTryTP2DirectP2PReduceScatterV(const void *src, void *dst, int totalCount, int firstCount,
+                                         int dataType, int deviceId);
 bool FastllmTryTP2DirectP2PCombineReduceScatter(void *src, void *dst, int totalCount,
                                          int dataType, int deviceId, const fastllm::TpPrefillCombine &combine);
 bool FastllmTryTP2DirectP2PAllGather(const void *localSrc, void *fullDst, int localCount,

@@ -262,7 +262,7 @@ namespace fastllm {
         bool ThreadTpExchangeQsaSlices(Data &selected, const std::vector<int> &rowStarts,
                                        const std::vector<int> &rowCounts);
         bool ThreadTpReduceScatterRows(Data &data, const fastllm::TpPrefillCombine &combine = {});
-        bool ThreadTpAllGatherRows(const Data &local, Data &full);
+        bool ThreadTpAllGatherRows(const Data &local, Data &full, int rows = 0);
         void ThreadTpBroadcastFromRank(Data &data, int rootRank);
         int ThreadTpWorldSize() const;
         bool ThreadTpAllTrue(bool value);

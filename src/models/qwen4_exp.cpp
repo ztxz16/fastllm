@@ -11910,6 +11910,7 @@ namespace fastllm {
         Qwen4MtpGdnModeGuard mtpGdnMode;
         Qwen38ForwardScope qwenDispatch;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
+        std::optional<qwen4::HyperShardScope> hyperShard;
         // Scalar warmup must use the same weight layout as batched verification.
         qwen4::DirectVerifyWeights directWeights{graphMode == ExecutionMode::Hybrid &&
             model.dflash && model.threadTpRank < 0 && !model.threadTpState && model.deviceMap.size() == 1};
@@ -12947,16 +12948,17 @@ namespace fastllm {
             if ((tpWorld == 2 || (tpWorld == 4 && threadTpOwner->parallelPrefill)) &&
                 f.graphMode == ExecutionMode::Gpu &&
                 !f.prefill && !verificationCapture && !f.allVerificationTokens &&
-                (!targetMultiHidden || (threadTpOwner->parallelPrefill && threadTpOwner->fusedMtp)) &&
+                (!targetMultiHidden || threadTpOwner->fusedMtp) &&
                 !qwen4MtpDecodeEquivalentTarget && !qwen4IndependentDecode &&
                 !FastllmCudaGraphIsCapturingFast() && !Qwen4TensorDumpDirectory() &&
                 hiddenStates && hiddenStates->dataDevice == DataDevice::CUDA &&
                 hiddenStates->dataType == DataType::FLOAT32 &&
                 hiddenStates->dims.size() == 3 && hiddenStates->dims[0] == 1 &&
-                hiddenStates->dims[1] >= 256 && (hiddenStates->dims[1] % tpWorld) == 0 &&
+                hiddenStates->dims[1] >= 256 && (tpWorld == 2 || hiddenStates->dims[1] % tpWorld == 0) &&
                 this->hcCount == 4 && (this->embed_dim % 4) == 0) {
                 const int fullRows = hiddenStates->dims[1];
-                const int localRows = fullRows / tpWorld;
+                const int first = ThreadTpState::RowStart(fullRows, tpWorld, threadTpRank);
+                const int localRows = ThreadTpState::RowStart(fullRows, tpWorld, threadTpRank + 1) - first;
                 const int fullWidth = hiddenStates->dims[2];
                 const int dev = threadTpOwner->devices[threadTpRank];
                 nextHiddenStates->FreeSpace();
@@ -12967,7 +12969,7 @@ namespace fastllm {
                 nextHiddenStates->Resize({1, localRows, fullWidth});
                 nextHiddenStates->Allocate(false);
                 const size_t localBytes = (size_t)localRows * fullWidth * sizeof(float);
-                const size_t offsetBytes = (size_t)threadTpRank * localBytes;
+                const size_t offsetBytes = size_t(first) * fullWidth * sizeof(float);
                 FastllmCudaCopyFromDeviceToDevice(
                     nextHiddenStates->cudaData,
                     static_cast<uint8_t *>(hiddenStates->cudaData) + offsetBytes,
@@ -12975,6 +12977,10 @@ namespace fastllm {
                 std::swap(hiddenStates, nextHiddenStates);
                 nextHiddenStates->FreeSpace();
                 f.hcSeqParallel = true;
+                // Already-sharded prompts retain their original local GEMM policy.
+                if (tpWorld == 2 && (targetMultiHidden || fullRows % 2) &&
+                    FastllmCudaRuntimeArch() == 75 && fullWidth == 8192)
+                    f.hyperShard.emplace(fullRows);
             }
 #endif
 
@@ -13155,7 +13161,7 @@ namespace fastllm {
             hasCarriedAttentionProjection = false;
         }
         if (f.hcSeqParallel) {
-            AssertInFastLLM(ThreadTpAllGatherRows(localAttentionInput, attentionInput),
+            AssertInFastLLM(ThreadTpAllGatherRows(localAttentionInput, attentionInput, inputIds.dims[1]),
                             "Qwen4 HC-SP attention AllGather failed.");
             localAttentionInput.FreeSpace();
         }
@@ -13262,7 +13268,7 @@ namespace fastllm {
             mlpProjection.FreeSpace();
         }
         if (f.hcSeqParallel) {
-            AssertInFastLLM(ThreadTpAllGatherRows(localMlpInput, f.layerData->mlpInput),
+            AssertInFastLLM(ThreadTpAllGatherRows(localMlpInput, f.layerData->mlpInput, inputIds.dims[1]),
                             "Qwen4 HC-SP MLP AllGather failed.");
             localMlpInput.FreeSpace();
         }
@@ -13465,7 +13471,7 @@ namespace fastllm {
                 // Native MTP needs every final residual row to seed its shifted
                 // prompt KV. Intermediate HC layers can stay sequence-sharded.
                 if (targetMultiHidden) {
-                    AssertInFastLLM(ThreadTpAllGatherRows(*hiddenStates, *targetMultiHidden),
+                    AssertInFastLLM(ThreadTpAllGatherRows(*hiddenStates, *targetMultiHidden, inputIds.dims[1]),
                                     "Qwen4 HC-SP MTP hidden AllGather failed.");
                 }
                 const int ownerRank = (int)threadTpOwner->devices.size() - 1;

@@ -10,6 +10,11 @@
 #endif
 namespace fastllm {
     struct Qwen4ExpModel::ThreadTpState {
+        // The prefix snapshot can leave an odd number of prompt rows. Keep
+        // consecutive shards and give the first ranks one extra row.
+        static int RowStart(int rows, int world, int rank) {
+            return (rows / world) * rank + std::min(rank, rows % world);
+        }
         std::vector<int> devices;
         HybridTpState hybrid;
         bool routedExpertEp2 = false;

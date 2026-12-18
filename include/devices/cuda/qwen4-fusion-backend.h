@@ -5,6 +5,17 @@ struct FastllmCudaQwen4QSARequest;
 namespace fastllm { struct ReadGGUFTask; }
 
 namespace fastllm::qwen4 {
+// Preserve the unsliced HC reduction tree on sequence-parallel prefill.
+class HyperShardScope {
+    inline static thread_local int rows = 0;
+    int previous;
+public:
+    explicit HyperShardScope(int fullRows) : previous(rows) { rows = fullRows; }
+    ~HyperShardScope() { rows = previous; }
+    HyperShardScope(const HyperShardScope &) = delete;
+    HyperShardScope &operator=(const HyperShardScope &) = delete;
+    static int Rows() { return rows; }
+};
 void SelectPackedHyperWeights(const std::map<std::string, int> &devices, std::vector<ReadGGUFTask> &tasks);
 // Select once per decode batch. The graph cache and all three reduction
 // sites must agree, including on TP worker threads.

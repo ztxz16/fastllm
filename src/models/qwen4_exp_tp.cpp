@@ -1137,11 +1137,16 @@ namespace fastllm {
         const int tpSize = (int)threadTpOwner->devices.size();
         if ((tpSize != 2 && !(tpSize == 4 && threadTpOwner->parallelPrefill && !combine)) ||
             data.dataDevice != DataDevice::CUDA || data.cudaData == nullptr ||
-            data.dims.size() != 3 || data.dims[0] != 1 || (data.dims[1] % tpSize) != 0) {
+            data.dims.size() != 3 || data.dims[0] != 1 || data.dims[1] < tpSize ||
+            data.Count(0) > std::numeric_limits<int>::max()) {
             return false;
         }
         const int device = threadTpOwner->devices[threadTpRank];
-        const int localRows = data.dims[1] / tpSize;
+        const int rows = data.dims[1];
+        const bool uneven = rows % tpSize != 0;
+        if (uneven && (tpSize != 2 || combine)) return false;
+        const int first = ThreadTpState::RowStart(rows, tpSize, threadTpRank);
+        const int localRows = ThreadTpState::RowStart(rows, tpSize, threadTpRank + 1) - first;
         const int cols = data.dims[2];
         Data local;
         Qwen4PrefillTemporaries({&local});
@@ -1155,13 +1160,23 @@ namespace fastllm {
 #ifndef USE_ROCM
         if ((!threadTpOwner->hybrid.hostMoe || Qwen4ResidentExperts::Get(this)) &&
             !(threadTpOwner->dpVerifyWave && FastllmCudaGraphIsCapturingFast())) {
-            ok = tpSize == 4
+            if (uneven) {
+                ok = FastllmTryTP2DirectP2PReduceScatterV(data.cudaData, local.cudaData, int(data.Count(0)),
+                    ThreadTpState::RowStart(rows, tpSize, 1) * cols, data.dataType, device);
+            } else ok = tpSize == 4
                 ? FastllmTryTP4DirectP2PReduceScatter(data.cudaData, local.cudaData, (int)data.Count(0), data.dataType, device)
                 : FastllmTryTP2DirectP2PCombineReduceScatter(data.cudaData, local.cudaData, (int)data.Count(0),
                                                              data.dataType, device, combine);
         }
 #endif
-        if (!ok) {
+        if (!ok && uneven) {
+            // NCCL ReduceScatter requires equal counts. Fall back to reducing
+            // the original tensor, without inserting a row into the KV stream.
+            FastllmNcclAllReduceNoCustom(data.cudaData, data.cudaData, int(data.Count(0)), data.dataType, device);
+            const size_t offset = size_t(first) * cols * data.unitSize;
+            ok = FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(
+                local.cudaData, static_cast<const char *>(data.cudaData) + offset, local.GetBytes());
+        } else if (!ok) {
             if (combine) {
                 combine(0, nullptr, data.cudaData);
                 combine(1, nullptr, static_cast<char *>(data.cudaData) + local.GetBytes());
@@ -1186,7 +1201,7 @@ namespace fastllm {
 #endif
     }
 
-    bool Qwen4ExpModel::ThreadTpAllGatherRows(const Data &local, Data &full) {
+    bool Qwen4ExpModel::ThreadTpAllGatherRows(const Data &local, Data &full, int rows) {
 #ifdef USE_CUDA
         if (threadTpRank < 0 || !threadTpOwner) return false;
         const int tpSize = (int)threadTpOwner->devices.size();
@@ -1198,16 +1213,35 @@ namespace fastllm {
         const int device = threadTpOwner->devices[threadTpRank];
         const int localRows = local.dims[1];
         const int cols = local.dims[2];
+        if (rows == 0) rows = localRows * tpSize;
+        const int first = ThreadTpState::RowStart(rows, tpSize, threadTpRank);
+        if (localRows != ThreadTpState::RowStart(rows, tpSize, threadTpRank + 1) - first ||
+            int64_t(rows) * cols > std::numeric_limits<int>::max()) return false;
         if (full.dataDevice != DataDevice::CUDA || full.dataType != local.dataType ||
-            full.dims != std::vector<int>{1, localRows * tpSize, cols} || !full.cudaData ||
+            full.dims != std::vector<int>{1, rows, cols} || !full.cudaData ||
             full.dataDeviceIds != std::vector<int>{device}) {
             full.FreeSpace();
             full.dataType = local.dataType;
             full.UpdateUnitSize();
             full.dataDevice = DataDevice::CUDA;
             full.dataDeviceIds = {device};
-            full.Resize({1, localRows * tpSize, cols});
+            full.Resize({1, rows, cols});
             full.Allocate(false);
+        }
+        if (rows % tpSize) {
+            const size_t rowBytes = size_t(cols) * local.unitSize;
+            if (!FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(
+                    static_cast<char *>(full.cudaData) + first * rowBytes, local.cudaData, localRows * rowBytes))
+                return false;
+            const int split = ThreadTpState::RowStart(rows, tpSize, 1);
+#ifndef USE_ROCM
+            if (tpSize == 2 && (!threadTpOwner->hybrid.hostMoe || Qwen4ResidentExperts::Get(this)) &&
+                FastllmTryTP2DirectP2PExchangeSlices(full.cudaData, 0, split * rowBytes, split * rowBytes,
+                                                     (rows - split) * rowBytes, device)) return true;
+#endif
+            if (tpSize != 2) return false;
+            return FastllmNcclAllGatherVInplace(full.cudaData, {split * cols, (rows - split) * cols},
+                                               local.dataType, device);
         }
         bool ok = false;
 #ifndef USE_ROCM

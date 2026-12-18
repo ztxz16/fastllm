@@ -5096,16 +5096,21 @@ __global__ void FastllmTp4DirectPush4Kernel(
 
 template<int Ranks, typename Src>
 bool TryDirectReduceScatter(Src *src, void *dst, int totalCount, int dataType, int deviceId,
-                            const fastllm::TpPrefillCombine &combine) {
+                            const fastllm::TpPrefillCombine &combine, int firstCount = 0) {
     if (dataType != fastllm::FLOAT16 && dataType != fastllm::BFLOAT16 && dataType != fastllm::FLOAT32)
         return false;
-    if (totalCount <= 0 || totalCount % (8 * Ranks) != 0) return false;
+    if (totalCount <= 0) return false;
+    if (firstCount) {
+        if (Ranks != 2 || combine || firstCount <= 0 || firstCount >= totalCount ||
+            (firstCount | totalCount) % 8 != 0) return false;
+    } else if (totalCount % (8 * Ranks) != 0) return false;
     auto &st = GetDirectP2PState<Ranks>();
     int rank = -1;
     if (!EnsureDirectP2P(st, deviceId, rank)) return false;
     const cudaStream_t stream = cudaStreamPerThread;
-    const size_t sliceCount = size_t(totalCount) / Ranks;
-    const size_t sliceBytes = sliceCount * (dataType == fastllm::FLOAT32 ? 4 : 2);
+    const size_t stride = firstCount ? firstCount : totalCount / Ranks;
+    const size_t sliceCount = firstCount && rank ? totalCount - firstCount : stride;
+    const size_t sliceBytes = stride * (dataType == fastllm::FLOAT32 ? 4 : 2);
     const bool aligned = src && dst && ((uintptr_t(src) | uintptr_t(dst)) & 15u) == 0;
     const int slot = st.Slot(rank);
     st.reqSrc[rank] = src;
@@ -5205,6 +5210,11 @@ bool FastllmTryTP2DirectP2PExchangeSlices(void *fullBuf, size_t rank0OffsetBytes
 bool FastllmTryTP2DirectP2PReduceScatter(const void *src, void *dst, int totalCount,
                                          int dataType, int deviceId) {
     return FastllmTryTP2DirectP2PCombineReduceScatter(const_cast<void *>(src), dst, totalCount, dataType, deviceId, {});
+}
+
+bool FastllmTryTP2DirectP2PReduceScatterV(const void *src, void *dst, int totalCount, int firstCount,
+                                         int dataType, int deviceId) {
+    return TryDirectReduceScatter<2>(const_cast<void *>(src), dst, totalCount, dataType, deviceId, {}, firstCount);
 }
 
 bool FastllmTryTP2DirectP2PCombineReduceScatter(void *src, void *dst, int totalCount,

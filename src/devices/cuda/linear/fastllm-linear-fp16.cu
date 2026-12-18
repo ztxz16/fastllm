@@ -7556,6 +7556,72 @@ bool FastllmCudaMatMulFloat16(const fastllm::Data &input, fastllm::Data &weight,
     return true;
 }
 
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+namespace {
+// Ask Lt for the algorithm of the original projection, then validate it on
+// the local rows. Never run or allocate the full-size GEMM. Split-K changes
+// at shard boundaries can otherwise flip expert selection in later layers.
+using HyperScratch = std::unique_ptr<void, decltype(&FastllmCudaFree)>;
+bool TryShardedHyperProjection(const void *x, const void *weight, void *out, int rows, int columns,
+                               bool halfCompute, cudaStream_t stream, HyperScratch &scratch) {
+    using namespace fastllm_bf16_lt;
+    const int full = fastllm::qwen4::HyperShardScope::Rows();
+    if (!full || (rows != full / 2 && rows != (full + 1) / 2) || FastllmCudaGraphIsCapturingFast() ||
+        (columns != 256 && columns != 4) ||
+        ((uintptr_t(x) | uintptr_t(weight) | uintptr_t(out)) & 15u)) return false;
+    const int device = FastllmCudaGetDevice();
+    State *state = GetState(device, false, false);
+    if (!state) return false;
+    // The algorithm depends on the library and device. Cache only the most
+    // recent shard shape per projection, so ragged prompts cannot grow it.
+    struct Entry {
+        int full = 0, rows = 0;
+        std::unique_ptr<Plan> plan;
+    };
+    static thread_local std::map<int, std::array<Entry, 4>> cache;
+    auto &entry = cache[device][int(halfCompute) * 2 + (columns == 4)];
+    if (entry.full != full || entry.rows != rows) {
+        auto plan = std::make_unique<Plan>();
+        const auto select = [&]() {
+            Key key{full, columns, 8192, 16, 16, 16, int(CUDA_R_16F), halfCompute ? halfPrefillPlan : 0};
+            Plan reference;
+            SearchResources search;
+            if (!MakeLayouts(reference, key) ||
+                !CheckBlas(cublasLtMatmulPreferenceCreate(&search.preference)) ||
+                !CheckBlas(cublasLtMatmulPreferenceSetAttribute(search.preference,
+                    CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspaceBytes, sizeof(workspaceBytes)))) return false;
+            cublasLtMatmulHeuristicResult_t algo{}, checked{};
+            int count = 0;
+            if (!CheckBlas(cublasLtMatmulAlgoGetHeuristic(state->handle, reference.op, reference.a, reference.b,
+                    reference.c, reference.c, search.preference, 1, &algo, &count)) ||
+                !count || algo.state != CUBLAS_STATUS_SUCCESS) return false;
+            key[0] = rows;
+            if (!MakeLayouts(*plan, key) ||
+                !CheckBlas(cublasLtMatmulAlgoCheck(state->handle, plan->op, plan->a, plan->b, plan->c, plan->c,
+                                                  &algo.algo, &checked)) ||
+                checked.state != CUBLAS_STATUS_SUCCESS || checked.workspaceSize > workspaceBytes) return false;
+            plan->algo = algo.algo;
+            plan->workspaceSize = checked.workspaceSize;
+            return true;
+        };
+        plan->valid = select();
+        entry = {full, rows, std::move(plan)};
+    }
+    auto &p = *entry.plan;
+    if (!p.valid) return false;
+    void *buffer = nullptr;
+    if (p.workspaceSize && FastllmCudaTryMalloc(&buffer, p.workspaceSize) != FASTLLM_CUDA_TRY_MALLOC_SUCCESS)
+        return false;
+    scratch.reset(buffer);
+    const float one = 1.f, zero = 0.f;
+    const half h1 = __float2half(1.f), h0 = __float2half(0.f);
+    return CheckBlas(cublasLtMatmul(state->handle, p.op, halfCompute ? static_cast<const void *>(&h1) : &one,
+        weight, p.a, x, p.b, halfCompute ? static_cast<const void *>(&h0) : &zero,
+        out, p.c, out, p.c, &p.algo, buffer, p.workspaceSize, stream));
+}
+} // namespace
+#endif
+
 // Run two FP16 projections of the same activation after materializing a shared
 // FP16 input when needed. This follows FastllmCudaMatMulFloat16's prefill
 // arithmetic exactly; only the duplicate input conversion is removed.
@@ -7619,7 +7685,13 @@ static bool FastllmCudaMatMulFloat16PairSharedInput(
         }
         const half alpha = __float2half_rn(1.0f);
         const half beta = __float2half_rn(0.0f);
-        const cublasStatus_t status = cublasGemmEx(
+        bool sharded = false;
+#ifndef USE_ROCM
+        HyperScratch scratch(nullptr, FastllmCudaFree);
+        if (m == 8192) sharded = TryShardedHyperProjection(cudaFp16Input, weight.cudaData, cudaFp16Output,
+            n, k, true, cudaStreamPerThread, scratch);
+#endif
+        const cublasStatus_t status = sharded ? CUBLAS_STATUS_SUCCESS : cublasGemmEx(
             handle, CUBLAS_OP_T, CUBLAS_OP_N, k, n, m,
             &alpha, (half*)weight.cudaData, CUDA_R_16F, m,
             cudaFp16Input, CUDA_R_16F, m, &beta,
@@ -9101,13 +9173,21 @@ bool RunHyperProject(void *opaque,int impl) {
                 first += count;
                 continue;
             }
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+            auto *side = c.parallel ? GetHyperProjectionStream() : nullptr;
+            HyperScratch downScratch(nullptr, FastllmCudaFree), gateScratch(nullptr, FastllmCudaFree);
+#endif
             auto project=[&](cublasHandle_t handle,Data *weight,Data &out,int width) {
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+                if (inner == 8192 && TryShardedHyperProjection(activation, weight->cudaData, out.cudaData,
+                    count, width, false, side && handle == side->handle ? side->stream : cudaStreamPerThread,
+                    weight == c.inject ? gateScratch : downScratch)) return true;
+#endif
                 return cublasGemmEx(handle,CUBLAS_OP_T,CUBLAS_OP_N,width,count,inner,
                     &alphaF,weight->cudaData,CUDA_R_16F,inner,activation,CUDA_R_16F,inner,
                     &betaF,out.cudaData,CUDA_R_16F,width,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT)==CUBLAS_STATUS_SUCCESS;
             };
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
-            auto *side = c.parallel ? GetHyperProjectionStream() : nullptr;
             if (side) {
                 // Preserve each original GEMM shape and accumulation order.
                 auto check = fastllm_bf16_lt::CheckCuda;
