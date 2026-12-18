@@ -456,53 +456,134 @@ static __global__ void Sm75Nvfp4Prefill(
 #endif
 }
 
-template<bool BlockFp8>
-static __device__ __forceinline__ void Sm75GateSwigluTiles(
-        const int4 *a, const int4 *b, int4 *c, int4 *tmp, const int4 *scales, const float *global,
-        const int *sorted, const int *expertIds, const int *padded, const float *scores, int rows, int *locks) {
+static __global__ void Sm75Nvfp4GateSwiglu256(
+        const int4 *a, const int4 *b, int4 *c, int4 *tmp, const int4 *, const float *,
+        const int4 *scales, const float *global, const int4 *, const int *,
+        const int *sorted, const int *expertIds, const int *padded, const float *scores,
+        int, bool, int, int rows, int, int, int *locks, bool, bool, bool) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
     // One CTA owns two matching 32 x 128 tiles, with the same sorted rows.
     int4 gate[4];
 #pragma unroll 1
     for (int phase = 0; phase < 2; ++phase) {
         const unsigned tile = (blockIdx.x / 2) * 4 + blockIdx.x % 2 + phase * 2;
-        marlin_kernel::MarlinBody<marlin_types::kFloat16.id(),
-            BlockFp8 ? marlin_types::kFE4M3fn.id() : marlin_types::kFE2M1f.id(), marlin_types::kFloat16.id(),
-            BlockFp8 ? marlin_types::kFloat16.id() : marlin_types::kFE4M3fn.id(), 128, 2, 8, 4, false, 2,
-            BlockFp8 ? 8 : 1, false, false, true, false, BlockFp8, 0, false, false, false, true, BlockFp8>(
+        marlin_kernel::MarlinBody<marlin_types::kFloat16.id(), marlin_types::kFE2M1f.id(),
+            marlin_types::kFloat16.id(), marlin_types::kFE4M3fn.id(), 128, 2, 8, 4, false, 2,
+            1, false, false, true, false, false, 0, false, false, false, true>(
             a, b, c, tmp, nullptr, nullptr, scales, global, nullptr, nullptr,
-            sorted, expertIds, padded, scores, 8, false, BlockFp8 ? 16 : 128, rows, 512, 2048,
+            sorted, expertIds, padded, scores, 8, false, 128, rows, 512, 2048,
             locks, false, false, true, tile, gridDim.x * 2, 0, {}, gate, phase == 0);
     }
 #endif
 }
 
-static __global__ void Sm75Nvfp4GateSwiglu256(
-        const int4 *a, const int4 *b, int4 *c, int4 *tmp, const int4 *, const float *,
-        const int4 *scales, const float *global, const int4 *, const int *,
-        const int *sorted, const int *expertIds, const int *padded, const float *scores,
-        int, bool, int, int rows, int, int, int *locks, bool, bool, bool) {
-    Sm75GateSwigluTiles<false>(a, b, c, tmp, scales, global, sorted, expertIds, padded, scores, rows, locks);
-}
-
-static __global__ void Sm75BlockFp8GateSwiglu256(
-        const half *x, uint8_t **weights, half *act, float **scales,
-        const int *sorted, const int *tiles, const int *padded, const float *scores, int rows) {
-    Sm75GateSwigluTiles<true>(reinterpret_cast<const int4 *>(x), reinterpret_cast<const int4 *>(weights),
-        reinterpret_cast<int4 *>(act), nullptr, reinterpret_cast<const int4 *>(scales), nullptr,
-        sorted, tiles, padded, scores, rows, nullptr);
-}
-
-static __global__ void Sm75BlockFp8Down256(
+// Read the existing packed 16x64 Marlin tiles directly into registers. Each
+// pair of warps shares the same 32 routed rows, and computes either matching
+// gate/up columns or consecutive output columns. Keep Marlin's two FP32 K
+// partitions and rounding points so packed and row-major results agree.
+template<bool Gate>
+static __global__ void Sm75BlockFp8Prefill(
         const half *x, uint8_t **weights, half *y, float **scales,
-        const int *sorted, const int *tiles, const int *padded, const float *scores, int rows) {
+        const int *sorted, const int *tiles, const int *padded, int routes) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
-    marlin_kernel::MarlinBody<marlin_types::kFloat16.id(), marlin_types::kFE4M3fn.id(),
-        marlin_types::kFloat16.id(), marlin_types::kFloat16.id(), 128, 2, 8, 4, false, 2,
-        8, false, false, true, false, true, 0, false, false, false, false, true>(
-        reinterpret_cast<const int4 *>(x), reinterpret_cast<const int4 *>(weights), reinterpret_cast<int4 *>(y),
-        nullptr, nullptr, nullptr, reinterpret_cast<const int4 *>(scales), nullptr, nullptr, nullptr,
-        sorted, tiles, padded, scores, 1, false, 2, rows, 2048, 256, nullptr, false, false, false, blockIdx.x, gridDim.x);
+    constexpr int Cols = 64, K = Gate ? 2048 : 256, N = Gate ? 512 : 2048;
+    constexpr int Out = Gate ? 256 : N;
+    constexpr auto fp16 = marlin_types::kFloat16.id();
+    using Mma = marlin_kernel::MarlinScalarType<fp16>;
+    const int base = blockIdx.y * 32;
+    if (base >= *padded) return;
+    const int tid = threadIdx.x, lane = tid % 32, side = (tid / 32) % 2, split = tid / 64;
+    const int expert = tiles[blockIdx.y];
+    const int col = Gate ? blockIdx.x * Cols + side * Out : (blockIdx.x * 2 + side) * Cols;
+    const auto *w = reinterpret_cast<const uint4 *>(weights[expert]) + col + lane * 2 + split * 2 * N;
+    const auto *s = scales[expert] + (col / 128) * (K / 128);
+    const int route = sorted[base + tid / 4];
+    const int row = unsigned(route) < unsigned(routes) ? route / (Gate ? 8 : 1) : 0;
+    const auto *a = reinterpret_cast<const uint4 *>(x + row * K) + tid % 4;
+    __shared__ union {
+        uint4 input[2][32][8];
+        float partial[Cols][64];
+        unsigned output[32][Cols];
+    } sm;
+    Mma::FragC accum[2][Cols / 8] = {};
+#pragma unroll 1
+    for (int step = 0; step < K / 64; ++step) {
+        const half2 scale = __float2half2_rn(s[step / 2] * 256.f);
+        uint4 b[2][Cols / 32];
+#pragma unroll
+        for (int k = 0; k < 2; ++k)
+#pragma unroll
+            for (int j = 0; j < Cols / 32; ++j)
+                b[k][j] = w[(step * 4 + k) * N + j];
+        auto &tile = sm.input[step % 2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+            tile[tid / 4][(tid % 4 + 4 * i) ^ (tid / 4 % 8)] = a[step * 8 + i * 4];
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            Mma::FragA ax[2];
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+                marlin_kernel::ldsm<4, fp16>(ax[i], &tile[i * 16 + lane % 16]
+                    [(split * 4 + k * 2 + lane / 16) ^ (lane % 8)]);
+#pragma unroll
+            for (int j = 0; j < Cols / 8; ++j) {
+                Mma::FragB bw;
+                marlin_kernel::dequant<half2, marlin_types::kFE4M3fn.id(), true>(
+                    reinterpret_cast<const int *>(&b[k][j / 4])[j % 4], &bw[0]);
+                bw[0] = __hmul2(bw[0], scale);
+                bw[1] = __hmul2(bw[1], scale);
+#pragma unroll
+                for (int i = 0; i < 2; ++i)
+                    marlin_kernel::mma<fp16, false>(ax[i], bw, accum[i][j]);
+            }
+        }
+    }
+    __syncthreads();
+    if (split) {
+#pragma unroll
+        for (int i = 0; i < Cols; ++i)
+            sm.partial[i][tid - 64] = reinterpret_cast<float *>(accum)[i];
+    }
+    __syncthreads();
+    if (!split) {
+#pragma unroll
+        for (int i = 0; i < Cols; ++i)
+            reinterpret_cast<float *>(accum)[i] += sm.partial[i][tid];
+    }
+    __syncthreads();
+    if (!split) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+#pragma unroll
+            for (int j = 0; j < Cols / 8; ++j) {
+                auto &v = accum[i / 2][j];
+                const half2 z = __floats2half2_rn(v[(i % 2) * 2], v[(i % 2) * 2 + 1]);
+                const int c = side * (Cols / 2) + j * 4 + lane % 4;
+                sm.output[i * 8 + lane / 4][c ^ ((lane / 4) * 4)] = *reinterpret_cast<const unsigned *>(&z);
+            }
+        }
+    }
+    __syncthreads();
+    if (unsigned(route) >= unsigned(routes)) return;
+    auto *dst = reinterpret_cast<uint4 *>(y + route * Out) + blockIdx.x * (Gate ? Cols / 8 : Cols / 4);
+    const auto *src = reinterpret_cast<const uint4 *>(sm.output[tid / 4]);
+#pragma unroll
+    for (int j = 0; j < (Gate ? Cols / 32 : Cols / 16); ++j) {
+        const int c = j * 4 + tid % 4;
+        uint4 value = src[c ^ (tid / 4 % 8)];
+        if constexpr (Gate) {
+            const uint4 up = src[(c + Cols / 8) ^ (tid / 4 % 8)];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                half &g = reinterpret_cast<half *>(&value)[i];
+                const float f = __half2float(g), u = __half2float(reinterpret_cast<const half *>(&up)[i]);
+                g = __float2half_rn((f / (1.f + __expf(-f))) * u);
+            }
+        }
+        dst[c] = value;
+    }
 #endif
 }
 
@@ -4279,14 +4360,15 @@ static bool BlockFp8MarlinSupported() {
 #endif
 }
 
-template <class T, int Width = 1>
+template <class T, int Width = 1, bool Gated = false>
 __global__ void SumBlockFp8Routes(const half *values, const int *ids, const float *scores,
-                                  T *result, int rows, int top, int hidden, int experts) {
+                                  T *result, int rows, int top, int hidden, int experts,
+                                  const half *down = nullptr, const half *gate = nullptr) {
     int i = (blockIdx.x * blockDim.x + threadIdx.x) * Width;
     if (i >= rows * hidden) return;
     const int route = (i / hidden) * top;
     float sum[Width]{};
-    for (int j = 0; j < top; ++j) {
+    for (int j = 0; j < (Gated ? 8 : top); ++j) {
         if (static_cast<unsigned>(ids[route + j]) >= experts) continue;
         const auto *v = values + size_t(route + j) * hidden + i % hidden;
         if constexpr (Width == 1) sum[0] = fmaf(__half2float(*v), scores[route + j], sum[0]);
@@ -4297,8 +4379,21 @@ __global__ void SumBlockFp8Routes(const half *values, const int *ids, const floa
                 sum[col] = fmaf(__half2float(reinterpret_cast<const half *>(&fragment)[col]), scores[route + j], sum[col]);
         }
     }
+    if constexpr (Gated) {
+        // Match SharedGateToFloat -> Float2Half -> AddToHalf. Both branches
+        // round separately before the half addition, including on TP ranks.
+        const float prob = float(1.0 / (1.0 + double(expf(-__half2float(gate[i / hidden])))));
+        uint4 out = *reinterpret_cast<const uint4 *>(down + i);
 #pragma unroll
-    for (int col = 0; col < Width; ++col) result[i + col] = static_cast<T>(sum[col]);
+        for (int c = 0; c < Width; ++c) {
+            half &v = reinterpret_cast<half *>(&out)[c];
+            v = __hadd(__float2half_rn(sum[c]), __float2half_rz(__fmul_rn(__half2float(v), prob)));
+        }
+        *reinterpret_cast<uint4 *>(result + i) = out;
+    } else {
+#pragma unroll
+        for (int col = 0; col < Width; ++col) result[i + col] = static_cast<T>(sum[col]);
+    }
 }
 
 // MXFP8 W8A16 uses the same BF16 tensor cores, scale permutation and GPU
@@ -6837,6 +6932,13 @@ bool fastllm::PrepareCudaBlockFp8MarlinMoe(Data **weights, int count) {
 bool fastllm::RunCudaBlockFp8MarlinMoe(const Data &input, const Data &indices, const Data &scores,
                                       Data &activation, Data &projection, Data &routing, Data &output,
                                       Data **weights, int count) {
+    return RunCudaBlockFp8MarlinMoe(input, indices, scores, activation, projection, routing, output,
+                                   weights, count, nullptr, nullptr);
+}
+
+bool fastllm::RunCudaBlockFp8MarlinMoe(const Data &input, const Data &indices, const Data &scores,
+                                      Data &activation, Data &projection, Data &routing, Data &output,
+                                      Data **weights, int count, const Data *sharedDown, const Data *sharedGate) {
     using namespace fastllm_marlin_moe;
     if ((input.dataType != FLOAT32 && input.dataType != FLOAT16) || input.dataDevice != CUDA ||
         input.dims.size() != 2 || !input.cudaData || indices.dataDevice != CUDA || scores.dataDevice != CUDA ||
@@ -6856,6 +6958,18 @@ bool fastllm::RunCudaBlockFp8MarlinMoe(const Data &input, const Data &indices, c
     CudaIndexedMoeSlots slots{};
     if (!BlockFp8MarlinSupported() || !GetCudaBlockFp8MarlinSlots(weights, count, slots)) return false;
     const bool packed = weights[2]->dataType == FP8_E4M3_MARLIN;
+    if (sharedGate || sharedDown) {
+        if (!sharedDown || !sharedGate || input.dataType != FLOAT16 || !packed || top != 8 ||
+            rows < 128 || sharedDown->dims != input.dims || sharedGate->dims != std::vector<int>{rows, 1} ||
+            input.dataDeviceIds.size() != 1 || input.dataDeviceIds[0] != FastllmCudaGetDevice() ||
+            FastllmCudaGraphIsCapturingFast()) return false;
+        for (const auto *v : {sharedDown, sharedGate}) {
+            if (v->dataDevice != CUDA || v->dataType != FLOAT16 || !v->cudaData ||
+                v->dataDeviceIds != input.dataDeviceIds || v->strides.size() != 2 ||
+                v->strides[0] != uint64_t(v->dims[1]) || v->strides[1] != 1 || (uintptr_t(v->cudaData) & 15) ||
+                v->cudaData == output.cudaData) return false;
+        }
+    }
     // Use idle prefill storage for larger groups. Decode graphs and constrained
     // prefill keep the original upper bound on owned projection buffers.
     int chunk = std::min(rows, 256);
@@ -6937,10 +7051,10 @@ bool fastllm::RunCudaBlockFp8MarlinMoe(const Data &input, const Data &indices, c
                 sorted, tiles, padded, mix, fanout, false, k / 128, m, n, k, nullptr, false, false, false);
         };
         if (fuseGate) {
-            Sm75BlockFp8GateSwiglu256<<<rowTiles * 2, 128, 32768, stream>>>(
-                x, slots.gate, act, slots.gateScales, sorted, tiles, padded, mix, batch);
-            Sm75BlockFp8Down256<<<rowTiles * 16, 128, 32768, stream>>>(
-                act, slots.down, proj, slots.downScales, sorted, tiles, padded, mix, nr);
+            Sm75BlockFp8Prefill<true><<<dim3(4, rowTiles), 128, 0, stream>>>(
+                x, slots.gate, act, slots.gateScales, sorted, tiles, padded, nr);
+            Sm75BlockFp8Prefill<false><<<dim3(16, rowTiles), 128, 0, stream>>>(
+                act, slots.down, proj, slots.downScales, sorted, tiles, padded, nr);
         } else {
             project(x, slots.gate, slots.gateScales, batch, 2 * inter, hidden, top);
             const int vectors = nr * (inter / 8);
@@ -6956,7 +7070,12 @@ bool fastllm::RunCudaBlockFp8MarlinMoe(const Data &input, const Data &indices, c
             else
                 SumBlockFp8Routes<T,8><<<(cols / 8 + 255) / 256, 256, 0, stream>>>(proj, ids, mix, dst + offset, batch, top, hidden, experts);
         };
-        if (output.dataType == FLOAT32) combine(static_cast<float *>(output.cudaData));
+        if (sharedGate) {
+            SumBlockFp8Routes<half, 8, true><<<(batch * hidden / 8 + 255) / 256, 256, 0, stream>>>(
+                proj, ids, mix, static_cast<half *>(output.cudaData) + offset, batch, top, hidden, experts,
+                static_cast<const half *>(sharedDown->cudaData) + offset,
+                static_cast<const half *>(sharedGate->cudaData) + first);
+        } else if (output.dataType == FLOAT32) combine(static_cast<float *>(output.cudaData));
         else combine(static_cast<half *>(output.cudaData));
     }
     if (cudaPeekAtLastError() != cudaSuccess) throw std::runtime_error("Block FP8 Marlin MoE launch failed");

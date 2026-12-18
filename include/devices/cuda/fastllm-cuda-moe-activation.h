@@ -91,6 +91,9 @@ bool PrepareCudaBlockFp8MarlinMoe(Data **weights, int count);
 bool RunCudaBlockFp8MarlinMoe(const Data &input, const Data &indices, const Data &scores,
                               Data &activation, Data &projection, Data &routing, Data &output,
                               Data **weights, int count);
+bool RunCudaBlockFp8MarlinMoe(const Data &input, const Data &indices, const Data &scores,
+                              Data &activation, Data &projection, Data &routing, Data &output,
+                              Data **weights, int count, const Data *sharedDown, const Data *sharedGate);
 bool RunCudaResidentFp8Swiglu(const Data &input, const Data &indices, const Data &scores,
                               Data &middle, Data &output, Data **weights, int count);
 // Full local expert tables with unmasked routes. The hybrid graph has a

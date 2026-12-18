@@ -19,6 +19,7 @@
 #include "devices/cuda/fastllm-fp8-small-sm120.h"
 #endif
 #include "devices/cuda/fastllm-fp8-fused.h"
+#include "devices/cuda/fastllm-cuda-moe-activation.h"
 #include "devices/cuda/qwen4-fusion-kernels.h"
 #include "devices/cuda/fastllm-nvfp4-prefill.h"
 #include "devices/cuda/fastllm-cuda-gguf-projections.h"
@@ -253,7 +254,10 @@ bool ResidentExpertPrefill::ProjectRouterAndShared(const Data &input, Data &rout
     const bool reuse = prefill && FastllmCudaCanShareMarlinPrefillInput(experts.data(), experts.size(), routes);
     const bool sm70 = prefill && input.dataType == FLOAT16 &&
                       FastllmCudaCanShareSm70PrefillInput(experts.data(), experts.size(), routes);
-    const bool deferGate = (reuse || sm70) &&
+    const bool blockFp8 = prefill && input.dataType == FLOAT16 && input.dims.front() >= 128 &&
+                          topK == 8 && experts.size() >= 4 && experts[2] &&
+                          experts[2]->dataType == FP8_E4M3_MARLIN;
+    const bool deferGate = (reuse || sm70 || blockFp8) &&
         ((experts.size() > 2 && experts[2] && experts[2]->dims.size() == 2 && experts[2]->dims[0] > 0) ||
          (experts.size() >= 6 && experts[4] && experts[4]->dims.size() == 2 && experts[4]->dims[0] > 0));
     // The FP8 shared branch has a local W8A16 input. Routed A4 quantization still uses the FP32 residual.
@@ -283,6 +287,14 @@ bool ResidentExpertPrefill::TryMerge(const Data &input, const Data &index, const
     }
     const Data &sh = terms.gate.cudaData ? terms.down : shared;
     const Data *sg = terms.gate.cudaData ? &terms.gate : nullptr;
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+    if (sg && outputType != BFLOAT16 && experts.size() >= 4 && experts[2] &&
+        experts[2]->dataType == FP8_E4M3_MARLIN) {
+        Data routing;
+        if (RunCudaBlockFp8MarlinMoe(input, index, score, gateUp, middle, routing, output,
+                                     experts.data(), int(experts.size()), &sh, sg)) return true;
+    }
+#endif
 #ifdef FASTLLM_ENABLE_NVFP4_TMA_MOE_SM120
     if (!combine && outputType == FLOAT32 &&
         cuda::nvfp4_tma_moe::TryPackedPrefill(input, index, score, sh, sg, experts.data(), experts.size(),

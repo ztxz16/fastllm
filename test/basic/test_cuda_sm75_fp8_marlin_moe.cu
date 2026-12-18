@@ -177,6 +177,27 @@ int main() {
     CudaPrefillReservationScope reservation(&arena);
     run(packed);
     check(!std::memcmp(raw.cpuData, packed.cpuData, raw.GetBytes()), "raw and packed output differs");
+    Data down(FLOAT16, x.dims), gate(FLOAT16, {compareRows, 1}), fused;
+    down.Allocate(false);
+    gate.Allocate(false);
+    for (int i = 0; i < compareRows; ++i) {
+        // sigmoid(-1) exercises truncation of the shared branch before addition.
+        reinterpret_cast<half *>(gate.cpuData)[i] = __float2half(i % 2 ? -1.f : -100.f);
+        for (int j = 0; j < hidden; ++j)
+            reinterpret_cast<half *>(down.cpuData)[i * hidden + j] = __float2half((j % 31 - 15) / 32.f);
+    }
+    down.ToDevice(CUDA, std::vector<int>{0});
+    gate.ToDevice(CUDA, std::vector<int>{0});
+    check(RunCudaBlockFp8MarlinMoe(x, ids, scores, a, p, meta, fused, weights.data(), weights.size(),
+                                   &down, &gate), "packed shared branch dispatch");
+    fused.ToDevice(CPU);
+    for (int i = 0; i < compareRows * hidden; ++i) {
+        const float prob = i / hidden % 2 ? float(1.0 / (1.0 + double(std::exp(1.f)))) : 0.f;
+        const float branch = __half2float(__float2half_rz((i % hidden % 31 - 15) / 32.f * prob));
+        const half expected = __float2half(__half2float(reinterpret_cast<half *>(raw.cpuData)[i]) + branch);
+        check(__half2float(expected) == __half2float(reinterpret_cast<half *>(fused.cpuData)[i]),
+              "fused shared branch changed half reduction");
+    }
     ReleaseCudaIndexedMoeWeights(weights.data());
     std::fprintf(stderr, "Packed and row-major output bitwise identical.\n");
 }
