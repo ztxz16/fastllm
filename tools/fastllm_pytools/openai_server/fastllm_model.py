@@ -31,7 +31,10 @@ class FastLLmModel:
         qwen_reasoning = self.qwen_reasoning_levels(model)
         is_naive_n05 = self._is_naive_n05(model)
         is_deepseek_v41 = self._is_deepseek_v41(model)
-        if is_naive_n05:
+        if getattr(model, "is_mistral5_nano", False) is True:
+            reasoning_efforts = list(model.reasoning_efforts)
+            default_reasoning_effort = "low"
+        elif is_naive_n05:
             # Naive exposes a thinking switch; "low" enables thinking without
             # imposing a smaller token budget. Keep local interactive use off
             # by default, including Codex's auxiliary title generation turns.
@@ -229,6 +232,8 @@ class FastLLmModel:
 
     @classmethod
     def _supports_image_input(cls, model):
+        if getattr(model, "is_mistral5_nano", False) is True:
+            return model.supports_images
         if getattr(model, "mmproj_path", ""):
             return True
         config = getattr(model, "config", None)

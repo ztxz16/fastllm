@@ -320,7 +320,12 @@ def _fastllm_server(args, startup_progress):
         args.model_name = args.path
         if (args.model_name is None or args.model_name == ''):
             args.model_name = args.model
-    fastllm_completion = FastLLmCompletion(model_name = args.model_name, model = model,
+    completion_class = FastLLmCompletion
+    is_nano = getattr(model, "is_mistral5_nano", False) is True
+    if is_nano:
+        from .mistral5_server import NanoCompletion
+        completion_class = NanoCompletion
+    fastllm_completion = completion_class(model_name = args.model_name, model = model,
                                            think = (args.think.lower() != "false"),
                                            enable_thinking = getattr(model, "enable_thinking", True),
                                            hide_input = args.hide_input)
@@ -352,6 +357,8 @@ def _fastllm_server(args, startup_progress):
     finally:
         if fastllm_completion.chat_input_pool is not None:
             fastllm_completion.chat_input_pool.close()
+        if is_nano:
+            model.close()
 
 def _run_api_server(args, startup_progress):
     if getattr(args, 'deploy_fastipc', None):

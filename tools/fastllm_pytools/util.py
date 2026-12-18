@@ -39,7 +39,7 @@ def _kvmem_options(args, model):
         raise ValueError("--kvmem must be a positive integer or a JSON object")
     if args.kv_cache_limit not in ("", "auto"):
         raise ValueError("Use KVMem resident_tokens instead of --kv_cache_limit")
-    if args.chunked_prefill_size > 0:
+    if args.chunked_prefill_size != "auto" and args.chunked_prefill_size > 0:
         options.setdefault("prefill_tokens", args.chunked_prefill_size)
     if (options.get("host_mib") == "auto" and "resident_tokens" in options
             and "max_tokens" not in options and options.get("enabled", True)):
@@ -1156,7 +1156,7 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
                         help='接纳请求时为后续输出预估的 token 数。Qwen4 纯 GPU 多请求默认随 KV 池大小调整，Naive 独立 TP 纯 GPU 无草稿分块攒批默认 4096。设为 0 按完整输出上限预留')
     fast_prefill = parser.add_mutually_exclusive_group()
     fast_prefill.add_argument('--fast_prefill', '--fast-prefill', action='store_true',
-                             help='开启DeepSeek-V4.1快速 prefill；该模型的--auto默认开启，可用--no_fast_prefill关闭')
+                             help='开启快速 prefill。DeepSeek-V4.1 的 --auto 默认开启。Nano 可选 BF16 MMA，归约顺序变化可能改变输出')
     fast_prefill.add_argument('--no_fast_prefill', '--no-fast-prefill', dest='fast_prefill',
                              action='store_false', help='关闭快速 prefill，可覆盖--auto默认的开启设置')
     parser.add_argument('--device', type = str, help = '使用的设备')
@@ -1167,6 +1167,8 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
                         help = 'Qwen3.5/Qwen3.8/Qwen4 启动时加载视觉权重，按处理器的单项图片/视频上限预留工作区，再分配 KV cache')
     parser.add_argument('--no_video', '--no-video', action='store_true',
                         help='禁用视频输入；启用 --multimodal 时只按单张图片上限预留视觉工作区')
+    parser.add_argument('--tp-backend', '--tp_backend', choices=('auto', 'p2p', 'nccl'), default='auto',
+                        help='Nano 双卡张量并行通信方式。auto 优先使用双向 P2P，否则使用 NCCL')
     parser.add_argument('--tp', type = str, default = "", help = '线程级张量并行设备；裸数字X表示使用前X张卡，0表示0号卡，也可写 0,1 或 auto。Duo 用此参数选择流水线和视频分块的 GPU，支持 1、2、4、8 张卡。')
     parser.add_argument('--attn-dp-size', type=int, default=1,
                         help='Attention DP组数；组内TP宽度为--tp总卡数/此值，支持DeepSeek V4.1及Naive/MiMo GPU路径')
@@ -1208,7 +1210,7 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
                         help = 'ngram表存放位置；cpu常驻内存（默认），disk按行读取，cuda为V4.1多卡GPU分片（容量/拓扑不支持时回退CPU）')
     parser.add_argument('--moe_experts', type = int, default = -1, help = 'moe使用的专家数')
     parser.add_argument("--prefix_cache_l2_bytes", type=int, default=0,
-                        help="Naive 单实例 FastKV CPU 前缀缓存字节预算，0 关闭")
+                        help="单实例主存前缀缓存字节预算，0 关闭。Naive 默认关闭，Nano 默认 512 MiB")
     parser.add_argument("--prefix_cache_l2_kv_bytes", type=int, help="单实例 L2 的完整 KV、Indexer 和目录预算（字节）")
     parser.add_argument("--prefix_cache_l2_swa_bytes", type=int, help="单实例 L2 的 SWA 和草稿检查点预算（字节）")
     parser.add_argument("--cache_history", type = str, default = "", help = "缓存历史对话")
@@ -1245,7 +1247,7 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     parser.add_argument("--mtp", type = int, default = 0, help = "支持MTP的模型每步生成的draft token数，0表示关闭（默认），当前最大8")
     parser.add_argument("--draft_min_p", "--draft-min-p", "--mtp_min_p", "--mtp-min-p",
                         dest = "mtp_min_p", type = _draft_probability, default = None,
-                        help = "草稿置信度阈值，默认 0 关闭。Qwen4 DFlash2 / MTP 非贪婪采样可设 auto 按实测耗时自适应。"
+                        help = "草稿置信度阈值，默认 0 关闭。Qwen4 DFlash2 / MTP 非贪婪采样、Nano MTP 贪婪解码和采样可设 auto 按实测耗时自适应。"
                                "数字阈值下至少验证一个草稿，"
                                "后续位置的最高提议概率低于阈值时截短，全批使用共同宽度。也支持 Qwen4 / GLM-5.3 贪婪 MTP。")
     parser.add_argument("--mtp_fp8_draft_head", "--mtp-fp8-draft-head",
@@ -1378,6 +1380,17 @@ def make_normal_llm_model(args, startup_progress = None):
     if getattr(args, "auto", False) and getattr(args, "kernel_tune", None) is not None:
         args._auto_explicit = sorted(set(getattr(args, "_auto_explicit", ())) | {"kernel_tune"})
     resolve_mode(args)
+    _restore_draft_probability_env()
+
+    # Consolidated checkpoints carry params.json and a Tekken tokenizer.
+    # Detect this architecture before the Hugging Face config loader.
+    directory = getattr(args, "path", "") or getattr(args, "model", "")
+    if directory and os.path.isfile(os.path.join(directory, "tekken.json")) and os.path.isfile(
+            os.path.join(directory, "params.json")):
+        from .mistral5 import is_nano, from_args
+        if is_nano(directory):
+            args.path = directory
+            return from_args(args)
 
     if getattr(args, "engram_path", None):
         os.environ["FASTLLM_DSV41_ENGRAM_PATH"] = os.path.abspath(os.path.expanduser(args.engram_path))
@@ -1576,7 +1589,6 @@ def make_normal_llm_model(args, startup_progress = None):
         raise ValueError(
             "DSpark requires either --dspark N for an embedded checkpoint or "
             "--speculative_draft_model_path")
-    _restore_draft_probability_env()
     for env_name in (
             "FASTLLM_DSPARK_MODEL_PATH",
             "FASTLLM_DSPARK_TOKENS",

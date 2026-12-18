@@ -48,6 +48,7 @@ def args_parser():
 
     subparsers.add_parser('ops', help='List registered kernel families, capabilities and parameters')
     subparsers.add_parser('qwen-image', help='Native Qwen-Image-2.1 generation and HTTP service')
+    subparsers.add_parser('mistral5', help='Mistral 5 Nano 推理')
 
     # 创建共享的解析器
     shared_parser = make_normal_parser("fastllm", add_help = False)
@@ -152,6 +153,9 @@ def main(argv=None):
     if raw_argv and raw_argv[0] == 'qwen-image':
         from .qwen_image import main as qwen_image_main
         return qwen_image_main(raw_argv[1:])
+    if raw_argv and raw_argv[0] == 'mistral5':
+        from .mistral5 import main as mistral5_main
+        return mistral5_main(raw_argv[1:])
     if not raw_argv:
         raw_argv = ["launch"]
     parser = args_parser()
