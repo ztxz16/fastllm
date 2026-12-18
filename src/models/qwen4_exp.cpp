@@ -6243,6 +6243,7 @@ namespace fastllm {
             const int width = model.indexerHeadDim, ratio = model.indexerCompressRatio;
             state.kvMemTokens = reservation;
             if (state.mtpState) state.mtpState->attentionState.kvMemTokens = reservation;
+            Qwen4KvHostBatch hostBatch(int(layers.size()));
             // Save appends the draft last. Restore it first when memory is tight.
             for (auto it = layers.rbegin(); it != layers.rend(); ++it) {
                 const auto &layer = *it;
@@ -6274,7 +6275,8 @@ namespace fastllm {
                     KvMemConfig config = model.kvMemConfig;
                     config.maxTokens = reservation + model.KvMemLookahead();
                     auto storage = std::make_shared<Qwen4KvMem>(config, model.kvCacheDataType,
-                                                               layer.heads, model.head_dim, layer.device);
+                                                               layer.heads, model.head_dim, layer.device,
+                                                               model.deviceMap.size() == 1 ? &hostBatch : nullptr);
                     storage->Attach(key, value, storage);
                     const auto plane = layer.planes.size() / 2;
                     std::memcpy(storage->hostKey, layer.planes.data(), plane);

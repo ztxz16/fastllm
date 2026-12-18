@@ -817,8 +817,8 @@ namespace fastllm {
         return 2 * layers * tokens * rowBytes;
     }
 
-    void Qwen4ExpModel::PrepareQsaKvMemCache(int layer, const Data &key, int heads, int requestTokens,
-                                               Data &pastKey, Data &pastValue) {
+    void Qwen4ExpModel::PrepareQsaKvMemCache(int layer, const Data &key, int heads, RequestState &state,
+                                            Data &pastKey, Data &pastValue) {
 #ifdef USE_CUDA
         Qwen4CudaDeviceGuard deviceGuard(key.dataDeviceIds);
         if (auto *existing = Qwen4GetKvMem(pastKey)) {
@@ -836,10 +836,19 @@ namespace fastllm {
         if (storage) storage->Reset();
         else {
             KvMemConfig storageConfig = kvMemConfig;
+            const bool requestOwned = maxBatch > 1 || autoWarmupRunning.load();
+            const int requestTokens = requestOwned ? KvMemPrefixCapacity(state.kvMemTokens) : 0;
             if (requestTokens > 0) storageConfig.maxTokens = requestTokens;
             storageConfig.maxTokens += KvMemLookahead();
+            // TP ranks have private request state and one device each. PP
+            // stages may own different subsets of the attention layers.
+            if (requestOwned && deviceMap.size() == 1 && layer < block_cnt && !state.kvHostBatch) {
+                int layers = 0;
+                for (int i = 0; i < block_cnt; ++i) layers += !IsLinearAttentionLayer(i);
+                state.kvHostBatch = std::make_shared<Qwen4KvHostBatch>(layers);
+            }
             storage = std::make_shared<Qwen4KvMem>(storageConfig, kvCacheDataType,
-                heads, head_dim, key.dataDeviceIds.front());
+                heads, head_dim, key.dataDeviceIds.front(), state.kvHostBatch.get());
         }
         storage->Attach(pastKey, pastValue, storage);
 #endif

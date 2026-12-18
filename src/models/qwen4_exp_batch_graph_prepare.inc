@@ -42,8 +42,9 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
     const bool draft = !drafts.empty();
     // KVMem changes QSA addressing only. Keep the GDN kernels and speculative
     // state updates independent of the KV storage tier.
-    const bool indirectQsa = indirectVerify && RequestBatchState::UseIndirectQsa(*this, frames, draft);
-    const bool rebindKv = indirectQsa && kvMemConfig.enabled && RequestBatchState::CanRebindKvMem(*this);
+    const bool indirectQsa = indirectVerify && RequestBatchState::UseIndirectQsa(*this, frames, drafts);
+    const bool rebindKv = indirectQsa && kvMemConfig.enabled &&
+        (maxBatch == 1 || draft || frames.front()->work->pastKeyValues[kvCacheId].first.kvMemCache);
     // Bucket launch bounds, not token counts. The device descriptor retains
     // the exact stride and valid length. Include the speculative lookahead.
     auto scoreCapacity = [&](int cap) {
@@ -317,7 +318,9 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
             }
             if (!PrepareFullAttentionGraphStorage(layer, key, value, state, a.rows, device,
                     &graph.verification, layerSig, packedDecode ? &pageTables : nullptr)) return false;
-            if (indirectQsa && key.kvMemCache) {
+            if (indirectQsa && key.kvMemCache && maxBatch > 1) {
+                if (!RequestBatchState::ResidentQsa(*this, key, state)) return false;
+            } else if (indirectQsa && key.kvMemCache) {
                 // The descriptor points at the current index and request
                 // buffers. Refill kernels still capture the serving pool.
                 auto *store = Qwen4GetKvMem(key);
@@ -349,7 +352,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
             if (g.reuseLayerScratch && (key.kvMemCache || Qwen4IsPagedIndex(*state.indexerBlockKeyTensors[layer]))) {
                 auto &ws = *g.targetWorkspace;
                 const int start = int(i) * a.rows;
-                const auto *owner = key.kvMemCache && maxBatch > 1 ? &state : nullptr;
+                const auto *owner = key.kvMemCache && maxBatch > 1 && !indirectQsa ? &state : nullptr;
                 const int scoreRows = owner ? servingCache->verifyLookahead + 1 : int(plannedRows);
                 if (!TargetWorkspace::Bind(scores, ws.scores[owner][capacity], FLOAT32, device,
                         scoreRows, owner ? 0 : start, {a.rows, capacity}) ||

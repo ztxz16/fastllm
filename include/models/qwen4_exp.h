@@ -32,6 +32,7 @@ namespace fastllm {
     namespace qwen4 { struct PrefillL2Policy; }
     class CudaWorkspace;
     class Qwen4KvMem;
+    struct Qwen4KvHostBatch;
     class Qwen4PageTableBatch;
     class Qwen4PagedAppendBatch;
     class QwenDFlashRuntime;
@@ -303,6 +304,7 @@ namespace fastllm {
 
         struct RequestState {
             int kvMemTokens = 0;
+            std::shared_ptr<Qwen4KvHostBatch> kvHostBatch;
             std::shared_ptr<RequestBatchState> batchState;
             // Non-owning scheduler cache vector; its lifetime spans Forward.
             std::vector<std::pair<Data, Data>> *cacheOwner = nullptr;
@@ -515,8 +517,8 @@ namespace fastllm {
         std::shared_ptr<CudaWorkspace> prefillReservation;
         void ClearWarmupCache(std::vector<std::pair<Data, Data>> &cache);
         void ReserveServingCache(std::vector<std::pair<Data, Data>> &warmupCache);
-        void PrepareQsaKvMemCache(int layer, const Data &key, int heads, int requestTokens,
-                                    Data &pastKey, Data &pastValue);
+        void PrepareQsaKvMemCache(int layer, const Data &key, int heads, RequestState &state,
+                                  Data &pastKey, Data &pastValue);
         void ReserveKvMemPrefill(int device, int tokens);
         size_t RetainQsaKvMemStorage(const std::vector<std::pair<Data, Data>> &cache,
                                       const std::shared_ptr<KvMemCache> &mtp,

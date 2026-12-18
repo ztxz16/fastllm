@@ -103,29 +103,33 @@ struct Qwen4ExpModel::RequestBatchState {
         uint64_t used = 0;
         size_t rows = 0;
     };
-    // Only the single-lane serving pool owns the refill tables for the
-    // lifetime of all its graphs. TP may also exchange selected IDs.
-    static bool CanRebindKvMem(const Qwen4ExpModel &m) {
-        return m.maxBatch == 1 && !m.threadTpOwner && !m.threadTpState && m.threadTpRank < 0 &&
-            m.deviceMap.size() == 1 && m.UsesNativeMtpServingGraphs() && m.PrefixCacheEnabled() &&
-            m.servingCache && m.servingCache->kvMemStorage.count(m.block_cnt) && m.dataType == FLOAT16 &&
+    static bool SupportsIndirectKvMem(const Qwen4ExpModel &m) {
+        return m.UsesNativeMtpServingGraphs() && m.dataType == FLOAT16 &&
             (m.kvCacheDataType == FP8_E4M3 || m.kvCacheDataType == FLOAT16) &&
             m.head_dim == 256 && m.num_attention_heads == 8 * m.num_key_value_heads &&
             FastllmCudaRuntimeArch() == 75;
+    }
+    // A single-lane serving pool owns the refill tables for the graph's lifetime.
+    static bool CanRebindKvMem(const Qwen4ExpModel &m) {
+        return m.maxBatch == 1 && !m.threadTpOwner && !m.threadTpState && m.threadTpRank < 0 &&
+            m.deviceMap.size() == 1 && m.PrefixCacheEnabled() && m.servingCache &&
+            m.servingCache->kvMemStorage.count(m.block_cnt) && SupportsIndirectKvMem(m);
     }
     static bool CanCaptureDraftEmbedding(const Data &table, int device) {
         return !table.lockInCPU && !table.multiDeviceData && table.dataDevice == CUDA &&
             table.cudaData && table.dataType == BFLOAT16 && table.dataDeviceIds.size() == 1 &&
             table.dataDeviceIds.front() == device;
     }
-    // The graph key and the captured QSA addressing must agree.
-    static bool UseIndirectQsa(const Qwen4ExpModel &m, const std::vector<ForwardState*> &frames, bool draft = false) {
-        if (!m.kvMemConfig.enabled || CanRebindKvMem(m)) return true;
-        return !draft && !frames.empty() && std::all_of(frames.begin(), frames.end(), [&](const auto *frame) {
-            const auto &cache = frame->work->pastKeyValues;
-            return size_t(m.kvCacheId) < cache.size() && Qwen4IsPagedKV(cache[m.kvCacheId].first);
-        });
+    // Fully resident storage cannot launch a refill, even at the end of
+    // lookahead. The indirect QSA pack supplies every request-owned address.
+    // Sharded TP indices still require the direct graph's ID exchange.
+    static bool ResidentQsa(const Qwen4ExpModel &m, const Data &key, const RequestState &state) {
+        const auto *store = Qwen4GetKvMem(key);
+        return store && store->resident == store->capacity && state.kvMemTokens > 0 &&
+            (!m.threadTpOwner || state.kvMemTokens <= m.threadTpOwner->replicatedIndexTokens);
     }
+    static bool UseIndirectQsa(const Qwen4ExpModel &m, const std::vector<ForwardState*> &frames,
+                              const std::vector<BatchedRequest*> &drafts = {});
     static bool ShortQsa(const Qwen4ExpModel &m, size_t batch, int rows) {
         return rows > 0 && rows <= 8 && batch <= size_t(65535 / rows) &&
             m.dataType == FLOAT16 && !m.kvMemConfig.enabled &&
@@ -347,6 +351,25 @@ struct Qwen4ExpModel::BatchedRequest {
         return std::max(validRows, state->mtpState->proposals.empty() ? Qwen4MtpDraftsPerStep() + 1 : 1);
     }
 };
+
+#ifdef USE_CUDA
+bool Qwen4ExpModel::RequestBatchState::UseIndirectQsa(const Qwen4ExpModel &m,
+        const std::vector<ForwardState*> &frames, const std::vector<BatchedRequest*> &drafts) {
+    if (!m.kvMemConfig.enabled || CanRebindKvMem(m)) return true;
+    const bool resident = m.maxBatch > 1 && SupportsIndirectKvMem(m);
+    if (!drafts.empty()) return resident && std::all_of(drafts.begin(), drafts.end(), [&](const auto *r) {
+        const auto &mtp = *r->state->mtpState;
+        return ResidentQsa(m, mtp.key, mtp.attentionState);
+    });
+    return !frames.empty() && std::all_of(frames.begin(), frames.end(), [&](const auto *frame) {
+        const auto &f = *frame->work;
+        if (size_t(m.kvCacheId) >= f.pastKeyValues.size()) return false;
+        const auto &key = f.pastKeyValues[m.kvCacheId].first;
+        return Qwen4IsPagedKV(key) ||
+            (resident && f.verificationCapture && ResidentQsa(m, key, *f.requestState));
+    });
+}
+#endif
 
 #include "qwen4_exp_batch_graph_prepare.inc"
 
@@ -4033,7 +4056,7 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
     };
     auto &pool = *requests.front()->state->batchState;
     const int rowsPerRequest = draftRows(0);
-    bool indirect = UsesNativeMtpServingGraphs() && RequestBatchState::UseIndirectQsa(*this, {}, true) &&
+    bool indirect = UsesNativeMtpServingGraphs() && RequestBatchState::UseIndirectQsa(*this, {}, requests) &&
         requests.size() <= size_t(qwen4::BatchQsaPackCapacity()) &&
         qwen4::CanBatchQsa(*hidden.front(), dataType, indexerKvHeads, head_dim);
     for (size_t i = 1; indirect && i < requests.size(); ++i) indirect = draftRows(i) == rowsPerRequest;

@@ -6,6 +6,14 @@
 namespace fastllm {
 #ifdef USE_CUDA
 namespace cuda { class MappedHostBuffer; }
+// One rank of one request. Each layer keeps its own reference to the
+// allocation so prefix snapshots can outlive the request or its allocator.
+struct Qwen4KvHostBatch {
+    explicit Qwen4KvHostBatch(int layers) : remaining(layers) {}
+    int remaining, device = -1;
+    size_t stride = 0;
+    std::shared_ptr<cuda::MappedHostBuffer> storage;
+};
 // Exact QSA storage: logical positions never change. The complete KV is backed
 // by pinned host memory; the device cache contains a bounded subset of pages.
 // All selection and refill operations use the current CUDA stream, including
@@ -30,7 +38,8 @@ public:
     static void StageIndex(const Data &index, void *destination);
     // Borrow the host alias of a mapped index for an exact checkpoint copy.
     static void *HostIndex(const Data &index);
-    Qwen4KvMem(const KvMemConfig &config, DataType type, int heads, int dim, int device);
+    Qwen4KvMem(const KvMemConfig &config, DataType type, int heads, int dim, int device,
+               Qwen4KvHostBatch *batch = nullptr);
     ~Qwen4KvMem() override;
     Qwen4KvMem(const Qwen4KvMem &) = delete;
     Qwen4KvMem &operator=(const Qwen4KvMem &) = delete;
@@ -79,7 +88,7 @@ private:
     static constexpr int planGroups = 32, planCounts = 5;
     int PreparePrefill(const int *ids, int rows, int width, int length);
     void StageSelected(const int *ids, int count, const Data &key, const Data &value) const;
-    std::unique_ptr<cuda::MappedHostBuffer> keyStorage, valueStorage;
+    std::shared_ptr<cuda::MappedHostBuffer> keyStorage, valueStorage;
     void InitializeSlots();
     void Release() noexcept;
     int device, logicalPages, residentPages;

@@ -263,7 +263,7 @@ namespace fastllm {
     }
 
     Qwen4KvMem::Qwen4KvMem(const KvMemConfig &config, DataType type, int heads,
-                          int dim, int device)
+                          int dim, int device, Qwen4KvHostBatch *batch)
         : device(device), heads(heads), dim(dim), type(type), config(config) {
         if (heads <= 0 || dim <= 0 || dim % 8 || config.maxTokens <= 0 ||
             config.maxTokens > std::numeric_limits<int>::max() - pageTokens ||
@@ -286,12 +286,36 @@ namespace fastllm {
         Qwen4KvMemCheck(cudaSetDevice(device));
         try {
             const size_t bytes = size_t(logicalPages) * pageBytes;
-            keyStorage = std::make_unique<cuda::MappedHostBuffer>();
-            valueStorage = std::make_unique<cuda::MappedHostBuffer>();
-            Qwen4KvMemCheck(keyStorage->Allocate(bytes));
-            Qwen4KvMemCheck(valueStorage->Allocate(bytes));
-            hostKey = keyStorage->Host(); mappedKey = keyStorage->Device();
-            hostValue = valueStorage->Host(); mappedValue = valueStorage->Device();
+            // Amortize page locking for short requests. Keep large reservations
+            // on the original split path, including its bounded registrations.
+            constexpr size_t limit = 128u << 20;
+            size_t keyOffset = 0, valueOffset = 0;
+            if (batch && !batch->storage && batch->remaining > 1 &&
+                bytes <= std::min<uint64_t>(limit, config.hostBytes) / 2 / batch->remaining) {
+                auto backing = std::make_shared<cuda::MappedHostBuffer>();
+                if (backing->Allocate(2 * bytes * batch->remaining) == cudaSuccess) {
+                    batch->storage = std::move(backing);
+                    batch->stride = bytes;
+                    batch->device = device;
+                } else {
+                    batch->remaining = 0;
+                }
+            }
+            if (batch && batch->remaining > 0 && batch->stride == bytes && batch->device == device) {
+                keyStorage = valueStorage = batch->storage;
+                keyOffset = 2 * bytes * --batch->remaining;
+                valueOffset = keyOffset + bytes;
+                if (!batch->remaining) batch->storage.reset();
+            } else {
+                keyStorage = std::make_shared<cuda::MappedHostBuffer>();
+                valueStorage = std::make_shared<cuda::MappedHostBuffer>();
+                Qwen4KvMemCheck(keyStorage->Allocate(bytes));
+                Qwen4KvMemCheck(valueStorage->Allocate(bytes));
+            }
+            hostKey = static_cast<uint8_t *>(keyStorage->Host()) + keyOffset;
+            mappedKey = static_cast<uint8_t *>(keyStorage->Device()) + keyOffset;
+            hostValue = static_cast<uint8_t *>(valueStorage->Host()) + valueOffset;
+            mappedValue = static_cast<uint8_t *>(valueStorage->Device()) + valueOffset;
             if (keyStorage->Registrations() || valueStorage->Registrations())
                 std::fprintf(stderr, "[Fastllm] Qwen4 KV backing uses bounded host registrations: key=%zu value=%zu bytes=%zu.\n",
                     keyStorage->Registrations(), valueStorage->Registrations(), bytes);

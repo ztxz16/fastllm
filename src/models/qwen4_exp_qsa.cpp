@@ -1862,9 +1862,7 @@ namespace fastllm {
             pastValue.UpdateUnitSize();
         }
         if (kvMemConfig.enabled && previousLength == 0 && !Qwen4IsPagedKV(pastKey)) {
-            const bool requestOwned = maxBatch > 1 || autoWarmupRunning.load();
-            PrepareQsaKvMemCache(stateLayer, key, keyCacheDesc.dims[0],
-                                 requestOwned ? KvMemPrefixCapacity(state.kvMemTokens) : 0, pastKey, pastValue);
+            PrepareQsaKvMemCache(stateLayer, key, keyCacheDesc.dims[0], state, pastKey, pastValue);
         }
         const int unitLength = !GetKVCacheInCPU() &&
             keyCacheDesc.dataDevice == DataDevice::CUDA ? 128 : 64;

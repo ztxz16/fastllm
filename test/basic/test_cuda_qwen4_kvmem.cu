@@ -302,6 +302,32 @@ static void CheckStreamingTies() {
     }
 }
 
+static void CheckHostBatch(DataType type) {
+    KvMemConfig cfg;
+    cfg.maxTokens = 257;
+    cfg.residentTokens = 128;
+    Qwen4KvHostBatch batch(3);
+    std::vector<std::shared_ptr<Qwen4KvMem>> stores;
+    for (int i = 0; i < 3; ++i) {
+        auto kv = std::make_shared<Qwen4KvMem>(cfg, type, 1, 256, 0, &batch);
+        const size_t bytes = kv->Stats().hostBytes / 2;
+        std::memset(kv->hostKey, 2 * i + 1, bytes);
+        std::memset(kv->hostValue, 2 * i + 2, bytes);
+        stores.push_back(kv);
+    }
+    Check(!batch.remaining && !batch.storage, "unconsumed KV backing");
+    stores[1].reset();
+    for (int i : {0, 2}) {
+        auto &kv = stores[i];
+        Check(kv->StagePrefix(kv->deviceKey, kv->deviceValue, cfg.residentTokens), "shared KV restore");
+        std::vector<uint8_t> data(GetDataBytes(type, cfg.residentTokens, 256));
+        for (int v = 0; v < 2; ++v) {
+            C(cudaMemcpy(data.data(), v ? kv->deviceValue : kv->deviceKey, data.size(), cudaMemcpyDeviceToHost));
+            for (auto byte : data) Check(byte == 2 * i + 1 + v, "KV layer or plane alias");
+        }
+    }
+}
+
 static void PrefillAcrossHotWindow(DataType type) {
     constexpr int rows = 64, heads = 2, dim = 256;
     const std::vector<int> shape{heads, rows, dim};
@@ -678,6 +704,7 @@ int main(int argc, char **argv) {
             return 0;
         }
         CheckSparseWorkspace();
+        for (auto type : {FLOAT16, FP8_E4M3, FP4_E2M1}) CheckHostBatch(type);
         CheckIndexPlacement();
         CheckMappedIndex();
         CheckStreamingTies();
