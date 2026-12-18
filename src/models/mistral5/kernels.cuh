@@ -71,6 +71,7 @@ struct Work {
     int *numJobs, *order, *sorted;
     int *tokens, *position, *routes, *indices;
     BF *residual, *input, *shortcut, *indexQ, *projected, *mix, *update, *extra;
+    short *corrections = nullptr;
     BF *latent, *expertUp, *expertDown, *sharedUp;
     float *router, *weights, *parts, *logits;
     unsigned *scores;

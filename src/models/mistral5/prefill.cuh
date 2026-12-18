@@ -1,5 +1,7 @@
 #pragma once
 
+#include "batch.cuh"
+#include "sm75.cuh"
 #include "attention.cuh"
 #include "grouped.cuh"
 #include "cache.cuh"
@@ -42,7 +44,39 @@ __global__ void Router(Work w, Layer l) {
     route(w.row(blockIdx.x), l.routerBias);
 }
 
+// SM75 has no BF16 cuBLAS GEMM. Reuse the decode dot product, including
+// BF16 I/O, FP32 FMA and the same warp reduction. No unpacked weight cache.
+template <int N, int Dim, class T>
+__global__ void PrefillGemv(int rows, const BF *w, const BF *x, T *out, int lhs, int dst) {
+    int row = rowId();
+    if (row >= rows) return;
+    int start = blockIdx.y * N;
+    dotRows<N, Dim>(w + row * Dim, x + start * lhs, lhs, out + start * dst + row, dst);
+}
+
 struct Blas {
+    MatrixEngine *engine = nullptr;
+    bool turing = false;
+    cudaStream_t stream = nullptr;
+
+    template <int Dim, class T>
+    void project(int n, int rows, const BF *w, const BF *x, T *out, int lhs, int dst) {
+        int tile = rows % TileM ? 0 : n / TileN * TileN;
+        if (tile) {
+            tiled<Dim>(tile, rows, w, x, lhs, out, dst, stream);
+            n -= tile;
+            x += tile * lhs;
+            out += tile * dst;
+        }
+        int whole = n / 4 * 4;
+        int blocks = (rows + 3) / 4;
+        if (whole) PrefillGemv<4, Dim><<<dim3(blocks, whole / 4), 128, 0, stream>>>(rows, w, x, out, lhs, dst);
+        if (n > whole)
+            PrefillGemv<1, Dim>
+                <<<dim3(blocks, n - whole), 128, 0, stream>>>(rows, w, x + whole * lhs, out + whole * dst, lhs, dst);
+        check(cudaGetLastError());
+    }
+
     cublasHandle_t handle = nullptr;
     cudaStream_t side = nullptr;
     cudaEvent_t ready = nullptr, done = nullptr;
@@ -120,6 +154,12 @@ struct Blas {
     }
 
     void init(cudaStream_t s) {
+        int device, major;
+        check(cudaGetDevice(&device));
+        check(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+        turing = major == 7;
+        stream = s;
+        if (turing) return;
         require(cublasCreate(&handle) == CUBLAS_STATUS_SUCCESS &&
                 cublasSetStream(handle, s) == CUBLAS_STATUS_SUCCESS, "cannot initialize cuBLAS");
     }
@@ -129,6 +169,26 @@ struct Blas {
         float one = 1, zero = 0;
         const auto type = sizeof(T) == 4 ? CUDA_R_32F : CUDA_R_16BF;
         int lhs = inStride ? inStride : k, dst = outStride ? outStride : rows;
+        if (engine && MatrixEngine::eligible(n, rows))
+            return engine->run(n, rows, k, weight, src, lhs, out, dst);
+        if (turing) {
+            switch (k) {
+                case Hidden:
+                    return project<Hidden>(n, rows, weight, src, out, lhs, dst);
+                case 2 * Hidden:
+                    return project<2 * Hidden>(n, rows, weight, src, out, lhs, dst);
+                case Heads * V:
+                    return project<Heads * V>(n, rows, weight, src, out, lhs, dst);
+                case Queries:
+                    return project<Queries>(n, rows, weight, src, out, lhs, dst);
+                case DenseDim:
+                    return project<DenseDim>(n, rows, weight, src, out, lhs, dst);
+                case Latent:
+                    return project<Latent>(n, rows, weight, src, out, lhs, dst);
+                default:
+                    throw std::runtime_error("Unsupported SM75 K: " + std::to_string(k));
+            }
+        }
         auto err = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, n, k, &one,
                                 weight, CUDA_R_16BF, k, src, CUDA_R_16BF, lhs,
                                 &zero, out, type, dst, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
