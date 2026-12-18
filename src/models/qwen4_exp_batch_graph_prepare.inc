@@ -43,6 +43,15 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
     // KVMem changes QSA addressing only. Keep the GDN kernels and speculative
     // state updates independent of the KV storage tier.
     const bool indirectQsa = indirectVerify && RequestBatchState::UseIndirectQsa(*this, frames, draft);
+    const bool rebindKv = indirectQsa && kvMemConfig.enabled && RequestBatchState::CanRebindKvMem(*this);
+    // Bucket launch bounds, not token counts. The device descriptor retains
+    // the exact stride and valid length. Include the speculative lookahead.
+    auto scoreCapacity = [&](int cap) {
+        if (!rebindKv) return cap;
+        int bucket = 2048;
+        while (bucket < cap - 16 && bucket <= (INT_MAX - 16) / 2) bucket *= 2;
+        return std::max(cap, bucket + 16);
+    };
     if (draft) { firstLayer = block_cnt; endLayer = block_cnt + 1; }
     else if (endLayer < 0) endLayer = block_cnt;
     const int device = FastllmCudaGetDevice();
@@ -132,6 +141,14 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
     std::vector<uint64_t> discardSig;
     discardSig.reserve(32);
     auto address = [&](const void *p) { signature.push_back(uint64_t(uintptr_t(p))); };
+    if (draft && !threadTpOwner && mode == ExecutionMode::Gpu) {
+        // The local draft graph may read the embedding table directly. A
+        // change of placement must invalidate that capture, even for one row.
+        const auto &table = weight[languagePrefix + "embed_tokens.weight"];
+        address(table.cudaData);
+        signature.push_back(table.dataType);
+        signature.push_back(HasDeviceEmbedding() && RequestBatchState::CanCaptureDraftEmbedding(table, device));
+    }
     constexpr int packetWords = BatchGraph::packetWords;
     std::vector<int32_t> packets;
     if (packedDecode) {
@@ -246,7 +263,13 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
             g.targetWorkspace->readers.emplace_back(transfer);
         }
 
-        const bool deferLinear = indirectVerify && hasDFlash && capture && firstLayer == 0 && endLayer == block_cnt;
+        // A single-device native verifier uses the same sequenced GDN kernel.
+        // Its next launch can apply the accepted prefix before reading state.
+        const bool localNative = nativeVerify && kvMemConfig.enabled && !threadTpOwner &&
+            threadTpRank < 0 && deviceMap.size() == 1 && head_k_dim == 128 && head_v_dim == 128 &&
+            dataType == FLOAT16 && FastllmCudaRuntimeArch() == 75;
+        const bool deferLinear = indirectVerify && (hasDFlash || localNative) && capture &&
+            firstLayer == 0 && endLayer == block_cnt;
         graph.verification.usedDeferredLinearCommit = deferLinear;
         graph.verification.usedDeferredLinearSlot = deferLinear ? state.deferredLinearSlot : 0;
         if (deferLinear && int(state.deferredLinearUpdates[state.deferredLinearSlot].size()) != block_cnt) {
@@ -294,6 +317,20 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
             }
             if (!PrepareFullAttentionGraphStorage(layer, key, value, state, a.rows, device,
                     &graph.verification, layerSig, packedDecode ? &pageTables : nullptr)) return false;
+            if (indirectQsa && key.kvMemCache) {
+                // The descriptor points at the current index and request
+                // buffers. Refill kernels still capture the serving pool.
+                auto *store = Qwen4GetKvMem(key);
+                if (!store || !servingCache || !servingCache->kvMemStorage.count(layer) ||
+                    servingCache->kvMemStorage.at(layer).get() != store) return false;
+                address(store->pageSlots);
+                address(store->mappedKey);
+                address(store->mappedValue);
+                address(store->deviceKey);
+                address(store->deviceValue);
+                signature.push_back(store->resident);
+                signature.push_back(store->capacity);
+            }
             const bool supportedKV = (key.dataType == FLOAT16 || key.dataType == BFLOAT16 || key.dataType == FP8_E4M3 || key.dataType == FP4_E2M1) &&
                 value.dataType == key.dataType;
             pagedDecode = pagedDecode && supportedKV && Qwen4IsPagedKV(key) && Qwen4IsPagedKV(value) &&
@@ -305,7 +342,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
                 graph.verification.qsaRawKeys[layer].dims[1] != indexerHeadDim) {
                 graph.verification.qsaRawKeys[layer].Resize({a.rows, indexerHeadDim});
             }
-            const int capacity = Qwen4AxisCapacity(*state.indexerBlockKeyTensors[layer], 0);
+            const int capacity = scoreCapacity(Qwen4AxisCapacity(*state.indexerBlockKeyTensors[layer], 0));
             const int selected = indexerBudget / indexerCompressRatio;
             auto &scores = graph.qsaScoreWorkspaces[layer];
             auto &indices = graph.qsaSelectedWorkspaces[layer];
@@ -513,6 +550,7 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
                 num_key_value_heads, head_dim, indexerHeadDim, indexerCompressRatio, indexerBudget,
                 device, maxCap, cacheLayouts, maxPageLen, allowTC,
                 servingCache && servingCache->preCapturingIndexedQsa)) return false;
+        maxCap = scoreCapacity(maxCap);
         g.qsaMaxCaps[layer] = maxCap;
         qsaSig.push_back(uint64_t(maxCap));
         qsaSig.push_back(uint64_t(cacheLayouts));
@@ -653,6 +691,11 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
                         key.push_back(uint64_t(reqStarts[i]));
                         key.push_back(uint64_t(uintptr_t(kv.first.cudaData)));
                         key.push_back(uint64_t(uintptr_t(kv.second.cudaData)));
+                        if (auto *store = Qwen4GetKvMem(kv.first)) {
+                            key.push_back(uint64_t(uintptr_t(store->pageSlots)));
+                            key.push_back(uint64_t(uintptr_t(store->mappedKey)));
+                            key.push_back(uint64_t(uintptr_t(store->mappedValue)));
+                        }
                         key.push_back((uint64_t(kv.first.isPagedKVCache) << 32) | (uint64_t(kv.first.pageLen) << 8) | uint64_t(kv.first.dataType));
                         key.push_back(uint64_t(uintptr_t(kv.first.pagedKVCacheData ? kv.first.pagedKVCacheData->cudaData : nullptr)));
                         key.push_back(uint64_t(uintptr_t(kv.second.pagedKVCacheData ? kv.second.pagedKVCacheData->cudaData : nullptr)));
@@ -816,7 +859,8 @@ bool Qwen4ExpModel::PrepareBatchGraph(std::shared_ptr<BatchGraph> &owned,
         auto *part = hidden[i];
         const size_t rowBytes = size_t(part->dims.back()) * part->unitSize;
         const size_t bytes = size_t(part->dims[1]) * part->dims.back() * part->unitSize;
-        if (draft && drafts[i]->overlapDraft && g.requests[i]->rows > part->dims[1]) {
+        if (draft && (drafts[i]->overlapDraft || mode == ExecutionMode::Gpu) &&
+            g.requests[i]->rows > part->dims[1]) {
             // Upload the prefix and repeat its last row in one submission.
             Qwen4CudaCopyBatch copies;
             for (int row = 0; row < g.requests[i]->rows; ++row) {

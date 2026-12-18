@@ -7098,6 +7098,17 @@ namespace fastllm {
             if (this->IsLinearAttentionLayer(layer)) ++totalLinearLayers;
         const bool canDeferRecurrentCommit = !synchronize && capture.usedDeferredLinearCommit &&
             state.deferredLinearUpdates[capture.usedDeferredLinearSlot].size() == size_t(this->block_cnt);
+        // Native single-device MTP also runs on the current stream without
+        // an asynchronous transfer. The graph consumes the pending rank-one
+        // updates, while the convolution must be committed before checkpoint.
+        const bool localCommit = canDeferRecurrentCommit && !threadTpOwner && !HasDFlashDraft() &&
+            kvMemConfig.enabled && UsesNativeMtpServingGraphs();
+        auto recordPending = [&](int device) {
+            state.deferredLinearPendingSlot = capture.usedDeferredLinearSlot;
+            state.deferredLinearSlot = 1 - state.deferredLinearPendingSlot;
+            state.deferredLinearCommitted = committedInputs;
+            state.deferredLinearDevice = device;
+        };
         auto *plan = capture.commitPlan.get();
         if (plan && plan->Matches(&checkpoint, committedInputs)) {
             // Prepared while target verification/sampling was in flight. No
@@ -7109,8 +7120,8 @@ namespace fastllm {
                 Qwen4CudaDeviceGuard guard({entry.first});
                 const bool hasDFlashOrTp = HasDFlashDraft();
                 const bool defer = !synchronize && (state.servingSlot || hasDFlashOrTp) && checkpoint.transfer;
-                const bool deferRecurrent = !synchronize && (state.servingSlot || dflash) && checkpoint.transfer &&
-                    canDeferRecurrentCommit &&
+                const bool deferRecurrent = canDeferRecurrentCommit &&
+                    (localCommit || ((state.servingSlot || dflash) && checkpoint.transfer)) &&
                     plan->groups.size() == 1 && int(group.layers.size()) == totalLinearLayers;
                 if (plan->submittedPrefix) {
                     AssertInFastLLM(plan->submittedPrefix == committedInputs && plan->groups.size() == 1,
@@ -7118,16 +7129,11 @@ namespace fastllm {
                 } else if (defer) {
                     checkpoint.transfer->QueueLinearUpdates(entry.first, group.updates, committedInputs,
                         deferRecurrent ? 1 : 0);
-                    if (deferRecurrent) {
-                        state.deferredLinearPendingSlot = capture.usedDeferredLinearSlot;
-                        state.deferredLinearSlot = 1 - state.deferredLinearPendingSlot;
-                        state.deferredLinearCommitted = committedInputs;
-                        state.deferredLinearDevice = entry.first;
-                    }
                 } else {
-                    FastllmCudaQwen4LaunchLinearUpdates(group.updates, committedInputs, nullptr, 0);
+                    FastllmCudaQwen4LaunchLinearUpdates(group.updates, committedInputs, nullptr, deferRecurrent ? 1 : 0);
                     if (synchronize || plan->groups.size() > 1) FastllmCudaSyncCurrentThreadStream();
                 }
+                if (deferRecurrent && !plan->submittedPrefix) recordPending(entry.first);
                 for (int layer : group.layers) cudaReplayedLayers[layer] = true;
             }
         }
@@ -7207,21 +7213,16 @@ namespace fastllm {
                     defer = defer && item.convCheckpoint->dataDeviceIds == item.convState->dataDeviceIds &&
                         item.convCheckpoint->GetBytes() == item.convState->GetBytes();
                 }
-                const bool deferRecurrent = defer && canDeferRecurrentCommit &&
+                const bool deferRecurrent = (defer || localCommit) && canDeferRecurrentCommit &&
                     updateGroups.size() == 1 && int(updateLayers[group.first].size()) == totalLinearLayers;
                 if (defer) {
                     checkpoint.transfer->QueueLinearUpdates(group.first, std::move(prepared), committedInputs,
                         deferRecurrent ? 1 : 0);
-                    if (deferRecurrent) {
-                        state.deferredLinearPendingSlot = capture.usedDeferredLinearSlot;
-                        state.deferredLinearSlot = 1 - state.deferredLinearPendingSlot;
-                        state.deferredLinearCommitted = committedInputs;
-                        state.deferredLinearDevice = group.first;
-                    }
                 } else {
-                    FastllmCudaQwen4LaunchLinearUpdates(prepared, committedInputs, nullptr, 0);
+                    FastllmCudaQwen4LaunchLinearUpdates(prepared, committedInputs, nullptr, deferRecurrent ? 1 : 0);
                     if (synchronize || updateGroups.size() > 1) FastllmCudaSyncCurrentThreadStream();
                 }
+                if (deferRecurrent) recordPending(group.first);
                 for (int layer : updateLayers[group.first]) cudaReplayedLayers[layer] = true;
             }
         }

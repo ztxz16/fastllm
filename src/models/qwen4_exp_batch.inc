@@ -103,10 +103,24 @@ struct Qwen4ExpModel::RequestBatchState {
         uint64_t used = 0;
         size_t rows = 0;
     };
-    // The graph key and the captured QSA addressing must agree. KVMem
-    // draft layers always retain their own refill buffers.
+    // Only the single-lane serving pool owns the refill tables for the
+    // lifetime of all its graphs. TP may also exchange selected IDs.
+    static bool CanRebindKvMem(const Qwen4ExpModel &m) {
+        return m.maxBatch == 1 && !m.threadTpOwner && !m.threadTpState && m.threadTpRank < 0 &&
+            m.deviceMap.size() == 1 && m.UsesNativeMtpServingGraphs() && m.PrefixCacheEnabled() &&
+            m.servingCache && m.servingCache->kvMemStorage.count(m.block_cnt) && m.dataType == FLOAT16 &&
+            (m.kvCacheDataType == FP8_E4M3 || m.kvCacheDataType == FLOAT16) &&
+            m.head_dim == 256 && m.num_attention_heads == 8 * m.num_key_value_heads &&
+            FastllmCudaRuntimeArch() == 75;
+    }
+    static bool CanCaptureDraftEmbedding(const Data &table, int device) {
+        return !table.lockInCPU && !table.multiDeviceData && table.dataDevice == CUDA &&
+            table.cudaData && table.dataType == BFLOAT16 && table.dataDeviceIds.size() == 1 &&
+            table.dataDeviceIds.front() == device;
+    }
+    // The graph key and the captured QSA addressing must agree.
     static bool UseIndirectQsa(const Qwen4ExpModel &m, const std::vector<ForwardState*> &frames, bool draft = false) {
-        if (!m.kvMemConfig.enabled) return true;
+        if (!m.kvMemConfig.enabled || CanRebindKvMem(m)) return true;
         return !draft && !frames.empty() && std::all_of(frames.begin(), frames.end(), [&](const auto *frame) {
             const auto &cache = frame->work->pastKeyValues;
             return size_t(m.kvCacheId) < cache.size() && Qwen4IsPagedKV(cache[m.kvCacheId].first);
@@ -3977,9 +3991,37 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
 std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
         const std::vector<BatchedRequest*> &requests, const std::vector<Data*> &hidden,
         std::vector<Data> &nextHidden, std::vector<float> &probabilities,
-        const Data *deviceIds, float *nextEmbeddingIds, float *peaks) {
+        const Data *deviceIds, float *nextEmbeddingIds, float *peaks, BatchGraph *&continuation) {
     ApplyDeviceMap(deviceMap, block_cnt, block_cnt);
     Data localHidden, localEmbeddings;
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+    if (continuation) {
+        // The previous peak readback has completed. The same one-row graph
+        // owns its inputs for the rest of this proposal. Only the coordinates,
+        // sampled ID and feedback activation change between launches.
+        auto &g = *continuation;
+        auto &lane = *g.requests.front();
+        auto &a = lane.attention;
+        auto &mtp = *requests.front()->state->mtpState;
+        lane.previous = mtp.key.dims[1];
+        const float pos = requests.front()->positions.back();
+        lane.posUpload.Upload(a.positionIds, &pos, sizeof(pos));
+        BatchGraph::FillDecodeMeta(a.pinnedDecodeMeta, false, lane.previous, 1, indexerBudget, indexerCompressRatio);
+        AssertInFastLLM(FastllmCudaCopyFromPinnedHostToDeviceAsyncCurrentThread(
+                a.decodeMeta.cudaData, a.pinnedDecodeMeta, 2 * sizeof(int32_t)) &&
+            FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(
+                g.hidden.cudaData, g.finalHidden.cudaData, g.hidden.GetBytes()) &&
+            FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(
+                g.tokenUpload.storage.cudaData, deviceIds->cudaData, sizeof(float)) &&
+            g.complete.Launch(), "Qwen4 MTP continuation replay failed.");
+        FinishBatchGraph(g, {}, requests);
+        nextHidden.resize(1);
+        Qwen4BatchView(nextHidden.front(), g.finalHidden, 0, 1);
+        probabilities.resize(1);
+        SampleMtpDraftLogits(mtp, g.logits, true, mtp.proposalCount, nextEmbeddingIds, peaks);
+        return {-1};
+    }
+#endif
 #ifdef USE_CUDA
     for (auto *r : requests) {
         Data position(FLOAT32, {1, (int)r->positions.size()},
@@ -3991,8 +4033,7 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
     };
     auto &pool = *requests.front()->state->batchState;
     const int rowsPerRequest = draftRows(0);
-    // The MTP layer always uses its own refill tables with KVMem.
-    bool indirect = UsesNativeMtpServingGraphs() && !kvMemConfig.enabled &&
+    bool indirect = UsesNativeMtpServingGraphs() && RequestBatchState::UseIndirectQsa(*this, {}, true) &&
         requests.size() <= size_t(qwen4::BatchQsaPackCapacity()) &&
         qwen4::CanBatchQsa(*hidden.front(), dataType, indexerKvHeads, head_dim);
     for (size_t i = 1; indirect && i < requests.size(); ++i) indirect = draftRows(i) == rowsPerRequest;
@@ -4052,17 +4093,25 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
 #if defined(USE_CUDA) && !defined(USE_ROCM)
     const bool fusedDraft = graph && threadTpOwner && threadTpOwner->fusedMtp && requests.size() == 1;
     const bool peerDraft = fusedDraft && threadTpOwner->peerMtp;
-    const auto *table = fusedDraft && !deviceIds && HasDeviceEmbedding()
+    const bool localDraft = graph && !threadTpOwner && threadTpRank < 0 && deviceMap.size() == 1 &&
+        Qwen4ResidentExperts::Mode(this) == ExecutionMode::Gpu;
+    const auto *table = (localDraft || (fusedDraft && !deviceIds)) && HasDeviceEmbedding()
         ? &weight[languagePrefix + "embed_tokens.weight"] : nullptr;
-    const bool captureEmbedding = table && !table->lockInCPU && !table->multiDeviceData &&
-        table->dataDevice == CUDA && table->cudaData && table->dataType == BFLOAT16 &&
-        table->dataDeviceIds == std::vector<int>{graph->device};
+    const bool captureEmbedding = table && RequestBatchState::CanCaptureDraftEmbedding(*table, graph->device);
     if (captureEmbedding) {
         auto &upload = graph->tokenUpload;
         upload.device = graph->device;
         AssertInFastLLM(Qwen4PrepareDecodeGraphWorkspace(upload.storage, FLOAT32, {1, rows}, graph->device),
             "Qwen draft token staging failed");
-        upload.Upload(upload.storage, tokens.data(), rows * sizeof(float));
+        if (deviceIds) {
+            AssertInFastLLM(deviceIds->Count(0) == rows && deviceIds->dataType == FLOAT32 &&
+                deviceIds->dataDevice == CUDA && deviceIds->dataDeviceIds == table->dataDeviceIds &&
+                FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(
+                    upload.storage.cudaData, deviceIds->cudaData, rows * sizeof(float)),
+                "Qwen draft device token staging failed");
+        } else {
+            upload.Upload(upload.storage, tokens.data(), rows * sizeof(float));
+        }
     } else
 #endif
     {
@@ -4107,14 +4156,14 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
 #ifdef USE_CUDA
     if (graph) graph->Begin();
 #ifndef USE_ROCM
-    const bool fuseDraftHc = fusedDraft &&
-        qwen4::CanFuseDecodeHyperMix(graph->device, dataType, rows, hcCount, embed_dim, hcLowRank, true);
+    const bool fuseDraftHc = (fusedDraft || localDraft) &&
+        qwen4::CanFuseDecodeHyperMix(graph->device, dataType, rows, hcCount, embed_dim, hcLowRank, fusedDraft);
 #endif
 #endif
     auto prefixBody = [&] {
     Data normalizedEmbeds, projectedEmbeds, normalizedHidden, projectedHidden;
 #if defined(USE_CUDA) && !defined(USE_ROCM)
-    if (!(captureEmbedding && peerDraft && rows == 1 && hcCount == 4 &&
+    if (!(captureEmbedding && (peerDraft || localDraft) && rows == 1 && hcCount == 4 &&
           qwen4::TryFusedMtpInput(graph->tokenUpload.storage, *table, targetHidden,
               weight["mtp.pre_fc_norm_embedding.weight"], weight["mtp.pre_fc_norm_hidden.weight"],
               weight["mtp.fc_embedding.weight"], weight["mtp.fc_hidden.weight"], rms_norm_eps,
@@ -4142,7 +4191,7 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
             projectedHidden, nullptr, nullptr, nullptr,
             weight[attnHc + "hc_norm.weight"], weight[attnHc + "input_mix_weight_down.weight"],
             weight[attnHc + "input_mix_weight_up.weight"], &weight[attnHc + "block_inject_weight.weight"],
-            nullptr, attentionInput, &attentionInjection, dataType, hcCount, rms_norm_eps, graph->device, true))
+            nullptr, attentionInput, &attentionInjection, dataType, hcCount, rms_norm_eps, graph->device, fusedDraft))
 #endif
         HyperRead(projectedHidden, attnHc, attentionInput, &attentionInjection, nullptr, nullptr, nullptr, dataType);
     Data typedAttention, projectionValues[3];
@@ -4207,7 +4256,7 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
             true, mtp.key, mtp.value, mtp.attentionState, output, nullptr, 0, &prepared, &unprojected);
 #ifdef USE_CUDA
 #ifndef USE_ROCM
-        if (fusedDraft && sequence == 1 && batchedQsa) {
+        if ((fusedDraft || localDraft) && sequence == 1 && batchedQsa) {
             // A continuation has no padding. All three owners live through the pack below.
             Qwen4BatchView(projectedParts[i], projectedHidden, starts[i], 1);
             Qwen4BatchView(injectionParts[i], attentionInjection, starts[i], 1);
@@ -4246,7 +4295,7 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
             projected, &unprojected, &outProj, &injection,
             weight[mlpHc + "hc_norm.weight"], weight[mlpHc + "input_mix_weight_down.weight"],
             weight[mlpHc + "input_mix_weight_up.weight"], &weight[mlpHc + "block_inject_weight.weight"],
-            &afterAttention, mlpInput, &mlpInjection, FLOAT32, hcCount, rms_norm_eps, graph->device, true))
+            &afterAttention, mlpInput, &mlpInjection, FLOAT32, hcCount, rms_norm_eps, graph->device, fusedDraft))
 #endif
     {
         Linear(unprojected, outProj, Data(), attention);
@@ -4300,6 +4349,21 @@ std::vector<int> Qwen4ExpModel::RunMtpDraftBatch(
         requests[0]->state->mtpState->proposalCount == 0 && !requests[0]->state->mtpState->collectDraftPeak &&
         Qwen4MtpDraftsPerStep() >= 3 &&
         threadTpOwner->TryDraftChain(*this, requests, *graph, Qwen4MtpDraftsPerStep())) return {};
+    // Never retain a graph across proposal windows. The first (padded)
+    // step establishes the rollback checkpoint. Arm the continuation only
+    // after a real single-row step with a fixed, fully reserved KVMem index.
+    if (rows == 1 && peaks && deviceIds && captureEmbedding && localDraft && graph->complete &&
+        graph->indirectVerify && kvMemConfig.enabled && RequestBatchState::CanRebindKvMem(*this) &&
+        graph->finalHidden.dims == graph->hidden.dims && graph->finalHidden.dataType == graph->hidden.dataType &&
+        graph->requests.front()->attention.decodeMeta.Count(0) == 2) {
+        auto &mtp = *requests.front()->state->mtpState;
+        const int64_t end = int64_t(mtp.key.dims[1]) + Qwen4MtpDraftsPerStep() - mtp.proposalCount - 1;
+        if (UsesDirectKvMemIndex(mtp.attentionState) && !mtp.attentionState.UsesMediaPositions() &&
+            mtp.key.kvMemCache && mtp.value.kvMemCache && end <= Qwen4AxisCapacity(mtp.key, 1) &&
+            end <= Qwen4AxisCapacity(mtp.value, 1) &&
+            end <= int64_t(Qwen4AxisCapacity(*mtp.attentionState.indexerBlockKeyTensors.at(block_cnt), 0)) *
+                   indexerCompressRatio) continuation = graph;
+    }
 #endif
 #endif
     nextHidden.resize(requests.size());
@@ -4551,6 +4615,7 @@ void Qwen4ExpModel::GenerateMtpProposalBatch(const std::vector<BatchedRequest*> 
     }
 #endif
     if (window && threadTpRank <= 0) window->BeginSequence(int(active.size()), Qwen4DraftClock());
+    BatchGraph *continuation = nullptr;
     for (int step = 0; step < count && !active.empty(); ++step) {
         std::vector<Data> next;
         std::vector<float> probabilities;
@@ -4565,7 +4630,7 @@ void Qwen4ExpModel::GenerateMtpProposalBatch(const std::vector<BatchedRequest*> 
             }
         }
         auto tokens = RunMtpDraftBatch(active, hidden, next, probabilities,
-            deviceTokens && step > 0 ? &inputIds : nullptr, nextIds, peaks);
+            deviceTokens && step > 0 ? &inputIds : nullptr, nextIds, peaks, continuation);
         // A chained TP draft has already committed the complete proposal vector.
         if (tokens.empty()) {
             AssertInFastLLM(step == 0 && active.size() == 1 &&

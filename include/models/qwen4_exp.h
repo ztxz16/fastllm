@@ -1137,7 +1137,8 @@ namespace fastllm {
         std::vector<int> RunMtpDraftBatch(const std::vector<BatchedRequest*> &requests,
                                         const std::vector<Data*> &hidden,
                                         std::vector<Data> &nextHidden, std::vector<float> &probabilities,
-                                        const Data *deviceIds, float *nextEmbeddingIds, float *peaks);
+                                        const Data *deviceIds, float *nextEmbeddingIds, float *peaks,
+                                        BatchGraph *&continuation);
         void ForwardMtpBatch(const std::vector<BatchedRequest*> &requests,
             const std::function<void()> &publishKv = {});
         bool TryForwardDecodeBatch(const Data &inputIds, const Data &attentionMask,
