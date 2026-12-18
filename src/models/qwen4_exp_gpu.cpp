@@ -9,6 +9,7 @@
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "devices/cuda/fastllm-nvfp4-tma-moe-sm120.h"
 #include "devices/cuda/fastllm-moe.h"
+#include "devices/cuda/fastllm-cuda-moe-activation.h"
 #include "devices/cuda/qwen4-decode-fusion.h"
 #include "qwen4_exp_tp.h"
 #endif
@@ -504,10 +505,16 @@ namespace fastllm {
         const bool indexedDraft = direct && plan.weights == draftMoePlan.weights &&
             FastllmCudaFloat32MergeMOEBFloat16Indexed(expertInput, index, score, w3, w1, w2,
                 routedOutput, moeWeights.data(), int(moeWeights.size()));
+        // Hybrid target layers can be fully resident even though the model
+        // cannot opt in to quantizing expert activations.
+        const bool indexedLocal = !gpuExecution && direct && threadTpRank < 0 &&
+            plan.weights != draftMoePlan.weights &&
+            CanUseLocalFp8Swiglu(expertInput, index, score, moeWeights, FastllmCudaGetDevice()) &&
+            RunCudaResidentFp8Swiglu(expertInput, index, score, w1, routedOutput, moeWeights.data(), moeWeights.size());
 #else
-        constexpr bool indexedDraft = false;
+        constexpr bool indexedDraft = false, indexedLocal = false;
 #endif
-        if (!indexedDraft) {
+        if (!indexedDraft && !indexedLocal) {
             MergeMOE(expertInput, index, score, moeWeights, moeBiass, w1, w2, w3,
                      temporaryInput, temporaryOutput, 1.0f, routedOutput, deviceLayer, gpuExecution
                          ? MoeActivationPrecision::AllowQuantized : MoeActivationPrecision::Preserve);

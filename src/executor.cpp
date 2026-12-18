@@ -45,8 +45,13 @@ namespace fastllm {
     static bool TensorNeedsDeviceCopy(
             const std::string &opType, const std::string &name,
             BaseDevice *device, const DataDict &datas, bool sharedHostMoe) {
+        // All router variants overwrite both outputs. A previous host MoE
+        // may have read them on CPU. Uploading those stale values would also
+        // invalidate stream capture when the dense segment is recorded.
         if (name == "output" ||
-            (opType == "SelectExpert" && (name == "index" || name == "score"))) {
+            ((name == "index" || name == "score") &&
+             (opType == "SelectExpert" || opType == "FusedSoftmaxSelectExpert" ||
+              opType == "FusedSigmoidSelectExpert"))) {
             return false;
         }
 #ifdef USE_CUDA

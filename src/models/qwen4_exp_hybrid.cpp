@@ -1,5 +1,6 @@
 // Independent hybrid forward; tensor blocks and CUDA kernels remain shared.
 #include "qwen4_exp_execution.h"
+#include <optional>
 #include "qwen_dflash_runtime.h"
 #include "qwen4_exp_hybrid.h"
 #if defined(USE_CUDA) && !defined(USE_ROCM)
@@ -280,8 +281,13 @@ namespace fastllm {
         }
 #endif
 #if defined(USE_CUDA) && defined(USE_NUMAS) && !defined(USE_ROCM)
+        // A packed verifier may exceed the small decode adapter's row limit.
+        // Only the FP8 routing backend has the larger per-route workspace.
+        const bool wideVerify = batchWorkspace && packedFp8 && !prefill && !prepared &&
+            threadTpRank < 0 && qwen4MtpDecodeEquivalentTarget && !qwen4IndependentDecode &&
+            batch * sequence > FASTLLM_CUDA_MOE_CACHE_MAX_BATCH && batch * sequence <= epRows;
         if (runRoutedExperts && sharedHostMoe &&
-            batch * sequence <= FASTLLM_CUDA_MOE_CACHE_MAX_BATCH &&
+            (batch * sequence <= FASTLLM_CUDA_MOE_CACHE_MAX_BATCH || wideVerify) &&
             SelectDeviceFromMap(this->deviceMap, deviceLayer + 1, this->block_cnt).find("cuda") == 0 &&
             FastllmCudaMoeCacheRequested()) {
             selectExperts();
@@ -290,6 +296,8 @@ namespace fastllm {
             // beside NUMA experts, rather than making every layer's readback
             // wait for the shared projection. Join at the next dense graph.
             if (runExpertParallel([&](Data &target) {
+                    std::optional<FastllmCudaMoeRouteScope> phase;
+                    if (wideVerify) phase.emplace(FastllmMoeRoutePhase::Verify);
                     return fastllm::RunHybridMoe(flattened, expertIndex, expertScore,
                         target, moeWeights.data(), moeWeights.size(), deviceLayer,
                         [&] { runSharedExpert(sharedOutput); });

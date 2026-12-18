@@ -693,6 +693,16 @@ std::vector<int> Qwen4ExpModel::ForwardRequests(
     std::vector<std::unique_ptr<BatchedRequest>> storage;
     std::vector<BatchedRequest*> ready;
     const bool batchDecode = threadTpRank < 0 && CanBatchKvMem();
+    // Nonresident experts cannot bind a GPU graph, but a local MTP verifier
+    // can pack the target rows while each lane keeps its own KV and rollback.
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+    const bool hybridKvVerify = !batchDecode && kvMemConfig.enabled && !threadTpState &&
+        threadTpRank < 0 && executionMode == ExecutionMode::Hybrid && !HasDFlashDraft() &&
+        !hybridOwnedPp && attentionDpRank < 0 && deviceMap.size() == 1 &&
+        Qwen4CudaOnlyDeviceMap(deviceMap) && !GetKVCacheInCPU();
+#else
+    constexpr bool hybridKvVerify = false;
+#endif
     std::vector<int> result(count, -1);
     int offset = 0;
     std::set<const void*> owners;
@@ -745,7 +755,7 @@ std::vector<int> Qwen4ExpModel::ForwardRequests(
         const bool scalarTpMtp = threadTpState && !threadTpState->hasDFlash && Qwen4MtpDraftsPerStep() > 0 &&
             !r.verify;
         // Decode requests may have different positions and accepted prefix lengths.
-        if (!batchDecode || seqLens[i] != 1 || scalarTpMtp ||
+        if (!(batchDecode || (hybridKvVerify && r.verify)) || seqLens[i] != 1 || scalarTpMtp ||
             r.state->UsesMediaPositions() || (usesMtp && !r.verify)) {
             result[i] = ForwardBatchInternal(1, r.input, r.mask, r.position, *r.cache,
                 *r.config, r.lastTokens, r.logits.empty() ? nullptr : &r.logits)[0];

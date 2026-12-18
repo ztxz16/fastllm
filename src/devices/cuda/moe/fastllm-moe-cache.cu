@@ -6498,7 +6498,13 @@ static bool MergeMOEHybrid(const fastllm::Data &input,
         }
     }
     if (input.dims.size() == 2 && input.dims[0] > 1) {
-        if (!SupportedCacheInput(input)) return false;
+        // The one-rank EP adapter checks the registered FP8 block layout before
+        // launching either branch. Keep other formats on their existing limit.
+        const bool packedVerify = !devices && routePhase == FastllmMoeRoutePhase::Verify &&
+            input.dataType == fastllm::FLOAT32 && weights && weightsBatch >= 4 && weights[2] &&
+            (weights[2]->dataType == fastllm::FP8_E4M3 || weights[2]->dataType == fastllm::FP8_E4M3_BLOCK_128);
+        if (!SupportedCacheInput(input, packedVerify ? FastllmCudaMoeExpertParallel::maxRows :
+                                                     FASTLLM_CUDA_MOE_CACHE_MAX_BATCH)) return false;
         int table = -1;
         auto *group = FindHybridGroup(weights, weightsBatch, &table);
         if (!group || (group->layout.weightType==fastllm::EXL3 && (input.dims[0]>8 || index.dims.back()>8))) return false;

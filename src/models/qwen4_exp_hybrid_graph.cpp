@@ -10,6 +10,7 @@
 #include "fastllm-cuda.cuh"
 #ifndef USE_ROCM
 #include "devices/cuda/fastllm-cuda-moe-policy.h"
+#include "devices/cuda/fastllm-cuda-moe-activation.h"
 #include "devices/cuda/fastllm-moe-prefetch.h"
 #endif
 #include "fastllm-cuda-mtp.cuh"
@@ -399,7 +400,14 @@ namespace fastllm {
             const bool remoteResident = model.threadTpRank < 0 && Qwen4RemoteResidentExpert(weights, device);
             const bool localResident = model.UseFullHybridGraph() && weights.size() > 2 && weights[2] &&
                 weights[2]->dataDevice == CUDA && weights[2]->dataDeviceIds == std::vector<int>{device};
-            const bool captureResident = localResident || remoteResident;
+#ifndef USE_ROCM
+            const bool localFp8 = model.threadTpRank < 0 && model.attentionDpRank < 0 &&
+                model.targetMoePlans[layer].backend == ExecutionMode::Gpu &&
+                CanUseLocalFp8Swiglu(boundary.input, boundary.moe.index, boundary.moe.score, weights, device);
+#else
+            constexpr bool localFp8 = false;
+#endif
+            const bool captureResident = localResident || remoteResident || localFp8;
             auto runMoe = [&]() {
                 Data moeOutput;
                 const void *previous = boundary.output.cudaData;

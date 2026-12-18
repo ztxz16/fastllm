@@ -64,7 +64,7 @@ int main() {
         result.Allocate(false);
         check(result.expansionSize == large.Count(0), "FP32 output did not grow");
     }
-    for (int n : {1, 8, 16, 32, 257}) {
+    for (int n : {1, 3, 8, 9, 16, 32, 257}) {
         Data x(FLOAT32, {n, hidden}), ids(INT32, {n, top}), scores(FLOAT32, {n, top});
         for (auto *v : {&x, &ids, &scores}) v->Allocate(false);
         for (int i = 0; i < n * hidden; ++i)
@@ -74,10 +74,21 @@ int main() {
             reinterpret_cast<float *>(scores.cpuData)[r * top + j] = 0.01f + j * 0.027f;
         }
         for (auto *v : {&x, &ids, &scores}) v->ToDevice(CUDA, std::vector<int>{0});
+        Data graphInput;
+        graphInput.FakeFrom(x, 0);
+        graphInput.Resize({1, n, hidden});
+        const bool local = n <= FASTLLM_CUDA_MOE_CACHE_MAX_BATCH;
+        check(CanUseLocalFp8Swiglu(x, ids, scores, weights, 0) == local &&
+              CanUseLocalFp8Swiglu(graphInput, ids, scores, weights, 0) == local &&
+              !CanUseLocalFp8Swiglu(x, ids, scores, weights, 1), "hybrid FP8 placement or row limit");
         Data a, p, meta, y, mid, ref;
+        Data captured, scratch;
         auto run = [&]() {
             check(RunCudaBlockFp8MarlinMoe(x, ids, scores, a, p, meta, y, weights.data(), weights.size()),
                   "Marlin did not dispatch");
+            if (local)
+                check(RunCudaResidentFp8Swiglu(x, ids, scores, scratch, captured, weights.data(), weights.size()),
+                      "resident FP8 did not dispatch");
         };
         run();
         check(cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess, "eager execution failed");
@@ -95,6 +106,11 @@ int main() {
         check(RunCudaResidentFp8Swiglu(x, ids, scores, mid, ref, weights.data(), weights.size()), "reference");
         check(cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess, "synchronize");
         y.ToDevice(CPU); ref.ToDevice(CPU);
+        if (local) {
+            captured.ToDevice(CPU);
+            check(!std::memcmp(captured.cpuData, ref.cpuData, ref.GetBytes()),
+                  "resident FP8 graph reused stale expert routes");
+        }
         double err = 0, norm = 0;
         for (int i = 0; i < n * hidden; ++i) {
             double v = reinterpret_cast<float *>(ref.cpuData)[i];

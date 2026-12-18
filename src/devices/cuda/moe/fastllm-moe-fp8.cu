@@ -6831,6 +6831,26 @@ bool TryCudaSm70Nvfp4Decode(const Data &input, const Data &indices, const Data &
         indices.dims[1], input.dims[1], weights[3]->dims[1]);
 }
 
+bool CanUseLocalFp8Swiglu(const Data &input, const Data &indices, const Data &scores,
+                         const std::vector<Data *> &weights, int device) {
+    if (weights.size() < 4 || weights.size() % 2 || weights[0] || !weights[2] || !weights[3] ||
+        weights[2]->dataType != FP8_E4M3 || weights[3]->dataType != FP8_E4M3 ||
+        input.dataType != FLOAT32 || indices.dataType != INT32 || scores.dataType != FLOAT32 ||
+        input.dataDeviceIds.size() != 1 || input.dataDeviceIds.front() != device ||
+        (input.dims.size() != 2 && input.dims.size() != 3) || indices.dims.size() != 2 ||
+        indices.dims != scores.dims || indices.dims[1] <= 0 || indices.dims[1] > int(weights.size() / 2 - 1))
+        return false;
+    const auto &gate = *weights[2], &down = *weights[3];
+    for (auto *data : {&input, &indices, &scores, &gate, &down})
+        if (data->dataDevice != CUDA || !data->cudaData || data->dataDeviceIds != input.dataDeviceIds) return false;
+    const int hidden = input.dims.back(), rows = indices.dims[0];
+    return rows > 0 && rows <= FASTLLM_CUDA_MOE_CACHE_MAX_BATCH && hidden > 0 &&
+           input.Count(0) == uint64_t(rows) * hidden && gate.dims.size() == 2 && down.dims.size() == 2 &&
+           gate.dims[1] == hidden && down.dims[0] == hidden && gate.dims[0] == 2LL * down.dims[1] &&
+           down.dims[1] > 0 && hidden % 4 == 0 && down.dims[1] % 4 == 0 &&
+           gate.blockM % 4 == 0 && down.blockM % 4 == 0;
+}
+
 bool RunCudaResidentFp8Swiglu(const Data &input, const Data &indices, const Data &scores,
                               Data &middle, Data &output, Data **weights, int count) {
     const int rows = input.dims[0], hidden = input.dims[1], top = indices.dims[1];
@@ -6849,9 +6869,10 @@ bool RunCudaResidentFp8Swiglu(const Data &input, const Data &indices, const Data
     auto *out = static_cast<float *>(output.cudaData);
     const auto *ids = static_cast<const int32_t *>(indices.cudaData);
     const auto *mix = static_cast<const float *>(scores.cudaData);
+    const int arch = FastllmCudaRuntimeArch();
     if (hidden == 2048 && top == 8 && (inter == 256 || inter == 512) &&
         slots.gateBlockM == 128 && slots.gateBlockK == 128 && slots.downBlockM == 128 && slots.downBlockK == 128 &&
-        FastllmCudaRuntimeArch() == 120) {
+        (arch == 120 || (arch == 75 && rows <= FASTLLM_CUDA_MOE_CACHE_MAX_BATCH))) {
         auto gateUp = inter == 256 ? FastllmGemvTypedFP8E4M3TopKSwigluIndexedWarpKernel<float, 256, true> :
                                      FastllmGemvTypedFP8E4M3TopKSwigluIndexedWarpKernel<float, 512, true>;
         auto down = inter == 256 ? FastllmGemvTypedFP8E4M3TopKDownReduceIndexedWarpKernel<float, 256, true> :

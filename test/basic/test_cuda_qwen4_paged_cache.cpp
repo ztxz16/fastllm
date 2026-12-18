@@ -465,6 +465,37 @@ void TestFused(int device, DataType type) {
     Equal(a, c, "paged fused K mismatch"); Equal(b, d, "paged fused V mismatch");
     std::cout << "FUSED_PASS device=" << device << " type=" << type << '\n';
 }
+void TestRouterCaptureAfterHostRead(int device) {
+    Data logits, index, score;
+    Allocate(logits, FLOAT32, {1, 256}, device);
+    float input[256] = {};
+    FastllmCudaCopyFromHostToDevice(logits.cudaData, input, sizeof(input));
+    auto route = [&] { FusedSoftmaxSelectExpert(logits, index, score, 8, true); };
+    route();
+    auto *ids = index.cudaData, *weights = score.cudaData;
+    // A host MoE reads both outputs before the next dense segment is captured.
+    index.ToDevice(CPU);
+    score.ToDevice(CPU);
+    void *graph = nullptr, *exec = nullptr;
+    Check(FastllmCudaGraphPrepareCaptureDevice() && FastllmCudaGraphBeginCapture(), "router capture start");
+    route();
+    Check(FastllmCudaGraphEndCapture(&graph) && FastllmCudaGraphInstantiate(graph, &exec), "router capture");
+    Check(ids && weights && ids == index.cudaData && weights == score.cudaData, "router buffers moved");
+    for (int expert : {17, 213}) {
+        input[expert] = 12.f;
+        FastllmCudaCopyFromHostToDevice(logits.cudaData, input, sizeof(input));
+        Check(FastllmCudaGraphLaunch(exec), "router graph replay failed");
+        FastllmCudaSyncCurrentThreadStream();
+        int first;
+        float weight;
+        FastllmCudaCopyFromDeviceToHost(&first, ids, sizeof(first));
+        FastllmCudaCopyFromDeviceToHost(&weight, weights, sizeof(weight));
+        Check(first == expert && weight > .99f, "router graph reused stale outputs");
+        input[expert] = 0.f;
+    }
+    FastllmCudaGraphExecDestroy(exec);
+    FastllmCudaGraphDestroy(graph);
+}
 void TestGraph(int device, DataType type) {
     auto kp = Pool(type, device, 8, 128, 2, 128), vp = Pool(type, device, 8, 128, 2, 128);
     Data k, v; Qwen4AttachPagedCache(*kp, k); Qwen4AttachPagedCache(*vp, v);
@@ -1140,6 +1171,7 @@ int main() {
             TestPrefillPageReservation(device);
             TestPagePressure(device);
             TestSlots(device);
+            TestRouterCaptureAfterHostRead(device);
             TestCache(device, FP8_E4M3, 2);
             for (DataType type : {FLOAT16, FP8_E4M3}) {
                 TestGraph(device, type);

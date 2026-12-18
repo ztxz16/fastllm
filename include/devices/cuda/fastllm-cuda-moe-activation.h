@@ -93,6 +93,10 @@ bool RunCudaBlockFp8MarlinMoe(const Data &input, const Data &indices, const Data
                               Data **weights, int count);
 bool RunCudaResidentFp8Swiglu(const Data &input, const Data &indices, const Data &scores,
                               Data &middle, Data &output, Data **weights, int count);
+// Full local expert tables with unmasked routes. The hybrid graph has a
+// [batch, sequence, hidden] input, the GPU executor uses [rows, hidden].
+bool CanUseLocalFp8Swiglu(const Data &input, const Data &indices, const Data &scores,
+                         const std::vector<Data *> &weights, int device);
 bool GetCudaIndexedMoeSlots(Data **weights, int weightsBatch, CudaIndexedMoeSlots &slots);
 bool GetCudaVectorizedFp8MoeSlots(Data **weights, int weightsBatch, CudaIndexedMoeSlots &slots);
 bool GetCudaBlockFp8MarlinSlots(Data **weights, int count, CudaIndexedMoeSlots &slots);
