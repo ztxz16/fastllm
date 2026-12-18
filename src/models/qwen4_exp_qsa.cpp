@@ -1861,9 +1861,11 @@ namespace fastllm {
             pastValue.dataType = keyCacheDesc.dataType;
             pastValue.UpdateUnitSize();
         }
+#ifdef USE_CUDA
         if (kvMemConfig.enabled && previousLength == 0 && !Qwen4IsPagedKV(pastKey)) {
             PrepareQsaKvMemCache(stateLayer, key, keyCacheDesc.dims[0], state, pastKey, pastValue);
         }
+#endif
         const int unitLength = !GetKVCacheInCPU() &&
             keyCacheDesc.dataDevice == DataDevice::CUDA ? 128 : 64;
         const bool geometricGrowth =

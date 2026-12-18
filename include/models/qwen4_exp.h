@@ -484,8 +484,10 @@ namespace fastllm {
         bool UsesNativeMtpServingGraphs() const;
         ServingCache *RequestAdmissionCache() const;
         int KvMemLookahead() const;
-        int KvMemPrefixCapacity(int tokens) const;
 #ifdef USE_CUDA
+        int KvMemPrefixCapacity(int tokens) const;
+        void PrepareQsaKvMemCache(int layer, const Data &key, int heads, RequestState &state,
+                                  Data &pastKey, Data &pastValue);
         int KvMemIndexBlocks(int tokens) const;
         void ReserveKvMemIndices();
         int KvMemIndexOwner(int layer, int tokens) const;
@@ -517,8 +519,6 @@ namespace fastllm {
         std::shared_ptr<CudaWorkspace> prefillReservation;
         void ClearWarmupCache(std::vector<std::pair<Data, Data>> &cache);
         void ReserveServingCache(std::vector<std::pair<Data, Data>> &warmupCache);
-        void PrepareQsaKvMemCache(int layer, const Data &key, int heads, RequestState &state,
-                                  Data &pastKey, Data &pastValue);
         void ReserveKvMemPrefill(int device, int tokens);
         size_t RetainQsaKvMemStorage(const std::vector<std::pair<Data, Data>> &cache,
                                       const std::shared_ptr<KvMemCache> &mtp,

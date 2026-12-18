@@ -817,9 +817,9 @@ namespace fastllm {
         return 2 * layers * tokens * rowBytes;
     }
 
+#ifdef USE_CUDA
     void Qwen4ExpModel::PrepareQsaKvMemCache(int layer, const Data &key, int heads, RequestState &state,
                                             Data &pastKey, Data &pastValue) {
-#ifdef USE_CUDA
         Qwen4CudaDeviceGuard deviceGuard(key.dataDeviceIds);
         if (auto *existing = Qwen4GetKvMem(pastKey)) {
             existing->Reset();
@@ -851,8 +851,8 @@ namespace fastllm {
                 heads, head_dim, key.dataDeviceIds.front(), state.kvHostBatch.get());
         }
         storage->Attach(pastKey, pastValue, storage);
-#endif
     }
+#endif
 
     size_t Qwen4ExpModel::RetainQsaKvMemStorage(
             const std::vector<std::pair<Data, Data>> &cache,
