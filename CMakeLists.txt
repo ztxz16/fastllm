@@ -391,12 +391,18 @@ if (USE_CUDA)
     # __CUDA_ARCH__, so a pure legacy build needs an explicit project-wide
     # marker to keep FlashInfer headers out of that pass as well.
     set(FASTLLM_CUDA_LEGACY_ONLY ON)
+    set(FASTLLM_MISTRAL5_NANO OFF)
     foreach(FASTLLM_CUDA_ARCH IN LISTS FASTLLM_CUDA_ARCHITECTURES)
         string(REGEX MATCH "^[0-9]+" FASTLLM_CUDA_ARCH_NUMBER
             "${FASTLLM_CUDA_ARCH}")
         if (FASTLLM_CUDA_ARCH_NUMBER STREQUAL "" OR
             FASTLLM_CUDA_ARCH_NUMBER GREATER_EQUAL 70)
             set(FASTLLM_CUDA_LEGACY_ONLY OFF)
+        endif()
+        if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT USE_ROCM AND
+            CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.0 AND
+            (FASTLLM_CUDA_ARCH_NUMBER STREQUAL "" OR FASTLLM_CUDA_ARCH_NUMBER GREATER_EQUAL 80))
+            set(FASTLLM_MISTRAL5_NANO ON)
         endif()
     endforeach()
     if (FASTLLM_CUDA_LEGACY_ONLY)
@@ -592,6 +598,10 @@ if (USE_CUDA)
         src/devices/cuda/models/qwen4-hc-q8.cu
         src/devices/cuda/models/qwen4-kernels.cu
         src/devices/cuda/models/qwen4-fusion-kernels.cu)
+
+    if (FASTLLM_MISTRAL5_NANO)
+        list(APPEND FASTLLM_CUDA_SOURCES src/models/mistral5/nano.cu)
+    endif()
 
     # The published E4M3 checkpoint uses cuda_fp8.h from CUDA 11.8.
     if (NOT USE_ROCM AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 11.8)
@@ -1623,6 +1633,17 @@ if (UNIT_TEST)
     set_target_properties(qwen35_mtp_shortlist_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
     fastllm_add_checked_test(qwen35_mtp_shortlist qwen35_mtp_shortlist_test "PASS" 60)
     if (USE_CUDA AND NOT USE_ROCM)
+        if (FASTLLM_MISTRAL5_NANO)
+            foreach(name IN ITEMS mistral5_nano mistral5_nano_sampling)
+                add_executable(${name}_test test/basic/test_${name}.cu)
+                target_include_directories(${name}_test PRIVATE src/models/mistral5)
+                set_target_properties(${name}_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+                add_test(NAME ${name} COMMAND ${name}_test)
+                set_tests_properties(${name} PROPERTIES LABELS cuda RUN_SERIAL TRUE TIMEOUT 90 SKIP_RETURN_CODE 77)
+            endforeach()
+            target_link_libraries(mistral5_nano_sampling_test PRIVATE fastllm)
+            set_target_properties(mistral5_nano_sampling_test PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+        endif()
         # Standalone infrastructure test: no model weights or full-library build.
         add_executable(cuda_kvmem_sparse_test test/basic/test_cuda_kvmem_sparse.cu
             src/devices/cuda/fastllm-kvmem-sparse.cu)
