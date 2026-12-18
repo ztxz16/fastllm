@@ -18,6 +18,7 @@ TOOLS_DIR = os.path.abspath(
 if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
 
+from fastllm_pytools import async_output
 from fastllm_pytools.openai_server.fastllm_completion import FastLLmCompletion
 from fastllm_pytools.openai_server.protocal.openai_protocol import (
     ChatCompletionRequest,
@@ -406,11 +407,12 @@ def make_native_stream_model(use_hf, payload, terminal=-1, missing_terminal=Fals
                and n.name in ("stream_response_handle_async", "_stream_response_handle_async")]
     library = ReusingFetchLibrary(payload, terminal, missing_terminal)
     scope = {"__name__": "fastllm_pytools.llm", "asyncio": asyncio,
-             "ctypes": ctypes, "fastllm_lib": library}
+             "async_output": async_output, "ctypes": ctypes, "fastllm_lib": library}
     exec(compile(ast.Module(body=methods, type_ignores=[]), str(source), "exec"), scope)
 
     class StreamModel(FakeModel):
         model = 0
+        _released = False
         save_history = False
         hf_tokenizer = SimpleNamespace(decode=lambda ids: bytes(ids).decode(errors="replace"))
         stream_response_handle_async = scope["stream_response_handle_async"]

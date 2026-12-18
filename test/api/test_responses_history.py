@@ -48,7 +48,7 @@ class ResponsesHistoryTest(unittest.TestCase):
                 image_part((0, 255, 0)), {'type': 'input_text', 'text': 'Last image.'},
             ]},
         ])
-        completion = object.__new__(FastLLmCompletion)
+        completion = FastLLmCompletion("test-model", None, think=False, hide_input=False)
         pixels = []
         for msg, call_id in zip(messages[2:], ['first', 'second']):
             parsed, media = completion._parse_chat_message_content(**msg)
@@ -77,10 +77,10 @@ class ResponsesHistoryTest(unittest.TestCase):
 
     def convert(self, items, *, native_v41=False, force_chat_template=False,
                 instructions=None):
-        completion = object.__new__(FastLLmCompletion)
-        completion.model = SimpleNamespace(
+        model = SimpleNamespace(
             _is_deepseek_v41=lambda: native_v41,
             force_chat_template=force_chat_template)
+        completion = FastLLmCompletion("test-model", model, think=False, hide_input=False)
         request = ResponsesRequest(model='test-model', input=items,
                                    instructions=instructions)
         return completion._build_chat_request_from_responses(request).messages
