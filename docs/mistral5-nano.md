@@ -6,7 +6,7 @@
 
 ## 使用
 
-Linux CUDA 构建，工具包 12.0 及以上，运行时要求 SM80 及以上。实测环境为 Ubuntu 24.04、CUDA 13.5、SM120。SM80 只做了编译检查。以下示例面向 RTX PRO 5000 72GB，其他架构相应调整 `CUDA_ARCH`。模型目录需要 `params.json`、`consolidated-00001-of-00004.safetensors` 到 `consolidated-00004-of-00004.safetensors`。文本输入还需要 `tekken.json` 和支持该模板的 `mistral-common`，实测版本为 `2.0.0rc1`。
+Linux CUDA 构建，工具包 12.0 及以上，运行时要求 SM75 及以上。双 RTX 2080 Ti 混推使用 CUDA 12.8 和 `-DCUDA_ARCH=75`。原有 SM120 测试使用 Ubuntu 24.04 和 CUDA 13.5。SM80 只做了编译检查。以下示例面向 RTX PRO 5000 72GB，其他架构相应调整 `CUDA_ARCH`。模型目录需要 `params.json`、`consolidated-00001-of-00004.safetensors` 到 `consolidated-00004-of-00004.safetensors`。文本输入还需要 `tekken.json` 和支持该模板的 `mistral-common`，实测版本为 `2.0.0rc1`。
 
 ```bash
 cmake -S . -B build -DUSE_CUDA=ON -DCUDA_ARCH=120 -DUNIT_TEST=ON -DCMAKE_BUILD_TYPE=Release
@@ -87,10 +87,11 @@ python -m ftllm.cli server "$MODEL" --model_name nano --host 127.0.0.1 --port 80
     --mtp 3 --draft_min_p auto
 ```
 
-- [张量并行](../src/models/mistral5/tensor_parallel.cuh) 仅支持两卡。`--tp-backend auto` 默认优先使用双向 CUDA P2P，硬件未报告双向访问时切换到 NCCL。可用 `--tp-backend nccl` 强制使用 NCCL 或 `--tp-backend p2p` 强制直连。显式选择失败时会报错。目标模型的路由专家 W1、W2 和词表头按输出行各切一半。两卡在 W1 后交换 BF16 激活，W2 后在主卡拼接输出，保留每行 FP32 归约顺序。注意力、GDP、路由、共享 FFN、KV 和草稿块仍在主卡，词表头两卡共用。不可与分层同开。Prefill 时两卡共享路由排列，按偏移量读取各自的本地激活。独立命令用 `ftllm mistral5 "$MODEL" "你好" --device 0 --tensor-device 1 --mtp 3 --draft-min-p auto`。
-- `--draft_min_p 0` 按固定步数起草，正数按草稿最高概率截短，全批取共同宽度，至少保留一步。`auto` 复用 [AdaptiveDraftWindow](../include/utils/adaptive_draft.h)，分别统计每种并发数的耗时和接受情况。两至四路时还会比较普通合批与 MTP 每个已提交 token 的耗时，预热后每 32 轮重新尝试另一条路径。普通合批时继续补写草稿 KV，随后可以恢复推测。每路独立提交、回滚和退出。
+- [张量并行](../src/models/mistral5/tensor_parallel.cuh) 仅支持两卡。`--tp-backend auto` 默认优先使用双向 CUDA P2P，硬件未报告双向访问时切换到 NCCL。可用 `--tp-backend nccl` 强制使用 NCCL 或 `--tp-backend p2p` 强制直连。显式选择失败时会报错。不可与分层同开。目标模型的路由专家 W1、W2 和词表头按输出行分片。两卡在 W1 后交换 BF16 激活，W2 后在主卡拼接输出，保留每行 FP32 归约顺序。Prefill 时两卡共享路由排列，按偏移量读取各自的本地激活。独立命令用 `ftllm mistral5 "$MODEL" "你好" --device 0 --tensor-device 1 --mtp 3 --draft-min-p auto`。
+- 双 SM75 直连且副卡显存充足时，副卡还承担 GDP 的 K 投影、部分共享和稠密 FFN 计算，以及长文预填充的部分索引计算。主卡保存 KV 和草稿块。目标与草稿共享词表头。SM75 上的词表分片按 256 个权重一组无损打包，超出编码范围的组保留原始 BF16。如果连同行索引不能节省显存，整个分片仍用 BF16。
+- `--draft_min_p 0` 按固定步数起草，正数按草稿最高概率截短，全批取共同宽度，至少保留一步。`auto` 复用 [AdaptiveDraftWindow](../include/utils/adaptive_draft.h)，分别统计每种并发数的耗时和接受情况。单路也会比较普通解码和 MTP 每个已提交 token 的耗时。预热后，普通解码占优时每 5 轮重试 MTP，MTP 占优时每 64 轮重测普通解码。两至四路仍每 32 轮重测另一条路径。普通解码期间继续补写草稿 KV，随后可以恢复推测。每路独立提交、回滚和退出。
 - 同一主卡分配中，目标 KV 和专家从两端相向增长。TP 在 28 层各增加一个专家共需要主卡 44.625 MiB，副卡为对应分片预留空间。服务在请求结束或取消且 GPU 工作完成后归还未用的 KV。已有主存快照时可以回收整个槽，没有主存备份的设备前缀会继续保留。若驻留 KV 太小或专家已满，借页不会启动。
-- Python 使用 `Nano(..., tensor_device=1, max_batch=4, mtp=3, draft_min_p="auto")`。`speculate_batch(lanes, limit=None)` 按传入的槽顺序返回每路确认的 token 列表。`mtp_batches[(并发数, 草稿步数)]` 记录轮数，步数为 0 表示自动退回普通合批。手动管理并发槽时用 `release_lane(lane)` 结束序列。
+- Python 使用 `Nano(..., tensor_device=1, max_batch=4, mtp=3, draft_min_p="auto")`。`speculate_batch(lanes, limit=None)` 按传入的槽顺序返回每路确认的 token 列表。`mtp_batches[(并发数, 草稿步数)]` 记录轮数，步数为 0 表示该轮使用普通解码。手动管理并发槽时用 `release_lane(lane)` 结束序列。
 
 ### 采样与拒绝验证
 
