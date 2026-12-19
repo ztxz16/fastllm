@@ -175,7 +175,8 @@ class Nano {
     int *liveSpan = nullptr;
     size_t kvBytes = 0, slotBytes = 0;
     Work w{};
-    BF *embedding, *head;
+    BF *embedding;
+    VocabHead head;
     Connection final;
     int capacity;
     std::vector<Cache> caches;
@@ -239,15 +240,23 @@ class Nano {
         });
     }
 
+    template<int N>
+    static void vocabTile(Work row, VocabHead weight, int blocks, cudaStream_t s, int stride) {
+        if (weight.plain)
+            BatchVocabulary<N><<<blocks, Threads, 0, s>>>(row, weight.plain, stride);
+        else
+            PackedVocabulary<N><<<blocks, Threads, 0, s>>>(row, weight.rows, weight.data, stride);
+    }
+
     void vocabulary(int n, cudaStream_t s, int first = 0) {
         const int blocks = (tp ? Vocab / 2 : Vocab) / Warps;
         tiles(n, [&](Work row, int count) {
             row.input += first * Hidden;
-            auto launch = [&](Work part, BF *weight, cudaStream_t stream, int stride) {
-                if (count == 1) BatchVocabulary<1><<<blocks, Threads, 0, stream>>>(part, weight, stride);
-                else if (count == 2) BatchVocabulary<2><<<blocks, Threads, 0, stream>>>(part, weight, stride);
-                else if (count == 3) BatchVocabulary<3><<<blocks, Threads, 0, stream>>>(part, weight, stride);
-                else BatchVocabulary<4><<<blocks, Threads, 0, stream>>>(part, weight, stride);
+            auto launch = [&](Work part, VocabHead weight, cudaStream_t stream, int stride) {
+                if (count == 1) vocabTile<1>(part, weight, blocks, stream, stride);
+                else if (count == 2) vocabTile<2>(part, weight, blocks, stream, stride);
+                else if (count == 3) vocabTile<3>(part, weight, blocks, stream, stride);
+                else vocabTile<4>(part, weight, blocks, stream, stride);
             };
             if (tp) tp->vocabulary(row, head, count, s, launch);
             else launch(row, head, s, Vocab);
@@ -648,7 +657,8 @@ public:
             embedding = hybrid ? ckpt.mappedEmbedding() : ckpt.bf("tok_embeddings.weight", Vocab, Hidden);
         }
         if (rank != 1) {
-            head = tp ? ckpt.vocabShard(gpu, 0) : ckpt.bf("output.weight", Vocab, Hidden);
+            if (tp) head = ckpt.vocabShard(gpu, 0, prop);
+            else head.plain = ckpt.bf("output.weight", Vocab, Hidden);
             final = {ckpt.bf("wide_residual_readout.read_logit", Streams), ckpt.bf("norm.weight", Hidden)};
         }
         if (rank == 2) previous = ckpt.boundary(34);

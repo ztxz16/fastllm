@@ -1,6 +1,6 @@
 #pragma once
 
-#include "kernels.cuh"
+#include "batch.cuh"
 #include "json11.hpp"
 #include "storage.cuh"
 #include <algorithm>
@@ -127,10 +127,36 @@ class Checkpoint {
     }
 
 public:
-    BF *vocabShard(Storage &owner, int rank) {
-        auto out = owner.make<BF>(size_t(Vocab / 2) * Hidden);
+    VocabHead vocabShard(Storage &owner, int rank, const cudaDeviceProp &prop) {
+        constexpr int rows = Vocab / 2;
+        constexpr size_t elements = size_t(rows) * Hidden;
+        if (prop.major == 7 && prop.minor == 5) {
+            // Load before allocating the expert pool. Only the final
+            // representation is charged to the persistent memory budget.
+            Storage tmp;
+            auto input = tmp.make<unsigned short>(elements);
+            copy("output.weight", input, "BF16", Vocab, Hidden, false, rank);
+            auto masks = tmp.make<VocabHead::Row>(rows);
+            InspectVocab<<<rows, 256>>>(input, masks);
+            check(cudaGetLastError());
+            std::vector<VocabHead::Row> layout(rows);
+            constexpr size_t bytes = rows * sizeof(VocabHead::Row);
+            check(cudaMemcpy(layout.data(), masks, bytes, cudaMemcpyDeviceToHost));
+            unsigned units = 0;
+            for (auto &row : layout) units = row.place(units);
+            if (size_t(units) * 128 + bytes < elements * sizeof(BF)) {
+                auto index = owner.make<VocabHead::Row>(rows);
+                auto data = owner.make<unsigned>(units * 32);
+                check(cudaMemcpy(index, layout.data(), bytes, cudaMemcpyHostToDevice));
+                PackVocab<<<rows, VocabHead::Blocks * 32>>>(input, index, data);
+                check(cudaGetLastError());
+                check(cudaStreamSynchronize(nullptr));
+                return {nullptr, index, data};
+            }
+        }
+        auto out = owner.make<BF>(elements);
         copy("output.weight", out, "BF16", Vocab, Hidden, false, rank);
-        return out;
+        return {out};
     }
 
     Connection boundary(int layer) {

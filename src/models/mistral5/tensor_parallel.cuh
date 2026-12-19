@@ -123,7 +123,7 @@ struct TensorParallel {
     Storage storage;
     cudaStream_t stream = nullptr;
     cudaEvent_t ready = nullptr, done = nullptr;
-    BF *head = nullptr;
+    VocabHead head;
     Shard local, pool;
     MatrixEngine ownerGemm, peerGemm;
     struct TransferLane {
@@ -200,7 +200,7 @@ struct TensorParallel {
         check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
 
         check(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
-        head = ckpt.vocabShard(storage, 1);
+        head = ckpt.vocabShard(storage, 1, prop);
         if (nccl) {
             send[1] = storage.make<BF>(plane);
             recv[1] = storage.make<BF>(plane);
@@ -319,7 +319,7 @@ struct TensorParallel {
     }
 
     template<class Fn>
-    void vocabulary(Work row, BF *local, int n, cudaStream_t s, Fn launch) {
+    void vocabulary(Work row, VocabHead local, int n, cudaStream_t s, Fn launch) {
         Work part = row;
         part.input = work.input;
         size_t bytes = size_t(n) * Hidden * sizeof(BF);
