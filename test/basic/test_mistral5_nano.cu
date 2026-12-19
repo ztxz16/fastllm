@@ -111,7 +111,7 @@ static void testPrefillAttention() {
         else IndexScores<<<dim3(5, 1, n), 128>>>(w, l.index, 0);
         SelectPositions<<<dim3(1, 1, n), 256>>>(w);
         if (tensor) PrefillAttention<<<dim3(Splits, 1, n), 128>>>(w, l, 0);
-        else AttentionTiles<<<dim3(Splits, AttnHeads, n), Head>>>(w, l, 0);
+        else AttentionTiles<<<dim3(Splits, AttnHeads, n), Head>>>(w, l, 0, nullptr);
         AttentionMerge<<<dim3(AttnHeads, 1, n), Head>>>(w, 0);
         check(cudaDeviceSynchronize());
     };

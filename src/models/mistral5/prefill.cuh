@@ -317,7 +317,10 @@ inline void sparseAttention(Work w, Layer l, int n, int maxPosition, cudaStream_
     if (!prefill && l.cold && n > 1 && maxPosition > l.hot) {
         int coldRows = maxPosition - l.hot;
         int chunk = tp && tp->splitDense ? tp->scratchRows : n;
-        if (coldRows <= contiguousRows(chunk) && (coldRows <= contiguousRows(n) || n * Top >= coldRows)) {
+        // For a few queries keep the transfer bounded by their top-k.
+        // A 16K graph bucket otherwise copies the entire cold prefix.
+        int transferLimit = n < StageRows ? Top : n * Top;
+        if (coldRows <= contiguousRows(chunk) && coldRows <= transferLimit) {
             if (coldRows > StageRows * Top) w.stage = w.expertUp;
             StageContiguous<<<std::min(coldRows, 4096), 64, 0, s>>>(w.stage, l.cold, w.position, n, l.hot);
             l.cold = w.stage;
@@ -363,11 +366,14 @@ inline void sparseAttention(Work w, Layer l, int n, int maxPosition, cudaStream_
         int step = stage ? StageRows : count;
         for (int i = 0; i < count; i += step) {
             int rows = std::min(step, count - i);
-            if (stage) GatherCold<<<dim3(Top, 1, rows), 2 * Head / 8, 0, s>>>(w, l, start + i);
+            unsigned *staged = stage && !prefill && n > 1 && n <= StageRows ? w.scores : nullptr;
+            if (staged) check(cudaMemsetAsync(staged + l.hot, 0,
+                (std::min(maxPosition, w.capacity) - l.hot) * sizeof(unsigned), s));
+            if (stage) GatherCold<<<dim3(Top, 1, rows), 2 * Head / 8, 0, s>>>(w, l, start + i, staged);
             if (prefill) PrefillAttention<<<dim3(Splits, 1, rows), 128, 0, s>>>(w, l, start + i);
             else if (n >= 128)
                 SharedAttention<4><<<dim3(Splits, AttnHeads / 4, rows), 256, 0, s>>>(w, rowsLayer, start + i);
-            else AttentionTiles<<<dim3(Splits, AttnHeads, rows), Head, 0, s>>>(w, l, start + i);
+            else AttentionTiles<<<dim3(Splits, AttnHeads, rows), Head, 0, s>>>(w, l, start + i, staged);
         }
         AttentionMerge<<<dim3(AttnHeads, 1, count), Head, 0, s>>>(w, start);
     }

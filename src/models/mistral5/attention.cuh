@@ -414,20 +414,33 @@ __global__ void ResolveSelected(int *ids, int count, int hot, int slots, int *ta
     if (i < count * Top && ids[i] >= hot) ids[i] = hot + table[2 + ids[i] - hot] % slots;
 }
 
-__global__ void GatherCold(Work batch, Layer l, int first) {
+// During verification several adjacent queries often select the same key.
+// Reuse the dead score buffer as a position -> staging row map. All readers
+// run in the next kernel, so the winning block need not signal completion.
+__global__ void GatherCold(Work batch, Layer l, int first, unsigned *staged) {
     int row = blockIdx.x, token = first + blockIdx.z;
     int n = *batch.position + token + 1;
     if (row >= n) return;
     int pos = n <= Top ? row : batch.indices[token * Top + row];
     if (pos < l.hot) return;
+    int slot = blockIdx.z * Top + row;
+    if (staged) {
+        __shared__ unsigned old;
+        if (!threadIdx.x) old = atomicCAS(staged + pos, 0u, unsigned(slot + 1));
+        __syncthreads();
+        if (old) return;
+    }
     const BF *src = l.cold + (pos - l.hot) * 2 * Head;
-    BF *dst = batch.stage + (blockIdx.z * Top + row) * 2 * Head;
+    BF *dst = batch.stage + slot * 2 * Head;
     reinterpret_cast<Vec8 *>(dst)[threadIdx.x] = reinterpret_cast<const Vec8 *>(src)[threadIdx.x];
 }
 
-__device__ inline const BF *attentionRow(const Work &w, const Layer &l, int n, int j) {
+__device__ inline const BF *attentionRow(const Work &w, const Layer &l, int n, int j,
+                                         const unsigned *staged = nullptr) {
     int pos = n <= Top ? j : w.indices[j];
-    return pos < l.hot || l.cold == w.stage ? l.kvRow(pos) : w.stage + (blockIdx.z * Top + j) * 2 * Head;
+    if (pos < l.hot || l.cold == w.stage) return l.kvRow(pos);
+    unsigned slot = staged ? staged[pos] - 1 : blockIdx.z * Top + j;
+    return w.stage + slot * 2 * Head;
 }
 
 // A block owns several heads on one query. Keep Q in
@@ -489,7 +502,7 @@ __global__ void SharedAttention(Work batch, Layer l, int first) {
     }
 }
 
-__global__ void AttentionTiles(Work batch, Layer l, int first) {
+__global__ void AttentionTiles(Work batch, Layer l, int first, const unsigned *staged) {
     int token = first + blockIdx.z;
     const Work w = batch.row(token);
     int h = blockIdx.y, start = blockIdx.x * Tile, n = *w.position + token + 1;
@@ -498,7 +511,7 @@ __global__ void AttentionTiles(Work batch, Layer l, int first) {
     __shared__ float scores[Tile];
     __shared__ const BF *rows[Tile];
     int t = threadIdx.x;
-    if (t < len) rows[t] = attentionRow(w, l, n, start + t);
+    if (t < len) rows[t] = attentionRow(w, l, n, start + t, staged);
     __syncthreads();
     for (int j = t >> 5; j < len; j += 8) {
         float v = dot<Head>(w.projected + h * Head, rows[j]);

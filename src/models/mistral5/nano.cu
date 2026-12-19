@@ -887,7 +887,8 @@ public:
             row.position = draft.position + j;
             int base = sequences[id].length;
             DraftPosition<<<1, 1, 0, s>>>(row.position, base - 1 + step);
-            sparseAttention(row, draftLayer(id), 1, maxEnd, s);
+            sparseAttention(row, draftLayer(id), 1, maxEnd, s, false,
+                            tp && tp->splitDense && maxEnd > ParallelSelectionMin);
         }
         OutputAndExperts<Queries><<<dim3((Hidden + Selected * ExpertDim) / Warps, 1, batch), Threads, 0, s>>>(w, l);
         DraftNorm<1><<<rows, 768, 0, s>>>(w, l, l.ffn.norm);
@@ -1024,10 +1025,13 @@ public:
         auto key = lanes;
         key.push_back(-10 - width);
         key.push_back(active < Experts ? -3 : -4);
-        key.push_back(maxEnd > Top ? -2 : -1);
+        int bound = maxEnd > Top ? capacity : Top;
+        if (tp && tp->splitDense && maxEnd > Top && maxEnd <= ParallelSelectionMin)
+            bound = std::min(capacity, ParallelSelectionMin);
+        key.push_back(-bound);
         if (batchGraphs.size() >= 32 && !batchGraphs.count(key)) batchGraphs.erase(batchGraphs.begin());
         auto &graph = batchGraphs[key];
-        if (!graph.executable) capture(graph, maxEnd > Top ? capacity : Top, int(lanes.size()) * width, width > 1, &lanes);
+        if (!graph.executable) capture(graph, bound, int(lanes.size()) * width, width > 1, &lanes);
         check(cudaGraphLaunch(graph.executable, stream.handle));
     }
 
