@@ -67,12 +67,21 @@ struct Blas {
             x += tile * lhs;
             out += tile * dst;
         }
+        gemv<Dim>(n, rows, w, x, out, lhs, dst);
+    }
+
+    template <int Dim, class T>
+    void gemv(int n, int rows, const BF *w, const BF *x, T *out, int lhs, int dst) {
         int whole = n / 4 * 4;
         int blocks = (rows + 3) / 4;
         if (whole) PrefillGemv<4, Dim><<<dim3(blocks, whole / 4), 128, 0, stream>>>(rows, w, x, out, lhs, dst);
-        if (n > whole)
-            PrefillGemv<1, Dim>
-                <<<dim3(blocks, n - whole), 128, 0, stream>>>(rows, w, x + whole * lhs, out + whole * dst, lhs, dst);
+        x += whole * lhs;
+        out += whole * dst;
+        switch (n - whole) {
+            case 3: PrefillGemv<3, Dim><<<blocks, 128, 0, stream>>>(rows, w, x, out, lhs, dst); break;
+            case 2: PrefillGemv<2, Dim><<<blocks, 128, 0, stream>>>(rows, w, x, out, lhs, dst); break;
+            case 1: PrefillGemv<1, Dim><<<blocks, 128, 0, stream>>>(rows, w, x, out, lhs, dst); break;
+        }
         check(cudaGetLastError());
     }
 

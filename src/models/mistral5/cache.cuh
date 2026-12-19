@@ -269,12 +269,21 @@ struct Cache {
         }
     }
 
-    // The shortcut is independent of the mixer. Start changeover before
-    // projecting Q/K/V; only expert evaluation has to wait for both ranks.
-    void startDecode(Work w, Layer l, cudaStream_t s) const {
-        PlanExperts<128, Selected>
-            <<<1, 128, 0, s>>>(view, w.routes, Selected, missing, dest, count, hostRow, l.residentSlots);
-        startFill(*transport, l, s, dim3(6, Selected));
+    void plan(Layer l, int *ids, int n, cudaStream_t s) const {
+        require(n > 0 && n <= view.slots, "invalid expert tile");
+        if (n == Selected)
+            PlanExperts<128, Selected>
+                <<<1, 128, 0, s>>>(view, ids, n, missing, dest, count, hostRow, l.residentSlots);
+        else
+            PlanExperts<256, Experts>
+                <<<1, 256, 0, s>>>(view, ids, n, missing, dest, count, hostRow, l.residentSlots);
+    }
+
+    // Protect the whole decode or verification tile before either rank
+    // replaces a slot. Only expert evaluation waits for both transfers.
+    void startDecode(Work w, Layer l, int rows, cudaStream_t s) const {
+        plan(l, w.routes, rows * Selected, s);
+        startFill(*transport, l, s, dim3(rows == 1 ? 6 : 4, rows * Selected));
     }
 
     void finishFill(cudaStream_t s) const {
@@ -314,13 +323,7 @@ struct Cache {
     // All route IDs have been read into shared memory before slot writeback.
     void ensure(Layer l, int *ids, int n, cudaStream_t s) const {
         if (hostRow) {
-            require(n > 0 && n <= view.slots, "invalid expert tile");
-            if (n == Selected)
-                PlanExperts<128, Selected>
-                    <<<1, 128, 0, s>>>(view, ids, n, missing, dest, count, hostRow, l.residentSlots);
-            else
-                PlanExperts<256, Experts>
-                    <<<1, 256, 0, s>>>(view, ids, n, missing, dest, count, hostRow, l.residentSlots);
+            plan(l, ids, n, s);
             // A few CTAs already saturate mapped PCIe transfers. Too many
             // concurrent read/write pairs slow down the in-place exchange.
             fill(l, dim3(n == Selected ? 8 : 4, n), s);

@@ -33,10 +33,10 @@ __device__ inline void dotRows(const BF *matrix, const BF *x, int stride, T *out
     }
 }
 
-template<int N>
+template<int N, bool ShortcutOnly = false>
 __global__ void BatchProject(Work w, Layer l) {
     int row = rowId();
-    int rows = l.state ? GDP : Sparse;
+    int rows = ShortcutOnly ? 0 : (l.state ? GDP : Sparse);
     if (row < rows) {
         auto input = w.input;
         int stride = Hidden;

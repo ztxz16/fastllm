@@ -440,7 +440,12 @@ struct TensorParallel {
             join(s);
         }
         for (; j + 4 <= n; j += 4) ffnTile<4, Dim, Up>(w.row(j), l, s);
-        for (; j < n; ++j) ffnTile<1, Dim, Up>(w.row(j), l, s);
+        // Reuse each weight row across short verification windows too.
+        switch (n - j) {
+            case 3: ffnTile<3, Dim, Up>(w.row(j), l, s); break;
+            case 2: ffnTile<2, Dim, Up>(w.row(j), l, s); break;
+            case 1: ffnTile<1, Dim, Up>(w.row(j), l, s); break;
+        }
     }
 
     template <int Dim>

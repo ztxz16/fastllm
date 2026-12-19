@@ -214,10 +214,12 @@ class Nano {
         }
     }
 
+    template<bool ShortcutOnly = false>
     void project(Layer l, int n, cudaStream_t s) {
-        int blocks = ((l.state ? GDP : Sparse) + (l.gateDown ? Experts + Latent : 0)) / Warps;
+        int rows = ShortcutOnly ? 0 : (l.state ? GDP : Sparse);
+        int blocks = (rows + (l.gateDown ? Experts + Latent : 0)) / Warps;
         tiles(n, [&](Work row, int count) {
-            if (l.peerKeys) {
+            if (!ShortcutOnly && l.peerKeys) {
                 if (count == 1)
                     tp->project<1>(row, l, s);
                 else if (count == 2)
@@ -227,13 +229,13 @@ class Nano {
                 else
                     tp->project<4>(row, l, s);
             } else if (count == 1)
-                BatchProject<1><<<blocks, Threads, 0, s>>>(row, l);
+                BatchProject<1, ShortcutOnly><<<blocks, Threads, 0, s>>>(row, l);
             else if (count == 2)
-                BatchProject<2><<<blocks, Threads, 0, s>>>(row, l);
+                BatchProject<2, ShortcutOnly><<<blocks, Threads, 0, s>>>(row, l);
             else if (count == 3)
-                BatchProject<3><<<blocks, Threads, 0, s>>>(row, l);
+                BatchProject<3, ShortcutOnly><<<blocks, Threads, 0, s>>>(row, l);
             else
-                BatchProject<4><<<blocks, Threads, 0, s>>>(row, l);
+                BatchProject<4, ShortcutOnly><<<blocks, Threads, 0, s>>>(row, l);
         });
     }
 
@@ -425,47 +427,56 @@ class Nano {
                 Streams * Hidden * sizeof(BF), cudaMemcpyDeviceToDevice, s));
             int outRows = Hidden + (moe && !tp ? Selected * ExpertDim : 0);
             bool fuseMixer = n == 1 && !lanes && moe && l.peerUp;
+            const bool fill = moe && active < Experts;
+            const bool overlap = fill && l.peerUp && caches[i].hostRow && (lanes || n == 1);
+            Layer mixer = l;
+            if (overlap) {
+                // Routing only reads the shortcut. Both ranks can swap
+                // experts while the mixer consumes the other input.
+                if (lanes) project<true>(l, n, s);
+                else Project<false, true><<<(Experts + Latent) / Warps, Threads, 0, s>>>(w, l);
+                Router<<<n, Experts, 0, s>>>(w, l);
+                caches[i].startDecode(w, l, n, s);
+                mixer.gateDown = nullptr;
+                mixer.routerBias = nullptr;
+            }
             if (lanes) {
-                project(l, n, s);
+                project(mixer, n, s);
                 // Independent recurrences and causal attention for each request.
                 // The verification snapshots use a fixed lane stride even when
                 // the adaptive window shortens this round.
                 for (int j = 0; j < batch; ++j) {
                     int id = (*lanes)[j];
-                    const auto &layer = sequences[id].layers[i];
+                    auto layer = sequences[id].layers[i];
+                    layer.routerBias = mixer.routerBias;
                     Work row = laneWork(id, j * width);
                     if (!l.state) {
-                        sparseAttention(row, layer, width, end, s);
+                        sparseAttention(row, layer, width, end, s, false, overlap && end > ParallelSelectionMin);
                     } else if (verify) {
                         size_t offset = (j * RecurrentLayers + stateIndex) * depth;
                         Convolve<<<(Conv + 255) / 256, 256, 0, s>>>(row, layer, width, draft.histories + offset * Conv * 3);
-                        if (moe) Router<<<width, Experts, 0, s>>>(row, layer);
+                        if (mixer.gateDown) Router<<<width, Experts, 0, s>>>(row, layer);
                         DeltaProduct<true><<<dim3(Heads, V / RowsPerBlock), RowsPerBlock * 32, 0, s>>>(
                             row, layer, width, draft.states + offset * Heads * V * K);
                         NormalizeHeads<<<dim3(Heads / 4, width), 128, 0, s>>>(row, layer.oNorm);
                     } else {
                         Convolve<<<(Conv + 255) / 256, 256, 0, s>>>(row, layer, 1);
-                        DeltaProduct<false><<<Heads + int(moe), Experts, 0, s>>>(row, layer, 1);
+                        DeltaProduct<false><<<Heads + int(mixer.gateDown != nullptr), Experts, 0, s>>>(row, layer, 1);
                     }
                 }
                 stateIndex += l.state != nullptr;
-                if (moe && active < Experts) caches[i].ensure(l, w.routes, Selected * n, s);
-                if (l.state) OutputAndExperts<Heads * V><<<dim3(outRows / Warps, 1, n), Threads, 0, s>>>(w, l);
+                if (fill && !overlap) caches[i].ensure(l, w.routes, Selected * n, s);
+                if (tp) {
+                    // The tensor-parallel experts run separately. Share
+                    // the output projection across all verification rows.
+                    if (l.state) blas.gemv<Heads * V>(n, Hidden, l.output, w.mix, w.update, Queries, Hidden);
+                    else blas.gemv<Queries>(n, Hidden, l.output, w.mix, w.update, Queries, Hidden);
+                } else if (l.state)
+                    OutputAndExperts<Heads * V><<<dim3(outRows / Warps, 1, n), Threads, 0, s>>>(w, l);
                 else OutputAndExperts<Queries><<<dim3(outRows / Warps, 1, n), Threads, 0, s>>>(w, l);
             } else if (n > 1) {
                 prefillWithCache(blas, w, l, n, end, s, tp.get(), caches[i]);
             } else {
-                const bool fill = moe && active < Experts;
-                const bool overlap = fill && fuseMixer && caches[i].hostRow;
-                Layer mixer = l;
-                if (overlap) {
-                    // Route once, then overlap both ranks' fills with the mixer.
-                    Project<false, true><<<(Experts + Latent) / Warps, Threads, 0, s>>>(w, l);
-                    Router<<<1, Experts, 0, s>>>(w, l);
-                    caches[i].startDecode(w, l, s);
-                    mixer.gateDown = nullptr;
-                    mixer.routerBias = nullptr;
-                }
                 int routes = mixer.gateDown ? Experts + Latent : 0;
                 if (mixer.state) {
                     if (mixer.peerKeys) {
@@ -478,15 +489,13 @@ class Nano {
                     Project<false><<<(Sparse + routes) / Warps, Threads, 0, s>>>(w, mixer);
                     sparseAttention(w, mixer, 1, end, s, false, overlap && end > ParallelSelectionMin);
                 }
-                if (overlap)
-                    caches[i].finishFill(s);
-                else if (fill)
-                    caches[i].ensure(l, w.routes, Selected, s);
+                if (fill && !overlap) caches[i].ensure(l, w.routes, Selected, s);
                 if (!fuseMixer) {
                     if (l.state) OutputAndExperts<Heads * V><<<outRows / Warps, Threads, 0, s>>>(w, l);
                     else OutputAndExperts<Queries><<<outRows / Warps, Threads, 0, s>>>(w, l);
                 }
             }
+            if (overlap) caches[i].finishFill(s);
             if (tp && moe && (n == 1 || lanes)) tp->experts<false>(w, l, n, Selected * n, s, fuseMixer);
             if (l.up) {
                 WideRead<false, true, false><<<rows, 768, 0, s>>>(w, l.mixer, l.ffn, {}, nullptr, nullptr, nullptr, false);
