@@ -112,20 +112,35 @@ struct PrefixRecord {
 // and rollback. Ignore the first sample for each path (graph construction).
 struct BatchCost {
     struct Sample {
-        double ms = 0;
+        double ms = 0, output = 0;
         int count = 0;
-        void observe(double elapsed, int tokens) {
+        void observe(double elapsed, int tokens, bool single) {
             if (++count == 1) return;
+            if (single) {
+                // A long, successful round commits more tokens. Average the
+                // two totals separately so one rejection has the right weight.
+                double weight = count <= 5 ? 1.0 / (count - 1) : 0.125;
+                if (ms) elapsed = std::min(elapsed, 2 * ms);
+                ms += weight * (elapsed - ms);
+                output += weight * (tokens - output);
+                return;
+            }
             double value = elapsed / tokens;
             if (count <= 4) ms = ms ? std::min(ms, value) : value;
             else ms += 0.2 * (std::min(value, 2 * ms) - ms);
         }
     } plain, speculative;
 
-    bool usePlain() const {
+    bool usePlain(bool single) const {
         if (plain.count < 3) return true;
         if (speculative.count < 4) return false;
         // Probe the other path periodically as content and acceptance change.
+        if (single) {
+            // Re-evaluate soon when code follows low-acceptance prose.
+            int round = plain.count + speculative.count;
+            if (plain.ms * speculative.output < speculative.ms) return round % 5 != 0;
+            return round % 64 == 0;
+        }
         bool preferPlain = plain.ms < speculative.ms;
         return (plain.count + speculative.count) % 32 ? preferPlain : !preferPlain;
     }
@@ -902,12 +917,14 @@ public:
             require(base[j] > 0 && base[j] + limit + 1 <= capacity, "invalid MTP context length");
             longest = std::max(longest, base[j]);
         }
-        BatchCost *cost = minP < 0 && batch > 1 ? &costs[params != nullptr][batch-1] : nullptr;
+        const bool single = batch == 1;
+        BatchCost *cost = minP < 0 ? &costs[params != nullptr][batch-1] : nullptr;
         double started = cost ? nowMs() : 0;
-        if (cost && cost->usePlain()) {
-            decodeBatch(lanes, out, params);
+        if (cost && cost->usePlain(single)) {
+            if (single) out[0] = runLocked(nullptr, 1, false, nullptr, nullptr, lanes[0], nullptr, 0, params);
+            else decodeBatch(lanes, out, params);
             std::fill_n(counts, batch, 1);
-            cost->plain.observe(nowMs() - started, batch);
+            cost->plain.observe(nowMs() - started, batch, single);
             return 0;
         }
         auto s = stream.handle;
@@ -947,7 +964,7 @@ public:
         for (int j = 0; j < batch; ++j) {
             reserveContext(base[j] + rows, lanes[j]);
             auto dst = laneWork(lanes[j]).tokens + base[j];
-            if (batch == 1) copy(dst, draft.proposal, rows * sizeof(int));
+            if (single) copy(dst, draft.proposal, rows * sizeof(int));
             else PackProposal<<<1, 32, 0, s>>>(dst, draft.proposal + j, batch, rows);
             if (params) copy(sampler.ids + j * depth, dst + 1, width * sizeof(int));
         }
@@ -992,7 +1009,7 @@ public:
         if (cost) {
             int tokens = 0;
             for (int j = 0; j < batch; ++j) tokens += counts[j];
-            cost->speculative.observe(nowMs() - started, tokens);
+            cost->speculative.observe(nowMs() - started, tokens, single);
         }
         return width;
     }
@@ -1113,6 +1130,12 @@ public:
     int run(const int *ids, int count, bool fresh, float *logits, unsigned short *residuals,
             int lane, const BF *images, int imageRows, const Sampling *params) {
         std::lock_guard<std::mutex> guard(lock);
+        return runLocked(ids, count, fresh, logits, residuals, lane, images, imageRows, params);
+    }
+
+private:
+    int runLocked(const int *ids, int count, bool fresh, float *logits, unsigned short *residuals,
+                  int lane, const BF *images, int imageRows, const Sampling *params) {
         select(lane);
         auto &seq = sequence();
         auto &prefix = seq.prefix;
@@ -1180,7 +1203,12 @@ public:
         }
         if (ids) check(cudaMemcpyAsync(w.tokens + end - count + skip, ids + skip,
                                        (count - skip) * sizeof(int), cudaMemcpyHostToDevice, s));
-        if (depth && !fresh) advanceDraft({lane});
+        // The target is already positioned at the next input. A plain
+        // step needs the shifted draft K/V only, never Q or expert logits.
+        if (depth && !fresh) {
+            if (blas.turing) draftPrefill(1, draft.hidden + lane * Hidden);
+            else advanceDraft({lane});
+        }
         // Use identical target projections with or without MTP. Only
         // project the vocabulary for the final hidden row of the chunk.
         int tail = !rank && !saveAt && count <= chunk ? count : 1;
