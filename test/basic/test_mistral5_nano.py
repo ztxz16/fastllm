@@ -252,6 +252,7 @@ def check_model(directory, device, check_chat, hybrid, elastic, runtime=False, p
         test.assertTrue(any(n == 4 and w > 0 for n, w in model.mtp_batches))
         if model.draft_min_p == "auto":
             test.assertIn((4, 0), model.mtp_batches)
+            test.assertIn((1, 0), model.mtp_batches)
         model.draft_min_p = 1.0
         for lane, tokens in zip([0, 1], model.speculate_batch([0, 1], limit=1)):
             test.assertEqual(tokens, expected[lane][positions[lane]:positions[lane]+len(tokens)])

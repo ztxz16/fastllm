@@ -1,9 +1,11 @@
 // Standalone checks for the fused Nano kernels, without a model checkpoint.
 #include "attention.cuh"
+#include "batch.cuh"
 #include "grouped.cuh"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <numeric>
 #include <random>
@@ -80,7 +82,43 @@ static void testDensePack() {
     }
 }
 
-static void testPrefillAttention() {
+static void testVocabulary() {
+    constexpr int rows = 4, n = 4, stride = rows * 2;
+    Buffers b;
+    BF *weight = b.make<BF>(rows * Hidden);
+    auto bits = reinterpret_cast<unsigned short *>(weight);
+    auto layout = b.make<VocabHead::Row>(rows);
+    // Cover both signs, the full mantissa and both edges of the exponent window.
+    std::mt19937 rng(214);
+    for (int i = 0; i < rows * Hidden; ++i)
+        bits[i] = (rng() & 0x87ff) + (VocabHead::MinExponent << 7);
+    bits[Hidden] = 0;
+    bits[2 * Hidden - 1] = (VocabHead::MinExponent + 16) << 7;
+    bits[2 * Hidden + 256] = (VocabHead::MinExponent << 7) - 1;
+    std::fill_n(bits + 3 * Hidden, Hidden, 1);
+    InspectVocab<<<rows, 256>>>(bits, layout);
+    check(cudaDeviceSynchronize());
+    expect(!layout[0].raw && layout[1].raw == (1u | (1u << (VocabHead::Blocks - 1))) &&
+           layout[2].raw == 2 && layout[3].raw == (1u << VocabHead::Blocks) - 1, "BF16 block masks");
+    unsigned units = 0;
+    for (int r = 0; r < rows; ++r) units = layout[r].place(units);
+    auto data = b.make<unsigned>(units * 32);
+    Work w{};
+    w.input = b.make<BF>(n * Hidden);
+    w.logits = b.make<float>(n * stride);
+    for (int i = 0; i < n * Hidden; ++i) w.input[i] = BF(float(int(rng() % 129) - 64) / 64.f);
+    PackVocab<<<rows, VocabHead::Blocks * 32>>>(bits, layout, data);
+    BatchVocabulary<n><<<1, 32 * rows>>>(w, weight, stride);
+    w.logits += rows;
+    PackedVocabulary<n><<<1, 32 * rows>>>(w, layout, data, stride);
+    check(cudaDeviceSynchronize());
+    for (int j = 0; j < n; ++j) {
+        auto out = w.logits + j * stride;
+        expect(!std::memcmp(out - rows, out, rows * sizeof(float)), "lossless vocabulary logits");
+    }
+}
+
+static void testPrefillAttention(bool tensorCores) {
     // Cross the Top boundary mid-warp, then leave an incomplete query group.
     constexpr int n = 7, capacity = Top + n;
     Buffers b;
@@ -118,6 +156,20 @@ static void testPrefillAttention() {
     run(false);
     std::vector<unsigned> scores(w.scores, w.scores + n * capacity);
     std::vector<BF> mix(w.mix, w.mix + n * Queries);
+    // Adjacent queries select overlapping cold rows before and after Top.
+    Layer cold = l;
+    cold.hot = Top / 2;
+    cold.cold = b.make<BF>((capacity - cold.hot) * 2 * Head);
+    for (int pos = cold.hot; pos < capacity; ++pos)
+        std::copy_n(l.kv - pos * l.kvStride, 2 * Head, cold.cold + (pos - cold.hot) * 2 * Head);
+    w.stage = b.make<BF>(n * Top * 2 * Head);
+    check(cudaMemset(w.scores, 0, capacity * sizeof(unsigned)));
+    GatherCold<<<dim3(Top, 1, n), 2 * Head / 8>>>(w, cold, 0, w.scores);
+    AttentionTiles<<<dim3(Splits, AttnHeads, n), Head>>>(w, cold, 0, w.scores);
+    AttentionMerge<<<dim3(AttnHeads, 1, n), Head>>>(w, 0);
+    check(cudaDeviceSynchronize());
+    expect(!std::memcmp(mix.data(), w.mix, mix.size() * sizeof(BF)), "shared cold KV rows");
+    if (!tensorCores) return;
     run(true);
     expect(std::equal(scores.begin(), scores.end(), w.scores), "tensor index or causal mask");
     double error = 0, power = 0;
@@ -214,7 +266,7 @@ static void testJobCapacity() {
     }
 }
 
-static void testGrouped(bool direct) {
+static void testGrouped(bool direct, int columns) {
     Buffers b;
     // Two distinct experts, a full tile plus a tail, and non-contiguous slots.
     constexpr int n = 13, routes = n * Selected;
@@ -245,8 +297,8 @@ static void testGrouped(bool direct) {
     }
     SortRoutes<<<1, Experts>>>(w, routes, direct ? nullptr : resident);
     if (!direct) GroupRoutes<<<1, Experts>>>(w.sorted, routes, w.jobs, w.numJobs, 0);
-    TensorExpert<true><<<dim3(ExpertDim / TensorColumns, maxJobs(routes)), 128>>>(w, l);
-    TensorExpert<false><<<dim3(Latent / TensorColumns, maxJobs(routes)), 128>>>(w, l);
+    TensorExpert<true><<<dim3(ExpertDim / columns, maxJobs(routes)), 128>>>(w, l);
+    TensorExpert<false><<<dim3(Latent / columns, maxJobs(routes)), 128>>>(w, l);
     check(cudaDeviceSynchronize());
     if (!direct) {
         expect(std::is_sorted(w.sorted, w.sorted + routes, std::greater<int>()), "cache hit ordering");
@@ -364,15 +416,17 @@ int main() try {
     cudaDeviceProp prop{};
     if (!count) return 77;
     check(cudaGetDeviceProperties(&prop, 0));
-    if (prop.major < 8) return 77;
+    if (prop.major * 10 + prop.minor < 75) return 77;
     testSelection();
     testDensePack();
-    testPrefillAttention();
+    testVocabulary();
+    testPrefillAttention(prop.major >= 8);
     testRouterAndCache();
     testExpert();
     testJobCapacity();
-    testGrouped(false);
-    testGrouped(true);
+    int columns = prop.major == 7 ? TuringColumns : TensorColumns;
+    testGrouped(false, columns);
+    testGrouped(true, columns);
     testRecurrence();
     std::cout << "PASS Mistral 5 Nano\n";
     return 0;

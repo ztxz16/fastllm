@@ -93,7 +93,7 @@ int main() {
         if (!count) return 77;
         cudaDeviceProp prop{};
         check(cudaGetDeviceProperties(&prop, 0));
-        if (prop.major < 8) return 77;
+        if (prop.major * 10 + prop.minor < 75) return 77;
         verifyLaw();
         std::puts("PASS Nano GPU rejection sampling");
         return 0;
