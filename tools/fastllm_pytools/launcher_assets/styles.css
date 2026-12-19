@@ -186,7 +186,6 @@ code, pre { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospac
   padding: 24px;
   background: rgba(18, 21, 32, 0.48);
   backdrop-filter: blur(5px);
-  animation: modal-backdrop-in 0.16s ease-out;
 }
 .folder-picker-modal {
   position: fixed;
@@ -197,7 +196,6 @@ code, pre { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospac
   padding: 24px;
   background: rgba(18, 21, 32, 0.58);
   backdrop-filter: blur(7px);
-  animation: modal-backdrop-in 0.16s ease-out;
 }
 .folder-picker-window {
   display: grid;
@@ -356,7 +354,6 @@ code, pre { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospac
   padding: 20px;
   background: rgba(18, 21, 32, 0.56);
   backdrop-filter: blur(7px);
-  animation: modal-backdrop-in 0.15s ease-out;
 }
 .confirmation-window {
   width: min(100%, 450px);
@@ -444,8 +441,8 @@ code, pre { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospac
 .modal-close-button { flex-shrink: 0; gap: 6px; background: white; white-space: nowrap; }
 .modal-close-button > span:first-child { color: #737c8d; font-size: 17px; font-weight: 400; line-height: 1; }
 #profile-editor-title:focus { outline: none; }
-@keyframes modal-backdrop-in { from { opacity: 0; } }
-@keyframes modal-window-in { from { opacity: 0; transform: translateY(10px) scale(0.985); } }
+/* Keep modal backdrops visible even when background-tab animations pause at frame 0. */
+@keyframes modal-window-in { from { transform: translateY(10px) scale(0.985); } }
 .projects-card-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 0 0 20px; }
 .projects-card-heading h2 { color: var(--ink); font-size: 17px; font-weight: 600; }
 .projects-card-heading p { margin-top: 6px; color: var(--muted); font-size: 12px; }
