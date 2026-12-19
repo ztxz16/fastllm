@@ -437,7 +437,7 @@ class Nano {
                     if (!l.state) {
                         sparseAttention(row, layer, width, end, s);
                     } else if (verify) {
-                        size_t offset = (j * 32 + stateIndex) * (depth + 1);
+                        size_t offset = (j * RecurrentLayers + stateIndex) * depth;
                         Convolve<<<(Conv + 255) / 256, 256, 0, s>>>(row, layer, width, draft.histories + offset * Conv * 3);
                         if (moe) Router<<<width, Experts, 0, s>>>(row, layer);
                         DeltaProduct<true><<<dim3(Heads, V / RowsPerBlock), RowsPerBlock * 32, 0, s>>>(
@@ -660,6 +660,7 @@ public:
             moeLayers += layers.back().gateDown != nullptr;
             recurrent += layers.back().state != nullptr;
         }
+        require(!depth || recurrent == RecurrentLayers, "invalid MTP state layout");
         snapshotBytes = sizeof(int) + recurrent * (HistoryBytes + StateBytes);
         check(cudaStreamSynchronize(nullptr));
         if (hot < capacity) w.stage = gpu.make<BF>(size_t(StageRows) * Top * 2 * Head);
@@ -970,7 +971,6 @@ public:
         }
         launchBatch(lanes, longest + rows, rows);
         int proposed[12], acceptedRows[4]{};
-        copy(draft.verified, w.input, batch * rows * Hidden * sizeof(BF));
         if (params) {
             sampler.verify(w.logits, out, acceptedRows, params, batch, width, depth, s);
             check(cudaMemcpyAsync(draft.choices, out, batch * rows * sizeof(int), cudaMemcpyHostToDevice, s));
@@ -987,15 +987,20 @@ public:
             }
             int committed = base[j] + accepted + 1;
             if (accepted < width) {
-                int layer = j * 32;
+                RecurrentRows dst{};
+                int layers = 0;
                 for (auto &l : sequence().layers) if (l.state) {
-                    size_t offset = layer++ * (depth + 1) + accepted;
-                    copy(l.state, draft.states + offset * Heads * V * K, StateBytes);
-                    copy(l.history, draft.histories + offset * 3 * Conv, HistoryBytes);
+                    dst.state[layers] = l.state;
+                    dst.history[layers++] = l.history;
                 }
+                size_t offset = j * RecurrentLayers * depth + accepted;
+                RestoreDraft<<<dim3(StateBytes / (256 * sizeof(uint4)), layers), 256, 0, s>>>(
+                    dst, draft.states + offset * Heads * V * K, draft.histories + offset * 3 * Conv, depth);
             }
             int *choice = draft.choices + j * rows + accepted;
-            const BF *hidden = draft.verified + j * rows * Hidden;
+            // DraftInput reads this whole prefix before draftPrefill reuses
+            // the first rows of w.input. Later lanes start beyond that tile.
+            const BF *hidden = w.input + j * rows * Hidden;
             DraftPosition<<<1, 1, 0, s>>>(w.position, committed);
             copy(w.tokens + committed, choice, sizeof(int));
             copy(draft.hidden + current * Hidden, hidden + accepted * Hidden, Hidden * sizeof(BF));

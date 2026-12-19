@@ -4,12 +4,14 @@
 
 namespace fastllm::mistral5 {
 
+constexpr int RecurrentLayers = 32;
+
 // Only the draft attention state and last target activation persist between
 // rounds. Draft rows after the first are speculative and will be overwritten.
 struct Draft {
     Layer layer{};
     BF *embeddingNorm, *hiddenNorm, *linear, *norm;
-    BF *hidden, *verified;
+    BF *hidden;
     int *position, *proposal, *choices;
     float *peaks;
     float *states;
@@ -30,14 +32,32 @@ struct Draft {
         proposal = gpu.make<int>((depth + 1) * lanes);
         choices = gpu.make<int>((depth + 1) * lanes);
         peaks = gpu.make<float>(lanes);
-        states = gpu.make<float>(size_t(32) * lanes * (depth + 1) * Heads * V * K);
-        histories = gpu.make<BF>(size_t(32) * lanes * (depth + 1) * Conv * 3);
+        // Only a rejected prefix needs a checkpoint. Full acceptance
+        // leaves the final row in the sequence's own state buffers.
+        states = gpu.make<float>(size_t(RecurrentLayers) * lanes * depth * Heads * V * K);
+        histories = gpu.make<BF>(size_t(RecurrentLayers) * lanes * depth * Conv * 3);
         hidden = gpu.make<BF>(batch * Hidden);
-        verified = gpu.make<BF>(lanes * (depth + 1) * Hidden);
         layer.kvStride = 2 * Head;
         layer.kv = gpu.make<BF>(size_t(capacity) * batch * 2 * Head) + size_t(capacity - 1) * 2 * Head;
     }
 };
+
+struct RecurrentRows {
+    float *state[RecurrentLayers];
+    BF *history[RecurrentLayers];
+};
+
+// Copy the accepted checkpoint of every recurrent layer in one launch.
+__global__ void RestoreDraft(RecurrentRows dst, const float *states, const BF *histories, int stride) {
+    constexpr int stateWords = Heads * V * K * sizeof(float) / sizeof(uint4);
+    constexpr int historyWords = Conv * 3 * sizeof(BF) / sizeof(uint4);
+    static_assert(stateWords >= historyWords && stateWords % 256 == 0);
+    int layer = blockIdx.y, row = layer * stride;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    reinterpret_cast<uint4 *>(dst.state[layer])[i] = reinterpret_cast<const uint4 *>(states)[row * stateWords + i];
+    if (i < historyWords)
+        reinterpret_cast<uint4 *>(dst.history[layer])[i] = reinterpret_cast<const uint4 *>(histories)[row * historyWords + i];
+}
 
 __global__ void DraftInput(Work batch, Draft d, const BF *embedding, const BF *hidden,
                            const int *proposal = nullptr, int tail = 0) {

@@ -27,7 +27,7 @@ __global__ void Convolve(Work batch, Layer l, int count, BF *saved = nullptr) {
         a = b;
         b = c;
         c = d;
-        if (saved) {
+        if (saved && j + 1 < count) {
             BF *dest = saved + (j * Conv + i) * 3;
             dest[0] = BF(a);
             dest[1] = BF(b);

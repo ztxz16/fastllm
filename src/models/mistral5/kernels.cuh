@@ -500,9 +500,12 @@ __global__ void DeltaProduct(Work batch, Layer l, int count, float *saved = null
             }
         }
         if constexpr (Verify) {
-            auto offset = (token * Heads + h) * V * K + firstRow * K + lane * 4;
-            *reinterpret_cast<float4 *>(saved + offset) =
-                make_float4(state[0][0], state[0][1], state[0][2], state[0][3]);
+            // The final state is already committed below.
+            if (token + 1 < count) {
+                auto offset = (token * Heads + h) * V * K + firstRow * K + lane * 4;
+                *reinterpret_cast<float4 *>(saved + offset) =
+                    make_float4(state[0][0], state[0][1], state[0][2], state[0][3]);
+            }
         } else {
             __syncthreads();
             if (!warp) finishHead(batch.mix + token * Queries + h * V, l.oNorm + h * V, gated[lane], gated[lane + 32], lane);
