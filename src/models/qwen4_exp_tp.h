@@ -132,6 +132,7 @@ namespace fastllm {
             bool failed = false;
             bool startupReserved = false;
             bool reuseMtpGraphs = false;
+            bool prefixLaneClaimed = false;
         };
         std::map<const Data *, std::unique_ptr<RequestCache>> caches;
         // Keep at most one completed request. Graphs and all buffers

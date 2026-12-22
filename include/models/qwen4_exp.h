@@ -267,7 +267,7 @@ namespace fastllm {
         void ThreadTpBroadcastFromRank(Data &data, int rootRank);
         int ThreadTpWorldSize() const;
         bool ThreadTpAllTrue(bool value);
-        void RemoveThreadTpRequest(const Data *key, bool completed = false);
+        void RemoveThreadTpRequest(const Data *key, bool completed = false, bool failed = false);
         std::vector<int> ForwardThreadTp(
                 int batch, const Data &inputIds, const Data &attentionMask,
                 const Data &positionIds,
@@ -1274,7 +1274,16 @@ namespace fastllm {
         bool CanRecordPrefixSnapshot() const;
         void RetireKvMemSuffix(int length);
         bool ClaimKvMemPrefixLane(const Data *key, const std::shared_ptr<PrefixSnapshot> &snapshot);
+        // 0 = copied snapshot, 1 = in-place snapshot without a lane
+        // (maxBatch==1), 2+lane = in-place snapshot bound to one lane,
+        // -1 = mixed/invalid layout (must not restore).
+        int PrefixSnapshotLaneMode(const PrefixSnapshot &snapshot) const;
         void ReleaseKvMemPrefixLane(const Data *key, bool discard);
+        void ParkIdlePrefixBackings();
+        bool ClaimThreadTpColdPrefixLanes(const std::vector<const Data *> &keys);
+        bool ClaimThreadTpPrefixLanes(const std::vector<const Data *> &keys,
+                                      const std::shared_ptr<PrefixSnapshot> &snapshot, int lane, bool &copy);
+        bool CanAdmitThreadTpPrefixLane(const Data *key);
         bool ShouldRecordPrefixSnapshot(
             const std::vector<std::pair<Data, Data>> &pastKeyValues,
             const RequestState &state, int &cachedLen, int promptLength = 0, bool outputEnd = false) const;
@@ -1299,7 +1308,8 @@ namespace fastllm {
         bool RestorePrefixSnapshot(
             std::vector<std::pair<Data, Data>> &pastKeyValues,
             const GenerationConfig &generationConfig,
-            const std::shared_ptr<PrefixSnapshot> &snapshot, int reservation = 0);
+            const std::shared_ptr<PrefixSnapshot> &snapshot, int reservation = 0,
+            bool copyBacking = false);
 
         void DumpTensorIfRequested(const std::string &name, const Data &data) const;
 

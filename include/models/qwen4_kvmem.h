@@ -46,6 +46,13 @@ public:
 
     void Attach(Data &key, Data &value, const std::shared_ptr<Qwen4KvMem> &owner);
     void Reset();
+    bool HasDeviceStorage() const { return deviceKey != nullptr && deviceValue != nullptr && metadata != nullptr; }
+    // Idle in-place prefix backings keep their mapped host planes but release
+    // resident device pages and page maps so the next cold prefill keeps its
+    // index/workspace budget. Restore rehydrates the first resident prefix
+    // from the host planes before Attach().
+    void ParkDevice(bool sync = true) noexcept;
+    bool RehydrateDevice(int rows);
     int Device() const { return device; }
     // Copy the token-major prefix on the given stream (default: current
     // thread), respecting host registration boundaries.
@@ -89,6 +96,7 @@ private:
     int PreparePrefill(const int *ids, int rows, int width, int length);
     void StageSelected(const int *ids, int count, const Data &key, const Data &value) const;
     std::shared_ptr<cuda::MappedHostBuffer> keyStorage, valueStorage;
+    void AllocateDevice();
     void InitializeSlots();
     void Release() noexcept;
     int device, logicalPages, residentPages;

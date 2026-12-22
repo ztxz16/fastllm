@@ -39,6 +39,8 @@ namespace fastllm {
 #endif
             const Data *localKey =
                 r == 0 && !cache->ownsRankZero ? key : &cache->ranks[r].front().first;
+            if (cache->prefixLaneClaimed)
+                ranks[r]->ReleaseKvMemPrefixLane(localKey, cache->failed);
             ranks[r]->InvalidateServingBatchGraphs(localKey);
             ranks[r]->decodeCudaGraphStates.erase(localKey);
             ranks[r]->requestStates.erase(localKey);
@@ -1756,6 +1758,18 @@ namespace fastllm {
             }
         }
         auto &caches = entry->ranks;
+        if (!entry->prefixLaneClaimed && kvMemConfig.enabled && maxBatch > 1 &&
+            !tp.ranks.empty() && tp.ranks.front()->servingCache &&
+            !tp.ranks.front()->servingCache->kvPrefixOwners.empty()) {
+            // Rank zero can be scheduler-owned. Use the same local keys as ReleaseCache.
+            std::vector<const Data *> keys;
+            keys.reserve(tp.ranks.size());
+            for (size_t r = 0; r < tp.ranks.size(); ++r) {
+                const auto &local = r == 0 && !entry->ownsRankZero ? pastKeyValues : caches[r];
+                keys.push_back(local.empty() ? nullptr : &local.front().first);
+            }
+            entry->prefixLaneClaimed = ClaimThreadTpColdPrefixLanes(keys);
+        }
         std::vector<int> hostInputTokens;
         if (batch == 1 && inputIds.dims.size() == 2 && inputIds.dims[0] == 1 &&
             (inputIds.dims[1] == 1 || (inputIds.dataDevice == CPU && inputIds.dataType == FLOAT32 && inputIds.cpuData))) {
@@ -1896,7 +1910,7 @@ namespace fastllm {
 #endif
     }
 
-    void Qwen4ExpModel::RemoveThreadTpRequest(const Data *key, bool completed) {
+    void Qwen4ExpModel::RemoveThreadTpRequest(const Data *key, bool completed, bool failed) {
         if (!threadTpState)
             return;
         ThreadTpState &tp = *threadTpState;
@@ -1918,6 +1932,7 @@ namespace fastllm {
         if (found == tp.caches.end())
             return;
         auto &cache = found->second;
+        if (cache->prefixLaneClaimed) cache->failed |= failed;
         // Admission of another request takes priority over an idle graph.
         // Retaining a completed long-context slot during a peer's prefill
         // would otherwise pin its large KV and graph allocations unnecessarily.

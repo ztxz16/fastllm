@@ -319,20 +319,7 @@ namespace fastllm {
             if (keyStorage->Registrations() || valueStorage->Registrations())
                 std::fprintf(stderr, "[Fastllm] Qwen4 KV backing uses bounded host registrations: key=%zu value=%zu bytes=%zu.\n",
                     keyStorage->Registrations(), valueStorage->Registrations(), bytes);
-            for (auto p : {&deviceKey, &deviceValue})
-                Qwen4KvMemCheck(cudaMalloc(p, size_t(residentPages) * pageBytes));
-            const size_t words = (3 * size_t(logicalPages) + 2 * size_t(residentPages) + 4) & ~size_t(1);
-            const size_t metadataBytes = words * sizeof(int) + 2 * sizeof(unsigned long long);
-            Qwen4KvMemCheck(cudaMalloc(&metadata, metadataBytes));
-            pageSlots = metadata;
-            slotPages = pageSlots + logicalPages;
-            needed = slotPages + residentPages;
-            misses = needed + logicalPages;
-            available = misses + logicalPages;
-            counts = available + residentPages;
-            metrics = reinterpret_cast<unsigned long long *>(metadata + words);
-            InitializeSlots();
-            gpuBytes = 2 * size_t(residentPages) * pageBytes + metadataBytes;
+            AllocateDevice();
         } catch (...) {
             Release();
             cudaSetDevice(previous);
@@ -341,18 +328,66 @@ namespace fastllm {
         Qwen4KvMemCheck(cudaSetDevice(previous));
     }
 
+    void Qwen4KvMem::AllocateDevice() {
+        for (auto p : {&deviceKey, &deviceValue})
+            Qwen4KvMemCheck(cudaMalloc(p, size_t(residentPages) * pageBytes));
+        const size_t words = (3 * size_t(logicalPages) + 2 * size_t(residentPages) + 4) & ~size_t(1);
+        const size_t metadataBytes = words * sizeof(int) + 2 * sizeof(unsigned long long);
+        Qwen4KvMemCheck(cudaMalloc(&metadata, metadataBytes));
+        pageSlots = metadata;
+        slotPages = pageSlots + logicalPages;
+        needed = slotPages + residentPages;
+        misses = needed + logicalPages;
+        available = misses + logicalPages;
+        counts = available + residentPages;
+        metrics = reinterpret_cast<unsigned long long *>(metadata + words);
+        InitializeSlots();
+        gpuBytes = 2 * size_t(residentPages) * pageBytes + metadataBytes;
+    }
+
+    void Qwen4KvMem::ParkDevice(bool sync) noexcept {
+        if (!metadata && !deviceKey && !deviceValue) {
+            gpuBytes = 0;
+            prefixResident = false;
+            return;
+        }
+        int previous = 0;
+        cudaGetDevice(&previous);
+        cudaSetDevice(device);
+        if (sync) cudaDeviceSynchronize();
+        prefixIndex.reset();
+        if (metadata) cudaFree(metadata);
+        if (deviceKey) cudaFree(deviceKey);
+        if (deviceValue) cudaFree(deviceValue);
+        metadata = nullptr; deviceKey = deviceValue = nullptr;
+        pageSlots = slotPages = needed = misses = available = counts = nullptr;
+        metrics = nullptr;
+        gpuBytes = 0;
+        prefixResident = false;
+        cudaSetDevice(previous);
+    }
+
+    bool Qwen4KvMem::RehydrateDevice(int rows) {
+        if (HasDeviceStorage()) return true;
+        if (rows < 0 || rows > capacity) return false;
+        Qwen4CudaDeviceGuard guard({device});
+        try {
+            AllocateDevice();
+            if (!rows || StagePrefix(deviceKey, deviceValue, std::min(rows, resident))) return true;
+        } catch (const std::exception &e) {
+            std::fprintf(stderr, "[Fastllm] Failed to restore KVMem pages on cuda:%d: %s\n", device, e.what());
+        }
+        ParkDevice();
+        return false;
+    }
+
     void Qwen4KvMem::Release() noexcept {
         int previous = 0;
         cudaGetDevice(&previous);
         cudaSetDevice(device);
-        // Requests can be destroyed by another host thread. All graph launches
-        // referencing the backing store must finish before unpinning its pages.
-        cudaDeviceSynchronize();
-        if (metadata) cudaFree(metadata);
-        if (deviceKey) cudaFree(deviceKey);
-        if (deviceValue) cudaFree(deviceValue);
+        // Parked backings were already synchronized before dropping their pages.
+        ParkDevice();
         keyStorage.reset(); valueStorage.reset();
-        metadata = nullptr; deviceKey = deviceValue = nullptr;
         hostKey = hostValue = mappedKey = mappedValue = nullptr;
         cudaSetDevice(previous);
     }
@@ -392,6 +427,11 @@ namespace fastllm {
     }
 
     const KvMemStats &Qwen4KvMem::Stats() const {
+        if (!HasDeviceStorage()) {
+            stats.restoredPages = 0;
+            stats.evictedPages = 0;
+            return stats;
+        }
         Qwen4CudaDeviceGuard guard({device});
         Qwen4KvMemCheck(cudaDeviceSynchronize());
         unsigned long long values[2];

@@ -2019,6 +2019,11 @@ namespace fastllm {
         }
         const Data *key = &context->pastKeyValues.front().first;
         if (tp.caches.count(key)) return false;
+        // All ranks have to agree on the kind of storage and the lane id.
+        const int laneMode = PrefixSnapshotLaneMode(*snapshot->ranks.front());
+        if (laneMode < 0 || (laneMode == 1 && maxBatch != 1)) return false;
+        for (size_t r = 1; r < tp.ranks.size(); ++r)
+            if (PrefixSnapshotLaneMode(*snapshot->ranks[r]) != laneMode) return false;
         // A restored request needs its own mutable buffers; an idle graph's
         // captured addresses cannot be transplanted onto a prefix snapshot.
         tp.ReleaseCache(nullptr, tp.idleCache);
@@ -2026,6 +2031,20 @@ namespace fastllm {
         entry->ranks.resize(tp.ranks.size());
         for (size_t rank = 1; rank < tp.ranks.size(); ++rank) {
             entry->ranks[rank].resize(block_cnt);
+        }
+        bool forceCopy = false;
+        if (laneMode >= 2) {
+            std::vector<const Data *> laneKeys(tp.ranks.size());
+            for (size_t rank = 0; rank < tp.ranks.size(); ++rank) {
+                auto &cache = rank == 0 ? context->pastKeyValues : entry->ranks[rank];
+                laneKeys[rank] = &cache.front().first;
+            }
+            // Validate and claim every rank's lane atomically; no snapshot is
+            // erased unless all ranks agree. If another request owns the lane,
+            // copy the snapshot's host prefix into fresh backings instead of
+            // dropping a valid cached prefix to a full recompute.
+            if (!ClaimThreadTpPrefixLanes(laneKeys, snapshot, laneMode - 2, forceCopy)) return false;
+            entry->prefixLaneClaimed = !forceCopy;
         }
 #ifdef USE_CUDA
         Qwen4CudaDeviceGuard deviceGuard;
@@ -2039,7 +2058,8 @@ namespace fastllm {
                 auto &cache = rank == 0 ? context->pastKeyValues : entry->ranks[rank];
                 restored = tp.ranks[rank]->RestorePrefixSnapshot(
                     cache, context->generationConfig, snapshot->ranks[rank],
-                    kvMemConfig.enabled ? KVReservationTokens(*context, kvMemConfig.maxTokens) : 0);
+                    kvMemConfig.enabled ? KVReservationTokens(*context, kvMemConfig.maxTokens) : 0,
+                    forceCopy);
 #ifdef USE_CUDA
                 // Rank workers run on different per-thread streams.
                 FastllmCudaSyncCurrentThreadStream();
@@ -2047,10 +2067,12 @@ namespace fastllm {
                 if (!restored) break;
             }
         } catch (...) {
+            entry->failed = true;
             tp.ReleaseCache(key, entry);
             throw;
         }
         if (!restored) {
+            entry->failed = true;
             tp.ReleaseCache(key, entry);
             // Retire the whole hit, including a target-only snapshot rejected
             // after enabling MTP. Recompute once and record compatible shards.
@@ -6191,11 +6213,12 @@ namespace fastllm {
                 }
                 if (count && (!layer.index || !layer.index->cudaData || layer.index->dataType != FLOAT32 ||
                               layer.index->dims != std::vector<int>{count, width})) return false;
-                if (!inplace) {
+                if (model.maxBatch == 1) return true;
+                bytes += size_t(count) * width * sizeof(float);
+                if (layer.mirror)
+                    bytes += size_t(complete) * (width + 1) * sizeof(float);
+                if (!inplace)
                     bytes += 2 * size_t(rows) * GetDataBytes(key.dataType, layer.heads, model.head_dim);
-                    bytes += size_t(count) * width * sizeof(float);
-                    if (layer.mirror) bytes += size_t(complete) * (width + 1) * sizeof(float);
-                }
                 return bytes <= limit;
             };
             for (int i = 0; i < model.block_cnt; ++i)
@@ -6204,9 +6227,9 @@ namespace fastllm {
             if (state.mtpState && !state.mtpState->key.dims.empty() && length > 1 &&
                 !add(model.block_cnt, state.mtpState->key, state.mtpState->value,
                      state.mtpState->attentionState, length - 1)) return false;
-            if (inplace) {
-                // All checkpoints rewind one exclusive lane.
-                // Holding the old index in each snapshot would pin it on growth.
+            // A single slot owns the index across turns. Do not introduce
+            // an index round trip on this already zero-copy path.
+            if (model.maxBatch == 1) {
                 for (auto &layer : layers) layer.backing->prefixIndex = std::move(layer.index);
                 return true;
             }
@@ -6218,9 +6241,11 @@ namespace fastllm {
                 Qwen4CudaDeviceGuard guard({layer.device});
                 FastllmCudaSyncCurrentThreadStream();
                 const size_t plane = size_t(rows) * GetDataBytes(model.kvCacheDataType, layer.heads, model.head_dim);
-                layer.planes.resize(2 * plane);
-                std::memcpy(layer.planes.data(), layer.backing->hostKey, plane);
-                std::memcpy(layer.planes.data() + plane, layer.backing->hostValue, plane);
+                if (!inplace) {
+                    layer.planes.resize(2 * plane);
+                    std::memcpy(layer.planes.data(), layer.backing->hostKey, plane);
+                    std::memcpy(layer.planes.data() + plane, layer.backing->hostValue, plane);
+                }
                 if (rows >= ratio) {
                     layer.blocks.resize(size_t(rows / ratio) * width);
                     const size_t size = layer.blocks.size() * sizeof(float);
@@ -6230,7 +6255,9 @@ namespace fastllm {
                         FastllmCudaCopyFromDeviceToHost(layer.blocks.data(), layer.index->cudaData, size);
                     if (layer.mirror) layer.mirror->Materialize(layer.raw, layer.positions, (rows / ratio) * ratio);
                 }
-                layer.backing.reset();
+                // Keep only the host KV planes across batched turns. A snapshot
+                // owns its compressed index independently of the live CUDA arena.
+                if (!inplace) layer.backing.reset();
                 layer.mirror.reset();
                 layer.index.reset();
             }
@@ -6238,7 +6265,8 @@ namespace fastllm {
         }
 
         bool Restore(Qwen4ExpModel &model, std::vector<std::pair<Data, Data>> &kv,
-                     RequestState &state, int length, int reservation) const {
+                     RequestState &state, int length, int reservation,
+                     bool copyBacking = false) const {
             if (!model.kvMemConfig.enabled || reservation < length) return false;
             const int width = model.indexerHeadDim, ratio = model.indexerCompressRatio;
             state.kvMemTokens = reservation;
@@ -6255,12 +6283,11 @@ namespace fastllm {
                 const int rows = length - draft, count = rows / ratio;
                 Qwen4CudaDeviceGuard guard({layer.device});
                 auto &index = s.indexerBlockKeyTensors[layer.id];
-                if (layer.backing) {
+                if (model.maxBatch == 1 && layer.backing) {
                     auto &current = layer.backing->prefixIndex;
                     if (count && !model.UsesDirectKvMemIndex(s) &&
                         (!layer.mirror || !layer.mirror->Covers(count * ratio, width))) return false;
-                    if ((model.maxBatch != 1 && lane < 0) ||
-                        layer.backing->capacity < reservation + model.KvMemLookahead() ||
+                    if (layer.backing->capacity < reservation + model.KvMemLookahead() ||
                         (count && (!current || current->dims.size() != 2 || current->dims[0] < count))) return false;
                     layer.backing->Attach(key, value, layer.backing);
                     if (current) current->Resize({count, width});
@@ -6272,17 +6299,40 @@ namespace fastllm {
                         layer.mirror->Rollback(count * ratio);
                     }
                 } else {
-                    KvMemConfig config = model.kvMemConfig;
-                    config.maxTokens = reservation + model.KvMemLookahead();
-                    auto storage = std::make_shared<Qwen4KvMem>(config, model.kvCacheDataType,
-                                                               layer.heads, model.head_dim, layer.device,
-                                                               model.deviceMap.size() == 1 ? &hostBatch : nullptr);
-                    storage->Attach(key, value, storage);
-                    const auto plane = layer.planes.size() / 2;
-                    std::memcpy(storage->hostKey, layer.planes.data(), plane);
-                    std::memcpy(storage->hostValue, layer.planes.data() + plane, plane);
-                    if (!storage->StagePrefix(storage->deviceKey, storage->deviceValue,
-                                              std::min(rows, storage->resident))) return false;
+                    // All multi-request snapshots own immutable QSA blocks. A fork
+                    // copies the valid rows. Growth also migrates earlier checkpoints
+                    // in this lane, one layer at a time, after retiring the suffix.
+                    const size_t plane = size_t(rows) * GetDataBytes(
+                        model.kvCacheDataType, layer.heads, model.head_dim);
+                    const auto old = layer.backing;
+                    if (layer.blocks.size() != size_t(count) * width ||
+                        (old && (lane < 0 || old->capacity < rows || !old->hostKey || !old->hostValue)) ||
+                        (!old && layer.planes.size() != 2 * plane)) return false;
+                    if (old && !copyBacking && old->capacity >= reservation + model.KvMemLookahead()) {
+                        if (!old->RehydrateDevice(rows)) return false;
+                        old->Attach(key, value, old);
+                    } else {
+                        const bool grow = old && !copyBacking;
+                        if (grow) old->ParkDevice();
+                        KvMemConfig config = model.kvMemConfig;
+                        config.maxTokens = model.KvMemPrefixCapacity(reservation) + model.KvMemLookahead();
+                        auto storage = std::make_shared<Qwen4KvMem>(config, model.kvCacheDataType,
+                            layer.heads, model.head_dim, layer.device,
+                            !grow && model.deviceMap.size() == 1 ? &hostBatch : nullptr);
+                        std::memcpy(storage->hostKey, old ? old->hostKey : layer.planes.data(), plane);
+                        std::memcpy(storage->hostValue, old ? old->hostValue : layer.planes.data() + plane, plane);
+                        if (!storage->StagePrefix(storage->deviceKey, storage->deviceValue,
+                                                  std::min(rows, storage->resident))) return false;
+                        storage->Attach(key, value, storage);
+                        if (grow) {
+                            std::lock_guard<std::mutex> lock(model.prefixCacheMutex);
+                            for (const auto &item : model.prefixSnapshots) {
+                                if (!item->tiered || item->tiered->lane != lane) continue;
+                                for (auto &peer : item->tiered->layers)
+                                    if (peer.backing == old) peer.backing = storage;
+                            }
+                        }
+                    }
                     index = model.AllocateKvMemIndex(layer.id, layer.device, reservation);
                     index->Resize({count, width});
                     if (count) {
@@ -6347,11 +6397,187 @@ namespace fastllm {
         auto it = std::find(owners.begin(), owners.end(), key);
         if (it == owners.end()) return;
         *it = nullptr;
+        const int lane = int(it - owners.begin());
         if (discard) {
-            int lane = int(it - owners.begin());
             prefixSnapshots.erase(std::remove_if(prefixSnapshots.begin(), prefixSnapshots.end(),
                 [lane](const auto &s) { return s->tiered && s->tiered->lane == lane; }), prefixSnapshots.end());
         }
+#else
+        (void)key; (void)discard;
+#endif
+    }
+
+    void Qwen4ExpModel::ParkIdlePrefixBackings() {
+#ifdef USE_CUDA
+        if (!servingCache || servingCache->kvPrefixOwners.empty()) return;
+        std::lock_guard<std::mutex> guard(prefixCacheMutex);
+        auto &owners = servingCache->kvPrefixOwners;
+        struct Candidate { std::shared_ptr<Qwen4KvMem> storage; int refs = 0; };
+        std::map<Qwen4KvMem *, Candidate> candidates;
+        for (const auto &snapshot : prefixSnapshots) {
+            if (!snapshot || !snapshot->tiered) continue;
+            const int lane = snapshot->tiered->lane;
+            if (lane < 0 || size_t(lane) >= owners.size() || owners[lane] != nullptr) continue;
+            for (const auto &layer : snapshot->tiered->layers) {
+                if (!layer.backing) continue;
+                auto &entry = candidates[layer.backing.get()];
+                if (!entry.storage) entry.storage = layer.backing;
+                ++entry.refs;
+            }
+        }
+        std::set<int> devices;
+        std::vector<Qwen4KvMem *> parkable;
+        for (const auto &item : candidates) {
+            const auto &holding = item.second.storage;
+            if (!holding || !holding->HasDeviceStorage() ||
+                holding.use_count() != item.second.refs + 1) continue;
+            devices.insert(holding->Device());
+            parkable.push_back(holding.get());
+        }
+        if (parkable.empty()) return;
+        for (int device : devices) {
+            Qwen4CudaDeviceGuard guard({device});
+            ForceDeviceSync();
+        }
+        for (Qwen4KvMem *storage : parkable) storage->ParkDevice(false);
+#endif
+    }
+
+    int Qwen4ExpModel::PrefixSnapshotLaneMode(const PrefixSnapshot &snapshot) const {
+#ifdef USE_CUDA
+        if (!snapshot.tiered) return 0;
+        bool any = false, allBacking = true, allCopy = true;
+        for (const auto &layer : snapshot.tiered->layers) {
+            any = true;
+            allBacking = allBacking && layer.backing != nullptr;
+            allCopy = allCopy && layer.backing == nullptr && !layer.planes.empty();
+        }
+        if (!any) return -1;
+        if (allBacking)
+            return snapshot.tiered->lane >= 0 ? 2 + snapshot.tiered->lane : 1;
+        return allCopy ? 0 : -1;
+#else
+        (void)snapshot;
+        return 0;
+#endif
+    }
+
+    bool Qwen4ExpModel::CanAdmitThreadTpPrefixLane(const Data *key) {
+#ifdef USE_CUDA
+        if (!threadTpState) return true;
+        ThreadTpState &tp = *threadTpState;
+        if (tp.ranks.empty() || !key) return true;
+        std::vector<std::unique_lock<std::mutex>> locks;
+        locks.reserve(tp.ranks.size());
+        for (auto &rank : tp.ranks)
+            locks.emplace_back(rank->prefixCacheMutex);
+        auto &firstOwners = tp.ranks.front()->servingCache->kvPrefixOwners;
+        if (firstOwners.empty()) return true;
+        if (std::find(firstOwners.begin(), firstOwners.end(), key) != firstOwners.end())
+            return true; // already restored/claimed by this request
+        for (size_t lane = 0; lane < firstOwners.size(); ++lane) {
+            bool free = true;
+            for (auto &rank : tp.ranks) {
+                if (!rank->servingCache ||
+                    rank->servingCache->kvPrefixOwners.size() != firstOwners.size() ||
+                    rank->servingCache->kvPrefixOwners[lane] != nullptr) {
+                    free = false;
+                    break;
+                }
+            }
+            if (free) return true;
+        }
+        return false;
+#else
+        (void)key;
+        return true;
+#endif
+    }
+
+    // Claim the same free lane on every rank. Prefer an empty lane, then
+    // the one with the oldest last access on any rank.
+    bool Qwen4ExpModel::ClaimThreadTpColdPrefixLanes(const std::vector<const Data *> &keys) {
+#ifdef USE_CUDA
+        auto &ranks = threadTpState->ranks;
+        if (ranks.empty() || keys.size() != ranks.size()) return false;
+        std::vector<std::unique_lock<std::mutex>> locks;
+        for (auto &rank : ranks) locks.emplace_back(rank->prefixCacheMutex);
+        const size_t lanes = ranks.front()->servingCache->kvPrefixOwners.size();
+        std::vector<long long> last(lanes, 0);
+        for (size_t r = 0; r < ranks.size(); ++r) {
+            auto &rank = *ranks[r];
+            if (!keys[r] || !rank.servingCache) return false;
+            const auto &owners = rank.servingCache->kvPrefixOwners;
+            if (owners.size() != lanes || std::find(owners.begin(), owners.end(), keys[r]) != owners.end())
+                return false;
+            for (size_t i = 0; i < lanes; ++i)
+                if (owners[i]) last[i] = std::numeric_limits<long long>::max();
+            for (const auto &s : rank.prefixSnapshots) {
+                if (s->tiered && size_t(s->tiered->lane) < lanes)
+                    last[s->tiered->lane] = std::max(last[s->tiered->lane], s->timestamp);
+            }
+        }
+        auto best = std::min_element(last.begin(), last.end());
+        if (best == last.end() || *best == std::numeric_limits<long long>::max()) return false;
+        const int lane = int(best - last.begin());
+        for (size_t r = 0; r < ranks.size(); ++r) {
+            ranks[r]->servingCache->kvPrefixOwners[lane] = keys[r];
+            auto &records = ranks[r]->prefixSnapshots;
+            records.erase(std::remove_if(records.begin(), records.end(), [lane](const auto &s) {
+                return s->tiered && s->tiered->lane == lane;
+            }), records.end());
+        }
+        return true;
+#else
+        (void)keys;
+        return false;
+#endif
+    }
+
+    bool Qwen4ExpModel::ClaimThreadTpPrefixLanes(
+            const std::vector<const Data *> &keys,
+            const std::shared_ptr<PrefixSnapshot> &snapshot, int lane, bool &copy) {
+#ifdef USE_CUDA
+        if (!threadTpState || !snapshot || lane < 0) return false;
+        ThreadTpState &tp = *threadTpState;
+        if (tp.ranks.empty() || keys.size() != tp.ranks.size() ||
+            snapshot->ranks.size() != tp.ranks.size()) return false;
+        std::vector<std::unique_lock<std::mutex>> locks;
+        locks.reserve(tp.ranks.size());
+        for (auto &rank : tp.ranks)
+            locks.emplace_back(rank->prefixCacheMutex);
+        // Validate every rank before changing any owner or erasing a record.
+        for (size_t r = 0; r < tp.ranks.size(); ++r) {
+            auto &model = *tp.ranks[r];
+            auto &shard = snapshot->ranks[r];
+            if (!shard || !shard->tiered || shard->tiered->lane != lane ||
+                !model.servingCache ||
+                size_t(lane) >= model.servingCache->kvPrefixOwners.size() ||
+                !keys[r]) return false;
+            auto &owners = model.servingCache->kvPrefixOwners;
+            if (std::find(owners.begin(), owners.end(), keys[r]) != owners.end()) return false;
+            if (owners[lane]) copy = true;
+            if (std::find(model.prefixSnapshots.begin(), model.prefixSnapshots.end(), shard) ==
+                model.prefixSnapshots.end()) return false;
+        }
+        // An erased checkpoint may already have been overwritten. Copy only
+        // when the checkpoint is still published and its lane is in use.
+        if (copy) return true;
+        for (size_t r = 0; r < tp.ranks.size(); ++r) {
+            auto &model = *tp.ranks[r];
+            auto &owners = model.servingCache->kvPrefixOwners;
+            owners[lane] = keys[r];
+            auto &records = model.prefixSnapshots;
+            records.erase(std::remove_if(records.begin(), records.end(),
+                [&](const auto &s) {
+                    return s && s->tiered && s->tiered->lane == lane &&
+                           s->cachedLen > snapshot->cachedLen;
+                }), records.end());
+        }
+        return true;
+#else
+        (void)keys; (void)snapshot; (void)lane; (void)copy;
+        return false;
 #endif
     }
 
@@ -9801,8 +10027,14 @@ namespace fastllm {
         if (context->pastKeyValues.empty()) return false;
         auto *key = &context->pastKeyValues.front().first;
         if (!ClaimKvMemPrefixLane(key, snapshot)) return false;
-        const bool restored = RestorePrefixSnapshot(context->pastKeyValues, context->generationConfig, snapshot,
-            kvMemConfig.enabled ? KVReservationTokens(*context, kvMemConfig.maxTokens) : 0);
+        bool restored = false;
+        try {
+            restored = RestorePrefixSnapshot(context->pastKeyValues, context->generationConfig, snapshot,
+                kvMemConfig.enabled ? KVReservationTokens(*context, kvMemConfig.maxTokens) : 0);
+        } catch (...) {
+            ReleaseKvMemPrefixLane(key, true);
+            throw;
+        }
         // A larger reservation can invalidate an otherwise matching checkpoint.
         // Never publish a partially rewound lane to another request.
         if (!restored) ReleaseKvMemPrefixLane(key, true);
@@ -9812,7 +10044,8 @@ namespace fastllm {
     bool Qwen4ExpModel::RestorePrefixSnapshot(
             std::vector<std::pair<Data, Data>> &pastKeyValues,
             const GenerationConfig &generationConfig,
-            const std::shared_ptr<PrefixSnapshot> &snapshot, int requestTokens) {
+            const std::shared_ptr<PrefixSnapshot> &snapshot, int requestTokens,
+            bool copyBacking) {
 #ifdef USE_CUDA
         CudaPrefillReservationScope reservation(&prefillReservation);
 #endif
@@ -9970,7 +10203,8 @@ namespace fastllm {
         }
 #ifdef USE_CUDA
         if (snapshot->tiered) {
-            if (!snapshot->tiered->Restore(*this, pastKeyValues, restored, snapshot->cachedLen, requestTokens))
+            if (!snapshot->tiered->Restore(*this, pastKeyValues, restored, snapshot->cachedLen,
+                                           requestTokens, copyBacking))
                 return false;
             RetireKvMemSuffix(snapshot->cachedLen);
         }
@@ -13939,7 +14173,11 @@ namespace fastllm {
         if (slot == owners.end() || !HasServingCapacity(*cache, context, GetKVAdmissionWindow())) return false;
         if (!cache->kvPrefixOwners.empty()) {
             if (!context || context->pastKeyValues.empty()) return false;
-            if (!ClaimKvMemPrefixLane(&context->pastKeyValues.front().first, nullptr)) return false;
+            if (threadTpState) {
+                if (!CanAdmitThreadTpPrefixLane(&context->pastKeyValues.front().first)) return false;
+            } else if (!ClaimKvMemPrefixLane(&context->pastKeyValues.front().first, nullptr)) {
+                return false;
+            }
         }
         *slot = context;
         return true;
@@ -13984,7 +14222,7 @@ namespace fastllm {
             RemoveDecodeServingRequest(&context->pastKeyValues.front().first, completed);
         std::lock_guard<std::mutex> guard(this->stateMutex);
         if (!context->pastKeyValues.empty()) {
-            RemoveThreadTpRequest(&context->pastKeyValues[0].first, completed);
+            RemoveThreadTpRequest(&context->pastKeyValues[0].first, completed, context->error != ResponseContextErrorNone);
             this->decodeCudaGraphStates.erase(
                 &context->pastKeyValues[0].first);
 #ifdef USE_CUDA
@@ -13995,8 +14233,29 @@ namespace fastllm {
             if (requestStates.empty()) peakVerifyBatch.store(0, std::memory_order_relaxed);
         }
         if (auto *cache = RequestAdmissionCache()) {
-            if (!context->pastKeyValues.empty())
-                ReleaseKvMemPrefixLane(&context->pastKeyValues.front().first, !completed);
+            if (!context->pastKeyValues.empty() && !cache->kvPrefixOwners.empty()) {
+                // Graphs and rank-local state have been retired above. Drop
+                // scheduler views before parking on both finish and disconnect.
+                // Only runtime errors invalidate an already published prefix.
+                if (!threadTpState)
+                    ReleaseKvMemPrefixLane(&context->pastKeyValues.front().first,
+                                           context->error != ResponseContextErrorNone);
+                bool hadBacking = false;
+                for (auto &kv : context->pastKeyValues) {
+                    for (Data *view : {&kv.first, &kv.second}) {
+                        if (!view->kvMemCache) continue;
+                        Qwen4ResetCacheTensor(*view, false);
+                        hadBacking = true;
+                    }
+                }
+                if (hadBacking) {
+                    if (threadTpState) {
+                        for (auto &rank : threadTpState->ranks) rank->ParkIdlePrefixBackings();
+                    } else {
+                        ParkIdlePrefixBackings();
+                    }
+                }
+            }
             auto &owners = cache->requestOwners;
             auto slot = std::find(owners.begin(), owners.end(), context);
             if (slot != owners.end()) *slot = nullptr;
@@ -14786,10 +15045,16 @@ namespace fastllm {
         }
 #endif
         admission->requestOwners.resize(linearSlots);
-        if (tieredKv && !threadTpState && executionMode == ExecutionMode::Gpu &&
+        const bool prefixLanes = tieredKv && executionMode == ExecutionMode::Gpu &&
             linearSlots > 1 && PrefixCacheEnabled() &&
-            KvMemPoolTokens(kvMemConfig) == int64_t(linearSlots) * kvMemConfig.maxTokens)
-            admission->kvPrefixOwners.resize(linearSlots);
+            (!threadTpState || !threadTpState->attentionDp2) &&
+            KvMemPoolTokens(kvMemConfig) == int64_t(linearSlots) * kvMemConfig.maxTokens;
+        if (prefixLanes) {
+            // TP shares one prefix lane index across ranks; each rank keeps
+            // its own owner array so in-place checkpoints never copy KV host planes.
+            for (auto &target : targets)
+                target.first->servingCache->kvPrefixOwners.resize(linearSlots);
+        }
         maxBatch = linearSlots;
         FinishQsaKvMemWarmup();
 #ifndef USE_ROCM
