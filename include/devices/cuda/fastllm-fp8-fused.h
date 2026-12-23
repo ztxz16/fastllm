@@ -60,6 +60,9 @@ bool TryFastllmCudaBlockFp8FloatLinear(
 bool TryFastllmCudaBlockFp8LinearSwiglu(
     const Data &input, Data &weight, const Data &bias, Data &output);
 
+bool TryFastllmCudaBlockFp8LinearSwigluToFp8(
+    const Data &input, Data &weight, void *quantOut, float *scalesOut, Data &workspace);
+
 bool TryFastllmCudaBlockFp8SwigluLinear(
     const Data &input, Data &weight, const Data &bias, Data &output,
     int n, int m, int k, bool addResidual);

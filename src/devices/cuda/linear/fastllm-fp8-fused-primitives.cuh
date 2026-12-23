@@ -378,7 +378,23 @@ __device__ __forceinline__ void DotMarlinBlock128Half(
 }
 
 // Compute 128-K block dot product for SubsW * 16 output rows x MTiles * 8 BF16 input rows (SM80+).
-template <int MTiles, int SubsW>
+// Expand two bytes from E4M3 to BF16 lanes. The power-of-two multiply
+// normalizes FP8 subnormals and preserves the scalar decoder's signed zeros.
+template<bool Packed, int Shift>
+__device__ __forceinline__ uint32_t DecodeE4m3Bf16Pair(uint32_t word) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if constexpr (Packed) {
+        unsigned bytes = __byte_perm(word, 0, Shift == 0 ? 0x4140 : 0x4342);
+        unsigned bits = ((bytes & 0x007f007fu) << 4) | ((bytes & 0x00800080u) << 8);
+        unsigned result;
+        asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(result) : "r"(bits), "r"(0x7b807b80u));
+        return result;
+    }
+#endif
+    return DecodeE4m3PairBf16U32((word >> Shift) & 255u, (word >> (Shift + 8)) & 255u);
+}
+
+template <int MTiles, int SubsW, bool Packed = false>
 __device__ __forceinline__ void DotRowMajorBlock128Bf16(
     const uint8_t *const (&w0)[SubsW],
     const uint8_t *const (&w1)[SubsW],
@@ -402,11 +418,32 @@ __device__ __forceinline__ void DotRowMajorBlock128Bf16(
 #pragma unroll
     for (int ki = 0; ki < 2; ++ki) {
         const int kBase = kBlockOff + ki * 64 + offset;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200 && CUDART_VERSION >= 13000
+        // The packed prefill path guarantees 32-byte-aligned rows and offsets.
+        // Fetch both halves together without changing the MMA reduction order.
+        uint4 pair[MTiles][2];
+        if constexpr (Packed) {
+#pragma unroll
+            for (int mt = 0; mt < MTiles; ++mt) {
+                const auto *src = xBase + size_t(tok[mt]) * m + kBase;
+                auto &lo = pair[mt][0], &hi = pair[mt][1];
+                asm("ld.global.v8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+                    : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w),
+                      "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w) : "l"(src));
+            }
+        }
+#endif
 #pragma unroll
         for (int halfK = 0; halfK < 2; ++halfK) {
             uint4 xv[MTiles];
 #pragma unroll
             for (int mt = 0; mt < MTiles; ++mt) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200 && CUDART_VERSION >= 13000
+                if constexpr (Packed) {
+                    xv[mt] = pair[mt][halfK];
+                    continue;
+                }
+#endif
                 xv[mt] = __ldg(reinterpret_cast<const uint4 *>(xBase + size_t(tok[mt]) * m + kBase + halfK * 8));
             }
 #pragma unroll
@@ -419,10 +456,8 @@ __device__ __forceinline__ void DotRowMajorBlock128Bf16(
                     const uint32_t wr0 = (p == 0) ? aVec.x : (p == 1 ? aVec.y : (p == 2 ? aVec.z : aVec.w));
                     const uint32_t wr1 = (p == 0) ? bVec.x : (p == 1 ? bVec.y : (p == 2 ? bVec.z : bVec.w));
                     const uint32_t wf[4] = {
-                        DecodeE4m3PairBf16U32(wr0 & 255u, (wr0 >> 8) & 255u),
-                        DecodeE4m3PairBf16U32(wr1 & 255u, (wr1 >> 8) & 255u),
-                        DecodeE4m3PairBf16U32((wr0 >> 16) & 255u, wr0 >> 24),
-                        DecodeE4m3PairBf16U32((wr1 >> 16) & 255u, wr1 >> 24)
+                        DecodeE4m3Bf16Pair<Packed, 0>(wr0), DecodeE4m3Bf16Pair<Packed, 0>(wr1),
+                        DecodeE4m3Bf16Pair<Packed, 16>(wr0), DecodeE4m3Bf16Pair<Packed, 16>(wr1)
                     };
 #pragma unroll
                     for (int mt = 0; mt < MTiles; ++mt) {

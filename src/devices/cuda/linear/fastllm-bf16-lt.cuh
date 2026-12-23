@@ -1,5 +1,6 @@
 #pragma once
 #include "utils/decode_graph.h"
+#include "devices/cuda/fastllm-cuda-lt-policy.h"
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -21,6 +22,7 @@ namespace fastllm_bf16_lt {
 constexpr size_t workspaceBytes = 8ull << 20;
 constexpr int halfPrefillPlan = -3; // FP16 accumulation, unsplit GEMM, zero workspace
 constexpr int prefillReferenceRows = 2048;
+constexpr int untimedBf16Plan = -4; // Same workspace and FP32 reduction constraints as a timed plan.
 constexpr int maxCandidates = 8;
 constexpr int timingRepeats = 32;
 constexpr int timingSamples = 2;
@@ -426,7 +428,8 @@ inline void MakePlan(State &s, Plan &p, const Key &key,
     const bool stableBf16 = dtype == CUDA_R_16BF && (M == 1 || s.arch == 90 || blackwell) && !sm103TunedLarge;
     const bool sm103SmallIndexer = s.arch == 103 && dtype == CUDA_R_16BF && key[1] == 2192 && key[2] == 4096 && M >= 16 && M <= 64;
     if (stableBf16 && blackwell && M > 1) PreferSplitK(candidates, int(end - candidates), sm103SmallIndexer);
-    const bool useHeuristic = !sm70HalfPlan && (stableBf16 || !fastllm::GraphCaptureScope::Allowed());
+    const bool useHeuristic = !sm70HalfPlan && (stableBf16 || key[7] == untimedBf16Plan ||
+        !fastllm::GraphCaptureScope::Allowed());
     const int repeats = sm70HalfPlan ? 6 : ((sm103TunedLarge && dtype == CUDA_R_16BF && key[1] >= 65536) ? 12 : timingRepeats);
     const int samples = sm70HalfPlan ? 2 : (sm103TunedLarge ? 4 : timingSamples);
     if (!useHeuristic) {
@@ -569,6 +572,9 @@ inline bool Matmul(const void *input, const void *weight, void *output, int M, i
     if (halfCompute && ((heuristicOnly && s->arch != 120) || (!heuristicOnly && s->arch != 70))) return false;
     if ((outputType == CUDA_R_32F || largeBf16) && s->arch != 103) return false;
     Key key{M, N, K, Alignment(weight), Alignment(input), Alignment(output), static_cast<int>(outputType), halfCompute ? halfPrefillPlan : heuristicOnly ? -2 : referenceRows};
+    if (s->arch == 120 && outputType == CUDA_R_16BF && key[7] == 0 && fastllm::CudaLtHeuristicScope::Active()) {
+        key[7] = untimedBf16Plan;
+    }
     if (prefill) {
         if (std::min({key[3], key[4], key[5]}) < 16) return false;
         key[3] = key[4] = key[5] = 16;

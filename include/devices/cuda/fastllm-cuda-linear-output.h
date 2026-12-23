@@ -65,3 +65,13 @@ bool FastllmCudaBFloat16LinearPairFloat32(const fastllm::Data &input,
 // Shared-input projections into separate row-major outputs. Unsupported layouts use standard Linear.
 bool FastllmCudaNVFP4SiblingProjections(const void *input, bool bf16, int rows, int width,
                                         const fastllm::Data *const *weights, void *const *outputs, int count);
+
+// Independent small-batch block-scaled FP8 projections, retaining each full-K reduction.
+// Inputs, weights and preallocated outputs must reside on the current device.
+extern "C" bool FastllmCudaBFloat16FP8LinearPair(const fastllm::Data &input,
+    fastllm::Data &firstWeight, fastllm::Data &secondWeight,
+    fastllm::Data &firstOutput, fastllm::Data &secondOutput);
+
+// BF16 attention times sigmoid(gate), quantized once for the FP8 output projection.
+bool FastllmCudaBFloat16FP8GatedProjection(const fastllm::Data &input, const fastllm::Data &gate,
+    fastllm::Data &weight, fastllm::Data &output, int gateStride = 0, int gateOffset = 0);

@@ -2971,6 +2971,14 @@ __global__ void FastllmGemvBf16Block32SplitLoad(const __nv_bfloat16 *__restrict_
 }
 #endif
 
+// E4M3 shifted into a half represents w/256. Both lanes scale exactly,
+// including subnormals and the legacy signed 480 codes.
+__device__ __forceinline__ float2 GemvDecodeFp8Pair(uint32_t bytes) {
+    uint32_t bits = ((bytes & 0x007f007fu) << 7) | ((bytes & 0x00800080u) << 8);
+    __half2 pair = __halves2half2(__ushort_as_half(bits), __ushort_as_half(bits >> 16));
+    return __half22float2(__hmul2(pair, __float2half2_rn(256.f)));
+}
+
 // Group output channels without serializing their two 32-thread partials.
 // The input traversal, FMA order and compensated 64-thread reduction match
 // Kernel1MultiRow. Callers guarantee four-element input/weight alignment.
@@ -3016,15 +3024,8 @@ __device__ __forceinline__ void FastllmGemvBF16FP8E4M3RegisterRowsBody(
         float bf0, bf1, bf2, bf3;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200 && !defined(USE_ROCM)
         if constexpr (Packed) {
-            // E4M3 shifted into a half represents w/256. Both lanes scale
-            // exactly, including subnormals and the legacy signed 480 codes.
-            auto decode = [](uint32_t bytes) {
-                uint32_t bits = ((bytes & 0x007f007fu) << 7) | ((bytes & 0x00800080u) << 8);
-                __half2 pair = __halves2half2(__ushort_as_half(bits), __ushort_as_half(bits >> 16));
-                return __half22float2(__hmul2(pair, __float2half2_rn(256.f)));
-            };
-            const float2 lo = decode(__byte_perm(bb, 0, 0x4140));
-            const float2 hi = decode(__byte_perm(bb, 0, 0x4342));
+            const float2 lo = GemvDecodeFp8Pair(__byte_perm(bb, 0, 0x4140));
+            const float2 hi = GemvDecodeFp8Pair(__byte_perm(bb, 0, 0x4342));
             bf0 = lo.x; bf1 = lo.y; bf2 = hi.x; bf3 = hi.y;
         } else
 #endif
@@ -3086,14 +3087,81 @@ __global__ void FastllmGemvBF16FP8E4M3KernelRegisterRows(
         A, B, C, bias, scales, m, k, blockM, blockK, blockIdx.x);
 }
 
+// For four tokens, reuse the 16 converted activations and the block-128
+// scale across four adjacent output channels. Each channel keeps the same
+// 64-lane partial sums and compensated reduction as the scalar-row path.
+template<bool Paired>
+__global__ void FastllmGemvBF16FP8FourTokenKernel(
+        const __nv_bfloat16 *__restrict__ input, int m, int k, const uint8_t *__restrict__ weight,
+        const float *__restrict__ scales, __nv_bfloat16 *__restrict__ output, const __nv_bfloat16 *bias,
+        int otherK = 0, const uint8_t *otherWeight = nullptr, const float *otherScales = nullptr,
+        __nv_bfloat16 *otherOutput = nullptr) {
+    int block = blockIdx.x;
+    if constexpr (Paired) {
+        if (block >= k / 8) {
+            block -= k / 8;
+            k = otherK;
+            weight = otherWeight;
+            scales = otherScales;
+            output = otherOutput;
+        }
+    }
+    const int group = threadIdx.x / 64, tid = threadIdx.x % 64, lane = tid % 32;
+    const int col = block * 8 + group * 4;
+    const float *s = scales + size_t(col / 128) * (m / 128);
+    float partial[4][4] = {};
+#pragma unroll 1
+    for (int i = tid * 4; i < m; i += 256) {
+        const float scale = s[i / 128];
+        float4 a[4];
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            union_bf16_4_fp8 x;
+            x.in = *reinterpret_cast<const uint2 *>(input + size_t(t) * m + i);
+            a[t] = {float(x.out[0]), float(x.out[1]), float(x.out[2]), float(x.out[3])};
+        }
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const uint32_t bb = *reinterpret_cast<const uint32_t *>(weight + size_t(col + r) * m + i);
+            const float2 lo = GemvDecodeFp8Pair(__byte_perm(bb, 0, 0x4140));
+            const float2 hi = GemvDecodeFp8Pair(__byte_perm(bb, 0, 0x4342));
+#pragma unroll
+            for (int t = 0; t < 4; ++t)
+                partial[r][t] += (a[t].x * lo.x + a[t].y * lo.y + a[t].z * hi.x + a[t].w * hi.y) * scale;
+        }
+    }
+    __shared__ float high[2][4][4][32];
+    if (tid >= 32) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r)
+#pragma unroll
+            for (int t = 0; t < 4; ++t) high[group][r][t][lane] = partial[r][t];
+    }
+    __syncthreads();
+    if (tid >= 32) return;
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            float sum = GemvCompensatedReduce64(partial[r][t], high[group][r][t][lane], lane);
+            if (lane == 0) {
+                if (bias) sum += __bfloat162float(bias[col + r]);
+                output[col + r + size_t(t) * k] = __float2bfloat16_rn(sum);
+            }
+        }
+    }
+}
+
 // Different CTAs execute independent outputs; there is no cross-projection sum.
+template<int Rows>
 __global__ void FastllmGemvBF16FP8PairKernel(const __nv_bfloat16 *input,
         const uint8_t *w0, const uint8_t *w1, const float *s0, const float *s1,
         __nv_bfloat16 *out0, __nv_bfloat16 *out1, int inner, int n0, int n1,
         int bm0, int bk0, int bm1, int bk1) {
     const int blocks0 = (n0 + 1) / 2;
     const bool first = blockIdx.x < blocks0;
-    FastllmGemvBF16FP8E4M3RegisterRowsBody<2, 1, true>(input, first ? w0 : w1,
+    FastllmGemvBF16FP8E4M3RegisterRowsBody<2, Rows, true, float, Rows == 1 ? 4 : 8, Rows != 1>(
+        input, first ? w0 : w1,
         first ? out0 : out1, nullptr, first ? s0 : s1, inner, first ? n0 : n1,
         first ? bm0 : bm1, first ? bk0 : bk1, first ? blockIdx.x : blockIdx.x - blocks0);
 }
@@ -3102,6 +3170,122 @@ static bool CanVectorizeBf16Fp8Rows(const __nv_bfloat16 *input, const uint8_t *w
     return m % 4 == 0 && blockM % 4 == 0 &&
         reinterpret_cast<uintptr_t>(input) % alignof(uint2) == 0 &&
         reinterpret_cast<uintptr_t>(weight) % alignof(uint32_t) == 0;
+}
+
+// SM120 128-bit .cs prefetched BF16xFP8 GEMV for B=1, 2, 4 on wide K>=6656 projections.
+__device__ __forceinline__ uint4 GemvLdCsU4(const void *p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+#else
+    return *reinterpret_cast<const uint4 *>(p);
+#endif
+}
+
+template<int B, int ROWS>
+__global__ __launch_bounds__(128, 4)
+void FastllmGemvBF16FP8Cs128Kernel(
+        const __nv_bfloat16 *__restrict__ x,
+        const uint8_t *__restrict__ w,
+        const float *__restrict__ scales,
+        __nv_bfloat16 *__restrict__ out,
+        int K, int N) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200 && !defined(USE_ROCM)
+    const int baseRow = blockIdx.x * ROWS;
+    if (baseRow >= N) return;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int sg = lane >> 3;
+    const int sl = lane & 7;
+    const int numKBlocks = K >> 7;
+    constexpr int PASSES = ROWS / 4;
+
+    float sum[PASSES][B] = {};
+    uint4 wCur[PASSES];
+    float scCur[PASSES];
+    {
+        const int kOff0 = warp * 128 + sl * 16;
+#pragma unroll
+        for (int p = 0; p < PASSES; ++p) {
+            int r = baseRow + p * 4 + sg;
+            wCur[p] = GemvLdCsU4(w + size_t(r) * K + kOff0);
+            scCur[p] = __ldg(scales + size_t(r >> 7) * numKBlocks + warp);
+        }
+    }
+#pragma unroll 1
+    for (int kb = warp; kb < numKBlocks; kb += 4) {
+        const int nextKb = kb + 4;
+        uint4 wNext[PASSES];
+        float scNext[PASSES];
+        if (nextKb < numKBlocks) {
+            const int kOffN = nextKb * 128 + sl * 16;
+#pragma unroll
+            for (int p = 0; p < PASSES; ++p) {
+                int r = baseRow + p * 4 + sg;
+                wNext[p] = GemvLdCsU4(w + size_t(r) * K + kOffN);
+                scNext[p] = __ldg(scales + size_t(r >> 7) * numKBlocks + nextKb);
+            }
+        }
+        const int kOff = kb * 128 + sl * 16;
+        float2 a[B][8];
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+            const uint4 x0 = *reinterpret_cast<const uint4 *>(x + size_t(b) * K + kOff);
+            const uint4 x1 = *reinterpret_cast<const uint4 *>(x + size_t(b) * K + kOff + 8);
+            a[b][0] = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&x0.x));
+            a[b][1] = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&x0.y));
+            a[b][2] = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&x0.z));
+            a[b][3] = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&x0.w));
+            a[b][4] = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&x1.x));
+            a[b][5] = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&x1.y));
+            a[b][6] = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&x1.z));
+            a[b][7] = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&x1.w));
+        }
+#pragma unroll
+        for (int p = 0; p < PASSES; ++p) {
+            float2 g0 = GemvDecodeFp8Pair(__byte_perm(wCur[p].x, 0, 0x4140));
+            float2 g1 = GemvDecodeFp8Pair(__byte_perm(wCur[p].x, 0, 0x4342));
+            float2 g2 = GemvDecodeFp8Pair(__byte_perm(wCur[p].y, 0, 0x4140));
+            float2 g3 = GemvDecodeFp8Pair(__byte_perm(wCur[p].y, 0, 0x4342));
+            float2 g4 = GemvDecodeFp8Pair(__byte_perm(wCur[p].z, 0, 0x4140));
+            float2 g5 = GemvDecodeFp8Pair(__byte_perm(wCur[p].z, 0, 0x4342));
+            float2 g6 = GemvDecodeFp8Pair(__byte_perm(wCur[p].w, 0, 0x4140));
+            float2 g7 = GemvDecodeFp8Pair(__byte_perm(wCur[p].w, 0, 0x4342));
+#pragma unroll
+            for (int b = 0; b < B; ++b) {
+                float d = a[b][0].x*g0.x + a[b][0].y*g0.y + a[b][1].x*g1.x + a[b][1].y*g1.y +
+                          a[b][2].x*g2.x + a[b][2].y*g2.y + a[b][3].x*g3.x + a[b][3].y*g3.y +
+                          a[b][4].x*g4.x + a[b][4].y*g4.y + a[b][5].x*g5.x + a[b][5].y*g5.y +
+                          a[b][6].x*g6.x + a[b][6].y*g6.y + a[b][7].x*g7.x + a[b][7].y*g7.y;
+                sum[p][b] = fmaf(d, scCur[p], sum[p][b]);
+            }
+            wCur[p] = wNext[p];
+            scCur[p] = scNext[p];
+        }
+    }
+    __shared__ float sm[4][ROWS][B];
+#pragma unroll
+    for (int p = 0; p < PASSES; ++p) {
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+            float v = sum[p][b];
+            v += __shfl_down_sync(0xffffffffu, v, 4);
+            v += __shfl_down_sync(0xffffffffu, v, 2);
+            v += __shfl_down_sync(0xffffffffu, v, 1);
+            if (sl == 0) sm[warp][p * 4 + sg][b] = v;
+        }
+    }
+    __syncthreads();
+    for (int idx = threadIdx.x; idx < ROWS * B; idx += 128) {
+        int r = idx / B, b = idx % B;
+        float v = sm[0][r][b] + sm[1][r][b] + sm[2][r][b] + sm[3][r][b];
+        out[size_t(b) * N + baseRow + r] = __float2bfloat16_rn(v);
+    }
+#else
+    (void)x; (void)w; (void)scales; (void)out; (void)K; (void)N;
+#endif
 }
 
 template <int PART>
@@ -3116,7 +3300,34 @@ static void LaunchFastllmGemmBF16FP8E4M3SmallBatch(
         blockK > 0 && (blockK & (blockK - 1)) == 0 &&
         CanVectorizeBf16Fp8Rows(input, weight, m, blockM);
     if (alignedPowerOfTwoBlocks) {
+        const bool sm120CsReady = !bias && blockM == 128 && blockK == 128 &&
+            (m % 512) == 0 && (k % 8) == 0 && FastllmCudaRuntimeArch() == 120 &&
+            (reinterpret_cast<uintptr_t>(input) & 15) == 0 &&
+            (reinterpret_cast<uintptr_t>(weight) & 15) == 0;
+        if constexpr (PART == 1) {
+            if (sm120CsReady && ((k == 6656 && (m == 19968 || m == 9984)) ||
+                                 (m == 6656 && (k == 8704 || k == 4352)))) {
+                FastllmGemvBF16FP8Cs128Kernel<1, 4><<<k / 4, 128>>>(input, weight, scales, output, m, k);
+                return;
+            }
+        }
         if constexpr (PART == 4) {
+            if (sm120CsReady && k == 6656 && (m == 19968 || m == 9984)) {
+                FastllmGemvBF16FP8Cs128Kernel<4, 8><<<k / 8, 128>>>(input, weight, scales, output, m, k);
+                return;
+            }
+            if (sm120CsReady && m == 6656 && (k == 8704 || k == 4352)) {
+                FastllmGemvBF16FP8Cs128Kernel<4, 4><<<k / 4, 128>>>(input, weight, scales, output, m, k);
+                return;
+            }
+            // Muse attention output, merged QKV+Gate, and MLP down projections.
+            if (((k == 6656 && (m == 4096 || m == 19968 || m == 2048 || m == 9984)) ||
+                 (m == 6656 && (k == 8704 || k == 4352))) &&
+                blockM == 128 && blockK == 128 && FastllmCudaRuntimeArch() == 120) {
+                FastllmGemvBF16FP8FourTokenKernel<false><<<k / 8, 128>>>(
+                    input, m, k, weight, scales, output, bias);
+                return;
+            }
             // Overlap consecutive loads on the SM120 block-128 projections
             // without changing any dot product or compensated reduction.
             if (fastllm::ernie55::ScopedDispatch::Active() && FastllmCudaRuntimeArch() == 120) {
@@ -3128,6 +3339,19 @@ static void LaunchFastllmGemmBF16FP8E4M3SmallBatch(
                     FastllmGemvBF16FP8E4M3KernelRegisterRows<2, PART, true, float, 1, true>
                         <<<(k + 1) / 2, 128>>>(input, weight, output, bias, scales, m, k, blockM, blockK);
                 }
+                return;
+            }
+        }
+        if constexpr (PART == 2) {
+            if (sm120CsReady && ((k == 6656 && (m == 19968 || m == 9984 || m == 4096 || m == 2048)) ||
+                                 (m == 6656 && (k == 8704 || k == 4352)))) {
+                FastllmGemvBF16FP8Cs128Kernel<2, 4><<<k / 4, 128>>>(input, weight, scales, output, m, k);
+                return;
+            }
+            if (m == 6656 && (k == 8704 || k == 4352) &&
+                blockM == 128 && blockK == 128 && FastllmCudaRuntimeArch() == 120) {
+                FastllmGemvBF16FP8E4M3KernelRegisterRows<2, 2, true, float, 8, true>
+                    <<<k / 2, 128>>>(input, weight, output, bias, scales, m, k, blockM, blockK);
                 return;
             }
         }
@@ -3378,9 +3602,11 @@ extern "C" bool FastllmCudaBFloat16FP8LinearPair(const fastllm::Data &input,
         return a && b && (x <= y ? y - x < na : x - y < nb);
     };
     if (!local(input) || input.dataType != DataType::BFLOAT16 || input.dims.empty() ||
-        input.dims.back() <= 0 || input.Count(0) != (uint64_t)input.dims.back() ||
+        input.dims.back() <= 0 ||
         input.dims.back() % 4 || reinterpret_cast<uintptr_t>(input.cudaData) % alignof(uint2)) return false;
     const int inner = input.dims.back();
+    const auto rows = input.Count(0) / inner;
+    if (rows != 1 && !((rows == 2 || rows == 4) && inner == 6656 && FastllmCudaRuntimeArch() == 120)) return false;
     for (const Data *w : {&w0, &w1}) {
         if (!local(*w) || w->dataType != DataType::FP8_E4M3 || w->IsRepacked ||
             w->dims.size() != 2 || w->dims[0] <= 0 || w->dims[0] >= INT_MAX / 2 ||
@@ -3405,11 +3631,23 @@ extern "C" bool FastllmCudaBFloat16FP8LinearPair(const fastllm::Data &input,
     Data bias;
     FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(w0, bias, w0.dims[0]);
     FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(w1, bias, w1.dims[0]);
-    FastllmGemvBF16FP8PairKernel<<<(w0.dims[0] + 1) / 2 + (w1.dims[0] + 1) / 2, 128>>>(
-        (const __nv_bfloat16 *)input.cudaData, (const uint8_t *)w0.cudaData, (const uint8_t *)w1.cudaData,
-        (const float *)w0.extraCudaData[0], (const float *)w1.extraCudaData[0],
-        (__nv_bfloat16 *)out0.cudaData, (__nv_bfloat16 *)out1.cudaData,
-        inner, w0.dims[0], w1.dims[0], w0.blockM, w0.blockK, w1.blockM, w1.blockK);
+    auto launch = [&](auto count) {
+        constexpr int n = decltype(count)::value;
+        FastllmGemvBF16FP8PairKernel<n><<<(w0.dims[0] + 1) / 2 + (w1.dims[0] + 1) / 2, 128>>>(
+            (const __nv_bfloat16 *)input.cudaData, (const uint8_t *)w0.cudaData, (const uint8_t *)w1.cudaData,
+            (const float *)w0.extraCudaData[0], (const float *)w1.extraCudaData[0],
+            (__nv_bfloat16 *)out0.cudaData, (__nv_bfloat16 *)out1.cudaData,
+            inner, w0.dims[0], w1.dims[0], w0.blockM, w0.blockK, w1.blockM, w1.blockK);
+    };
+    if (rows == 4 && w0.blockM == 128 && w1.blockM == 128 && w0.blockK == 128 && w1.blockK == 128 &&
+        w0.dims[0] % 8 == 0 && w1.dims[0] % 8 == 0) {
+        FastllmGemvBF16FP8FourTokenKernel<true><<<(w0.dims[0] + w1.dims[0]) / 8, 128>>>(
+            (const __nv_bfloat16 *)input.cudaData, inner, w0.dims[0], (const uint8_t *)w0.cudaData,
+            (const float *)w0.extraCudaData[0], (__nv_bfloat16 *)out0.cudaData, nullptr,
+            w1.dims[0], (const uint8_t *)w1.cudaData, (const float *)w1.extraCudaData[0], (__nv_bfloat16 *)out1.cudaData);
+    } else if (rows == 1) launch(std::integral_constant<int, 1>{});
+    else if (rows == 2) launch(std::integral_constant<int, 2>{});
+    else launch(std::integral_constant<int, 4>{});
     return true;
 }
 

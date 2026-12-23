@@ -4,6 +4,7 @@
 #include "utils.h"
 #include "devices/cuda/fastllm-cuda.cuh"
 #include "devices/cuda/fastllm-v41-decode.cuh"
+#include "devices/cuda/fastllm-cuda-linear-output.h"
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstring>

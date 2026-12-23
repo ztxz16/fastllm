@@ -1,5 +1,6 @@
 #include "fastllm-cuda.cuh"
 #include "fastllm.h"
+#include "devices/cuda/fastllm-cuda-linear-output.h"
 #include "../low_latency/data_layout.h"
 #include "devices/cuda/qwen4-fusion-backend.h"
 #include "devices/cuda/fastllm-fp8-fused.h"
@@ -360,10 +361,11 @@ __global__ void FastllmCutlassQuantInputFp8Kernel(
     }
 }
 
-template <typename T, int WARPS_PER_BLOCK>
+template <typename T, int WARPS_PER_BLOCK, bool SigmoidGate = false>
 __global__ void __launch_bounds__(256) FastllmCutlassQuantInputFp8PackedWarpKernel(
     const T *__restrict__ input, cutlass::float_e4m3_t *__restrict__ quant,
-    float *__restrict__ scales, int rows, int cols, int scaleCols) {
+    float *__restrict__ scales, int rows, int cols, int scaleCols,
+    const T *__restrict__ gate = nullptr, int gateStride = 0, int gateOffset = 0) {
     int warpId = threadIdx.x >> 5;
     int laneId = threadIdx.x & 31;
     int task = blockIdx.x * WARPS_PER_BLOCK + warpId;
@@ -379,6 +381,19 @@ __global__ void __launch_bounds__(256) FastllmCutlassQuantInputFp8PackedWarpKern
 
     float values[4];
     FastllmCutlassLoad4AsFloat(input + blockOffset + laneId * 4, values);
+    if constexpr (SigmoidGate) {
+        // Preserve both BF16 roundings in FastllmSigmoidMulToKernel.
+        float g[4];
+        size_t gOff = (gateStride > 0)
+            ? ((size_t)row * gateStride + gateOffset + base + laneId * 4)
+            : (blockOffset + laneId * 4);
+        FastllmCutlassLoad4AsFloat(gate + gOff, g);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float p = __bfloat162float(__float2bfloat16_rn(1.0f / (1.0f + expf(-g[i]))));
+            values[i] = __bfloat162float(__float2bfloat16_rn(values[i] * p));
+        }
+    }
 
     float maxAbs = fmaxf(fmaxf(fabsf(values[0]), fabsf(values[1])),
                          fmaxf(fabsf(values[2]), fabsf(values[3])));
@@ -945,6 +960,140 @@ __global__ void FastllmFp8Down8x2048(
 #endif
 }
 
+__device__ __forceinline__ uint4 FastllmFp8DecodeLdCsU4(const void *p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+#else
+    return *reinterpret_cast<const uint4 *>(p);
+#endif
+}
+
+// Generalized zero-SMEM prefetched SM120 FP8-TC m16n8k32 split-N decode kernel for B=8..16.
+// Saturates all 110 SMs (N/16 = 416..544 CTAs) with 0 register spills and 128-bit .cs weight loads.
+template<int BT, int WARPS>
+__global__ __launch_bounds__(WARPS * 32, 4)
+void FastllmFp8DecodeNoSmemPrefetchKernel(
+        const uint8_t *__restrict__ x,
+        const uint8_t *__restrict__ w,
+        const float *__restrict__ sx,
+        const float *__restrict__ sw,
+        __nv_bfloat16 *__restrict__ out,
+        int B, int K, int N) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    const int col = blockIdx.x * 16;
+    if (col >= N) return;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = lane >> 2;
+    const int quad = lane & 3;
+    const int groups = K >> 7;
+    const uint8_t *w0 = w + size_t(col + row) * K;
+    const uint8_t *w1 = w + size_t(col + row + 8) * K;
+    const float *swRow = sw + size_t(col >> 7) * groups;
+
+    int tok[BT];
+#pragma unroll
+    for (int bt = 0; bt < BT; ++bt) tok[bt] = min(bt * 8 + row, B - 1);
+
+    float4 sum[BT];
+#pragma unroll
+    for (int bt = 0; bt < BT; ++bt) sum[bt] = {0.f, 0.f, 0.f, 0.f};
+
+    uint4 lw0a, lw1a, lw0b, lw1b;
+    if (warp < groups) {
+        int k0 = warp * 128 + quad * 16;
+        lw0a = FastllmFp8DecodeLdCsU4(w0 + k0);      lw1a = FastllmFp8DecodeLdCsU4(w1 + k0);
+        lw0b = FastllmFp8DecodeLdCsU4(w0 + k0 + 64); lw1b = FastllmFp8DecodeLdCsU4(w1 + k0 + 64);
+    }
+
+#pragma unroll 1
+    for (int g = warp; g < groups; g += WARPS) {
+        const float wScale = __ldg(swRow + g);
+        const int nextG = g + WARPS;
+        uint4 nw0a, nw1a, nw0b, nw1b;
+        if (nextG < groups) {
+            int kN = nextG * 128 + quad * 16;
+            nw0a = FastllmFp8DecodeLdCsU4(w0 + kN);      nw1a = FastllmFp8DecodeLdCsU4(w1 + kN);
+            nw0b = FastllmFp8DecodeLdCsU4(w0 + kN + 64); nw1b = FastllmFp8DecodeLdCsU4(w1 + kN + 64);
+        }
+        int k0 = g * 128 + quad * 16;
+#pragma unroll
+        for (int bt = 0; bt < BT; ++bt) {
+            float4 d = {0.f, 0.f, 0.f, 0.f};
+            uint4 lxa = *reinterpret_cast<const uint4 *>(x + size_t(tok[bt]) * K + k0);
+            uint4 lxb = *reinterpret_cast<const uint4 *>(x + size_t(tok[bt]) * K + k0 + 64);
+            asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                : "+f"(d.x), "+f"(d.y), "+f"(d.z), "+f"(d.w)
+                : "r"(lw0a.x), "r"(lw1a.x), "r"(lw0a.y), "r"(lw1a.y), "r"(lxa.x), "r"(lxa.y));
+            asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                : "+f"(d.x), "+f"(d.y), "+f"(d.z), "+f"(d.w)
+                : "r"(lw0a.z), "r"(lw1a.z), "r"(lw0a.w), "r"(lw1a.w), "r"(lxa.z), "r"(lxa.w));
+            asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                : "+f"(d.x), "+f"(d.y), "+f"(d.z), "+f"(d.w)
+                : "r"(lw0b.x), "r"(lw1b.x), "r"(lw0b.y), "r"(lw1b.y), "r"(lxb.x), "r"(lxb.y));
+            asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                : "+f"(d.x), "+f"(d.y), "+f"(d.z), "+f"(d.w)
+                : "r"(lw0b.z), "r"(lw1b.z), "r"(lw0b.w), "r"(lw1b.w), "r"(lxb.z), "r"(lxb.w));
+            int t0 = min(bt * 8 + quad * 2, B - 1);
+            int t1 = min(bt * 8 + quad * 2 + 1, B - 1);
+            float s0 = __ldg(sx + size_t(g) * B + t0) * wScale;
+            float s1 = __ldg(sx + size_t(g) * B + t1) * wScale;
+            sum[bt].x = fmaf(d.x, s0, sum[bt].x);
+            sum[bt].y = fmaf(d.y, s1, sum[bt].y);
+            sum[bt].z = fmaf(d.z, s0, sum[bt].z);
+            sum[bt].w = fmaf(d.w, s1, sum[bt].w);
+        }
+        lw0a = nw0a; lw1a = nw1a; lw0b = nw0b; lw1b = nw1b;
+    }
+    __shared__ float4 sm[BT][WARPS][32];
+#pragma unroll
+    for (int bt = 0; bt < BT; ++bt) sm[bt][warp][lane] = sum[bt];
+    __syncthreads();
+    if (warp < BT) {
+        int bt = warp;
+        float4 v = sm[bt][0][lane];
+#pragma unroll
+        for (int wIdx = 1; wIdx < WARPS; ++wIdx) {
+            float4 tmp = sm[bt][wIdx][lane];
+            v.x += tmp.x; v.y += tmp.y; v.z += tmp.z; v.w += tmp.w;
+        }
+        int t0 = bt * 8 + quad * 2;
+        if (t0 < B) {
+            out[size_t(t0) * N + col + row]     = __float2bfloat16_rn(v.x);
+            out[size_t(t0) * N + col + row + 8] = __float2bfloat16_rn(v.z);
+        }
+        if (t0 + 1 < B) {
+            out[size_t(t0 + 1) * N + col + row]     = __float2bfloat16_rn(v.y);
+            out[size_t(t0 + 1) * N + col + row + 8] = __float2bfloat16_rn(v.w);
+        }
+    }
+#endif
+}
+
+static bool TryFastllmFp8DecodeSplitN(
+        const void *quantInput, const void *weightTN,
+        const float *inputScales, const float *weightScales,
+        __nv_bfloat16 *outputData, int n, int m, int k, cudaStream_t stream) {
+    if (FastllmCudaRuntimeArch() != 120 || n < 8 || n > 16 || m < 2048 || k < 2048 ||
+        (m % 128) != 0 || (k % 16) != 0 ||
+        ((reinterpret_cast<uintptr_t>(quantInput) | reinterpret_cast<uintptr_t>(weightTN)) & 15) != 0) {
+        return false;
+    }
+    if (n <= 8) {
+        FastllmFp8DecodeNoSmemPrefetchKernel<1, 4><<<k / 16, 128, 0, stream>>>(
+            static_cast<const uint8_t *>(quantInput), static_cast<const uint8_t *>(weightTN),
+            inputScales, weightScales, outputData, n, m, k);
+    } else {
+        FastllmFp8DecodeNoSmemPrefetchKernel<2, 4><<<k / 16, 128, 0, stream>>>(
+            static_cast<const uint8_t *>(quantInput), static_cast<const uint8_t *>(weightTN),
+            inputScales, weightScales, outputData, n, m, k);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
 template <typename Gemm>
 static bool FastllmRunCutlassFp8Blockwise(
     cutlass::float_e4m3_t *input, cutlass::float_e4m3_t *weightTN,
@@ -1220,6 +1369,10 @@ static bool FastllmCudaCutlassLinearFP8E4M3Block128Impl(
                 reinterpret_cast<const uint8_t *>(cache->weightTN),
                 scratch->inputScales, cache->weightScales, static_cast<__nv_bfloat16 *>(outputData));
             ok = cudaGetLastError() == cudaSuccess;
+        } else if (!second && TryFastllmFp8DecodeSplitN(
+                scratch->input, cache->weightTN, scratch->inputScales, cache->weightScales,
+                static_cast<__nv_bfloat16 *>(outputData), n, m, k, stream)) {
+            ok = true;
         } else {
             ok = FastllmDispatchCutlassFp8Blockwise(
                 scratch->input, cache->weightTN, scratch->inputScales, cache->weightScales,
@@ -1321,15 +1474,59 @@ bool FastllmCudaCutlassLinearFP8E4M3Block128FromPreQuant(
             cache->weightTN, const_cast<float *>(inputScales), cache->weightScales,
             static_cast<cutlass::half_t *>(outputData), n, k, m, stream);
     } else {
-        ok = FastllmDispatchCutlassFp8Blockwise(
-            const_cast<cutlass::float_e4m3_t *>(static_cast<const cutlass::float_e4m3_t *>(quantInput)),
-            cache->weightTN, const_cast<float *>(inputScales), cache->weightScales,
-            static_cast<cutlass::bfloat16_t *>(outputData), n, k, m, stream);
+        if (TryFastllmFp8DecodeSplitN(
+                quantInput, cache->weightTN, inputScales, cache->weightScales,
+                static_cast<__nv_bfloat16 *>(outputData), n, m, k, stream)) {
+            ok = true;
+        } else {
+            ok = FastllmDispatchCutlassFp8Blockwise(
+                const_cast<cutlass::float_e4m3_t *>(static_cast<const cutlass::float_e4m3_t *>(quantInput)),
+                cache->weightTN, const_cast<float *>(inputScales), cache->weightScales,
+                static_cast<cutlass::bfloat16_t *>(outputData), n, k, m, stream);
+        }
     }
     FastllmCudaFinishOutput(output, outputData);
     return ok;
 #else
     (void)quantInput; (void)inputScales; (void)weight; (void)output; (void)n; (void)m; (void)k;
+    return false;
+#endif
+}
+
+bool FastllmCudaBFloat16FP8GatedProjection(const fastllm::Data &input, const fastllm::Data &gate,
+        fastllm::Data &weight, fastllm::Data &output, int gateStride, int gateOffset) {
+#if defined(FASTLLM_ENABLE_CUTLASS_FP8) && \
+    (defined(FASTLLM_CUTLASS_FP8_ENABLE_SM120) || defined(FASTLLM_CUTLASS_FP8_ENABLE_SM121))
+    using namespace fastllm_cuda_cutlass_fp8;
+    if (input.dataType != fastllm::BFLOAT16 || gate.dataType != input.dataType ||
+        output.dataType != input.dataType || !input.cudaData || !gate.cudaData || !output.cudaData ||
+        input.dims.empty() || input.dims.back() <= 0 ||
+        weight.dims.size() != 2 || weight.dims[1] != input.dims.back() ||
+        (reinterpret_cast<uintptr_t>(input.cudaData) | reinterpret_cast<uintptr_t>(gate.cudaData)) % 8)
+        return false;
+    const int m = input.dims.back(), k = weight.dims[0];
+    const auto rows = input.Count(0) / m;
+    if (gateStride > 0) {
+        if (gateOffset < 0 || gateOffset + m > gateStride || (gateOffset & 3) != 0 ||
+            (gateStride & 3) != 0 || gate.Count(0) != rows * gateStride) return false;
+    } else if (input.Count(0) != gate.Count(0)) {
+        return false;
+    }
+    if (rows < 8 || rows > INT_MAX || output.Count(0) != rows * k ||
+        !FastllmCudaCutlassCanLinearFP8E4M3Block128(weight, input.dataType, rows, m, k)) return false;
+    void *packed = nullptr;
+    float *scales = nullptr;
+    if (!FastllmCudaCutlassAcquireFp8InputScratch(rows, m, &packed, &scales)) return false;
+    constexpr int warps = 8;
+    const int groups = m / 128;
+    FastllmCutlassQuantInputFp8PackedWarpKernel<__nv_bfloat16, warps, true>
+        <<<(rows * groups + warps - 1) / warps, 32 * warps>>>(
+            static_cast<const __nv_bfloat16 *>(input.cudaData), static_cast<cutlass::float_e4m3_t *>(packed),
+            scales, rows, m, groups, static_cast<const __nv_bfloat16 *>(gate.cudaData), gateStride, gateOffset);
+    return cudaGetLastError() == cudaSuccess &&
+        FastllmCudaCutlassLinearFP8E4M3Block128FromPreQuant(packed, scales, weight, output, rows, m, k);
+#else
+    (void)gateStride; (void)gateOffset;
     return false;
 #endif
 }
