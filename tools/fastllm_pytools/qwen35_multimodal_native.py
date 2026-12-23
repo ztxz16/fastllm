@@ -3,6 +3,7 @@ import inspect
 import json
 import math
 import os
+import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -546,6 +547,12 @@ def _compute_video_grid(
     return grid_thw, token_count
 
 
+def _is_qwen4(config):
+    return bool(config) and (config.get("model_type") in ("qwen4_moe", "qwen4_exp") or
+                             config.get("gguf_architecture") == "qwen4exp" or
+                             "Qwen4MoeForConditionalGeneration" in (config.get("architectures") or ()))
+
+
 def build_qwen35_prompt(
     tokenizer,
     conversation: Sequence[Dict[str, Any]],
@@ -559,8 +566,30 @@ def build_qwen35_prompt(
     tools: Optional[Sequence[Dict[str, Any]]] = None,
     tool_choice: Optional[Any] = None,
     chat_template_kwargs: Optional[Dict[str, Any]] = None,
+    literal_pads: Optional[Dict[str, List[int]]] = None,
 ) -> str:
     sanitized = sanitize_qwen35_conversation(conversation)
+    pads = {kind: _get_special_token(tokenizer, kind + "_token", "<|" + kind + "_pad|>",
+                                     tokenizer_config=tokenizer_config) for kind in ("image", "video")}
+    # Source files, tool outputs and even template examples can quote a
+    # complete vision wrapper. Protect literal pads before applying Jinja.
+    markers = {}
+    if literal_pads is not None:
+        def protect(item):
+            if isinstance(item, str):
+                for kind, pad in pads.items():
+                    if pad in item:
+                        if kind not in markers:
+                            markers[kind] = "__ftllm_" + os.urandom(16).hex() + "__"
+                        item = item.replace(pad, markers[kind])
+            elif isinstance(item, dict):
+                return {key: protect(value) for key, value in item.items()}
+            elif isinstance(item, (list, tuple)):
+                return [protect(value) for value in item]
+            return item
+        sanitized = protect(sanitized)
+        tools = protect(tools)
+        chat_template_kwargs = protect(chat_template_kwargs)
     if tokenizer is not None and hasattr(tokenizer, "apply_chat_template"):
         prompt = apply_chat_template_with_optional_thinking(
             tokenizer,
@@ -582,46 +611,38 @@ def build_qwen35_prompt(
         )
 
     if image_grid_thw is not None:
-        image_index = 0
-        image_token = _get_special_token(
-            tokenizer, "image_token", "<|image_pad|>", tokenizer_config=tokenizer_config
+        parts = prompt.split(pads["image"])
+        if len(parts) != len(image_grid_thw) + 1:
+            raise ValueError("Image placeholders do not match the attached images.")
+        prompt = parts[0] + "".join(
+            pads["image"] * int(np.prod(grid) // merge_size**2) + text
+            for grid, text in zip(image_grid_thw, parts[1:])
         )
-        while image_token in prompt:
-            num_image_tokens = int(np.prod(image_grid_thw[image_index]) // (merge_size**2))
-            prompt = prompt.replace(image_token, "<|placeholder|>" * num_image_tokens, 1)
-            image_index += 1
-        prompt = prompt.replace("<|placeholder|>", image_token)
 
     if video_grid_thw is not None:
-        video_index = 0
-        video_token = _get_special_token(
-            tokenizer, "video_token", "<|video_pad|>", tokenizer_config=tokenizer_config
-        )
-        vision_start_token = _get_special_token(
-            tokenizer, "vision_start_token", "<|vision_start|>", tokenizer_config=tokenizer_config
-        )
-        vision_end_token = _get_special_token(
-            tokenizer, "vision_end_token", "<|vision_end|>", tokenizer_config=tokenizer_config
-        )
-        video_wrapper = f"{vision_start_token}{video_token}{vision_end_token}"
-        while video_token in prompt:
-            grid_thw = video_grid_thw[video_index]
-            frame_seqlen = int((grid_thw[1] // merge_size) * (grid_thw[2] // merge_size))
-            current_timestamps = video_timestamps[video_index]
-            video_placeholder = ""
-            for frame_idx in range(int(grid_thw[0])):
-                video_placeholder += f"<{current_timestamps[frame_idx]:.1f} seconds>"
-                video_placeholder += (
-                    vision_start_token
-                    + "<|placeholder|>" * frame_seqlen
-                    + vision_end_token
-                )
-            if video_wrapper in prompt:
-                prompt = prompt.replace(video_wrapper, video_placeholder, 1)
-            else:
-                prompt = prompt.replace(video_token, video_placeholder, 1)
-            video_index += 1
-        prompt = prompt.replace("<|placeholder|>", video_token)
+        video_token = pads["video"]
+        vision_start = _get_special_token(tokenizer, "vision_start_token", "<|vision_start|>", tokenizer_config)
+        vision_end = _get_special_token(tokenizer, "vision_end_token", "<|vision_end|>", tokenizer_config)
+        wrapper = vision_start + video_token + vision_end
+        parts = re.split(re.escape(wrapper) + "|" + re.escape(video_token), prompt)
+        if len(parts) != len(video_grid_thw) + 1:
+            raise ValueError("Video placeholders do not match the attached videos.")
+        output = [parts[0]]
+        for index, grid in enumerate(video_grid_thw):
+            rows = int((grid[1] // merge_size) * (grid[2] // merge_size))
+            frame = vision_start + video_token * rows + vision_end
+            for t in range(int(grid[0])):
+                output.append(f"<{video_timestamps[index][t]:.1f} seconds>" + frame)
+            output.append(parts[index + 1])
+        prompt = "".join(output)
+
+    # Restore the exact original text so tokenization matches the preceding
+    # text-only turn. Record which occurrences are text, not visual features.
+    for kind, marker in markers.items():
+        pad = pads[kind]
+        matches = re.finditer(re.escape(marker) + "|" + re.escape(pad), prompt)
+        literal_pads[kind] = [i for i, match in enumerate(matches) if match.group() == marker]
+        prompt = prompt.replace(marker, pad)
 
     return prompt
 
@@ -716,7 +737,9 @@ def prepare_qwen35_multimodal_inputs(
     raw_images, image_grid_thw, num_image_tokens = _prepare_images(images, config)
     raw_videos, video_grid_thw, num_video_tokens, video_timestamps = _prepare_videos(videos, config)
 
+    literal_pads = {} if _is_qwen4(model_config) else None
     prompt = build_qwen35_prompt(
+        literal_pads=literal_pads,
         tokenizer=tokenizer,
         conversation=conversation,
         image_grid_thw=image_grid_thw,
@@ -737,9 +760,21 @@ def prepare_qwen35_multimodal_inputs(
     else:
         raise ValueError("Qwen3.5 multimodal preprocessing requires tokenizer.encode or encode_fn.")
 
+    literals = []
+    if literal_pads:
+        ids = np.asarray(input_ids)
+        for kind, ordinals in literal_pads.items():
+            pad_id = _get_special_token_id(tokenizer, kind + "_token_id", kind + "_token",
+                                           "<|" + kind + "_pad|>", model_config, tokenizer_config)
+            matches = np.flatnonzero(ids == pad_id)
+            expected = sum(num_image_tokens if kind == "image" else num_video_tokens)
+            if matches.size != expected + len(ordinals):
+                raise ValueError(f"Cannot identify literal {kind} tokens in the encoded prompt.")
+            literals.extend(matches[ordinals].tolist())
     return {
         "prompt": prompt,
         "input_ids": input_ids,
+        "media_literal_positions": sorted(literals),
         "image_arrays": raw_images,
         "image_grid_thw": image_grid_thw,
         "video_arrays": raw_videos,
@@ -813,7 +848,15 @@ def build_qwen35_multimodal_payload(
     offset = _append_payload_tensor(arrays, descriptors, "image_grid_thw", native_inputs.get("image_grid_thw"), np.int32, offset)
     offset = _append_payload_tensor(arrays, descriptors, "video_grid_thw", native_inputs.get("video_grid_thw"), np.int32, offset)
 
-    cache_enabled = os.environ.get("FASTLLM_IMAGE_EMBEDDING_CACHE_BYTES", "").strip() != "0"
+    literals = native_inputs.get("media_literal_positions")
+    if literals:
+        offset = _append_payload_tensor(arrays, descriptors, "media_literal_positions",
+                                        np.asarray(literals, dtype=np.int32)[:, None], np.int32, offset)
+
+    # Visual features and recurrent prefix snapshots have separate budgets.
+    cache_enabled = (os.environ.get("FASTLLM_IMAGE_EMBEDDING_CACHE_BYTES", "").strip() != "0" or
+                     (_is_qwen4(model_config) and
+                      os.environ.get("FASTLLM_PREFIX_CACHE", "").lower() not in ("0", "off", "false")))
     for kind in ("image", "video"):
         keys = []
         for index, frames in enumerate(native_inputs.get(f"{kind}_arrays", [])):

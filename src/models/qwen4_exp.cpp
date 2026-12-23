@@ -10506,11 +10506,41 @@ namespace fastllm {
         auto modalityTypes = multimodalInput.find("mm_token_type_ids");
         auto mropePositions = multimodalInput.find("mrope_position_ids");
         if (hasRawMedia) {
+            // Only the position builder and the cached feature count should
+            // ignore literal pad IDs. Keep the actual text embeddings and
+            // prefix tokens byte-for-byte identical to a text-only request.
+            Data originalIds;
+            const auto literals = multimodalInput.find("media_literal_positions");
+            int cachedImages = 0, cachedVideo = 0;
+            if (restored || literals != multimodalInput.end()) {
+                Data suffix(inputIds);
+                suffix.ToDevice(CPU);
+                ToDataTypeForceCPU(suffix, FLOAT32);
+                std::vector<float> ids;
+                if (restored) ids.assign(requestState->processedTokens.begin(), requestState->processedTokens.end());
+                const auto *values = (const float *)suffix.cpuData;
+                ids.insert(ids.end(), values, values + suffix.Count(0));
+                if (literals != multimodalInput.end()) {
+                    const Data *positions = literals->second.size() == 1 ? literals->second.front() : nullptr;
+                    if (!positions || positions->dataType != INT32 || positions->dataDevice != CPU ||
+                        !positions->cpuData || positions->dims.size() != 2 || positions->dims[1] != 1)
+                        throw std::invalid_argument("Invalid Qwen4 literal media positions.");
+                    const auto *rows = reinterpret_cast<const int *>(positions->cpuData);
+                    for (int i = 0; i < positions->dims[0]; ++i) {
+                        if ((size_t)rows[i] >= ids.size() ||
+                            (ids[rows[i]] != imageTokenId && ids[rows[i]] != videoTokenId))
+                            throw std::invalid_argument("Qwen4 literal media position does not match prompt.");
+                        ids[rows[i]] = 0;
+                    }
+                }
+                cachedImages = std::count(ids.begin(), ids.begin() + restored, imageTokenId);
+                cachedVideo = std::count(ids.begin(), ids.begin() + restored, videoTokenId);
+                originalIds.CopyFrom(Data(FLOAT32, {1, (int)ids.size()}, ids));
+            }
             std::vector<std::vector<int>> imageGrids, videoGrids;
             auto encode = [&](auto frames, auto grid, bool video, Data &features, std::vector<std::vector<int>> &grids) {
                 if (frames == multimodalInput.end()) return;
-                const int cachedRows = restored ? std::count(requestState->processedTokens.begin(),
-                    requestState->processedTokens.end(), video ? videoTokenId : imageTokenId) : 0;
+                const int cachedRows = video ? cachedVideo : cachedImages;
                 const auto keys = multimodalInput.find(video ? "video_cache_keys" : "image_cache_keys");
                 EncodeVisualItems(frames->second,
                     grid != multimodalInput.end() && !grid->second.empty() ? grid->second[0] : nullptr,
@@ -10521,17 +10551,7 @@ namespace fastllm {
             encode(videoFrames, videoGrid, true, videoFeatures, videoGrids);
 
             Data computedTypes, computedPositions, computedDelta;
-            Data originalIds;
-            if (restored) {
-                Data suffix(inputIds);
-                suffix.ToDevice(CPU);
-                ToDataTypeForceCPU(suffix, FLOAT32);
-                std::vector<float> ids(requestState->processedTokens.begin(), requestState->processedTokens.end());
-                const auto *values = (const float *)suffix.cpuData;
-                ids.insert(ids.end(), values, values + suffix.Count(0));
-                originalIds.CopyFrom(Data(FLOAT32, {1, (int)ids.size()}, ids));
-            }
-            BuildMultimodalPositionData(restored ? originalIds : inputIds, imageGrids, videoGrids,
+            BuildMultimodalPositionData(originalIds.dims.empty() ? inputIds : originalIds, imageGrids, videoGrids,
                 computedTypes, computedPositions, computedDelta);
             auto publish = [&](const char *name, Data &value, bool slice) {
                 auto &slot = mutableInputs[name];

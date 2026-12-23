@@ -92,6 +92,15 @@ class ImageEmbeddingCacheTest(unittest.TestCase):
         self.assertNotEqual(keys[0].tobytes(), keys[1].tobytes())
         self.assertEqual(keys[0].tobytes(), self.key(self.inputs))
 
+    def test_qwen4_prefix_identity_without_embedding_cache(self):
+        self.config["model_type"] = "qwen4_moe"
+        self.inputs["media_literal_positions"] = [2, 7]
+        with patch.dict(os.environ, {"FASTLLM_IMAGE_EMBEDDING_CACHE_BYTES": "0",
+                                     "FASTLLM_PREFIX_CACHE": "true"}):
+            tensors = self.payload(self.inputs)
+            self.assertIn("image_cache_keys", tensors)
+            np.testing.assert_array_equal(tensors["media_literal_positions"][0], [[2], [7]])
+
     def test_disabled_does_not_hash_or_send_keys(self):
         with patch.dict(os.environ, {"FASTLLM_IMAGE_EMBEDDING_CACHE_BYTES": "0"}), patch(
             "fastllm_pytools.qwen35_multimodal_native.hashlib.sha256",

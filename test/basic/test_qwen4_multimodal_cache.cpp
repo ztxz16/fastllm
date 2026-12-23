@@ -473,6 +473,23 @@ struct Qwen4PrefixCacheTestAccess {
             ctx.prefixImages[2].second[0] != 7) return false;
         ctx.SetImagePrefixKeys(10);
         if (!ctx.prefixImages.empty()) return false;
+        ctx.allTokens.insert(ctx.allTokens.begin(), {10, 20, 3});
+        int *quoted = add("media_literal_positions", 2, 1);
+        quoted[0] = 0;
+        quoted[1] = 1;
+        ctx.SetMediaPrefixKeys(10, 20);
+        if (ctx.prefixImages.size() != 3 || ctx.prefixImages[0].first != 4 ||
+            ctx.prefixImages[1].first != 10 || ctx.prefixImages[2].first != 13) return false;
+        // A quoted video pad immediately preceding a real one ends its own run.
+        ctx.allTokens[3] = 20;
+        quoted[1] = 3;
+        ctx.allTokens[1] = 1;
+        ctx.SetMediaPrefixKeys(10, 20);
+        if (ctx.prefixImages.size() != 3 || ctx.prefixImages[0].first != 4) return false;
+        quoted[1] = 0;
+        ctx.SetMediaPrefixKeys(10, 20);
+        if (!ctx.prefixImages.empty()) return false;
+        quoted[1] = 3;
         grid[0] = 3;
         ctx.SetMediaPrefixKeys(10, 20);
         return ctx.prefixImages.empty();

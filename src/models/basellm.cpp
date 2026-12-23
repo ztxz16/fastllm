@@ -617,6 +617,22 @@ namespace fastllm {
                 data->dims != std::vector<int>({rows, cols})) return nullptr;
             return reinterpret_cast<const int *>(data->cpuData);
         };
+        // Text (notably source code) may itself contain image/video pad IDs.
+        // The template renderer marks those occurrences without changing IDs.
+        const int *literals = nullptr;
+        int literalCount = 0;
+        auto meta = multimodalInput.find("media_literal_positions");
+        if (meta != multimodalInput.end()) {
+            if (meta->second.size() != 1 || !meta->second[0] || meta->second[0]->dims.size() != 2) return;
+            literalCount = meta->second[0]->dims[0];
+            literals = matrix("media_literal_positions", literalCount, 1);
+            if (!literals || literalCount <= 0) return;
+            for (int i = 0; i < literalCount; ++i) {
+                const int pos = literals[i];
+                if ((size_t)pos >= allTokens.size() || (i && pos <= literals[i - 1]) ||
+                    (allTokens[pos] != imageTokenId && allTokens[pos] != videoTokenId)) return;
+            }
+        }
         std::vector<PrefixImage> media;
         auto collect = [&](int token, bool video) {
             auto frames = multimodalInput.find(video ? "video_frames" : "image_frames");
@@ -631,9 +647,17 @@ namespace fastllm {
             if (!keys || (video && !grid)) return false;
             // Each temporal patch group has its own timestamp and placeholder run.
             // Bind the whole clip to the first run, before any of its KV can match.
-            int item = 0, remaining = 0;
+            int item = 0, remaining = 0, literal = 0;
+            bool inRun = false;
             for (int i = 0; i < (int)allTokens.size(); ++i) {
-                if (allTokens[i] != token || (i && allTokens[i - 1] == token)) continue;
+                const bool quoted = literal < literalCount && i == literals[literal];
+                if (quoted) ++literal;
+                if (quoted || allTokens[i] != token) {
+                    inRun = false;
+                    continue;
+                }
+                if (inRun) continue;
+                inRun = true;
                 if (remaining) { --remaining; continue; }
                 if (item >= count || (video && grid[3 * item] <= 0)) return false;
                 remaining = video ? grid[3 * item] - 1 : 0;

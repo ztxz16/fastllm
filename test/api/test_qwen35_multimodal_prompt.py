@@ -7,7 +7,7 @@ from unittest.mock import patch
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "tools")))
 
 from fastllm_pytools.qwen35_multimodal_native import (
-    build_qwen35_prompt, normalize_qwen35_conversation,
+    build_qwen35_prompt, normalize_qwen35_conversation, prepare_qwen35_multimodal_inputs,
 )
 
 
@@ -22,6 +22,31 @@ class FakeTokenizer:
 
 
 class Qwen35MultimodalPromptTest(unittest.TestCase):
+    def test_qwen4_literal_media_in_source(self):
+        import re
+        import numpy as np
+        source = "code <|vision_start|><|image_pad|><|vision_end|> <|video_pad|> <|placeholder|>"
+        messages = [{"role": "user", "content": [
+            {"type": "text", "text": source},
+            {"type": "image"}, {"type": "text", "text": "<|image_pad|>"},
+        ]}]
+        def encode(prompt):
+            return [10 if part == "<|image_pad|>" else 20 if part == "<|video_pad|>" else 1
+                    for part in re.findall(r"<[|](?:image|video)_pad[|]>|.", prompt)]
+        result = prepare_qwen35_multimodal_inputs(
+            tokenizer=None, model_dir="", model_config={"model_type": "qwen4_moe", "image_token_id": 10,
+                                                        "video_token_id": 20},
+            tokenizer_config={"extra_special_tokens": {}}, conversation=messages,
+            images=[np.zeros((96, 96, 3), dtype=np.uint8)], videos=[], encode_fn=encode,
+            add_generation_prompt=True, enable_thinking=False)
+        self.assertIn(source, result["prompt"])
+        self.assertEqual(messages[0]["content"][0]["text"], source)
+        literal = result["media_literal_positions"]
+        ids = result["input_ids"]
+        self.assertEqual([ids[i] for i in literal], [10, 20, 10])
+        self.assertEqual(ids.count(10) - 2, sum(result["num_image_tokens"]))
+        self.assertGreater(literal[2], max(i for i, token in enumerate(ids) if token == 10 and i != literal[2]))
+
     def test_multimodal_tool_history_survives_normalization_and_rendering(self):
         conversation = [
             {"role": "user", "content": [
