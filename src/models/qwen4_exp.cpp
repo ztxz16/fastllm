@@ -2059,7 +2059,7 @@ namespace fastllm {
                 restored = tp.ranks[rank]->RestorePrefixSnapshot(
                     cache, context->generationConfig, snapshot->ranks[rank],
                     kvMemConfig.enabled ? KVReservationTokens(*context, kvMemConfig.maxTokens) : 0,
-                    forceCopy);
+                    forceCopy, !context->prefixImages.empty());
 #ifdef USE_CUDA
                 // Rank workers run on different per-thread streams.
                 FastllmCudaSyncCurrentThreadStream();
@@ -9324,8 +9324,9 @@ namespace fastllm {
 
     bool Qwen4ExpModel::PrefixSnapshot::MatchesPrefix(
             const std::vector<int> &input, const std::vector<ResponseContext::PrefixImage> &images) const {
-        if (tokens.size() != (size_t)cachedLen || tokens.size() > input.size() ||
-            state.hasMultimodalInput != !images.empty()) return false;
+        if (tokens.size() != (size_t)cachedLen || tokens.size() > input.size()) return false;
+        // A later image cannot affect a causal text prefix. Compare only
+        // complete media covered by this checkpoint, including their offsets.
         const auto end = std::lower_bound(images.begin(), images.end(), cachedLen,
             [](const auto &image, int boundary) { return image.first < boundary; });
         return std::equal(images.begin(), end, state.prefixImages.begin(), state.prefixImages.end()) &&
@@ -9438,16 +9439,30 @@ namespace fastllm {
         return false;
     }
 
+    int Qwen4ExpModel::MediaPrefixBoundary(const RequestState &state) const {
+        if (state.prefixImages.empty()) return 0;
+        // A shared lane would require another host KV copy. Hybrid text
+        // also needs a host mirror absent from the direct media index.
+        if (kvMemConfig.enabled && (maxBatch != 1 || executionMode != ExecutionMode::Gpu ||
+                !SupportsDirectQsaIndex() || RecurrentPrefixMaxRecords(1) < kInplaceKvMemRecords ||
+                RecurrentPrefixMaxPerRequest() < kInplaceKvMemRecords)) return 0;
+        // Leave room for the template wrapper to change on image removal.
+        return std::max(0, state.prefixImages.front().first - std::max(2, GetPageLen()));
+    }
+
     bool Qwen4ExpModel::ShouldRecordPrefixSnapshot(
             const std::vector<std::pair<Data, Data>> &pastKeyValues,
             const RequestState &state, int &cachedLen, int promptLength, bool outputEnd) const {
         cachedLen = int(state.processedTokens.size());
-        if (cachedLen <= 0 || cachedLen < state.mediaEnd || (state.hasMultimodalInput && state.prefixImages.empty()) ||
+        if (cachedLen <= 0 || (state.hasMultimodalInput && state.prefixImages.empty()) ||
             (int)pastKeyValues.size() < block_cnt || !CanRecordPrefixSnapshot()) return false;
+        // Never publish a partial image or an intermediate video timestamp.
+        const bool beforeMedia = cachedLen < state.mediaEnd;
+        if (beforeMedia && cachedLen != MediaPrefixBoundary(state)) return false;
         const int delta = cachedLen - state.lastPrefixSnapshotLen;
         if (kvMemConfig.enabled) {
             if (!state.causalServingCache || !servingCache) return false;
-            if (!outputEnd && !Qwen4PromptEndpoint(cachedLen, promptLength)) {
+            if (!beforeMedia && !outputEnd && !Qwen4PromptEndpoint(cachedLen, promptLength)) {
                 // Extending the last message replaces its closing tokens. Use
                 // one existing chunk boundary at least a page before the end.
                 // Shared lanes would need another full host KV copy.
@@ -9459,7 +9474,7 @@ namespace fastllm {
             }
         }
         if (delta == 1 && cachedLen == promptLength && state.prefixPromptLength == promptLength) return false;
-        if (delta < RecurrentPrefixInterval(GetPageLen()) &&
+        if (!beforeMedia && delta < RecurrentPrefixInterval(GetPageLen()) &&
             !(delta > 0 && (outputEnd || Qwen4PromptEndpoint(cachedLen, promptLength))) &&
             !(state.hasMultimodalInput && !state.lastPrefixSnapshotLen)) return false;
 
@@ -9526,11 +9541,26 @@ namespace fastllm {
         };
         if (fits()) return true;
 
+        // An image edit rewinds farther than the latest prompt/answer pair.
+        // Prefer the closest matching pre-image state within the existing
+        // budget. Always let a new prompt supersede it under pressure.
+        const PrefixSnapshot *mediaBase = nullptr;
+        if (!next.state.prefixImages.empty() && maxRecords >= kInplaceKvMemRecords) {
+            const int first = next.state.prefixImages.front().first;
+            for (const auto &item : prefixSnapshots) {
+                if (item->cachedLen <= first && (!mediaBase || item->cachedLen > mediaBase->cachedLen) &&
+                    item->MatchesPrefix(next.tokens, next.state.prefixImages)) mediaBase = item.get();
+            }
+        }
         struct Victim { size_t index; Priority priority; bool unrelated; long long timestamp; };
         std::vector<Victim> victims;
         for (size_t i = 0; i < prefixSnapshots.size(); ++i) {
             const auto &item = prefixSnapshots[i];
             if (item.use_count() != 1) continue;
+            if (item.get() == mediaBase) {
+                if (update.promptEnd) victims.push_back({i, Priority::LatestPrompt, true, item->timestamp});
+                continue;
+            }
             // Rewind already discarded divergent positions. Retire the previous
             // turn on this same backing before evicting another lane's tail.
             bool sameLane = inplace;
@@ -9882,8 +9912,12 @@ namespace fastllm {
         saved.denseGraphWidth = state.denseGraphWidth;
         saved.hasMultimodalInput = state.hasMultimodalInput;
         saved.scalarMediaDecode = state.scalarMediaDecode;
-        saved.prefixImages = state.prefixImages;
-        saved.mediaEnd = state.mediaEnd;
+        // Keep the actual position layout but never bind a text boundary
+        // to pixels that have not entered attention yet.
+        if (cachedLen >= state.mediaEnd) {
+            saved.prefixImages = state.prefixImages;
+            saved.mediaEnd = state.mediaEnd;
+        }
         if (state.mtpState) {
             saved.mtpState = CloneMtpPrefixState(*state.mtpState, cachedLen);
             if (!saved.mtpState) return;
@@ -10030,7 +10064,8 @@ namespace fastllm {
         bool restored = false;
         try {
             restored = RestorePrefixSnapshot(context->pastKeyValues, context->generationConfig, snapshot,
-                kvMemConfig.enabled ? KVReservationTokens(*context, kvMemConfig.maxTokens) : 0);
+                kvMemConfig.enabled ? KVReservationTokens(*context, kvMemConfig.maxTokens) : 0,
+                false, !context->prefixImages.empty());
         } catch (...) {
             ReleaseKvMemPrefixLane(key, true);
             throw;
@@ -10045,11 +10080,11 @@ namespace fastllm {
             std::vector<std::pair<Data, Data>> &pastKeyValues,
             const GenerationConfig &generationConfig,
             const std::shared_ptr<PrefixSnapshot> &snapshot, int requestTokens,
-            bool copyBacking) {
+            bool copyBacking, bool hasMedia) {
 #ifdef USE_CUDA
         CudaPrefillReservationScope reservation(&prefillReservation);
 #endif
-        if (snapshot == nullptr ||
+        if (snapshot == nullptr || (!hasMedia && !snapshot->state.prefixImages.empty()) ||
             bool(snapshot->tiered) != kvMemConfig.enabled ||
             snapshot->cachedLen <= 0 ||
             (int)snapshot->layers.size() < this->block_cnt ||
@@ -10253,9 +10288,9 @@ namespace fastllm {
                 this->prefixRequestCounter = 1;
             }
         }
-        // A restored suffix may contain another image. Restore the native three-axis
-        // layout before appending any of its visual positions.
-        SetMediaDecodePositions(restored, false);
+        // Choose the destination layout once, including on every TP rank.
+        // A pre-image checkpoint can serve either text or another attachment.
+        SetPositionLayout(restored, hasMedia ? PositionLayout::Media : PositionLayout::Text);
         restored.lastPrefixSnapshotLen = snapshot->cachedLen;
         {
             std::lock_guard<std::mutex> guard(this->stateMutex);
@@ -10264,8 +10299,34 @@ namespace fastllm {
         }
         return true;
     }
-    void Qwen4ExpModel::SetMediaDecodePositions(RequestState &state, bool scalar) {
-        if (!state.hasMultimodalInput || state.scalarMediaDecode == scalar) return;
+
+    void Qwen4ExpModel::SetPositionLayout(RequestState &state, PositionLayout layout) {
+        const bool media = layout != PositionLayout::Text;
+        const bool threeAxes = layout == PositionLayout::Media;
+        const bool convertTail = state.UsesMediaPositions() != threeAxes;
+        if (!convertTail && state.hasMultimodalInput == media) return;
+
+        // Only a text prefix can cross the text/media boundary. Host QSA
+        // stores interleaved T/H/W throughout a media request, even after
+        // its device tail was compacted for decode.
+        if (state.hasMultimodalInput != media) {
+            for (auto &item : state.indexerPositions) {
+                auto &positions = item.second;
+                if (media) {
+                    const size_t rows = positions.size();
+                    positions.resize(rows * 3);
+                    for (size_t i = rows; i > 0; --i) {
+                        const float position = positions[i - 1];
+                        std::fill_n(positions.data() + 3 * (i - 1), 3, position);
+                    }
+                } else {
+                    for (size_t i = 0; i < positions.size() / 3; ++i) positions[i] = positions[3 * i];
+                    positions.resize(positions.size() / 3);
+                }
+            }
+        }
+        state.hasMultimodalInput = media;
+        state.scalarMediaDecode = layout == PositionLayout::CompactMedia;
         if (auto &mtp = state.mtpState) {
 #ifdef USE_CUDA
             if (mtp->targetCheckpoint.transfer) mtp->targetCheckpoint.transfer->Synchronize();
@@ -10274,15 +10335,16 @@ namespace fastllm {
             mtp->targetCheckpoint.request.indexerTailPositionTensors.clear();
             if (mtp->hasDeferredTargetHidden && !mtp->deferredPosition.empty()) {
                 const int pos = mtp->deferredPosition.back();
-                mtp->deferredPosition.assign(scalar ? 1 : 3, pos);
+                mtp->deferredPosition.assign(threeAxes ? 3 : 1, pos);
             }
-            SetMediaDecodePositions(mtp->attentionState, scalar);
+            SetPositionLayout(mtp->attentionState, layout);
         }
+        if (!convertTail) return;
         for (auto &item : state.indexerTailPositionTensors) {
             auto &tail = item.second;
             if (!tail || tail->dims.empty()) continue;
             const int rows = tail->dims.front();
-            const int oldAxes = scalar ? 3 : 1, newAxes = scalar ? 1 : 3;
+            const int oldAxes = threeAxes ? 1 : 3, newAxes = threeAxes ? 3 : 1;
             auto shape = [rows](int axes) {
                 return axes == 1 ? std::vector<int>{rows} : std::vector<int>{rows, axes};
             };
@@ -10308,7 +10370,6 @@ namespace fastllm {
             }
             tail = std::move(next);
         }
-        state.scalarMediaDecode = scalar;
     }
 
     bool Qwen4ExpModel::PrepareMediaDecode(ResponseContext &context, Data &position) {
@@ -10369,9 +10430,9 @@ namespace fastllm {
                     if (it == requests.end() || !canCompact(it->second)) return false;
                     states.push_back(&it->second);
                 }
-                tp.RunRanks([&](int r) { SetMediaDecodePositions(*states[r], true); });
+                tp.RunRanks([&](int r) { SetPositionLayout(*states[r], PositionLayout::CompactMedia); });
             } else if (!canCompact(state)) return false;
-            SetMediaDecodePositions(state, true);
+            SetPositionLayout(state, PositionLayout::CompactMedia);
         }
         *reinterpret_cast<float *>(position.cpuData) += *reinterpret_cast<const float *>(offset->cpuData);
         return true;
@@ -10523,8 +10584,12 @@ namespace fastllm {
         // TP transfers ownership of the embedding table to its ranks during loading.
         auto &embeddingOwner = threadTpState ? *threadTpState->ranks.front() : *this;
         Data &weight = embeddingOwner.weight[languagePrefix + "embed_tokens.weight"];
+        // A nearby restored checkpoint already covers this edit.
+        const int gap = CanRecordPrefixSnapshot() ? MediaPrefixBoundary(*requestState) - restored : 0;
+        const int mediaCut = gap >= std::max(2, GetPageLen()) ? gap : 0;
         for (int start = 0; start < length;) {
             int end = std::min(start + chunk, length);
+            if (start < mediaCut) end = std::min(end, mediaCut);
             // Never split a visual item to create the last-token boundary.
             if (PrefixCacheEnabled() && !requestState->prefixImages.empty() && end == length &&
                 end - start > 1 && restored + end - 1 >= requestState->mediaEnd) --end;

@@ -1094,7 +1094,8 @@ namespace fastllm {
             const std::map<int, int> &qsaLengths,
             RequestRuntimeCheckpoint &checkpoint,
             Qwen4RuntimeTensorCopies *pendingCopies = nullptr);
-        static void SetMediaDecodePositions(RequestState &state, bool scalar);
+        enum class PositionLayout { Text, Media, CompactMedia };
+        static void SetPositionLayout(RequestState &state, PositionLayout layout);
         bool PrepareMediaDecode(std::vector<std::pair<Data, Data>> &cache,
             const std::map<std::string, std::vector<Data *>> &media, Data &position);
         bool TruncateMultimodalHostQsa(RequestState &state, int layer, int length);
@@ -1284,6 +1285,7 @@ namespace fastllm {
         bool ClaimThreadTpPrefixLanes(const std::vector<const Data *> &keys,
                                       const std::shared_ptr<PrefixSnapshot> &snapshot, int lane, bool &copy);
         bool CanAdmitThreadTpPrefixLane(const Data *key);
+        int MediaPrefixBoundary(const RequestState &state) const;
         bool ShouldRecordPrefixSnapshot(
             const std::vector<std::pair<Data, Data>> &pastKeyValues,
             const RequestState &state, int &cachedLen, int promptLength = 0, bool outputEnd = false) const;
@@ -1309,7 +1311,7 @@ namespace fastllm {
             std::vector<std::pair<Data, Data>> &pastKeyValues,
             const GenerationConfig &generationConfig,
             const std::shared_ptr<PrefixSnapshot> &snapshot, int reservation = 0,
-            bool copyBacking = false);
+            bool copyBacking = false, bool hasMedia = false);
 
         void DumpTensorIfRequested(const std::string &name, const Data &data) const;
 

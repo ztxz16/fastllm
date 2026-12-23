@@ -491,7 +491,8 @@ struct Qwen4PrefixCacheTestAccess {
             owner->indexerTailPositionTensors[0] =
                 std::make_shared<Data>(FLOAT32, std::vector<int>{2, 3}, triples);
         for (bool scalar : {true, false}) {
-            Qwen4ExpModel::SetMediaDecodePositions(state, scalar);
+            using Layout = Qwen4ExpModel::PositionLayout;
+            Qwen4ExpModel::SetPositionLayout(state, scalar ? Layout::CompactMedia : Layout::Media);
             if (state.mtpState->deferredPosition != std::vector<int>(scalar ? 1 : 3, 9)) return false;
             for (auto *owner : {&state, &draft}) {
                 const Data &tail = *owner->indexerTailPositionTensors.at(0);
@@ -522,6 +523,49 @@ struct Qwen4PrefixCacheTestAccess {
         return state.indexerRawKeys[0] == std::vector<float>{1, 2, 3} &&
             state.indexerPositions[0] == std::vector<float>{1, 1, 1, 2, 4, 5, 2, 4, 6} &&
             state.indexerBlockKeys[0] == std::vector<float>{10};
+    }
+
+    static bool TestTextMediaBoundary(int length) {
+        Qwen4ExpModel model;
+        Configure(model);
+        ResponseContext ctx;
+        ctx.Init(1, FLOAT32, FLOAT32);
+        Fill(model, ctx, length, 1200);
+        auto &state = model.requestStates[&ctx.pastKeyValues[0].first];
+        const auto positions = state.indexerPositions[0];
+        using Layout = Qwen4ExpModel::PositionLayout;
+        Qwen4ExpModel::SetPositionLayout(state, Layout::Media);
+        if (state.indexerPositions[0].size() != 3 * positions.size()) return false;
+        for (int i = 0; i < 3 * length; ++i)
+            if (state.indexerPositions[0][i] != positions[i / 3]) return false;
+        const int start = length + std::max(2, GetPageLen());
+        state.prefixImages = {{start, {42}}};
+        state.mediaEnd = start + 16;
+        // An intermediate patch must not become a checkpoint.
+        state.prefixImages.front().first = length - 1;
+        model.MaybeRecordPrefixSnapshot(ctx.pastKeyValues, state, state.mediaEnd + 10);
+        if (!model.prefixSnapshots.empty()) return false;
+        state.prefixImages.front().first = start;
+        model.MaybeRecordPrefixSnapshot(ctx.pastKeyValues, state, state.mediaEnd + 10);
+        if (model.prefixSnapshots.size() != 1) return false;
+        const auto &snapshot = model.prefixSnapshots.front();
+        if (!snapshot->MatchesPrefix(ctx.allTokens, {}) ||
+            !snapshot->MatchesPrefix(ctx.allTokens, {{start, {17}}}) ||
+            snapshot->MatchesPrefix(ctx.allTokens, {{length - 1, {17}}})) return false;
+        ResponseContext image;
+        image.Init(1, FLOAT32, FLOAT32);
+        image.cacheLen = length;
+        image.prefixImages = {{start, {17}}};
+        if (!RestoreFirst(model, image)) return false;
+        const auto &reused = model.requestStates.at(&image.pastKeyValues[0].first);
+        if (!reused.UsesMediaPositions() || reused.indexerPositions.at(0).size() != 3 * positions.size())
+            return false;
+        ResponseContext text;
+        text.Init(1, FLOAT32, FLOAT32);
+        text.cacheLen = length;
+        if (!RestoreFirst(model, text)) return false;
+        const auto &restored = model.requestStates.at(&text.pastKeyValues[0].first);
+        return !restored.hasMultimodalInput && restored.indexerPositions.at(0) == positions;
     }
 
     static bool TestImageIdentity(int length) {
@@ -662,6 +706,7 @@ int main() {
     check(Qwen4PrefixCacheTestAccess::TestVideoPrefixKeys(), "incorrect mixed image/video prefix keys");
     check(Qwen4PrefixCacheTestAccess::TestMediaTextTail(), "text positions changed after compact/restore");
     check(Qwen4PrefixCacheTestAccess::TestDraftPositionRollback(), "draft rollback lost image coordinates");
+    check(Qwen4PrefixCacheTestAccess::TestTextMediaBoundary(length), "invalid text/media checkpoint");
     check(Qwen4PrefixCacheTestAccess::TestImageIdentity(length),
           "image digest, positions or boundary not enforced");
     check(Qwen4PrefixCacheTestAccess::TestServingSlotAdmission(),
