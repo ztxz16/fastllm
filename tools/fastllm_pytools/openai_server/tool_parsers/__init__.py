@@ -11,6 +11,7 @@ from .glm4_moe_tool_parser import Glm4MoeModelToolParser
 #from .granite_20b_fc_tool_parser import Granite20bFCToolParser
 #from .granite_tool_parser import GraniteToolParser
 from .inkling_tool_parser import InklingToolParser
+from .muse_glimmer_tool_parser import MuseGlimmerToolParser
 from .hermes_tool_parser import Hermes2ProToolParser
 from .hy_v3_tool_parser import HYV3ToolParser
 #from .hunyuan_a13b_tool_parser import HunyuanA13BToolParser
@@ -38,6 +39,7 @@ __all__ = [
     #"GraniteToolParser",
     "Hermes2ProToolParser",
     "InklingToolParser",
+    "MuseGlimmerToolParser",
     #"MistralToolParser",
     #"Internlm2ToolParser",
     #"Llama3JsonToolParser",

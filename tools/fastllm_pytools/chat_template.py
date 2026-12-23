@@ -7,7 +7,7 @@ def normalize_conversation(model_struct, conversation):
         for i in range(len(conversation)):
             if ("content" in conversation[i] and isinstance(conversation[i]["content"], str)):
                 conversation[i]["content"] = [{"type": "text", "text": conversation[i]["content"]}]
-    elif model_struct in ("dots3_note", "glm5_next", "naive_n05_flash", "inkling2_loop"):
+    elif model_struct in ("dots3_note", "glm5_next", "naive_n05_flash", "inkling2_loop", "muse_glimmer"):
         # These chat templates iterate over argument objects, while the
         # OpenAI wire protocol stores function.arguments as a JSON string.
         # Normalize assistant tool-call history before rendering so a
@@ -52,6 +52,17 @@ def apply_hf_chat_template(tokenizer, conversation, add_generation_prompt = True
     }
     if chat_template_kwargs:
         kwargs.update(chat_template_kwargs)
+    prefill_recipient = False
+    if getattr(tokenizer, "_fastllm_muse", False) is True:
+        strength = kwargs.get("reasoning_strength") or thinking_effort
+        if enable_thinking is False or strength in ("off", "none"):
+            # The ATEM template always leaves the recipient open. Force a
+            # direct answer only when there is no other recipient to choose.
+            prefill_recipient = bool(add_generation_prompt and not tools)
+            kwargs["tokenize"] = False if prefill_recipient else tokenize
+            strength = "none"
+        if strength:
+            kwargs["reasoning_strength"] = strength
     if enable_thinking is not None:
         kwargs["enable_thinking"] = enable_thinking
         if thinking_alias:
@@ -74,6 +85,11 @@ def apply_hf_chat_template(tokenizer, conversation, add_generation_prompt = True
             kwargs.pop("tool_choice", None)
             kwargs.pop("tools", None)
             ret = tokenizer.apply_chat_template(conversation, **kwargs)
+    if prefill_recipient:
+        if ret.endswith("<|start|>assistant"):
+            ret += " to=user<|message|>"
+        if tokenize:
+            ret = tokenizer.encode(ret, add_special_tokens=False)
     if tokenize and hasattr(ret, "keys") and "input_ids" in ret.keys():
         ret = ret["input_ids"]
     if tokenize and hasattr(ret, "tolist"):

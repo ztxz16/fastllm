@@ -392,9 +392,11 @@ def geometry(metadata, kv_dtype, mtp, dspark=0):
             kv_dtype = "fp4"
     elif family in ("glm5next", "glm5-next", "glm5_next", "glm5_next_text"):
         family = "glm5"
-    elif family == "qwen3":
+    elif family in ("qwen3", "muse_glimmer", "muse_glimmer_text"):
+        if family == "muse_glimmer_text":
+            family = "muse_glimmer"
         if mtp:
-            raise ValueError("Auto: dense Qwen3 does not have embedded MTP")
+            raise ValueError(f"Auto: {family} does not have embedded MTP")
     elif family in ("qwen3_5", "qwen3_5_text", "qwen35"):
         family = "qwen35"
     elif family in ("deepseek_v41", "deepseek_v41_text"):
@@ -407,7 +409,7 @@ def geometry(metadata, kv_dtype, mtp, dspark=0):
             if primary not in config and alias in config:
                 config[primary] = config[alias]
     else:
-        raise ValueError("Auto supports dense Qwen3, Qwen3.5, Qwen4, GLM-5.3 and DeepSeek-V4.1")
+        raise ValueError("Auto supports Muse Glimmer, dense Qwen3, Qwen3.5, Qwen4, GLM-5.3 and DeepSeek-V4.1")
     if dspark and family != "deepseek_v41":
         raise ValueError("Hybrid auto supports embedded DSpark only for DeepSeek-V4.1")
     def get(hf, gg, default=None):
@@ -422,22 +424,24 @@ def geometry(metadata, kv_dtype, mtp, dspark=0):
         layers -= int(get("num_nextn_predict_layers", "nextn_predict_layers", 0))
     hidden = int(get("hidden_size", "embedding_length"))
     context = int(get("max_position_embeddings", "context_length"))
-    if family == "qwen3":
+    if family in ("qwen3", "muse_glimmer"):
         heads = int(get("num_attention_heads", "attention.head_count"))
         kv_heads = int(get("num_key_value_heads", "attention.head_count_kv", heads))
         inter = int(get("intermediate_size", "feed_forward_length"))
         if min(layers, hidden, context, heads, kv_heads, inter) <= 0 or heads % kv_heads:
-            raise ValueError("Auto: invalid Qwen3 dimensions")
+            raise ValueError(f"Auto: invalid {family} dimensions")
         dim = int(get("head_dim", "attention.key_length", hidden // heads))
         unit = {"auto": 2, "float16": 2, "bfloat16": 2, "float32": 4}.get(kv_dtype)
+        if family == "muse_glimmer" and kv_dtype in ("fp8", "fp8_e4m3"):
+            unit = 1
         if dim <= 0 or unit is None:
-            raise ValueError("Auto: unsupported Qwen3 head dimension or KV precision")
+            raise ValueError(f"Auto: unsupported {family} head dimension or KV precision")
         # One always-active FFN reuses the shared activation/latency budget;
         # actual tensor classification keeps all dense weights on CUDA.
         return Geometry(family, layers, context, hidden, 1, 1, inter,
                         [kv_heads * dim * 2 * unit] * layers, [0] * layers,
                         1, hidden * 8 + heads * dim * 6, 4096,
-                        attention_score_heads=heads)
+                        attention_score_heads=heads, tp_kv_heads=kv_heads if family == "muse_glimmer" else 0)
     if family == "qwen35":
         heads = int(get("num_attention_heads", "attention.head_count"))
         kv_heads = int(get("num_key_value_heads", "attention.head_count_kv", heads))
@@ -861,7 +865,7 @@ def _deepseek_v41_weight_sizes(tensors, args):
     return sizes
 
 
-def _qwen35_weight_sizes(tensors, args):
+def _dense_fp8_weight_sizes(tensors, args):
     """Keep native block FP8 payloads and count expanded scales once."""
     by_name = {tensor.name: tensor for tensor in tensors}
     sizes = {}
@@ -873,7 +877,7 @@ def _qwen35_weight_sizes(tensors, args):
         prefix = tensor.name[:-7]
         scale = next((by_name.get(name) for name in (
             tensor.name + "_scale_inv", prefix + ".weight_scale_inv",
-            prefix + ".scale_inv") if name in by_name), None)
+            prefix + ".scale_inv", tensor.name + "_scale") if name in by_name), None)
         if (scale is None or scale.kind not in ("F32", "BF16") or
                 len(scale.shape) != len(tensor.shape) or
                 any(w % s for w, s in zip(tensor.shape, scale.shape))):
@@ -1019,11 +1023,15 @@ def weight_costs(tensors, model, args):
     packed_sizes = _packed_fp4_sizes(tensors, args, compact_savings)
     q8_sizes = _qwen_q8_weight_sizes(tensors, model, args)
     native_sizes = (_deepseek_v41_weight_sizes(tensors, args) if model.family == "deepseek_v41" else
-                    _qwen35_weight_sizes(tensors, args) if model.family == "qwen35" else {})
+                    _dense_fp8_weight_sizes(tensors, args) if model.family in ("qwen35", "muse_glimmer") else {})
     auto_cache = args.moe_cuda_cache == "auto" and args.moe_device != "disk"
     shared_host = _shared_host_experts(args)
     for tensor in tensors:
         name = tensor.name
+        if model.family == "muse_glimmer" and name.startswith("model.vision_"):
+            # Vision weights start on the host and move on demand if the GPU has room.
+            host += tensor.bytes
+            continue
         match = re.search(r"(?:^blk\.|(?:^|\.)layers\.)(\d+)\.", name)
         layer = int(match[1]) if match else None
         is_draft = name.startswith(("mtp.", "nextn.")) or (layer is not None and layer >= model.layers)
@@ -1122,7 +1130,7 @@ def weight_costs(tensors, model, args):
                     # Conservative bound for layouts without a CUDA row decoder.
                     size = math.prod(tensor.shape) * 4
             host += size
-            if model.family == "qwen3":
+            if model.family in ("qwen3", "muse_glimmer"):
                 # Cover implicit CUDA embedding and Prepare()'s output-head
                 # copy for tied checkpoints, including the 0.6B model.
                 common += size
@@ -1183,7 +1191,7 @@ def weight_costs(tensors, model, args):
             largest = max(largest, size)
     if model.family == "deepseek_v41" and getattr(args, "mmproj", ""):
         common += 2 * GiB  # vision attention: 16 heads x 1024 queries x <=9216 keys
-    if not any(expert) and model.family not in ("qwen3", "qwen35"):
+    if not any(expert) and model.family not in ("qwen3", "qwen35", "muse_glimmer"):
         raise ValueError("Hybrid auto: no routed experts found")
     model.gguf_expert_bytes = {layer: math.ceil(size / model.experts)
                                for layer, size in gguf_layers.items()}
@@ -1208,8 +1216,8 @@ def weight_costs(tensors, model, args):
 
 
 def _score_workspace(model, rows, context):
-    if model.family == "qwen35":
-        # Qwen3.5 uses tiled attention; it does not retain a full
+    if model.family in ("qwen35", "muse_glimmer"):
+        # These models use tiled attention and do not retain a full
         # batch × heads × chunk × context score matrix.
         return 512 * MiB
     columns = math.ceil(context / model.score_divisor)
@@ -1777,7 +1785,7 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
     chunks = list(dict.fromkeys(min(c, context) for c in chunks))
     if args.moe_device_layers == "auto":
         # Only the unified policy may choose full GPU residency.
-        residents = ([model.layers] if model.family in ("qwen3", "qwen35") else
+        residents = ([model.layers] if model.family in ("qwen3", "qwen35", "muse_glimmer") else
                      range(model.layers if allow_full_gpu else model.layers - 1, -1, -1))
     else:
         host_layers = args.moe_device_layers
@@ -1996,8 +2004,8 @@ def plan(args, model, costs, mode, mapping, gpu, ram, *, rank=None, allow_full_g
                         kv_bytes = paged_tp_kv[layer]
                     capacity_kv[d] += kv_bytes
                     dense_bytes = dense[layer]
-                    if model.family == "qwen35" and mode == "tp" and layer < model.layers:
-                        # Most Qwen3.5 projections are TP sharded; retain a
+                    if model.family in ("qwen35", "muse_glimmer") and mode == "tp" and layer < model.layers:
+                        # Most dense projections are TP sharded; retain a
                         # ten-percent replicated allowance for norms and buffers.
                         dense_bytes = math.ceil(dense_bytes / len(mapping)) + math.ceil(dense_bytes / 10)
                         kv_bytes = math.ceil(kv_bytes / min(len(mapping), model.tp_kv_heads))
@@ -2306,8 +2314,8 @@ def model_inputs(args):
             tensors = [t for t in tensors if not t.name.startswith("blk.%d." % model.layers)]
         draft_meta, draft_tensors = inventory(draft)
         if getattr(args, "speculative_algorithm", "") == "dflash":
-            if model.family != "qwen4" or "DFlash2DraftModel" not in draft_meta.get("architectures", []):
-                raise ValueError("--auto external DFlash2 requires a Qwen4 target and DFlash2DraftModel draft")
+            if model.family not in ("qwen4", "muse_glimmer") or "DFlash2DraftModel" not in draft_meta.get("architectures", []):
+                raise ValueError("--auto external DFlash2 requires a Qwen4 or Muse Glimmer target and DFlash2DraftModel draft")
             spec = draft_meta.get("dflash_config", {})
             block = int(spec.get("block_size", 0))
             verify = int(getattr(args, "speculative_num_draft_tokens", -1))

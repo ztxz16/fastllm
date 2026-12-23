@@ -246,6 +246,8 @@ class ToolParserManager:
         if (force_type not in ['auto', '']):
             # 如果指定了tool_parser类型，那么直接使用
             return cls.get_tool_parser(force_type)
+        if model_type == "muse_glimmer" and not force_chat_template:
+            return cls.get_tool_parser("muse_glimmer")
         if "<|content_invoke_tool_json|>" in chat_template or (not force_chat_template and model_type == "inkling2_loop"):
             return cls.get_tool_parser("inkling2_loop")
         if (force_chat_template):

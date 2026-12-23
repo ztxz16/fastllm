@@ -438,6 +438,11 @@ class FastLLmCompletion:
                   return token, end
       return None
 
+  def _uses_muse_messages(self):
+      config = getattr(self.model, "config", None)
+      return (isinstance(config, dict) and config.get("model_type") == "muse_glimmer"
+              and not getattr(self.model, "force_chat_template", False))
+
   def _uses_inkling_messages(self):
       config = getattr(self.model, "config", None)
       return isinstance(config, dict) and config.get("model_type") == "inkling2_loop"
@@ -445,7 +450,7 @@ class FastLLmCompletion:
   def _uses_tagged_reasoning_response(self, enable_thinking: bool, template_kwargs=None) -> bool:
       if self._hy4_think_tags:
           return (template_kwargs or {}).get("reasoning_effort", "high") != "no_think"
-      return (self._uses_inkling_messages()
+      return (self._uses_muse_messages() or self._uses_inkling_messages()
               or self._is_deepseek_v4_reasoning_response(enable_thinking)
               or self._is_poolside_reasoning_response(enable_thinking)
               or self._is_kimi_k3_reasoning_response(enable_thinking)
@@ -553,6 +558,11 @@ class FastLLmCompletion:
       glm5_next_reasoning_effort: Optional[str] = None,
       enable_thinking: Optional[bool] = None,
   ) -> Optional[Dict[str, Any]]:
+      if self._uses_muse_messages():
+          kwargs = dict(request.chat_template_kwargs or {})
+          if request.reasoning_effort:
+              kwargs.setdefault("reasoning_strength", request.reasoning_effort)
+          return kwargs
       if self._hy4_think_tags:
           kwargs = dict(request.chat_template_kwargs or {})
           effort = request.reasoning_effort or kwargs.get("reasoning_effort")
@@ -895,6 +905,8 @@ class FastLLmCompletion:
       return 0
 
   def _new_reasoning_state(self, emit_reasoning_content, preserve_xtml=False):
+      if self._uses_muse_messages():
+          return {"format": "muse", "phase": "header", "buffer": "", "tools": preserve_xtml}
       if self._uses_inkling_messages():
           return {"format": "inkling", "phase": "content", "buffer": "", "tools": preserve_xtml}
       reasoning_format = "kimi_k3" if self._is_kimi_k3_model() else "think"
@@ -914,9 +926,12 @@ class FastLLmCompletion:
 
   def _split_reasoning_response(self, result, emit_reasoning_content,
                                preserve_xtml=False):
-      if self._uses_inkling_messages():
-          from .inkling_messages import consume
-          state = {"phase": "content", "buffer": ""}
+      if self._uses_muse_messages() or self._uses_inkling_messages():
+          if self._uses_muse_messages():
+              from .muse_messages import consume
+          else:
+              from .inkling_messages import consume
+          state = self._new_reasoning_state(emit_reasoning_content, preserve_xtml)
           parts = list(consume(result, state))
           parts.append((state["phase"], state["buffer"]))
           return ("".join(text for channel, text in parts if channel == "content" or (preserve_xtml and channel in ("tool", "tool_json"))),
@@ -1183,7 +1198,7 @@ class FastLLmCompletion:
       tail = state["buffer"]
       if not tail:
           return None
-      if state["format"] == "inkling":
+      if state["format"] in ("inkling", "muse"):
           if state["phase"] == "content":
               return DeltaMessage(content=tail)
           if state["phase"] == "reasoning":
@@ -1198,8 +1213,11 @@ class FastLLmCompletion:
       delta_text: str,
       state: Dict[str, Any],
   ) -> Tuple[List[DeltaMessage], str]:
-      if state.get("format") == "inkling":
-          from .inkling_messages import consume
+      if state.get("format") in ("inkling", "muse"):
+          if state["format"] == "muse":
+              from .muse_messages import consume
+          else:
+              from .inkling_messages import consume
           parts = list(consume(delta_text, state))
           return ([DeltaMessage(reasoning_content=text) for channel, text in parts if channel == "reasoning"],
                   "".join(text for channel, text in parts if channel == "content" or (state["tools"] and channel in ("tool", "tool_json"))))
@@ -3440,8 +3458,8 @@ class FastLLmCompletion:
       messages = self._apply_kimi_k3_required_tool_guidance(
           messages, tools, tool_choice)
       try:
-          if self._uses_inkling_messages():
-              # Inkling's template declares every supplied tool and has no
+          if self._uses_inkling_messages() or self._uses_muse_messages():
+              # These templates declare every supplied tool and have no
               # tool_choice field. Limit declarations to the selected functions.
               name = self._named_tool_choice(tool_choice)
               if tool_choice == "none":

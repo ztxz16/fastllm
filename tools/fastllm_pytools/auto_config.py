@@ -26,12 +26,13 @@ def apply_model_defaults(args, metadata):
     speculation = {"mtp", "dspark", "speculative_algorithm", "speculative_draft_model_path",
                    "draft_tokens", "speculative_num_draft_tokens", "speculative_dspark_block_size"}
     loop_model = metadata.get("model_type") == "sensenova_loop"
-    if loop_model or family in ("qwen3_5", "qwen3_5_text"):
+    muse = family in ("muse_glimmer", "muse_glimmer_text")
+    if muse or loop_model or family in ("qwen3_5", "qwen3_5_text"):
         if "max_batch" not in explicit and args.max_batch <= 0:
             args.max_batch = 1 if loop_model else 4
         if "cuda_embedding" not in explicit:
             args.cuda_embedding = True
-        if (not loop_model and not explicit & speculation and not (args.mtp or args.dspark or args.speculative_algorithm or
+        if (not muse and not loop_model and not explicit & speculation and not (args.mtp or args.dspark or args.speculative_algorithm or
                                                 args.speculative_draft_model_path) and
                 int(config.get("mtp_num_hidden_layers", 0)) == 1 and
                 (Path(args.path) / "mtp.safetensors").is_file()):
@@ -52,7 +53,7 @@ def apply_model_defaults(args, metadata):
 
 def default_kv_dtype(model, metadata):
     """Pack V4.1's already fake-quantized KV without another rounding step."""
-    if metadata.get("model_type") == "sensenova_loop":
+    if model.family == "muse_glimmer" or metadata.get("model_type") == "sensenova_loop":
         return "bfloat16"
     if model.family != "deepseek_v41":
         return "float16"
@@ -490,11 +491,18 @@ def mixed_disk_plan(args, baseline, metadata, tensors, model, gpu, ram, ratio):
     return None
 
 
-def _resolve_dense_qwen35(args, base, explicit, metadata, tensors, model, info, gpu, ram, numa):
+def _resolve_dense_cuda(args, base, explicit, metadata, tensors, model, info, gpu, ram, numa, graph_enabled):
     """Prefer pure CUDA TP and the longest native context that fits batch 4."""
     target = (base.max_context_length if "max_context_length" in explicit else
               min(model.context, base.max_context_length))
-    topology = list(topologies(base, explicit, info, gpu, family="qwen35"))
+    topology = list(topologies(base, explicit, info, gpu, family=model.family))
+    if model.family == "muse_glimmer":
+        # The draft borrows the target embedding and the unsharded vocabulary head.
+        if model.dflash or base.kvmem:
+            topology = [t for t in topology if len(t[3]) == 1 and t[2] != "tp"]
+        else:
+            topology = [t for t in topology if len(t[3]) == 1 or
+                        (t[2] == "tp" and model.tp_kv_heads % len(t[3]) == 0)]
     loop_model = metadata.get("model_type") == "sensenova_loop"
     if loop_model:
         topology = [entry for entry in topology if len(entry[3]) == 1 and entry[2] != "tp"]
@@ -515,7 +523,8 @@ def _resolve_dense_qwen35(args, base, explicit, metadata, tensors, model, info, 
             if "tokens" not in explicit:
                 trial.tokens = context * trial.max_batch
             try:
-                memory.validate_options(trial)
+                memory.validate_options(trial, model, explicit_kvmem=bool(
+                    model.family == "muse_glimmer" and trial.kvmem))
                 prepared, costs, notes = memory.prepare(trial, metadata, tensors, model, mode, mapping)
                 result = memory.plan(prepared, model, costs, mode, mapping, gpu, ram,
                                      allow_full_gpu=True)
@@ -545,7 +554,8 @@ def _resolve_dense_qwen35(args, base, explicit, metadata, tensors, model, info, 
                 chosen = candidate
                 low = middle + 1
     if chosen is None:
-        raise ValueError("--auto could not find a safe Qwen3.5 CUDA TP configuration: " + rejection)
+        name = "Muse Glimmer" if model.family == "muse_glimmer" else "Qwen3.5"
+        raise ValueError(f"--auto could not find a safe {name} CUDA TP configuration: " + rejection)
     trial, result = chosen
     for name in memory.AUTO_OPTIONS:
         if getattr(trial, name) == "auto":
@@ -554,19 +564,25 @@ def _resolve_dense_qwen35(args, base, explicit, metadata, tensors, model, info, 
                  "threads", "atype", "kv_cache_dtype", "max_context_length", "tokens",
                  "max_batch", "cuda_embedding", "mtp", "speculative_algorithm"):
         setattr(args, name, getattr(trial, name))
-    # Dense native MTP prepares the verification workspace on every rank.
-    # Preserve the previous policy for other speculative implementations.
-    verify_graph_env = "FASTLLM_QWEN35_MTP_VERIFY_CUDA_GRAPH"
-    native_mtp = not loop_model and (trial.speculative_algorithm or "mtp").lower() == "mtp"
-    if not native_mtp and trial.mtp > 0 and trial.max_batch > 1 and verify_graph_env not in os.environ:
-        os.environ[verify_graph_env] = "0"
-    result["automatic"] = {"policy": "sensenova-loop-single-cuda" if loop_model else "qwen35-longest-context-pure-cuda-tp",
-                           "mtp": trial.mtp, "cuda_embedding": trial.cuda_embedding,
-                           "cuda_graph": os.environ.get("FASTLLM_CUDA_GRAPH", "1") != "0",
-                           "mtp_verify_cuda_graph": os.environ.get(verify_graph_env, "1") != "0",
-                           "gpu_memory_limit": result.get("auto_gpu_memory_limit"),
-                           "host_memory_limit": result.get("auto_host_memory_limit"),
-                           "force_ddr_limit": result.get("force_ddr_limit")}
+    automatic = {
+        "policy": "sensenova-loop-single-cuda" if loop_model else f"{model.family}-longest-context-pure-cuda-tp",
+        "mtp": trial.mtp, "cuda_embedding": trial.cuda_embedding,
+        "cuda_graph": graph_enabled,
+        "gpu_memory_limit": result.get("auto_gpu_memory_limit"),
+        "host_memory_limit": result.get("auto_host_memory_limit"),
+        "force_ddr_limit": result.get("force_ddr_limit"),
+    }
+    if model.family == "muse_glimmer":
+        if args.kv_cache_dtype in ("fp8", "fp8_e4m3") or not args.cuda_embedding:
+            automatic["cuda_graph"] = False
+    else:
+        # Dense native MTP prepares the verification workspace on every rank.
+        verify_graph_env = "FASTLLM_QWEN35_MTP_VERIFY_CUDA_GRAPH"
+        native_mtp = not loop_model and (trial.speculative_algorithm or "mtp").lower() == "mtp"
+        if not native_mtp and trial.mtp > 0 and trial.max_batch > 1:
+            os.environ.setdefault(verify_graph_env, "0")
+        automatic["mtp_verify_cuda_graph"] = os.environ.get(verify_graph_env, "1") != "0"
+    result["automatic"] = automatic
     if hasattr(trial, "_cpu_thread_benchmark"):
         result["automatic"]["cpu_thread_benchmark"] = trial._cpu_thread_benchmark
     print("[auto] " + json.dumps(result, sort_keys=True), flush=True)
@@ -790,7 +806,7 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
     if base.tokens <= 0:
         base.tokens = (min(4096, base.max_context_length) if model.dflash and dynamic_pool else base.max_context_length) * base.max_batch
     if "atype" not in explicit and model.family != "deepseek_v41":
-        use_bf16 = model.family == "glm5" or metadata.get("model_type") == "sensenova_loop"
+        use_bf16 = model.family in ("glm5", "muse_glimmer") or metadata.get("model_type") == "sensenova_loop"
         base.atype = "bfloat16" if use_bf16 else "float16"
     if "kv_cache_dtype" not in explicit:
         base.kv_cache_dtype = default_kv_dtype(model, metadata)
@@ -823,9 +839,9 @@ def _resolve_impl(args, query_gpu, *, hardware=None, ram=None, use_numa=None):
     ram = ram if ram is not None else memory.host_memory()
     host_shared = numa
     base._host_moe_shared = host_shared
-    if model.family == "qwen35":
-        return _resolve_dense_qwen35(args, base, explicit, metadata, tensors, model,
-                                     info, gpu, ram, numa)
+    if model.family in ("qwen35", "muse_glimmer"):
+        return _resolve_dense_cuda(args, base, explicit, metadata, tensors, model,
+                                     info, gpu, ram, numa, graph_enabled)
     disk_supported = all(t.supports_disk for t in tensors if memory._is_routed_expert(t.name))
     backends = ["numa" if numa else "cpu"]
     if disk_supported:

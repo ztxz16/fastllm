@@ -1361,9 +1361,9 @@ def _token_content(value):
         return value.get("content")
     return value
 
-def _is_step3p5_model_dir(path):
+def _local_tokenizer_family(path):
     if not path or not os.path.isdir(path):
-        return False
+        return None
     try:
         with open(os.path.join(path, "config.json"), "r", encoding="utf-8") as f:
             config = json.load(f)
@@ -1373,9 +1373,12 @@ def _is_step3p5_model_dir(path):
         text_model_type = ""
         if isinstance(config.get("text_config"), dict):
             text_model_type = str(config["text_config"].get("model_type", ""))
-        return architecture == "Step3p5ForCausalLM" or model_type == "step3p5" or text_model_type == "step3p5"
+        if model_type == "muse_glimmer":
+            return "muse_glimmer"
+        if architecture == "Step3p5ForCausalLM" or model_type == "step3p5" or text_model_type == "step3p5":
+            return "step3p5"
     except Exception:
-        return False
+        return None
 
 def _attach_local_chat_template(tokenizer, path):
     if tokenizer is None:
@@ -1467,7 +1470,11 @@ def try_load_hf_tokenizer(path):
     compat = os.path.join(path, "tokenizer-compat")
     if not os.path.isfile(os.path.join(path, "tokenizer.json")) and os.path.isfile(os.path.join(compat, "tokenizer.json")):
         path = compat
-    if _is_step3p5_model_dir(path):
+    family = _local_tokenizer_family(path)
+    if family == "muse_glimmer":
+        from .muse_glimmer import MuseTokenizer
+        return MuseTokenizer(path)
+    if family == "step3p5":
         ret = _load_fast_tokenizer_from_tokenizer_json(path)
         if ret is not None:
             return ret
@@ -1509,7 +1516,7 @@ def try_load_hf_tokenizer(path):
             else:
                 os.environ["USE_TORCH"] = original_use_torch
     except Exception as error:
-        ret = _load_fast_tokenizer_from_tokenizer_json(path) if _is_step3p5_model_dir(path) else None
+        ret = _load_fast_tokenizer_from_tokenizer_json(path) if family == "step3p5" else None
         if ret is None:
             print("Load AutoTokenizer failed. (you can try install transformers)")
             print(f"  reason: {type(error).__name__}: {error}")
@@ -1812,6 +1819,12 @@ class model:
         self.is_step3p5 = (architecture == "Step3p5ForCausalLM" or
                            model_type == "step3p5" or
                            text_model_type == "step3p5")
+        if model_type == "muse_glimmer":
+            from .muse_glimmer import MuseVision
+            if self.hf_tokenizer is None:
+                raise ValueError("Muse Glimmer requires tokenizer.json and chat_template.jinja")
+            self._muse_vision = MuseVision(path, self.hf_tokenizer)
+            self.hf_tokenizer._fastllm_muse = not self.force_chat_template
         if self.is_step3p5 and self.hf_tokenizer is not None:
             try:
                 self.hf_tokenizer._fastllm_avoid_duplicate_bos = True
@@ -2442,6 +2455,18 @@ class model:
                 not (getattr(tokenizer, "name", None) == "GLMTokenizer" and
                      hasattr(tokenizer, "build_chat_input")))
 
+    def _uses_muse_chat(self):
+        return hasattr(self, "_muse_vision") and not self.direct_query and not self.force_chat_template
+
+    def _muse_media(self, conversation, images, videos, add_generation_prompt, enable_thinking, tools,
+                    thinking_effort, tool_choice, chat_template_kwargs, count_only=False):
+        messages = normalize_qwen35_conversation(copy.deepcopy(conversation), len(images), len(videos))
+        prompt = apply_hf_chat_template(
+            self.hf_tokenizer, messages, add_generation_prompt=add_generation_prompt, tools=tools,
+            enable_thinking=enable_thinking, thinking_effort=thinking_effort, tool_choice=tool_choice,
+            chat_template_kwargs=chat_template_kwargs)
+        return self._muse_vision.prepare(prompt, images, videos, count_only)
+
     def get_input_token_len(self, conversation: List[Dict[str, str]], add_generation_prompt = True,
                             enable_thinking = None, images: List = None, videos: List = None,
                             tools: List = None, thinking_effort = None,
@@ -2453,6 +2478,10 @@ class model:
         if multimodal_images or multimodal_videos:
             self.validate_multimodal_request(has_video=bool(multimodal_videos))
             architecture = self._get_architecture()
+            if architecture == "MuseGlimmerForConditionalGeneration":
+                return self._muse_media(self.trans_conversation(conversation), multimodal_images, multimodal_videos,
+                    add_generation_prompt, enable_thinking, tools, thinking_effort, tool_choice, chat_template_kwargs,
+                    count_only=True)
             if architecture == "Inkling2LoopForConditionalGeneration":
                 return self._inkling_image_prompt(self.trans_conversation(conversation), multimodal_images, multimodal_videos,
                     add_generation_prompt, enable_thinking, tools, thinking_effort, tool_choice, chat_template_kwargs, count_only=True)
@@ -2776,6 +2805,19 @@ class model:
                         history: List[Tuple[str, str]] = None,
                         max_length: int = 8192, do_sample = True, top_p = 0.8, top_k = 1, temperature = 1.0, repeat_penalty = 1.0,
                         one_by_one = True, stop_token_ids: List[int] = None, add_generation_prompt = True):
+        if self._uses_muse_chat():
+            from .openai_server.muse_messages import consume
+            handle = self.launch_stream_response(query, history, max_length, 0, do_sample, top_p, top_k,
+                                                 temperature, repeat_penalty, one_by_one, stop_token_ids,
+                                                 add_generation_prompt)
+            state = {}
+            for chunk in self.stream_response_handle(handle):
+                for channel, part in consume(chunk, state):
+                    if channel == "content":
+                        yield part
+            if state.get("phase") == "content" and state.get("buffer"):
+                yield state["buffer"]
+            return
         conversation = None
         if (isinstance(query, List)):
             conversation = query
@@ -3011,6 +3053,16 @@ class model:
         if (len(multimodal_images) > 0 or len(multimodal_videos) > 0):
             self.validate_multimodal_request(has_video=bool(multimodal_videos))
             architecture = self._get_architecture()
+            if architecture == "MuseGlimmerForConditionalGeneration":
+                if conversation is None:
+                    conversation = self._build_messages(query, history or [])
+                ids, config, payload = self._muse_media(conversation, multimodal_images, multimodal_videos,
+                    add_generation_prompt, enable_thinking, tools, thinking_effort, tool_choice, chat_template_kwargs)
+                stops, stop_ids = self.stop_token_ctypes(stop_token_ids)
+                return fastllm_lib.launch_response_llm_model_multimodal(
+                    self.model, len(ids), (ctypes.c_int * len(ids))(*ids), json.dumps(config).encode(),
+                    ctypes.create_string_buffer(payload), max_length, min_length, do_sample, top_p, top_k,
+                    temperature, repeat_penalty, False, stops, stop_ids)
             if architecture == "Inkling2LoopForConditionalGeneration":
                 if conversation is None:
                     conversation = self._build_messages(query, history)
@@ -3598,6 +3650,16 @@ class model:
                         one_by_one = True, stop_token_ids: List[int] = None, add_generation_prompt = True):
         handle = self.launch_stream_response(query, history, max_length, 0, do_sample, top_p, top_k, temperature, 
                                              repeat_penalty, one_by_one, stop_token_ids, add_generation_prompt)
+        if self._uses_muse_chat():
+            from .openai_server.muse_messages import consume
+            state = {}
+            async for chunk in self.stream_response_handle_async(handle):
+                for channel, part in consume(chunk, state):
+                    if channel == "content":
+                        yield part
+            if state.get("phase") == "content" and state.get("buffer"):
+                yield state["buffer"]
+            return
         async for ret in self.stream_response_handle_async(handle):
             yield ret
 
@@ -3633,6 +3695,10 @@ class model:
 
     def chat(self, tokenizer, query: str, history: List[Tuple[str, str]] = None, max_length: int = 8192,
              do_sample = True, top_p = 0.8, top_k = 1, temperature = 1.0, repeat_penalty = 1.0, stop_token_ids: List[int] = None, **kwargs):
+        if self._uses_muse_chat():
+            answer = self.response(query, history, max_length, do_sample, top_p, top_k, temperature,
+                                   repeat_penalty, stop_token_ids)
+            return answer, (history or []) + [(query, answer)]
         if (not(history)):
             history = [];
         prompt = query if self.direct_query else self.get_prompt(query, history);
@@ -3655,6 +3721,14 @@ class model:
     def stream_chat(self, tokenizer, query: str, history: List[Tuple[str, str]] = None, past_key_values = None,
                     max_length: int = 8192, do_sample = True, top_p = 0.8, top_k = 1, temperature = 1.0, repeat_penalty = 1.0,
                     return_past_key_values = False, stop_token_ids: List[int] = None, **kwargs) -> str:
+        if self._uses_muse_chat():
+            answer = ""
+            for part in self.stream_response(query, history, max_length, do_sample, top_p, top_k,
+                                             temperature, repeat_penalty, stop_token_ids=stop_token_ids):
+                answer += part
+                turn = (answer, (history or []) + [(query, answer)])
+                yield (*turn, None) if return_past_key_values else turn
+            return
         type = None
         if (hasattr(tokenizer, "name") 
             and tokenizer.name == "GLMTokenizer" 
@@ -3820,12 +3894,15 @@ class model:
     def set_kvmem(self, *, enabled=True, max_tokens=32768, resident_tokens=8192,
                   sink_tokens=128, recent_tokens=2048, retrieval_tokens=4096,
                   prefill_tokens=512, host_mib=8192, retrieval_interval=64, sliding_host_tokens=0):
-        """Opt into host-backed KV before warmup.
+        """Configure model-specific KV retention before warmup.
 
         host_mib="auto" sizes the KV backing using the model's native
         validation, including page alignment and speculative workspace.
         It does not limit other host allocations such as the QSA index.
 
+        Muse Glimmer keeps dense layers resident on CUDA, and recycles whole pages
+        outside the native 2048-token window in sliding layers. resident_tokens
+        must cover this window. No host KV or sparse retrieval is used.
         Inkling keeps full global KV and bounded sliding KV in mapped host memory and caches
         resident_tokens per request and layer on CUDA, sharded under TP. Target
         KV can be FP16/BF16/FP32/FP8, draft KV is FP16. host_mib budgets all

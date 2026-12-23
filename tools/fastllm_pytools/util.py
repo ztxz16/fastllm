@@ -1713,6 +1713,7 @@ def make_normal_llm_model(args, startup_progress = None):
     elif dspark_tokens > 0:
         _configure_dspark(args, dspark_tokens)
 
+    muse_cuda_extensions = False
     usenuma = False
     try:
         from ftllm.env import env
@@ -1808,6 +1809,17 @@ def make_normal_llm_model(args, startup_progress = None):
             text_model_type = ""
             if isinstance(config.get("text_config"), dict):
                 text_model_type = config["text_config"].get("model_type", "")
+            if model_type in ("muse_glimmer", "muse_glimmer_text"):
+                quant = config.get("quantization_config") or {}
+                muse_cuda_extensions = speculative_algorithm == "dflash" or getattr(args, "kvmem", None) is not None
+                groups = quant.get("config_groups") or {}
+                if args.dtype == "auto" and any(
+                        g.get("weights", {}).get("type") == "float" and
+                        g["weights"].get("num_bits") == 8 and
+                        g["weights"].get("block_structure") == [128, 128] for g in groups.values()):
+                    args.dtype = "fp8_e4m3"
+                if args.atype == "auto":
+                    args.atype = "bfloat16"
             is_loop_model = model_type == "sensenova_loop"
             if is_loop_model:
                 if args.dtype == "auto":
@@ -1909,9 +1921,9 @@ def make_normal_llm_model(args, startup_progress = None):
                             "block size (requested=%d, checkpoint=%d)" %
                             (dspark_tokens, checkpoint_block))
             elif speculative_algorithm == "dflash":
-                if not (is_qwen35_model or is_qwen38_flash_next_model):
+                if not (is_qwen35_model or is_qwen38_flash_next_model or muse_cuda_extensions):
                     raise ValueError(
-                        "DFlash2 draft checkpoints require a supported Qwen "
+                        "DFlash2 draft checkpoints require a supported Qwen or Muse "
                         "target, got architecture=%s model_type=%s" %
                         (architecture, model_type))
             elif speculative_algorithm == "mtp":
@@ -1990,7 +2002,7 @@ def make_normal_llm_model(args, startup_progress = None):
                     args.tokens = 32768
 
             if (architecture == 'Qwen3ForCausalLM' or architecture == 'Qwen3MoeForCausalLM' or
-                architecture == 'DeepseekV4ForCausalLM' or model_type == 'deepseek_v4' or
+                model_type == 'muse_glimmer' or architecture == 'DeepseekV4ForCausalLM' or model_type == 'deepseek_v4' or
                 architecture == 'LagunaForCausalLM' or model_type == 'laguna' or
                 architecture == 'Qwen3_5MoeForConditionalGeneration' or
                 model_type == 'qwen3_5_moe' or text_model_type == 'qwen3_5_moe_text' or
@@ -2048,7 +2060,7 @@ def make_normal_llm_model(args, startup_progress = None):
                 except:
                     pass
                 try:
-                    if (args.path.lower().find("-fp8") != -1):
+                    if model_type not in ("muse_glimmer", "muse_glimmer_text") and "-fp8" in args.path.lower():
                         args.dtype = "fp8_e4m3";
                 except:
                     pass
@@ -2239,6 +2251,14 @@ def make_normal_llm_model(args, startup_progress = None):
         os.environ.setdefault("FASTLLM_DOTS3_NOTE_PREFETCH_WEIGHTS", "1")
         os.environ.setdefault("FASTLLM_DOTS3_NOTE_CPU_LM_HEAD", "1")
     raw_main_device = str(args.device or "").strip()
+    if muse_cuda_extensions:
+        tp = getattr(args, "tp", "") or os.environ.get("FASTLLM_TP", "")
+        if (_thread_tp_cuda_device_count(tp) > 1 or
+                (raw_main_device and not _cuda_only_device_map(raw_main_device)) or
+                _uses_multicuda_device(raw_main_device)):
+            raise ValueError("Muse DFlash2 and KVMem require a single CUDA device")
+        if args.atype != "bfloat16" or args.kv_cache_dtype not in ("auto", "bfloat16"):
+            raise ValueError("Muse DFlash2 and KVMem require BF16 activations and KV cache")
     os.environ["FASTLLM_CUDAPP_SERIAL"] = "1" if raw_main_device.lower().startswith("cudapp=") else "0"
 
     tp_arg = getattr(args, "tp", "")
@@ -2330,6 +2350,9 @@ def make_normal_llm_model(args, startup_progress = None):
     if hasattr(llm, "set_cuda_graph"):
         if automatic_plan is not None:
             graph_enabled = automatic_plan["automatic"]["cuda_graph"]
+        elif (muse_cuda_extensions and speculative_algorithm == "dflash" and
+              "FASTLLM_CUDA_GRAPH" not in os.environ):
+            graph_enabled = _cuda_only_device_map(args.device)
         elif is_qwen38_flash_next_model and "FASTLLM_CUDA_GRAPH" not in os.environ:
             # Match Qwen4 execution mode after TP/PP expansion. A zero-layer
             # tail leaves all experts on the main map. PLE storage is separate.
@@ -2510,6 +2533,11 @@ def make_normal_llm_model(args, startup_progress = None):
                             **({"projection_type": args.projection_type} if getattr(args, "projection_type", None) else {}),
                             **({"dfly2_block_size": dfly2_block_size} if dfly2_block_size else {}))
         model.no_video = getattr(args, "no_video", False)
+        if getattr(model, "_muse_vision", None) is not None:
+            vision = getattr(args, "vision_device", None) or "auto"
+            if vision == "auto" and args.device == "cpu":
+                vision = "cpu"
+            model._muse_vision.device = vision
         if hybrid_auto_plan is not None:
             model.hybrid_auto_plan = hybrid_auto_plan
         if is_clover_model:
