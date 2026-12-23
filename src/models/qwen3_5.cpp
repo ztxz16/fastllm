@@ -50,6 +50,7 @@
 
 #ifdef USE_CUDA
 #include "models/qwen3_cuda_common.h"
+#include "devices/cuda/fastllm-cuda-sampling.h"
 #include "devices/cuda/fastllm-cuda-gdn.h"
 #include "devices/cuda/fastllm-dflash-graph.h"
 #include "devices/cuda/fastllm-cuda-native-prefill.h"
@@ -25981,6 +25982,10 @@ namespace fastllm {
             dflashSelectorTopK =
                 requireDflashInt("dflash_config.selector_top_k");
             dflashSlidingWindow = requireDflashInt("sliding_window");
+            if (dflashNativeWeights) {
+                dflashOutputMultiplier = std::stof(getDictValue("dflash.dflash_config.output_multiplier", "1"));
+                dflashLogitSoftcap = std::stof(getDictValue("dflash.dflash_config.final_logit_softcapping", "0"));
+            }
             dflashRmsNormEps = (float)atof(getDictValue(
                 "dflash.rms_norm_eps", "1e-6").c_str());
             dflashRopeTheta = (float)atof(getDictValue(
@@ -26033,9 +26038,11 @@ namespace fastllm {
                      "dflash.candidate_selector.hidden_projection.weight"}) {
                 this->weight.linearNames.insert(name);
             }
-            const bool fuseDflashLinear = Qwen35EnvDefaultEnabled(
+            const bool fuseDflashLinear = dflashNativeWeights || Qwen35EnvDefaultEnabled(
                 "FASTLLM_CUDA_DFLASH_FUSED_LINEAR");
-            const bool fuseDflashKvProjection = fuseDflashLinear &&
+            // The cross-layer pack stores each K/V projection twice. Muse
+            // instead borrows the K/V rows of each layer's native QKV.
+            const bool fuseDflashKvProjection = fuseDflashLinear && !dflashNativeWeights &&
                 Qwen35EnvDefaultEnabled(
                     "FASTLLM_CUDA_DFLASH_FUSED_KV_PROJECTION");
             std::vector<std::string> fusedDflashKvQkvInputs;
@@ -30097,7 +30104,7 @@ namespace fastllm {
             dflashDraftTokenIds.clear();
         }
         const bool useFp16LinearWeights =
-            Qwen35DFlashFp16LinearWeightsEnabledFor(device);
+            !dflashNativeWeights && Qwen35DFlashFp16LinearWeightsEnabledFor(device);
         std::set<std::string> deferredTpLinearWeights;
         std::vector<int> tpDevices;
         std::map<int, int> tpRatios;
@@ -30239,7 +30246,7 @@ namespace fastllm {
                 convertedLinearWeights);
             std::fflush(stdout);
         }
-        if (fusedKvQkvIt != weight.weight.end() &&
+        if ((fusedKvQkvIt != weight.weight.end() || dflashNativeWeights) &&
             Qwen35EnvDefaultEnabled(
                 "FASTLLM_CUDA_DFLASH_FUSED_KV_MATERIALIZE")) {
             Data &allKNorm = weight["dflash.all_k_norm.weight"];
@@ -30267,6 +30274,11 @@ namespace fastllm {
                     (uint8_t*)allKNorm.cudaData +
                         (size_t)layerIndex * layerBytes,
                     layerNorm.cudaData, layerBytes);
+                if (dflashNativeWeights) {
+                    layerNorm.FreeSpace();
+                    layerNorm.FakeFrom(allKNorm, size_t(layerIndex) * layerBytes);
+                    layerNorm.Resize({dflashHeadDim});
+                }
             }
             allKNorm.name = "dflash.all_k_norm.weight";
             allKNorm.isModelWeight = true;
@@ -30277,7 +30289,7 @@ namespace fastllm {
             DataDevice::CPU);
         weight["dflash.candidate_selector.successor_codebook"].ToDevice(
             DataDevice::CPU);
-        const std::string quantMode = Qwen35DraftQuantMode();
+        const std::string quantMode = dflashNativeWeights ? "off" : Qwen35DraftQuantMode();
         if (quantMode != "off") {
             auto supported = [&](const Data &w) {
                 return !w.multiDeviceData && w.dims.size() == 2 &&
@@ -30544,7 +30556,7 @@ namespace fastllm {
             shardedBytes += linearWeight.GetBytes();
         }
 
-        if (Qwen35DraftQuantMode() == "nvfp4") {
+        if (!dflashNativeWeights && Qwen35DraftQuantMode() == "nvfp4") {
             for (auto &item : weight.weight) {
                 Data &gateup = item.second;
                 if (!Qwen35DFlashTpLinearEligible(item.first, gateup) ||
@@ -30776,6 +30788,37 @@ namespace fastllm {
     }
 
 #ifdef USE_CUDA
+    // Project all committed rows together, reusing the weights used to
+    // propose tokens. Only the transient activations are interleaved.
+    static void ProjectMuseDraftKv(WeightMap &weights, int device, int layers, int kvWidth,
+                                   Data &input, Data &result) {
+        const int columns = 2 * kvWidth;
+        const int hidden = input.dims.back();
+        const int rows = input.Count(0) / hidden;
+        const size_t bytes = size_t(columns) * sizeof(uint16_t);
+        Qwen3CudaPrepareLocalOutput(result, device);
+        result.dataType = BFLOAT16;
+        result.UpdateUnitSize();
+        result.Resize({1, rows, layers * columns});
+        result.Allocate(false);
+        Data projected;
+        for (int i = 0; i < layers; ++i) {
+            auto &qkv = weights.weight.at("dflash.layers." + std::to_string(i) + ".self_attn.mergeqkv.weight");
+            AssertInFastLLM(qkv.dataType == BFLOAT16 && qkv.dims.size() == 2 &&
+                            qkv.dims[0] > columns && qkv.dims[1] == hidden && qkv.cudaData,
+                            "Invalid native Muse draft QKV projection.");
+            Data kv;
+            kv.FakeFrom(qkv, size_t(qkv.dims[0] - columns) * hidden * sizeof(uint16_t));
+            kv.Resize({columns, hidden});
+            Linear(input, kv, *GetEmptyData(), projected);
+            AssertInFastLLM(projected.dataType == BFLOAT16 &&
+                            FastllmCudaMemcpy2DDeviceToDeviceAsyncCurrentThread(
+                                (uint8_t *)result.cudaData + i * bytes, layers * bytes,
+                                projected.cudaData, bytes, bytes, rows),
+                            "Could not pack Muse draft KV activations.");
+        }
+    }
+
     // Save verified prefixes before rollback can reuse the target hidden buffers.
     // Request offsets address the verification batch; absolute positions address RoPE.
     bool Qwen3_5Model::GatherDFlashAcceptedHidden(int device, const std::vector<int> &offsets,
@@ -30784,10 +30827,10 @@ namespace fastllm {
         auto kv = weight.weight.find("dflash.all_kv.weight");
         auto norm = weight.weight.find("dflash.all_k_norm.weight");
         if (dflashHeadDim != 128 || dflashKvHeads <= 0 || dflashLayers <= 0 ||
-            kv == weight.weight.end() || norm == weight.weight.end() ||
-            norm->second.dims != std::vector<int>{dflashLayers, dflashHeadDim} ||
+            norm == weight.weight.end() || norm->second.dims != std::vector<int>{dflashLayers, dflashHeadDim} ||
             norm->second.dataType != FLOAT32 ||
-            kv->second.dims != std::vector<int>{dflashLayers * 2 * dflashKvHeads * dflashHeadDim, embed_dim} ||
+            (!dflashNativeWeights && (kv == weight.weight.end() ||
+             kv->second.dims != std::vector<int>{dflashLayers * 2 * dflashKvHeads * dflashHeadDim, embed_dim})) ||
             !Qwen35EnvDefaultEnabled("FASTLLM_CUDA_DFLASH_FUSED_KV_MATERIALIZE") ||
             !Qwen35EnvDefaultEnabled("FASTLLM_CUDA_DFLASH_DIRECT_KV_CACHE") ||
             speculativeDFlashHiddenStates.empty()) return false;
@@ -30867,13 +30910,17 @@ namespace fastllm {
         RunDFlashLinear(combined, weight["dflash.fc.weight"], *GetEmptyData(), projected);
         if (projected.dataType != BFLOAT16) ToDataType(projected, BFLOAT16);
         RMSNorm(projected, weight["dflash.hidden_norm.weight"], dflashRmsNormEps, normalized);
-        Data &kvWeight = weight["dflash.all_kv.weight"];
-        const size_t capacityRows = combined.expansionSize / combined.dims.back();
-        Qwen3CudaPrepareLocalOutput(kv, device);
-        kv.dataType = normalized.dataType;
-        kv.Resize({1, combined.dims[1], kvWeight.dims[0]});
-        kv.MallocSpace(capacityRows * kv.dims.back(), false);
-        RunDFlashLinear(normalized, kvWeight, *GetEmptyData(), kv);
+        if (dflashNativeWeights) {
+            ProjectMuseDraftKv(weight, device, dflashLayers, dflashKvHeads * dflashHeadDim, normalized, kv);
+        } else {
+            Data &kvWeight = weight["dflash.all_kv.weight"];
+            const size_t capacityRows = combined.expansionSize / combined.dims.back();
+            Qwen3CudaPrepareLocalOutput(kv, device);
+            kv.dataType = normalized.dataType;
+            kv.Resize({1, combined.dims[1], kvWeight.dims[0]});
+            kv.MallocSpace(capacityRows * kv.dims.back(), false);
+            RunDFlashLinear(normalized, kvWeight, *GetEmptyData(), kv);
+        }
         if (kv.dataType != BFLOAT16) ToDataType(kv, BFLOAT16);
         const int unit = Qwen35DFlashCacheAllocationUnit(dflashSlidingWindow, dflashCheckpointBlockSize);
         std::vector<FastllmDFlashKvView> views;
@@ -31396,7 +31443,10 @@ namespace fastllm {
             context.draftKeyValues.clear();
             context.draftKeyValues.resize(dflashLayers);
         }
-        if (!usePrecomputedAllKv) {
+        if (!usePrecomputedAllKv && dflashNativeWeights) {
+            ProjectMuseDraftKv(weight, device, dflashLayers, dflashKvHeads * dflashHeadDim,
+                               projectedContextHidden, projectedAllKv);
+        } else if (!usePrecomputedAllKv) {
         auto allKvWeightIt = weight.weight.find("dflash.all_kv.weight");
         if (allKvWeightIt != weight.weight.end()) {
             const int kvRows = dflashKvHeads * dflashHeadDim;
@@ -31724,7 +31774,7 @@ namespace fastllm {
     std::vector<int> Qwen3_5Model::SelectDFlashDraftTokens(
             const float *candidateTopK, const float *selectorHidden,
             int anchorToken, const GenerationConfig &generationConfig,
-            DFlashContext &context) {
+            DFlashContext &context, int slots) {
         AssertInFastLLM(candidateTopK != nullptr && selectorHidden != nullptr,
                         "DFlash selector input is null.\n");
         Data &predecessor =
@@ -31756,7 +31806,6 @@ namespace fastllm {
             return ((const float*)table.cpuData)[index];
         };
 
-        const int slots = dflashRuntimeBlockSize - 1;
         std::vector<int> drafts;
         drafts.reserve(slots);
         context.proposalTokens.clear();
@@ -33814,6 +33863,11 @@ namespace fastllm {
                 RunDFlashLmHead(device, lmHeadHidden, DFlashLmHead(), *GetEmptyData(), fullLogits, useShortlist);
                 ToDataType(fullLogits, DataType::FLOAT32);
                 fullLogits.Reshape({lmHeadRows, fullLogits.dims.back()});
+                if (dflashLogitSoftcap > 0.f) {
+                    ToDataType(fullLogits, DataType::FLOAT32);
+                    FastllmCudaSoftcapLogits((float *)fullLogits.cudaData, fullLogits.Count(0),
+                                              dflashOutputMultiplier, dflashLogitSoftcap);
+                }
             } else {
                 AssertInFastLLM(
                     threadTpWeightsPrepared.load(std::memory_order_acquire) &&
@@ -34146,7 +34200,7 @@ namespace fastllm {
             std::vector<float> selector(size_t(slots) * dflashSelectorRank);
             FastllmCudaCopyFromDeviceToHost(candidates.data(), candidateTopK.cudaData, candidates.size() * sizeof(float));
             FastllmCudaCopyFromDeviceToHost(selector.data(), selectorHidden.cudaData, selector.size() * sizeof(float));
-            return SelectDFlashDraftTokens(candidates.data(), selector.data(), anchorToken, generationConfig, context);
+            return SelectDFlashDraftTokens(candidates.data(), selector.data(), anchorToken, generationConfig, context, slots);
         }
         runDraft();
         if (devices.size() <= 1) candidateTopK.ToDevice(DataDevice::CPU);
@@ -34161,7 +34215,7 @@ namespace fastllm {
         return SelectDFlashDraftTokens(
             (const float*)candidateTopK.cpuData,
             (const float*)selectorHidden.cpuData,
-            anchorToken, generationConfig, context);
+            anchorToken, generationConfig, context, slots);
 #endif
     }
 
@@ -34405,7 +34459,7 @@ namespace fastllm {
             embedItEarly->second.cudaData != nullptr &&
             !embedItEarly->second.dataDeviceIds.empty() &&
             embedItEarly->second.dataDeviceIds[0] != device;
-        if (batch == 1 && !dflashTpPeerHeadActive &&
+        if (batch == 1 && !dflashTpPeerHeadActive && !dflashNativeWeights &&
             ((!peerCudaEmbedEarly && devices.size() <= 1 && (asyncOut == nullptr)) ||
              !generationConfigs[0] ||
              generationConfigs[0]->IsSimpleGreedy() || !Qwen35CudaGraphEnabled())) {
@@ -34424,7 +34478,7 @@ namespace fastllm {
                 [](const GenerationConfig *config) { return config && config->IsSimpleGreedy(); });
         AssertInFastLLM(HasDFlashWeights(),
                         "DFlash draft weights are incomplete.\n");
-        const int runtimeBlockSize = dflashRuntimeBlockSize;
+        const int runtimeBlockSize = DFlashBatchBlockSize(batch);
         const int blockSize = dflashCheckpointBlockSize;
         const int slots = runtimeBlockSize - 1;
         const int totalTokens = batch * blockSize;
@@ -34506,8 +34560,13 @@ namespace fastllm {
             draftEmbedWeight->dataDeviceIds[0] != device && nativeHostType;
         const bool hostLookup = peerCudaEmbedding ||
             (embedWeight.lockInCPU && embedWeight.dataDevice == CPU && embedWeight.cpuData && nativeHostType);
-        if ((devices.size() <= 1 || graphTp) && dflashHeadDim == 128 && (useCudaEmbedding || hostLookup) && !useShortlist && sampled &&
-            Qwen35EnvDefaultEnabled("FASTLLM_CUDA_GRAPH") && useImplicitAttention &&
+        // Muse uses the same graph for greedy and sampled proposals. Draws
+        // and the selector mode live in the per-request packet, not the graph.
+        const bool proposalGraph = dflashNativeWeights
+            ? Qwen35CudaGraphEnabled() && GraphCaptureScope::Allowed()
+            : sampled && Qwen35EnvDefaultEnabled("FASTLLM_CUDA_GRAPH");
+        if ((devices.size() <= 1 || graphTp) && dflashHeadDim == 128 && (useCudaEmbedding || hostLookup) &&
+            !useShortlist && proposalGraph && useImplicitAttention &&
             FastllmCudaDFlashGraphAttentionSupported(dflashHeads, dflashKvHeads, blockSize, dflashSlidingWindow)) {
             auto &workspace = GetQwen35CudaGraphWorkspace(this, device);
             auto &sharedBooks = workspace.dflashBatchBooks;
@@ -34610,11 +34669,14 @@ namespace fastllm {
                 if (batchPacket) sel.verifyIds = static_cast<float *>(batchPacket->verifyIds.cudaData) + b * (slots + 1);
                 sel.anchor = anchorTokens[b];
                 sel.vocab = lmHeadVocab;
-                sel.temperature = std::max(1.e-5f, generationConfigs[b]->temperature);
+                const bool greedy = generationConfigs[b]->IsSimpleGreedy();
+                sel.temperature = greedy ? 0.f : std::max(1.e-5f, generationConfigs[b]->temperature);
                 sel.tokens = dst + b * slots;
                 sel.candidateIds = dst + tokenCount + size_t(b)*slots*dflashSelectorTopK;
                 sel.probabilities = reinterpret_cast<float *>(sel.candidateIds + candidateCount);
-                for (int j = 0; j < slots; ++j) sel.uniforms[j] = Qwen35DFlashSelectorUniform();
+                if (!greedy) {
+                    for (int j = 0; j < slots; ++j) sel.uniforms[j] = Qwen35DFlashSelectorUniform();
+                }
                 memcpy(packet.data()+selectionOffset+b*sizeof(sel), &sel, sizeof(sel));
             }
             memcpy(packet.data()+viewsBytes,tokenValues.data(),totalTokens*sizeof(float));
@@ -34662,7 +34724,7 @@ namespace fastllm {
             eagerInputIds.emplace(DataType::FLOAT32, std::vector<int>{1, totalTokens}, tokenValues);
             eagerPositions.emplace(DataType::FLOAT32, std::vector<int>{1, totalTokens}, positionValues);
         }
-        const std::string draftQuantMode = Qwen35DraftQuantMode();
+        const std::string draftQuantMode = dflashNativeWeights ? "off" : Qwen35DraftQuantMode();
         const bool sm70DraftPackEligible = graph && !books->preparedLinears &&
             !GetLowMemMode() &&
             (FastllmCudaRuntimeArch() == 70 || (devices.size() == 1 && FastllmCudaRuntimeArch() == 120)) &&
@@ -35398,6 +35460,11 @@ namespace fastllm {
             }
             fullLogits.Reshape(
                 {totalLmHeadRows, fullLogits.dims.back()});
+            if (dflashLogitSoftcap > 0.f) {
+                ToDataType(fullLogits, DataType::FLOAT32);
+                FastllmCudaSoftcapLogits((float *)fullLogits.cudaData, fullLogits.Count(0),
+                                          dflashOutputMultiplier, dflashLogitSoftcap);
+            }
             bool usedCudaFastTopK = Qwen35TryCudaDFlashTopK(
                 fullLogits, candidateTopK, device, totalLmHeadRows,
                 0, totalLmHeadRows, dflashSelectorTopK);
@@ -35737,7 +35804,7 @@ namespace fastllm {
                 topKData +
                     (size_t)b * slots * dflashSelectorTopK * 2,
                 hiddenData + (size_t)b * slots * dflashSelectorRank,
-                anchorTokens[b], *generationConfigs[b], *contexts[b]);
+                anchorTokens[b], *generationConfigs[b], *contexts[b], slots);
         }
         return drafts;
 #endif

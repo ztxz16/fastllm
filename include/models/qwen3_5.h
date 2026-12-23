@@ -530,6 +530,15 @@ namespace fastllm {
 #endif
         int dflashSlidingWindow = 0;
         float dflashRmsNormEps = 1e-6f;
+        bool dflashNativeWeights = false;
+        int DFlashBatchBlockSize(int batch) const {
+            // Muse's dense target benefits from a wide proposal for a single
+            // stream. Above eight streams, bound the vocabulary projection
+            // and verification cost together, including the anchor row.
+            return dflashNativeWeights && batch > 8 && dflashRuntimeBlockSize > 8
+                ? 8 : dflashRuntimeBlockSize;
+        }
+        float dflashOutputMultiplier = 1.0f, dflashLogitSoftcap = 0.0f;
         float dflashRopeTheta = 10000000.0f;
         std::vector <int> dflashTargetLayerIds;
         Data dflashRopeInvFreq;
@@ -626,7 +635,7 @@ namespace fastllm {
         std::vector<int> SelectDFlashDraftTokens(
                 const float *candidateTopK, const float *selectorHidden,
                 int anchorToken, const GenerationConfig &generationConfig,
-                DFlashContext &context);
+                DFlashContext &context, int slots);
         void PrepareDFlashRotary(int device);
         void AppendDFlashTargetHidden(int device, int tokens,
                                       DFlashContext &context);

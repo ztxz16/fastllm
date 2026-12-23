@@ -19,6 +19,8 @@ namespace fastllm {
             block_cnt = target.block_cnt;
             max_positions = target.max_positions;
             weight.dicts = target.weight.dicts;
+            dflashNativeWeights = target.model_struct == "muse_glimmer";
+            if (dflashNativeWeights) dataType = BFLOAT16;
             ConfigureDFlash();
             AssertInFastLLM(std::is_sorted(dflashTargetLayerIds.begin(), dflashTargetLayerIds.end()) &&
                 std::adjacent_find(dflashTargetLayerIds.begin(), dflashTargetLayerIds.end()) == dflashTargetLayerIds.end() &&
@@ -41,6 +43,7 @@ namespace fastllm {
         using Qwen3_5Model::ReserveDFlashProposalSlots;
 #endif
         int Lookahead() const { return dflashRuntimeBlockSize - 1; }
+        using Qwen3_5Model::DFlashBatchBlockSize;
         using Qwen3_5Model::DFlashWindowReserveBytes;
         long long DraftGraphBytes(int device, bool root, long long vocab, int maxBatch, bool largestFirst) const {
             // Qwen4 runs the draft on the root, with an optional peer vocabulary
@@ -342,7 +345,7 @@ namespace fastllm {
     inline void QwenDFlashRuntime::BindEmbedding(basellm &target, int device) {
 #ifdef USE_CUDA
         const std::string name = language_prefix + "embed_tokens.weight";
-        Data &owner = target.weight.weight.at(name);
+        Data &owner = target.weight.weight.at(dflashNativeWeights ? "model.embed_tokens.weight" : name);
         // Host TP ranks borrow the same table. Moving a rank's view to
         // CUDA can release the CPU storage still used by its peers.
         const bool hostLookup = owner.lockInCPU || GetLowMemMode() ||

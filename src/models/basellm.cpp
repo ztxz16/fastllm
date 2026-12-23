@@ -2312,7 +2312,7 @@ namespace fastllm {
         auto collectDecodePageNeeds =
                 [&](const std::vector<ResponseContext*> &contexts) -> std::map<PagedCacheManager*, int> {
             std::map<PagedCacheManager*, int> needs;
-            if (model->kvMemConfig.enabled && !model->SupportsKvMemPrefixCache()) return needs;
+            if (model->kvMemConfig.UsesPrivateStorage() && !model->SupportsKvMemPrefixCache()) return needs;
             bool representativeCachesKnown = true;
             for (auto *ctx : contexts) {
                 if (ctx == nullptr || model->kvCacheId < 0 ||
@@ -2436,7 +2436,7 @@ namespace fastllm {
 
         auto collectPrefillPageNeeds = [&](ResponseContext *ctx, int appendTokens) -> PageNeedState {
             PageNeedState state;
-            if (model->kvMemConfig.enabled && !model->SupportsKvMemPrefixCache()) return state;
+            if (model->kvMemConfig.UsesPrivateStorage() && !model->SupportsKvMemPrefixCache()) return state;
             if (ctx == nullptr || appendTokens <= 0) {
                 return state;
             }
@@ -2491,7 +2491,7 @@ namespace fastllm {
         };
 
         auto *pcm = model->GetPagedKVCacheManager(model->kvCacheId, true);
-        if (model->kvMemConfig.enabled) {
+        if (model->kvMemConfig.UsesPrivateStorage()) {
             maxTotalLens = model->SupportsKvMemBatch() ? model->tokensLimit : model->kvMemConfig.maxTokens;
             if (!model->SupportsKvMemBatch()) maxBatch = 1;
         } else if (pcm != nullptr) {
@@ -3127,7 +3127,7 @@ namespace fastllm {
                         tokensManager,
                         &logits
                     );
-                } else if (!model->kvMemConfig.enabled &&
+                } else if (!model->kvMemConfig.UsesPrivateStorage() &&
                            singleContext != nullptr && seqLens.size() == 1 &&
                            seqLens[0] > prefillChunkSize &&
                            model->TryForwardChunkedPrefill(
@@ -3732,7 +3732,7 @@ namespace fastllm {
                     if (scalarPosition) decodePositionIds.reserve(maxBatch);
                     const bool allowBatchPrefill = (maxBatch > 1 || model->prefillScheduling.chunked) && model->SupportsPrefillBatching() &&
                                               model->prefillBatchPolicy.targetTokens > 0;
-                    const bool fixedKvSlots = model->kvMemConfig.enabled && model->SupportsKvMemBatch();
+                    const bool fixedKvSlots = model->kvMemConfig.UsesPrivateStorage() && model->SupportsKvMemBatch();
                     const bool sharedKvPool = model->SupportsSharedPagedKVPool();
                     const bool modelPageAdmission = model->ManagesPagedKVAdmission();
                     const bool growthReserved = sharedKvPool || modelPageAdmission;
@@ -5857,7 +5857,7 @@ namespace fastllm {
         fflush(stdout);
         Prepare();
         WarmupNumaMoeWeights();
-        if (kvMemConfig.enabled) {
+        if (kvMemConfig.UsesPrivateStorage()) {
             WarmupKvMem();
             return;
         }

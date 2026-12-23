@@ -23,6 +23,11 @@ namespace fastllm {
         // Inkling sliding layers retain at least their attention window in host memory.
         int slidingHostTokens = 0;
 
+        // Native sliding-window retention keeps the ordinary paged pool,
+        // including its admission, warmup and CUDA Graph metadata.
+        bool nativePaged = false;
+        bool UsesPrivateStorage() const { return enabled && !nativePaged; }
+
         void Validate(int pageLen) const;
     };
 
