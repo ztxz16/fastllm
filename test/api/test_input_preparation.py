@@ -89,6 +89,33 @@ class InputPreparationTest(unittest.IsolatedAsyncioTestCase):
         self.assertCountEqual(launched, [str(i) for i in range(32)])
         self.assertEqual(len(instance.conversation_handles), 32)
 
+    async def test_media_usage_and_launch_share_one_preparation(self):
+        prepared = []
+        launched = []
+
+        class Model(FakeQwen35Model):
+            def prepare_chat_media(self, messages, images, videos, **kwargs):
+                data = {"input_ids": [1, 2, len(prepared)], "images": images}
+                prepared.append(data)
+                return data
+
+            def get_input_token_len(self, *args, **kwargs):
+                raise AssertionError("media was prepared twice")
+
+            def launch_stream_response(self, messages, **kwargs):
+                launched.append(kwargs["_prepared_media"])
+                return 42
+
+        instance = completion(Model())
+        for image in ("one", "two"):
+            options = {"images": [image]}
+            self.assertEqual(await instance._launch_api_request(
+                [{"role": "user", "content": "describe"}], options, RawRequest(), None), (3, 42))
+            self.assertIs(launched[-1], prepared[-1])
+            self.assertNotIn("_prepared_media", options)
+        self.assertEqual(len(prepared), 2)
+        self.assertIsNot(launched[0], launched[1])
+
     async def test_cancel_during_tokenization_creates_no_native_handle(self):
         entered = asyncio.Event()
         instance = completion(FakeQwen35Model())

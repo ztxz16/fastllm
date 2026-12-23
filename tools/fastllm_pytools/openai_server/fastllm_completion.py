@@ -180,6 +180,19 @@ class FastLLmCompletion:
           if constraint_request is not None:
               self._attach_tool_call_constraint_if_supported(options, constraint_request)
           ids = options.get("_prepared_input_ids")
+          # Keep decoded frames and IDs local to this launch. Rendering and
+          # encoding a long multimodal history twice can dominate warm TTFT.
+          if images or videos:
+              prepare = getattr(self.model, "prepare_chat_media", None)
+              if prepare is not None:
+                  media = prepare(messages, images, videos,
+                                  add_generation_prompt=options.get("add_generation_prompt", True),
+                                  enable_thinking=template["enable_thinking"], tools=template["tools"],
+                                  tool_choice=template["tool_choice"],
+                                  chat_template_kwargs=template["chat_template_kwargs"])
+                  if media is not None:
+                      return len(media["input_ids"]), self.model.launch_stream_response(
+                          messages, _prepared_media=media, **options)
           size = len(ids) if ids is not None else self._compute_multimodal_input_token_len(
               messages, images=images, videos=videos, **template)
           return size, self.model.launch_stream_response(messages, **options)

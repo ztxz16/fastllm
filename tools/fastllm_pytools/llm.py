@@ -54,14 +54,12 @@ try:
     from .qwen35_multimodal_native import (
         build_qwen35_multimodal_payload,
         build_qwen35_prompt,
-        normalize_qwen35_conversation,
         prepare_qwen35_multimodal_inputs,
     )
 except ImportError:
     from qwen35_multimodal_native import (
         build_qwen35_multimodal_payload,
         build_qwen35_prompt,
-        normalize_qwen35_conversation,
         prepare_qwen35_multimodal_inputs,
     )
 
@@ -2057,6 +2055,20 @@ class model:
         return (self._is_qwen35() or self._get_architecture() == "Qwen4MoeForConditionalGeneration" or
                 (bool(getattr(self, "mmproj_path", "")) and self.config.get("gguf_architecture") == "qwen4exp"))
 
+    def prepare_chat_media(self, conversation, images, videos, add_generation_prompt=True,
+                           enable_thinking=None, tools=None, tool_choice=None, chat_template_kwargs=None):
+        """Prepare request-owned Qwen inputs for both usage counting and launch."""
+        if not self._uses_qwen35_vision():
+            return None
+        self.validate_multimodal_request(has_video=bool(videos))
+        tokenizer = self.hf_tokenizer
+        return prepare_qwen35_multimodal_inputs(
+            tokenizer=tokenizer, model_dir=self.model_path or getattr(tokenizer, "name_or_path", ""),
+            model_config=self.config, conversation=conversation, images=images, videos=videos,
+            add_generation_prompt=add_generation_prompt,
+            enable_thinking=self.enable_thinking if enable_thinking is None else enable_thinking,
+            encode_fn=self.encode, tools=tools, tool_choice=tool_choice, chat_template_kwargs=chat_template_kwargs)
+
     def _render_qwen35_text_prompt(
             self, conversation, add_generation_prompt=True,
             enable_thinking=None) -> str:
@@ -2508,27 +2520,9 @@ class model:
                 )
                 return len(native_inputs["input_ids"])
             if self._uses_qwen35_vision():
-                qwen_conversation = normalize_qwen35_conversation(
-                    copy.deepcopy(conversation),
-                    len(multimodal_images),
-                    len(multimodal_videos),
-                )
-                model_dir = self.model_path if self.model_path else (self.hf_tokenizer.name_or_path if self.hf_tokenizer is not None else "")
-                native_inputs = prepare_qwen35_multimodal_inputs(
-                    tokenizer = self.hf_tokenizer,
-                    model_dir = model_dir,
-                    model_config = self.config,
-                    conversation = qwen_conversation,
-                    images = multimodal_images,
-                    videos = multimodal_videos,
-                    add_generation_prompt = add_generation_prompt,
-                    enable_thinking = enable_thinking,
-                    encode_vision = False,
-                    encode_fn = self.encode,
-                    tools = tools,
-                    tool_choice = tool_choice,
-                    chat_template_kwargs = chat_template_kwargs,
-                )
+                native_inputs = self.prepare_chat_media(
+                    conversation, multimodal_images, multimodal_videos, add_generation_prompt,
+                    enable_thinking, tools, tool_choice, chat_template_kwargs)
                 return len(native_inputs["input_ids"])
             if architecture == "Step3p7ForConditionalGeneration":
                 step_conversation = normalize_step3p7_conversation(
@@ -3005,7 +2999,7 @@ class model:
                         chat_template_kwargs = None,
                         tool_call_constraint: Optional[Dict[str, Any]] = None,
                         clover_options: Optional[Dict[str, Any]] = None,
-                        session_key: Optional[str] = None, _prepared_input_ids = None):
+                        session_key: Optional[str] = None, _prepared_input_ids = None, _prepared_media = None):
         self.check_output_available()
         session_bytes = (session_key or "").encode("utf-8")
         if len(session_bytes) > 512 or b"\0" in session_bytes:
@@ -3037,7 +3031,7 @@ class model:
         self.thread_local_obj.pending_text_input_token_cache = None
         self._apply_tool_call_constraint_to_native(tool_call_constraint)
         conversation = None
-        if _prepared_input_ids is None:
+        if _prepared_input_ids is None and _prepared_media is None:
             if isinstance(query, list):
                 conversation = self.trans_conversation(query)
             elif (isinstance(query, str) and not self.direct_query and
@@ -3171,40 +3165,16 @@ class model:
                 )
                 return handle
             elif self._uses_qwen35_vision():
-                tokenizer = self.hf_tokenizer
-                qwen_conversation = None
-                if (conversation != None and len(conversation) != 0):
-                    qwen_conversation = normalize_qwen35_conversation(
-                        copy.deepcopy(conversation),
-                        len(multimodal_images),
-                        len(multimodal_videos),
-                    )
-                else:
-                    prompt_text = query if self.direct_query else self.get_prompt(query, history)
-                    qwen_conversation = normalize_qwen35_conversation(
-                        [{"role": "user", "content": prompt_text}],
-                        len(multimodal_images),
-                        len(multimodal_videos),
-                    )
-
-                model_dir = self.model_path if self.model_path else (tokenizer.name_or_path if tokenizer is not None else "")
-                native_inputs = prepare_qwen35_multimodal_inputs(
-                    tokenizer = tokenizer,
-                    model_dir = model_dir,
-                    model_config = self.config,
-                    conversation = qwen_conversation,
-                    images = multimodal_images,
-                    videos = multimodal_videos,
-                    add_generation_prompt = add_generation_prompt,
-                    enable_thinking = enable_thinking,
-                    encode_fn = self.encode,
-                    tools = tools,
-                    tool_choice = tool_choice,
-                    chat_template_kwargs = chat_template_kwargs,
-                )
+                native_inputs = _prepared_media
+                if native_inputs is None:
+                    if not conversation:
+                        prompt_text = query if self.direct_query else self.get_prompt(query, history)
+                        conversation = [{"role": "user", "content": prompt_text}]
+                    native_inputs = self.prepare_chat_media(
+                        conversation, multimodal_images, multimodal_videos, add_generation_prompt,
+                        enable_thinking, tools, tool_choice, chat_template_kwargs)
                 payload_config, payload = build_qwen35_multimodal_payload(
-                    native_inputs, tokenizer, model_config = self.config
-                )
+                    native_inputs, self.hf_tokenizer, model_config=self.config)
                 payload_json = json.dumps(payload_config)
                 payload_buffer = ctypes.create_string_buffer(payload) if payload else None
                 input = native_inputs["input_ids"]
