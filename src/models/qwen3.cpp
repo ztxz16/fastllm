@@ -26,6 +26,12 @@
 
 #ifdef USE_CUDA
 #include "models/qwen3_cuda_common.h"
+#include "fastllm-cuda-sampling.h"
+#include "fastllm-cuda-norm.h"
+#include "fastllm-cuda-linear-output.h"
+#include "devices/cuda/fastllm-fp8-fused.h"
+#include "devices/cuda/fastllm-cuda-graph-workspace.h"
+#include "utils/decode_graph.h"
 #endif
 
 namespace fastllm {
@@ -33,8 +39,109 @@ namespace fastllm {
     extern std::vector <float> GetInterleave(int n);
 
 #ifdef USE_CUDA
+    extern "C" bool FastllmCudaConcatFp8Rows(const fastllm::Data &first,
+                                             const fastllm::Data &second,
+                                             fastllm::Data &output);
     namespace {
         static std::atomic<int> qwen3ThreadTpNextPagedCacheBase(2000000);
+
+        static bool TryMergeMuseQkvGateShard(Data &mergeW, Data &gateW, int headDim, int device) {
+            if (headDim <= 0 || mergeW.dims.size() != 2 || gateW.dims.size() != 2 ||
+                mergeW.dataType != DataType::FP8_E4M3 || gateW.dataType != DataType::FP8_E4M3 ||
+                mergeW.IsRepacked || gateW.IsRepacked || mergeW.isFake || gateW.isFake ||
+                mergeW.isGGUFData || gateW.isGGUFData ||
+                mergeW.multiDeviceData || gateW.multiDeviceData ||
+                !mergeW.extraCudaData.empty() || !gateW.extraCudaData.empty() ||
+                mergeW.dims[1] != gateW.dims[1] ||
+                mergeW.blockM != 128 || mergeW.blockK != 128 ||
+                gateW.blockM != 128 || gateW.blockK != 128 ||
+                (mergeW.dims[0] % 128) != 0 || (gateW.dims[0] % 128) != 0 ||
+                (gateW.dims[0] % headDim) != 0 ||
+                mergeW.dims[0] <= gateW.dims[0] ||
+                ((mergeW.dims[0] - gateW.dims[0]) % (2 * headDim)) != 0) {
+                return false;
+            }
+            const size_t mergeScales = size_t((mergeW.dims[0] - 1) / mergeW.blockK + 1) *
+                                       ((mergeW.dims[1] - 1) / mergeW.blockM + 1);
+            const size_t gateScales = size_t((gateW.dims[0] - 1) / gateW.blockK + 1) *
+                                      ((gateW.dims[1] - 1) / gateW.blockM + 1);
+            if (mergeW.scales.size() != mergeScales || gateW.scales.size() != gateScales) {
+                return false;
+            }
+            const int localQHeads = mergeW.tpQHeads > 0 ? mergeW.tpQHeads : gateW.dims[0] / headDim;
+            const int localKVHeads = mergeW.tpKVHeads > 0 ? mergeW.tpKVHeads : (mergeW.dims[0] - gateW.dims[0]) / (2 * headDim);
+            if (localQHeads <= 0 || localKVHeads <= 0 ||
+                gateW.dims[0] != localQHeads * headDim ||
+                mergeW.dims[0] != (localQHeads + 2 * localKVHeads) * headDim) {
+                return false;
+            }
+
+            Data merged;
+            merged.isModelWeight = mergeW.isModelWeight;
+            merged.directMemory = mergeW.directMemory;
+            merged.name = mergeW.name;
+            const bool bothCpu =
+                mergeW.dataDevice == DataDevice::CPU && mergeW.cpuData != nullptr && mergeW.cudaData == nullptr &&
+                gateW.dataDevice == DataDevice::CPU && gateW.cpuData != nullptr && gateW.cudaData == nullptr;
+            if (bothCpu) {
+                merged.dataType = DataType::FP8_E4M3;
+                merged.UpdateUnitSize();
+                merged.Resize({mergeW.dims[0] + gateW.dims[0], mergeW.dims[1]});
+                merged.blockM = mergeW.blockM;
+                merged.blockK = mergeW.blockK;
+                merged.scales = mergeW.scales;
+                merged.scales.insert(merged.scales.end(), gateW.scales.begin(), gateW.scales.end());
+                merged.dataDevice = DataDevice::CPU;
+                merged.Allocate(false);
+                memcpy(merged.cpuData, mergeW.cpuData, mergeW.GetBytes());
+                memcpy(merged.cpuData + mergeW.GetBytes(), gateW.cpuData, gateW.GetBytes());
+            } else {
+                FastllmCudaSetDevice(device);
+                if (mergeW.dataDevice != DataDevice::CUDA || mergeW.cudaData == nullptr ||
+                    mergeW.dataDeviceIds != std::vector<int>{device}) {
+                    mergeW.ToDevice(DataDevice::CUDA, {device}, true);
+                }
+                if (gateW.dataDevice != DataDevice::CUDA || gateW.cudaData == nullptr ||
+                    gateW.dataDeviceIds != std::vector<int>{device}) {
+                    gateW.ToDevice(DataDevice::CUDA, {device}, true);
+                }
+                if (!FastllmCudaConcatFp8Rows(mergeW, gateW, merged)) {
+                    return false;
+                }
+                FastllmCudaSyncDevice(device);
+            }
+
+            mergeW.FreeSpace();
+            gateW.FreeSpace();
+            gateW.dims.clear();
+            gateW.strides.clear();
+            gateW.scales.clear();
+
+            mergeW.dims = merged.dims;
+            mergeW.strides = merged.strides;
+            mergeW.expansionSize = merged.expansionSize;
+            mergeW.expansionBytes = merged.expansionBytes;
+            mergeW.expansionDims = merged.expansionDims;
+            mergeW.scales = std::move(merged.scales);
+            mergeW.cpuData = merged.cpuData;
+            mergeW.cudaData = merged.cudaData;
+            mergeW.cudaDataBorrowed = merged.cudaDataBorrowed;
+            mergeW.dataDevice = merged.dataDevice;
+            mergeW.dataDeviceIds = merged.dataDeviceIds;
+            mergeW.unitSize = merged.unitSize;
+            mergeW.unitSizeDiv = merged.unitSizeDiv;
+            mergeW.blockM = merged.blockM;
+            mergeW.blockK = merged.blockK;
+            mergeW.tpPackType = TP_PACK_QKV;
+            mergeW.tpQHeads = localQHeads;
+            mergeW.tpKVHeads = localKVHeads;
+            mergeW.tpHeadDim = headDim;
+
+            merged.cpuData = nullptr;
+            merged.cudaData = nullptr;
+            merged.isFake = true;
+            return true;
+        }
 
         static std::string TrimString(const std::string &s) {
             int l = 0, r = (int)s.size();
@@ -421,7 +528,32 @@ namespace fastllm {
                                                     kvHeadScheme, globalKVHeads, headDim);
         }
 
+        struct Qwen3GlobalPages {
+            Data insertIndexs, pageSizes, pageIndexs;
+        };
+
+        struct GatedProjectionBuffers {
+            Data attentionScratch{INT8}, gateUpScratch{INT8};
+            // A fused norm writes the quantized input only. Retain the norm
+            // weight until QKV succeeds so a fallback can reconstruct BF16.
+            Data *inputNorm = nullptr;
+            void *packed = nullptr;
+            float *scales = nullptr;
+            enum Attention { Raw, Gated, Projected } attention = Raw;
+
+            bool PrepareInput(Data &norm, Data &projection, uint64_t rows) {
+                if (rows < 8 || rows > INT_MAX || FastllmCudaRuntimeArch() != 120 ||
+                    !FastllmCudaCutlassCanLinearFP8E4M3Block128(
+                        projection, BFLOAT16, int(rows), 6656, projection.dims[0]) ||
+                    !FastllmCudaCutlassAcquireFp8InputScratch(int(rows), 6656, &packed, &scales))
+                    return false;
+                inputNorm = &norm;
+                return true;
+            }
+        };
+
         struct Qwen3ForwardSingleBuffers {
+            GatedProjectionBuffers projections;
             Data embedOutput;
             Data hiddenStates;
             Data attenInput;
@@ -440,6 +572,8 @@ namespace fastllm {
             Data insertIndexs;
             Data insertPositions;
             std::vector<Data*> batchPastKeys;
+            Qwen3GlobalPages global;
+            std::vector<Data> features;
             std::vector<Data*> batchPastValues;
 
             Qwen3ForwardSingleBuffers() : batchPastKeys(1), batchPastValues(1) {}
@@ -456,6 +590,7 @@ namespace fastllm {
             Data inputIds;
             Data positionIds;
             Qwen3ForwardSingleBuffers buffers;
+            std::vector<void *> scratch;
             Data logitsHalf;
             Data logits;
             std::vector<int> lastInsertIndexHost;
@@ -473,6 +608,7 @@ namespace fastllm {
                     FastllmCudaGraphDestroy(graph);
                     graph = nullptr;
                 }
+                if (!scratch.empty()) FastllmCudaGraphMemoryPoolRelease(scratch);
             }
         };
 
@@ -484,6 +620,10 @@ namespace fastllm {
             if (state.graph != nullptr) {
                 FastllmCudaGraphDestroy(state.graph);
                 state.graph = nullptr;
+            }
+            if (!state.scratch.empty()) {
+                FastllmCudaGraphMemoryPoolRelease(state.scratch);
+                state.scratch.clear();
             }
             state.captured = false;
             state.warmed = false;
@@ -849,6 +989,146 @@ namespace fastllm {
             }
         }
 
+        static void PrepareAttentionInput(Qwen3CudaDirectRunner &runner, Data &hidden, Data &norm,
+                Data &qkv, bool mergedGate, float eps, Data &out, GatedProjectionBuffers &buffers) {
+            if (mergedGate && hidden.dataType == BFLOAT16 && !hidden.dims.empty() &&
+                hidden.dims.back() == 6656 && norm.dataType == FLOAT32 && norm.Count(0) == 6656 &&
+                buffers.PrepareInput(norm, qkv, hidden.Count(0) / 6656)) {
+                Qwen3CudaPrepareLocalOutput(out, runner.DeviceId());
+                out.dataType = BFLOAT16;
+                out.Resize(hidden.dims);
+                out.Allocate(false);
+                FastllmCudaMuseRMSNorm6656ToFp8(hidden.cudaData, norm.cudaData,
+                    buffers.packed, buffers.scales, int(hidden.Count(0) / 6656), eps);
+            } else {
+                Qwen3CudaRMSNorm(runner, hidden, norm, eps, out);
+            }
+        }
+
+        static void PrepareBf16Projection(Data &out, const Data &hidden, int gpuId) {
+            Qwen3CudaPrepareLocalOutput(out, gpuId);
+            out.dataType = BFLOAT16;
+            out.Resize(hidden.dims);
+            out.Allocate(false);
+        }
+
+        // A post-norm residual must normalize the sum of all TP shards.
+        // Share the same order and scratch buffers between eager and graph execution.
+        template <typename LocalWeight>
+        static void RunGatedDecoderTail(Qwen3CudaDirectRunner &runner, LocalWeight local,
+                int layer, int layers, float normEps, float postNormEps, int gpuId, bool tensorParallel,
+                Data &hidden, Data &normalized, Data &attention, Data &projected,
+                Data &gateUp, Data &activated, Data &gate,
+                int gateStride, int gateOffset, int packedWidth, GatedProjectionBuffers &buffers) {
+            const std::string p = "model.layers." + std::to_string(layer) + ".";
+            auto finishPostNorm = [&](const std::string &norm, Data &proj, Data *next, Data *nextMerge) {
+                if (tensorParallel) {
+                    FastllmNcclAllReduce(proj.cudaData, proj.cudaData,
+                                         proj.Count(0), proj.dataType, gpuId);
+                }
+                auto &post = local(p + norm);
+                if (hidden.dataType == BFLOAT16 && proj.dataType == BFLOAT16 &&
+                    hidden.dims.back() == 6656 && proj.dims == hidden.dims &&
+                    post.dataType == FLOAT32 && post.Count(0) == 6656 &&
+                    (!next || (next->dataType == FLOAT32 && next->Count(0) == 6656 &&
+                               normalized.dataType == BFLOAT16 && normalized.dims == hidden.dims))) {
+                    const uint64_t rows64 = hidden.Count(0) / 6656;
+                    if (next && nextMerge && buffers.PrepareInput(*next, *nextMerge, rows64)) {
+                        FastllmCudaMusePostNormResidualToFp8(proj.cudaData, hidden.cudaData, post.cudaData,
+                            next->cudaData, buffers.packed, buffers.scales, int(rows64), postNormEps, normEps);
+                        return;
+                    }
+                    FastllmCudaMusePostNormResidual(proj.cudaData, hidden.cudaData, post.cudaData,
+                        next ? next->cudaData : nullptr, normalized.cudaData, int(rows64),
+                        postNormEps, normEps);
+                    return;
+                }
+                Qwen3CudaRMSNorm(runner, proj, post, postNormEps, proj);
+                Qwen3CudaAddTo(runner, hidden, proj);
+                if (next) Qwen3CudaRMSNorm(runner, hidden, *next, normEps, normalized);
+            };
+
+            // 1. Attention output projection + post-attention norm + pre-feedforward norm.
+            {
+                auto &weight = local(p + "self_attn.o_proj.weight");
+                bool fused = buffers.attention == GatedProjectionBuffers::Projected;
+                if (buffers.attention == GatedProjectionBuffers::Gated) {
+                    Qwen3CudaLinear(runner, attention, weight, *GetEmptyData(), projected);
+                    fused = true;
+                }
+                if (!fused && attention.dataType == BFLOAT16 && weight.dataType == FP8_E4M3 &&
+                    attention.Count(0) >= 8ULL * attention.dims.back() && FastllmCudaRuntimeArch() == 120) {
+                    PrepareBf16Projection(projected, hidden, gpuId);
+                    fused = FastllmCudaBFloat16FP8GatedProjection(
+                        attention, gate, weight, projected, gateStride, gateOffset);
+                }
+                if (!fused) {
+                    if (gateStride > 0 && attention.dataType == BFLOAT16 && gate.dataType == BFLOAT16) {
+                        const int cols = attention.dims.back();
+                        const int rows = int(attention.Count(0) / cols);
+                        FastllmCudaMuseSigmoidMulToStrided(
+                            attention.cudaData, gate.cudaData, rows, cols, gateStride, gateOffset);
+                    } else if (gateStride > 0) {
+                        Data gateSlice;
+                        Qwen3CudaSplit(runner, gate, -1, gateOffset, gateOffset + attention.dims.back(), gateSlice);
+                        runner.Run("SigmoidMulTo", DataDict{{"input", &attention}, {"gate", &gateSlice}},
+                                   FloatDict(), IntDict(), {"input"});
+                    } else {
+                        runner.Run("SigmoidMulTo", DataDict{{"input", &attention}, {"gate", &gate}},
+                                   FloatDict(), IntDict(), {"input"});
+                    }
+                    Qwen3CudaLinear(runner, attention, weight, *GetEmptyData(), projected);
+                }
+                finishPostNorm("post_attention_layernorm.weight", projected,
+                               &local(p + "pre_feedforward_layernorm.weight"), nullptr);
+            }
+
+            // 2. MLP GateUp + SwiGLU + Down + post-feedforward norm (+ fused next-layer input norm/quant).
+            // The last layer only needs the residual. Prefill gathers the last token before the head norm.
+            Data *next = nullptr, *nextMerge = nullptr;
+            if (layer + 1 < layers) {
+                const auto prefix = "model.layers." + std::to_string(layer + 1) + ".";
+                next = &local(prefix + "input_layernorm.weight");
+                auto &candidate = local(prefix + "self_attn.mergeqkv.weight");
+                if (candidate.dims.size() == 2 && candidate.dims[0] == packedWidth) nextMerge = &candidate;
+            }
+            auto &gateUpWeight = local(p + "mlp.gateup_proj.weight");
+            auto &downWeight = local(p + "mlp.down_proj.weight");
+            bool fusedMlp = false;
+            if (normalized.dataType == BFLOAT16 && gateUpWeight.dataType == FP8_E4M3 &&
+                downWeight.dataType == FP8_E4M3 && !normalized.dims.empty() &&
+                normalized.dims.back() == 6656 && gateUpWeight.dims.size() == 2 &&
+                downWeight.dims.size() == 2 && downWeight.dims[0] == 6656 &&
+                downWeight.dims[1] * 2 == gateUpWeight.dims[0] &&
+                FastllmCudaRuntimeArch() == 120) {
+                const uint64_t rows64 = normalized.Count(0) / 6656;
+                const int inter = downWeight.dims[1];
+                const bool decode = rows64 >= 8 && rows64 <= 16;
+                const bool canProject = (decode || rows64 >= 24) && rows64 <= INT_MAX && inter % 128 == 0 &&
+                    FastllmCudaCutlassCanLinearFP8E4M3Block128(downWeight, BFLOAT16, int(rows64), inter, 6656);
+                if (canProject && (decode || layer > 0)) {
+                    void *packed = nullptr;
+                    float *scales = nullptr;
+                    if (FastllmCudaCutlassAcquireFp8InputScratch(int(rows64), inter, &packed, &scales) &&
+                        TryFastllmCudaBlockFp8LinearSwigluToFp8(normalized, gateUpWeight, packed, scales, buffers.gateUpScratch)) {
+                        PrepareBf16Projection(projected, hidden, gpuId);
+                        fusedMlp = FastllmCudaCutlassLinearFP8E4M3Block128FromPreQuant(
+                                packed, scales, downWeight, projected, int(rows64), inter, 6656);
+                    }
+                } else if (canProject && FastllmCudaCutlassLinearFP8E4M3Block128FromSwigluAvailable()) {
+                    Qwen3CudaLinear(runner, normalized, gateUpWeight, *GetEmptyData(), gateUp);
+                    PrepareBf16Projection(projected, hidden, gpuId);
+                    fusedMlp = FastllmCudaCutlassLinearFP8E4M3Block128FromSwiglu(
+                            gateUp, downWeight, *GetEmptyData(), projected, int(rows64), inter, 6656);
+                }
+            }
+            if (!fusedMlp) {
+                Qwen3CudaLinearSwiglu(runner, normalized, gateUpWeight, *GetEmptyData(), gateUp, activated);
+                Qwen3CudaLinear(runner, activated, downWeight, *GetEmptyData(), projected);
+            }
+            finishPostNorm("post_feedforward_layernorm.weight", projected, next, nextMerge);
+        }
+
         static void Qwen3CudaConvertToDataType(Qwen3CudaDirectRunner &runner,
                                                const Data &input, Data &output, DataType dataType) {
             if (dataType == DataType::FLOAT32) {
@@ -875,6 +1155,62 @@ namespace fastllm {
                        DataDict{{"pagedCacheManager", (Data*)&pagedCacheManager},
                                 {"cache", &cache}, {"input", &input}},
                        FloatDict(), IntDict());
+        }
+
+        // Validate the entire batch before reserving anything. A fallback must
+        // never append a second time to partially updated request caches.
+        static bool ReserveMusePrefillPages(Qwen3CudaDirectRunner &runner, int layer,
+                const std::vector<Data*> &keys, const std::vector<Data*> &values,
+                const std::vector<int> &lengths, int batch, int tokens, int heads,
+                FastllmMusePageMap &map, int maxPages) {
+            if (batch <= 0 || batch > FastllmMusePageMap::capacity || lengths.size() < batch) return false;
+            for (int b = 0; b < batch; ++b) {
+                if (keys[b]->dataType != BFLOAT16 || values[b]->dataType != BFLOAT16 ||
+                    lengths[b] <= 0 || keys[b]->lastPageLen != values[b]->lastPageLen ||
+                    keys[b]->pageIndex.size() != values[b]->pageIndex.size()) return false;
+            }
+            Data desc(BFLOAT16);
+            Qwen3CudaPrepareLocalOutput(desc, runner.DeviceId());
+            desc.Resize({heads, tokens, 128});
+            auto *km = AllocatePagedCacheManager(layer * 2, PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE, desc, -1, maxPages);
+            auto *vm = AllocatePagedCacheManager(layer * 2 + 1, PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE, desc, -1, maxPages);
+            const int pageLen = km->pageLen;
+            if (!km->cudaData || !vm->cudaData || pageLen <= 0 || vm->pageLen != pageLen ||
+                km->dataType != BFLOAT16 || vm->dataType != BFLOAT16) return false;
+            int total = 0, spans = 0;
+            for (int b = 0; b < batch; ++b) {
+                if ((keys[b]->pagedKVCacheData && keys[b]->pagedKVCacheData != km) ||
+                    (values[b]->pagedKVCacheData && values[b]->pagedKVCacheData != vm)) return false;
+                const int offset = keys[b]->pageIndex.empty() ? 0 : keys[b]->lastPageLen % pageLen;
+                spans += (offset + lengths[b] + pageLen - 1) / pageLen;
+                total += lengths[b];
+            }
+            if (total != tokens || spans > FastllmMusePageMap::capacity) return false;
+
+            int token = 0;
+            for (int b = 0; b < batch; ++b) {
+                auto &key = *keys[b], &value = *values[b];
+                const bool partial = !key.pageIndex.empty() && key.lastPageLen < pageLen;
+                int offset = partial ? key.lastPageLen : 0;
+                size_t page = key.pageIndex.size() - (partial ? 1 : 0);
+                desc.Resize({heads, lengths[b], 128});
+                auto reserve = [&](PagedCacheManager *pool, Data &cache) {
+                    runner.Run("AppendPagedCache", {{"pagedCacheManager", pool}, {"cache", &cache},
+                               {"input", &desc}}, {}, {{"reserveOnly", 1}});
+                };
+                reserve(km, key);
+                reserve(vm, value);
+                const int end = token + lengths[b];
+                while (token < end) {
+                    const int next = token + std::min(end - token, pageLen - offset);
+                    map.spans[map.count++] = {next, key.pageIndex[page] * pageLen + offset - token,
+                                              value.pageIndex[page] * pageLen + offset - token};
+                    token = next;
+                    ++page;
+                    offset = 0;
+                }
+            }
+            return true;
         }
 
         static void Qwen3CudaGenerateAppendPagedCacheBatchParams(
@@ -940,7 +1276,8 @@ namespace fastllm {
                 int attentionType,
                 bool inited,
                 bool enableCudaGraph = false,
-                int flashInferCudaGraph = -1) {
+                int flashInferCudaGraph = -1,
+                int windowLeft = -1) {
             runner.Run("AttentionPagedBatch",
                        DataDict{{"q", &q}, {"kCaches", &kCaches}, {"vCaches", &vCaches},
                                 {"output", &output}, {"qSizes", &qSizes}, {"pageSizes", &pageSizes},
@@ -948,7 +1285,7 @@ namespace fastllm {
                        FloatDict{{"scale", scale}},
                        IntDict{{"group", group}, {"attentionType", attentionType}, {"inited", (int)inited},
                                {"sync", 0}, {"enableCudaGraph", (int)enableCudaGraph},
-                               {"flashInferCudaGraph", flashInferCudaGraph}},
+                               {"flashInferCudaGraph", flashInferCudaGraph}, {"windowLeft", windowLeft}},
                        {"output"});
         }
 
@@ -1011,7 +1348,7 @@ namespace fastllm {
                 Data *vWeight, Data *vBias,
                 Data *preQNormWeight, Data *preKNormWeight,
                 Data *qNormWeight, Data *kNormWeight,
-                Data *oWeight, Data *oBias,
+                Data *oWeight,
                 Data *allPositionIds,
                 std::vector<std::pair<Data*, Data*>> *pastKeyValues,
                 std::vector<Data*> *batchPastKeys,
@@ -1033,17 +1370,76 @@ namespace fastllm {
                 bool doQKNorm,
                 bool doPostQKNorm,
                 int pagedCacheLayerOffset,
-                bool skipOutputProjection,
-                bool externalDecodeMeta,
-                bool enableCudaGraph = false,
-                int flashInferCudaGraph = -1) {
-            bool mergedQkv = (mergeQkvWeight->dims.size() > 0);
+                bool externalDecodeMeta, bool enableCudaGraph, int flashInferCudaGraph,
+                int windowLeft, Data *gateWeight, Data *gate, GatedProjectionBuffers &buffers,
+                int maxPages = -1) {
+            bool paired = false;
+            bool mergedQkv = !mergeQkvWeight->dims.empty();
+            buffers.attention = GatedProjectionBuffers::Raw;
+            auto *inputNorm = buffers.inputNorm;
+            buffers.inputNorm = nullptr;
+            const bool mergedQkvGate = mergedQkv && gateWeight && mergeQkvWeight->dims.size() == 2 &&
+                mergeQkvWeight->dims[0] == (2 * numAttentionHeads + 2 * numKeyValueHeads) * headDim;
             if (mergedQkv) {
                 mergeQkvWeight->tpPackType = TP_PACK_QKV;
                 mergeQkvWeight->tpQHeads = numAttentionHeads;
                 mergeQkvWeight->tpKVHeads = numKeyValueHeads;
                 mergeQkvWeight->tpHeadDim = headDim;
-                Qwen3CudaLinear(runner, *attenInput, *mergeQkvWeight, *mergeQkvBias, *qkv);
+                if (mergedQkvGate) {
+                    bool projected = false;
+                    if (inputNorm && mergeQkvBias->dims.empty() && attenInput->dataType == BFLOAT16 &&
+                        !attenInput->dims.empty() && mergeQkvWeight->dataType == FP8_E4M3 &&
+                        FastllmCudaRuntimeArch() == 120) {
+                        const int inner = attenInput->dims.back();
+                        const uint64_t rows64 = attenInput->Count(0) / inner;
+                        if (rows64 > 0 && rows64 <= INT_MAX) {
+                            auto shape = attenInput->dims;
+                            shape.back() = mergeQkvWeight->dims[0];
+                            qkv->dataType = BFLOAT16;
+                            Qwen3CudaPrepareLocalOutput(*qkv, runner.DeviceId());
+                            qkv->Resize(shape);
+                            qkv->Allocate(false);
+                            projected = FastllmCudaCutlassLinearFP8E4M3Block128FromPreQuant(
+                                buffers.packed, buffers.scales, *mergeQkvWeight, *qkv,
+                                int(rows64), inner, mergeQkvWeight->dims[0]);
+                        }
+                    }
+                    if (!projected) {
+                        if (inputNorm) Qwen3CudaRMSNorm(runner, *hiddenStates, *inputNorm, rmsNormEps, *attenInput);
+                        Qwen3CudaLinear(runner, *attenInput, *mergeQkvWeight, *mergeQkvBias, *qkv);
+                    }
+                    paired = true;
+                } else {
+                    // Both projections read the same normalized input. Keep the
+                    // original weights and write directly to the two graph buffers.
+                    if (gateWeight && !gateWeight->dims.empty() && gate && mergeQkvBias->dims.empty() &&
+                        attenInput->dataType == BFLOAT16 && attenInput->dims.back() == 6656 &&
+                        mergeQkvWeight->dataType == FP8_E4M3 && gateWeight->dataType == FP8_E4M3 &&
+                        FastllmCudaRuntimeArch() == 120) {
+                        auto prepare = [&](Data &out, Data &w) {
+                            auto shape = attenInput->dims;
+                            shape.back() = w.dims[0];
+                            out.dataType = BFLOAT16;
+                            Qwen3CudaPrepareLocalOutput(out, runner.DeviceId());
+                            out.Resize(shape);
+                            out.Allocate(false);
+                        };
+                        const auto rows = attenInput->Count(0) / 6656;
+                        if (rows == 1 || rows == 2 || rows == 4 || rows >= 8) {
+                            prepare(*qkv, *mergeQkvWeight);
+                            prepare(*gate, *gateWeight);
+                            if (rows < 8) {
+                                paired = FastllmCudaBFloat16FP8LinearPair(*attenInput, *mergeQkvWeight, *gateWeight, *qkv, *gate);
+                            } else {
+                                // Both CUTLASS projections use the same group-128 activation scales.
+                                Data *weights[] = {mergeQkvWeight, gateWeight};
+                                Data *outputs[] = {qkv, gate};
+                                paired = FastllmCudaCutlassLinearFP8E4M3Block128Multi(*attenInput, weights, outputs, 2);
+                            }
+                        }
+                    }
+                    if (!paired) Qwen3CudaLinear(runner, *attenInput, *mergeQkvWeight, *mergeQkvBias, *qkv);
+                }
             } else {
                 Data qResult, kResult, vResult, qkResult;
                 Qwen3CudaLinear(runner, *attenInput, *qWeight, *qBias, qResult);
@@ -1052,10 +1448,11 @@ namespace fastllm {
                 Qwen3CudaCat(runner, qResult, kResult, -1, qkResult);
                 Qwen3CudaCat(runner, qkResult, vResult, -1, *qkv);
             }
+            if (gateWeight && !paired) Qwen3CudaLinear(runner, *attenInput, *gateWeight, *GetEmptyData(), *gate);
 
             if (doPostQKNorm) {
-                int per = qkv->dims.back() / (numAttentionHeads / numKeyValueHeads + 2);
-                int qdim = per * (numAttentionHeads / numKeyValueHeads);
+                int per = numKeyValueHeads * headDim;
+                int qdim = numAttentionHeads * headDim;
                 Qwen3CudaRMSNormPart(runner, *qkv, *preQNormWeight, rmsNormEps, 0, qdim, *qkv);
                 Qwen3CudaRMSNormPart(runner, *qkv, *preKNormWeight, rmsNormEps, qdim, qdim + per, *qkv);
             }
@@ -1137,35 +1534,68 @@ namespace fastllm {
 
             if (isPrefill) {
                 Data k, v;
+                bool appended = false;
 
-                int per = qkv->dims.back() / (numAttentionHeads / numKeyValueHeads + 2);
-                int qdim = per * (numAttentionHeads / numKeyValueHeads);
-                Qwen3CudaSplit(runner, *qkv, -1, 0, qdim, *q);
-                Qwen3CudaSplit(runner, *qkv, -1, qdim, qdim + per, k);
-                Qwen3CudaSplit(runner, *qkv, -1, qdim + per, qdim + per * 2, v);
+                int per = numKeyValueHeads * headDim;
+                int qdim = numAttentionHeads * headDim;
+                if (gateWeight && bsz == 1 && doQKNorm && !useKvMem && !ropeConfig &&
+                    headDim == 128 && (rotaryDim == 128 || rotaryDim == 0) && qkv->dataType == BFLOAT16 &&
+                    qNormWeight->dataType == FLOAT32 && kNormWeight->dataType == FLOAT32 &&
+                    allPositionIds->dataType == FLOAT32 && allPositionIds->Count(0) == seqlen) {
+                    auto prepare = [&](Data &dst, int heads) {
+                        Qwen3CudaPrepareLocalOutput(dst, runner.DeviceId());
+                        dst.dataType = BFLOAT16;
+                        dst.Resize({heads, seqlen, headDim});
+                        dst.Allocate(false);
+                    };
+                    prepare(*q, numAttentionHeads);
+                    FastllmMusePageMap pages{};
+                    appended = externalDecodeMeta || (!kvCacheInCPU &&
+                        ReserveMusePrefillPages(runner, pagedCacheLayerOffset + layerIdx, *batchPastKeys,
+                            *batchPastValues, seqLens, batch, seqlen, numKeyValueHeads, pages, maxPages));
+                    if (!appended) {
+                        prepare(k, numKeyValueHeads);
+                        prepare(v, numKeyValueHeads);
+                    }
+                    FastllmCudaMusePrefillQkv(qkv->cudaData, allPositionIds->cudaData,
+                        qNormWeight->cudaData, kNormWeight->cudaData, q->cudaData,
+                        appended ? (*batchPastKeys)[0]->pagedKVCacheData->cudaData : k.cudaData,
+                        appended ? (*batchPastValues)[0]->pagedKVCacheData->cudaData : v.cudaData,
+                        seqlen, numAttentionHeads, numKeyValueHeads, rotaryDim, rmsNormEps, curRopeTheta, ropeScale,
+                        appended ? &pages : nullptr, qkv->dims.back(),
+                        externalDecodeMeta ? static_cast<const int *>(insertIndexs->cudaData) : nullptr);
+                } else {
+                    AssertInFastLLM(!externalDecodeMeta, "Missing fused QKV for packed verification.");
+                    Qwen3CudaSplit(runner, *qkv, -1, 0, qdim, *q);
+                    Qwen3CudaSplit(runner, *qkv, -1, qdim, qdim + per, k);
+                    Qwen3CudaSplit(runner, *qkv, -1, qdim + per, qdim + per * 2, v);
 
-                std::vector<int> qkvSize = {bsz, seqlen, -1, headDim};
-                q->Reshape(qkvSize);
-                k.Reshape(qkvSize);
-                v.Reshape(qkvSize);
+                    std::vector<int> qkvSize = {bsz, seqlen, -1, headDim};
+                    q->Reshape(qkvSize);
+                    k.Reshape(qkvSize);
+                    v.Reshape(qkvSize);
 
-                if (doQKNorm) {
-                    Qwen3CudaRMSNorm(runner, *q, *qNormWeight, rmsNormEps, *q);
-                    Qwen3CudaRMSNorm(runner, k, *kNormWeight, rmsNormEps, k);
+                    if (doQKNorm) {
+                        Qwen3CudaRMSNorm(runner, *q, *qNormWeight, rmsNormEps, *q);
+                        Qwen3CudaRMSNorm(runner, k, *kNormWeight, rmsNormEps, k);
+                    }
+                    if (useKvMem) {
+                        kvMemRawQ.CopyFrom(*q);
+                        kvMemRawK.CopyFrom(k);
+                    }
+                    if (rotaryDim > 0) {
+                        qwen3cuda::Qwen3CudaRopeEncoding(runner, *q, *allPositionIds, rotaryDim, curRopeTheta, ropeScale, ropeConfig);
+                        qwen3cuda::Qwen3CudaRopeEncoding(runner, k, *allPositionIds, rotaryDim, curRopeTheta, ropeScale, ropeConfig);
+                    }
+
+                    Qwen3CudaPermuteSelf(runner, *q, {0, 2, 1, 3});
+                    Qwen3CudaPermuteSelf(runner, k, {0, 2, 1, 3});
+                    Qwen3CudaPermuteSelf(runner, v, {0, 2, 1, 3});
                 }
-                if (useKvMem) {
-                    kvMemRawQ.CopyFrom(*q);
-                    kvMemRawK.CopyFrom(k);
+                if (!appended) {
+                    k.Reshape({-1, seqlen, headDim});
+                    v.Reshape({-1, seqlen, headDim});
                 }
-                qwen3cuda::Qwen3CudaRopeEncoding(runner, *q, *allPositionIds, rotaryDim, curRopeTheta, ropeScale, ropeConfig);
-                qwen3cuda::Qwen3CudaRopeEncoding(runner, k, *allPositionIds, rotaryDim, curRopeTheta, ropeScale, ropeConfig);
-
-                Qwen3CudaPermuteSelf(runner, *q, {0, 2, 1, 3});
-                Qwen3CudaPermuteSelf(runner, k, {0, 2, 1, 3});
-                Qwen3CudaPermuteSelf(runner, v, {0, 2, 1, 3});
-
-                k.Reshape({-1, seqlen, headDim});
-                v.Reshape({-1, seqlen, headDim});
                 q->Reshape({-1, seqlen, headDim});
 
                 auto makeCacheDesc = [](const Data &src, DataType targetType) {
@@ -1186,17 +1616,17 @@ namespace fastllm {
                 if (useKvMem) {
                     KvMemAppend(kvMemRawQ, kvMemRawK, k, v,
                                 *(*batchPastKeys)[0], *(*batchPastValues)[0]);
-                } else if (batch == 1) {
+                } else if (!appended && batch == 1) {
                     Data kCacheDesc = makeCacheDesc(k, (*batchPastKeys)[0]->dataType);
                     Data vCacheDesc = makeCacheDesc(v, (*batchPastValues)[0]->dataType);
                     int cacheLayerIdx = pagedCacheLayerOffset + layerIdx;
                     PagedCacheManager *pagedCacheKManager = AllocatePagedCacheManager(
-                        cacheLayerIdx * 2, PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE, kCacheDesc);
+                        cacheLayerIdx * 2, PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE, kCacheDesc, -1, maxPages);
                     PagedCacheManager *pagedCacheVManager = AllocatePagedCacheManager(
-                        cacheLayerIdx * 2 + 1, PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE, vCacheDesc);
+                        cacheLayerIdx * 2 + 1, PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE, vCacheDesc, -1, maxPages);
                     Qwen3CudaAppendPagedCache(runner, *pagedCacheKManager, *(*batchPastKeys)[0], k);
                     Qwen3CudaAppendPagedCache(runner, *pagedCacheVManager, *(*batchPastValues)[0], v);
-                } else {
+                } else if (!appended) {
                     int total = 0;
                     Data curK, curV;
 
@@ -1211,9 +1641,9 @@ namespace fastllm {
                         Data vCacheDesc = makeCacheDesc(curV, pastValue.dataType);
                         int cacheLayerIdx = pagedCacheLayerOffset + layerIdx;
                         PagedCacheManager *pagedCacheKManager = AllocatePagedCacheManager(
-                            cacheLayerIdx * 2, PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE, kCacheDesc);
+                            cacheLayerIdx * 2, PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE, kCacheDesc, -1, maxPages);
                         PagedCacheManager *pagedCacheVManager = AllocatePagedCacheManager(
-                            cacheLayerIdx * 2 + 1, PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE, vCacheDesc);
+                            cacheLayerIdx * 2 + 1, PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE, vCacheDesc, -1, maxPages);
                         Qwen3CudaAppendPagedCache(runner, *pagedCacheKManager, pastKey, curK);
                         Qwen3CudaAppendPagedCache(runner, *pagedCacheVManager, pastValue, curV);
 
@@ -1226,20 +1656,19 @@ namespace fastllm {
                     Data &vCaches = *(*batchPastValues)[0];
                     Data qForAttentionHolder;
                     Data &qForAttention = preparePagedAttentionQ(*q, kCaches.dataType, qForAttentionHolder);
-                    Qwen3CudaGeneratePagedBatchParams(runner, qForAttention, *batchPastKeys, batch,
-                        *qSizes, *pageSizes, *pageIndexs, *lastPageLens, seqLens);
+                    if (!externalDecodeMeta) {
+                        Qwen3CudaGeneratePagedBatchParams(runner, qForAttention, *batchPastKeys, batch,
+                            *qSizes, *pageSizes, *pageIndexs, *lastPageLens, seqLens);
+                    }
                     Qwen3CudaAttentionPagedBatch(runner, qForAttention,
                         kCaches, vCaches,
                         *qSizes, *pageSizes, *pageIndexs, *lastPageLens,
                         *attenOutput, numAttentionHeads / numKeyValueHeads,
                         1.0f / sqrt(headDim), 1, layerIdx > 0,
-                        enableCudaGraph, flashInferCudaGraph);
+                        enableCudaGraph, flashInferCudaGraph, windowLeft);
                 }
 
                 attenOutput->Reshape({1, seqlen, -1});
-                if (!skipOutputProjection) {
-                    Qwen3CudaLinearAddBlock(runner, attenOutput, oWeight, oBias, attenLastOutput, hiddenStates);
-                }
             } else {
                 Data &kCaches = *(*batchPastKeys)[0];
                 Data &vCaches = *(*batchPastValues)[0];
@@ -1294,20 +1723,59 @@ namespace fastllm {
                         fillLastPageLensOnDevice);
                     *generatedDecodeParams = true;
                 }
-                Data qForAttentionHolder;
-                Data &qForAttention = preparePagedAttentionQ(*q, kCaches.dataType, qForAttentionHolder);
-                Qwen3CudaAttentionPagedBatch(runner, qForAttention,
-                    kCaches, vCaches,
-                    *qSizes, *pageSizes, *pageIndexs, *lastPageLens,
-                    *attenOutput, numAttentionHeads / numKeyValueHeads,
-                    1.0f / sqrt(headDim), 1, layerIdx > 0,
-                    enableCudaGraph, flashInferCudaGraph);
+                bool usedFastDecodeAttn = false;
+                if (mergedQkvGate && !kvCacheInCPU &&
+                    kCaches.dataType == BFLOAT16 && vCaches.dataType == BFLOAT16 &&
+                    qkv->dataType == BFLOAT16 && headDim == 128 &&
+                    numAttentionHeads == numKeyValueHeads * 16 &&
+                    curPageLen == 128 && bsz * seqlen == batch && batch > 0 && batch <= 32 &&
+                    FastllmCudaRuntimeArch() == 120) {
+                    const int gateOff = (numAttentionHeads + 2 * numKeyValueHeads) * headDim;
+                    const int qDim = numAttentionHeads * headDim;
+                    const float attnScale = 1.0f / sqrtf(float(headDim));
+                    auto decode = [&](void *bf16, void *packed, float *scales) {
+                        return FastllmCudaMusePagedDecodeAttentionGated(buffers.attentionScratch,
+                            qkv->cudaData, pagedCacheKManager->cudaData, pagedCacheVManager->cudaData,
+                            (const int32_t *)pageSizes->cudaData, (const int32_t *)pageIndexs->cudaData,
+                            (const int32_t *)lastPageLens->cudaData, bf16, packed, scales, batch,
+                            numKeyValueHeads, qkv->dims.back(), gateOff, curPageLen, windowLeft,
+                            attnScale, packed != nullptr);
+                    };
+                    void *packed = nullptr;
+                    float *scales = nullptr;
+                    if (batch >= 8 && oWeight && oWeight->dataType == FP8_E4M3 &&
+                        hiddenStates->dataType == BFLOAT16 && hiddenStates->dims.back() == 6656 &&
+                        FastllmCudaCutlassCanLinearFP8E4M3Block128(*oWeight, BFLOAT16, batch, qDim, oWeight->dims[0]) &&
+                        FastllmCudaCutlassAcquireFp8InputScratch(batch, qDim, &packed, &scales) &&
+                        decode(nullptr, packed, scales)) {
+                        PrepareBf16Projection(*attenLastOutput, *hiddenStates, runner.DeviceId());
+                        usedFastDecodeAttn = FastllmCudaCutlassLinearFP8E4M3Block128FromPreQuant(
+                            packed, scales, *oWeight, *attenLastOutput, batch, qDim, oWeight->dims[0]);
+                        if (usedFastDecodeAttn) buffers.attention = GatedProjectionBuffers::Projected;
+                    }
+                    if (!usedFastDecodeAttn) {
+                        // The quantized path never writes the BF16 attention output.
+                        attenOutput->dataType = BFLOAT16;
+                        Qwen3CudaPrepareLocalOutput(*attenOutput, runner.DeviceId());
+                        attenOutput->Resize({bsz, seqlen, qDim});
+                        attenOutput->Allocate(false);
+                        usedFastDecodeAttn = decode(attenOutput->cudaData, nullptr, nullptr);
+                        if (usedFastDecodeAttn) buffers.attention = GatedProjectionBuffers::Gated;
+                    }
+                }
+                if (!usedFastDecodeAttn) {
+                    Data qForAttentionHolder;
+                    Data &qForAttention = preparePagedAttentionQ(*q, kCaches.dataType, qForAttentionHolder);
+                    Qwen3CudaAttentionPagedBatch(runner, qForAttention,
+                        kCaches, vCaches,
+                        *qSizes, *pageSizes, *pageIndexs, *lastPageLens,
+                        *attenOutput, numAttentionHeads / numKeyValueHeads,
+                        1.0f / sqrt(headDim), 1, layerIdx > 0,
+                        enableCudaGraph, flashInferCudaGraph, windowLeft);
 
-                attenOutput->Reshape({seqlen, bsz, -1});
-                Qwen3CudaPermuteSelf(runner, *attenOutput, {1, 0, 2});
+                    attenOutput->Reshape({seqlen, bsz, -1});
+                    Qwen3CudaPermuteSelf(runner, *attenOutput, {1, 0, 2});
 
-                if (!skipOutputProjection) {
-                    Qwen3CudaLinearAddBlock(runner, attenOutput, oWeight, oBias, attenLastOutput, hiddenStates);
                 }
                 }
             }
@@ -1581,7 +2049,7 @@ namespace fastllm {
     }
 
     void Qwen3Model::OnAutoWarmupFinished() {
-        if (kvMemConfig.enabled) return;
+        if (kvMemConfig.UsesPrivateStorage()) return;
 #ifdef USE_CUDA
         if (GetFastllmEnv().cudaGraph) {
             if (threadTpWorkerGroup.HasWorkers()) {
@@ -1661,10 +2129,10 @@ namespace fastllm {
             }
         } preCaptureScope(cudaGraphPreCaptureRunning);
 
-        auto printProgress = [](int done, int total, int batch) {
+        auto printProgress = [name = gated.enabled() ? "Muse Glimmer" : "Qwen3"](int done, int total, int batch) {
             const int barWidth = 32;
             int filled = total > 0 ? done * barWidth / total : barWidth;
-            printf("\r[Fastllm] Qwen3 CUDA graph warmup capture [");
+            printf("\r[Fastllm] %s CUDA graph warmup capture [", name);
             for (int i = 0; i < barWidth; i++) {
                 putchar(i < filled ? '#' : '-');
             }
@@ -1709,8 +2177,27 @@ namespace fastllm {
                     positionIdsStorage.push_back(Data(DataType::FLOAT32, {1, 1}, {(float)step}));
                     positionIds.push_back(&positionIdsStorage.back());
                 }
-                ForwardGPU(batch, inputIds, attentionMasks, positionIds, seqLens,
-                           pastKeyValues, generationConfigs, lastTokens, nullptr);
+                // Step 0 creates KV pages and step 1 warms the decoder. The
+                // graph pool is process-wide, so TP ranks share one capture.
+                const bool shared = gated.enabled() && devices.size() > 1 && step == 2;
+                if (shared && !FastllmCudaGraphMemoryPoolBegin()) break;
+                try {
+                    ForwardGPU(batch, inputIds, attentionMasks, positionIds, seqLens,
+                               pastKeyValues, generationConfigs, lastTokens, nullptr);
+                } catch (...) {
+                    if (shared) FastllmCudaGraphMemoryPoolAbort();
+                    throw;
+                }
+                if (shared) {
+                    auto &owner = GetQwen3CudaGraphDecodeState(this, devices.front(), batch);
+                    std::vector<void *> pinned;
+                    if (!FastllmCudaGraphMemoryPoolEnd(pinned)) {
+                        FastllmCudaGraphMemoryPoolRelease(pinned);
+                        for (int id : devices) Qwen3DestroyCudaGraph(GetQwen3CudaGraphDecodeState(this, id, batch));
+                        break;
+                    }
+                    owner.scratch.insert(owner.scratch.end(), pinned.begin(), pinned.end());
+                }
             }
             printProgress(batch, maxWarmupBatch, batch);
         }
@@ -1742,20 +2229,19 @@ namespace fastllm {
 #ifndef USE_CUDA
         return false;
 #else
-        const int maxCudaGraphDecodeBatch = 32;
-        if (kvMemConfig.enabled || !Qwen3CudaGraphEnabled() || batch <= 0 || batch > maxCudaGraphDecodeBatch ||
-            !all1 || isPrefill || (int)seqLens.size() < batch ||
-            (int)pastKeyValues.size() < batch * block_cnt) {
-            return false;
-        }
-        for (int b = 0; b < batch; b++) {
-            if (seqLens[b] != 1) {
-                return false;
-            }
-        }
-        if (inputIds.Count(0) != (uint64_t)batch || positionIds.Count(0) != (uint64_t)batch) {
-            return false;
-        }
+        const bool verify = gatedCapture && gatedCapture->verify;
+        const int width = verify ? gatedCapture->blockSize : 1;
+        if (gated.enabled() && tensorParallel && autoWarmupRunning.load()) return false;
+        if (kvMemConfig.UsesPrivateStorage() || !Qwen3CudaGraphEnabled() || batch <= 0 || batch > 32 ||
+            (!verify && (!all1 || isPrefill)) || int(seqLens.size()) < batch ||
+            int(pastKeyValues.size()) < batch * block_cnt) return false;
+        if (verify && (tensorParallel || !gated.enabled() || GetKVCacheInCPU() ||
+            width < 2 || inputIds.dims.size() != 2 || inputIds.dims[0] != 1 ||
+            dataType != BFLOAT16 || head_dim != 128 || !GraphCaptureScope::Allowed() ||
+            !GatedCapture::CacheBatch(batch, maxBatch))) return false;
+        for (int b = 0; b < batch; ++b) if (seqLens[b] != width) return false;
+        const uint64_t rows = uint64_t(batch) * width;
+        if (inputIds.Count(0) != rows || positionIds.Count(0) != rows) return false;
 
         auto requireLocal = [&](Data &data, const std::string &name) -> Data* {
             if (!tensorParallel) {
@@ -1774,8 +2260,8 @@ namespace fastllm {
 
         Data *localInputIds = requireLocal((Data&)inputIds, "inputIds");
         Data *localPositionIds = requireLocal((Data&)positionIds, "positionIds");
-        if (localInputIds->dims.size() != 2 || localInputIds->Count(0) != (uint64_t)batch ||
-            localPositionIds->dims.empty() || localPositionIds->Count(0) != (uint64_t)batch) {
+        if (localInputIds->dims.size() != 2 || localInputIds->Count(0) != rows ||
+            localPositionIds->dims.empty() || localPositionIds->Count(0) != rows) {
             return false;
         }
 
@@ -1807,15 +2293,16 @@ namespace fastllm {
                 currentTokens = std::max(currentTokens, layerTokens);
             }
         }
-        if (rope_type == RoPEType::DYMAMIC_NTK && currentTokens + 1 >= max_positions) {
+        if (rope_type == RoPEType::DYMAMIC_NTK && currentTokens + width >= max_positions) {
             return false;
         }
-        Qwen3CudaGraphDecodeState &state = GetQwen3CudaGraphDecodeState(this, gpuId, batch);
+        // Keep verification graphs independent of ordinary single-token decode.
+        Qwen3CudaGraphDecodeState &state = GetQwen3CudaGraphDecodeState(this, gpuId, verify ? -batch : batch);
         std::unique_lock<std::mutex> graphLock(state.mutex);
         if (state.disabled) {
             return false;
         }
-        bool allowCapture = autoWarmupRunning.load(std::memory_order_acquire) ||
+        bool allowCapture = verify || autoWarmupRunning.load(std::memory_order_acquire) ||
                             cudaGraphPreCaptureRunning.load(std::memory_order_acquire);
         if (!state.captured && !allowCapture) {
             return false;
@@ -1834,7 +2321,13 @@ namespace fastllm {
             return false;
         }
 
-        std::vector<int> insertIndexHost(batch, -1);
+        std::vector<int> insertIndexHost(rows, -1);
+        const int globalLayer = gated.fullLayer;
+        const bool splitTables = globalLayer >= 0;
+        const int globalCapacity = splitTables ?
+            pastKeyValues[globalLayer].first->pagedKVCacheData->maxPages : 0;
+        std::vector<int> globalInsert(splitTables ? rows : 0, -1);
+        std::vector<int> globalSizes(splitTables ? batch + 1 : 0, 0), globalIndices;
         std::vector<int> insertPositionHost(batch, 0);
         std::vector<int> lastPageLensHost(batch, 0);
         std::vector<int> qSizesHost(batch + 1, 0);
@@ -1842,74 +2335,67 @@ namespace fastllm {
         std::vector<int> graphPlanPageSizesHost(batch + 1, 0);
         std::vector<int> pageIndexHost;
         std::vector<const Data*> currentPastKeyHosts(batch, nullptr);
-        std::vector<char> needNewPage(batch, 0);
         bool anyNewPage = false;
-        int maxActualPagesPerRequest = 1;
-
-        for (int b = 0; b < batch; b++) {
-            Data *firstKey = pastKeyValues[b * block_cnt].first;
-            currentPastKeyHosts[b] = firstKey;
-            bool need = firstKey->pageIndex.empty() || firstKey->lastPageLen >= firstKey->pageLen;
-            needNewPage[b] = need ? 1 : 0;
-            anyNewPage = anyNewPage || need;
-            if (!need) {
-                insertIndexHost[b] = firstKey->pageIndex.back();
-                insertPositionHost[b] = firstKey->lastPageLen;
-            }
-        }
-
-        for (int i = 0; i < block_cnt; i++) {
-            for (int b = 0; b < batch; b++) {
-                Data *pastKey = pastKeyValues[b * block_cnt + i].first;
-                Data *pastValue = pastKeyValues[b * block_cnt + i].second;
-                bool layerNeedNewPage = pastKey->pageIndex.empty() || pastKey->lastPageLen >= pastKey->pageLen;
-                AssertInFastLLM(layerNeedNewPage == (needNewPage[b] != 0),
-                                "Qwen3 CUDA graph requires aligned paged cache layout across layers.\n");
-                if (needNewPage[b]) {
-                    int keyPage = pastKey->pagedKVCacheData->GetUnusedPageIndex(true);
-                    int valuePage = pastValue->pagedKVCacheData->GetUnusedPageIndex(true);
-                    if (insertIndexHost[b] < 0) {
-                        insertIndexHost[b] = keyPage;
-                    }
-                    AssertInFastLLM(keyPage == insertIndexHost[b] && valuePage == insertIndexHost[b],
-                                    "Qwen3 CUDA graph requires aligned K/V page indices across layers.\n");
-                    pastKey->pageIndex.push_back(keyPage);
-                    pastValue->pageIndex.push_back(valuePage);
-                    pastKey->lastPageLen = 1;
-                    pastValue->lastPageLen = 1;
-                } else {
-                    AssertInFastLLM(pastKey->pageIndex.back() == insertIndexHost[b] &&
-                                    pastValue->pageIndex.back() == insertIndexHost[b] &&
-                                    pastKey->lastPageLen == insertPositionHost[b] &&
-                                    pastValue->lastPageLen == insertPositionHost[b],
-                                    "Qwen3 CUDA graph requires aligned paged cache positions across layers.\n");
-                    pastKey->lastPageLen++;
-                    pastValue->lastPageLen++;
+        for (int b = 0; b < batch; ++b) {
+            auto *first = pastKeyValues[b * block_cnt].first;
+            currentPastKeyHosts[b] = first;
+            const int start = first->lastPageLen;
+            const int page = first->pageLen;
+            const int append = (start + width - 1) / page;
+            insertPositionHost[b] = start % page;
+            anyNewPage |= start + width > page;
+            // Reserve the tentative block once per layer. A single physical
+            // slot array per attention group is sufficient for K and V.
+            for (int i = 0; i < block_cnt; ++i) {
+                auto &slots = gated.fullTable(i) ? globalInsert : insertIndexHost;
+                auto *key = pastKeyValues[b * block_cnt + i].first;
+                auto *value = pastKeyValues[b * block_cnt + i].second;
+                AssertInFastLLM(key->pageLen == page && key->lastPageLen == start &&
+                                value->lastPageLen == start, "Unaligned graph KV positions.");
+                const int last = int(key->pageIndex.size()) - 1;
+                for (int p = 0; p < append; ++p) {
+                    key->pageIndex.push_back(key->pagedKVCacheData->GetUnusedPageIndex(true));
+                    value->pageIndex.push_back(value->pagedKVCacheData->GetUnusedPageIndex(true));
                 }
+                if (slots[b * width] < 0) {
+                    for (int j = 0; j < width; ++j) {
+                        const int loc = start + j;
+                        const int physical = key->pageIndex[last + loc / page];
+                        slots[b * width + j] = verify ? physical * page + loc % page : physical;
+                    }
+                }
+                key->lastPageLen = value->lastPageLen = start + width - append * page;
             }
         }
 
         pageIndexHost.reserve(batch);
         for (int b = 0; b < batch; b++) {
-            qSizesHost[b + 1] = qSizesHost[b] + 1;
+            qSizesHost[b + 1] = qSizesHost[b] + width;
             Data *firstKey = pastKeyValues[b * block_cnt].first;
             Data *firstValue = pastKeyValues[b * block_cnt].second;
             lastPageLensHost[b] = firstKey->lastPageLen;
             int requestPages = (int)firstKey->pageIndex.size();
             AssertInFastLLM(requestPages <= graphMaxPagesPerRequest,
                             "Qwen3 CUDA graph page metadata exceeds captured capacity.\n");
-            maxActualPagesPerRequest = std::max(maxActualPagesPerRequest, requestPages);
             pageSizesHost[b + 1] = pageSizesHost[b] + requestPages;
             pageIndexHost.insert(pageIndexHost.end(),
                                  firstKey->pageIndex.begin(), firstKey->pageIndex.end());
-            AssertInFastLLM(firstKey->pageIndex.size() == firstValue->pageIndex.size() &&
+            Data *globalKey = splitTables ? pastKeyValues[b * block_cnt + globalLayer].first : nullptr;
+            if (globalKey) {
+                AssertInFastLLM(int(globalKey->pageIndex.size()) <= globalCapacity,
+                                "Global page metadata exceeds CUDA Graph capacity.");
+                globalSizes[b + 1] = globalSizes[b] + int(globalKey->pageIndex.size());
+                globalIndices.insert(globalIndices.end(), globalKey->pageIndex.begin(), globalKey->pageIndex.end());
+            }
+            AssertInFastLLM(firstKey->pageIndex == firstValue->pageIndex &&
                             firstKey->lastPageLen == firstValue->lastPageLen,
                             "Qwen3 CUDA graph requires aligned K/V page metadata.\n");
             for (int i = 1; i < block_cnt; i++) {
                 Data *pastKey = pastKeyValues[b * block_cnt + i].first;
                 Data *pastValue = pastKeyValues[b * block_cnt + i].second;
-                AssertInFastLLM(pastKey->pageIndex == firstKey->pageIndex &&
-                                pastValue->pageIndex == firstKey->pageIndex &&
+                const Data *groupKey = gated.fullTable(i) ? globalKey : firstKey;
+                AssertInFastLLM(pastKey->pageIndex == groupKey->pageIndex &&
+                                pastValue->pageIndex == groupKey->pageIndex &&
                                 pastKey->lastPageLen == firstKey->lastPageLen &&
                                 pastValue->lastPageLen == firstKey->lastPageLen,
                                 "Qwen3 CUDA graph requires aligned paged cache pages across layers.\n");
@@ -1947,6 +2433,11 @@ namespace fastllm {
                   << ";kCache=" << pastKeyValues[0].first->pagedKVCacheData->cudaData
                   << ";vCache=" << pastKeyValues[0].second->pagedKVCacheData->cudaData
                   << ";lmLocal=" << requireLocal(weight["lm_head.weight"], "lm_head.weight")->dims[0];
+        if (splitTables) {
+            signature << ";global=" << globalCapacity
+                      << ";gk=" << pastKeyValues[globalLayer].first->pagedKVCacheData->cudaData
+                      << ";gv=" << pastKeyValues[globalLayer].second->pagedKVCacheData->cudaData;
+        }
         std::string newSignature = signature.str();
         bool signatureChanged = state.signature != newSignature;
         if (signatureChanged) {
@@ -1967,7 +2458,7 @@ namespace fastllm {
             state.lastPageIndexHost != pageIndexHost ||
             state.lastDecodePageLensHost != insertPositionHost ||
             state.lastPastKeyHosts != currentPastKeyHosts;
-        bool needFullMetaCopy = graphMetaMissing || signatureChanged || anyNewPage || metadataChanged;
+        bool needFullMetaCopy = verify || graphMetaMissing || signatureChanged || anyNewPage || metadataChanged;
         if (needFullMetaCopy) {
             AssertInFastLLM((int)pageIndexHost.size() <= pageIndexCapacity,
                             "Qwen3 CUDA graph page metadata exceeds fixed graph capacity.\n");
@@ -1983,6 +2474,14 @@ namespace fastllm {
             state.buffers.pageSizes.cpuIntDatas = graphPlanPageSizesHost;
             Qwen3PrepareGraphIntTensor(state.buffers.pageIndexs, gpuId, paddedPageIndexHost);
             Qwen3PrepareGraphIntTensor(state.buffers.lastPageLens, gpuId, lastPageLensHost);
+            if (splitTables) {
+                auto &global = state.buffers.global;
+                globalIndices.resize(size_t(batch) * globalCapacity, globalIndices.back());
+                Qwen3PrepareGraphIntTensor(global.insertIndexs, gpuId, globalInsert);
+                Qwen3PrepareGraphIntTensor(global.pageSizes, gpuId, globalSizes);
+                for (int b = 0; b <= batch; ++b) global.pageSizes.cpuIntDatas[b] = b * globalCapacity;
+                Qwen3PrepareGraphIntTensor(global.pageIndexs, gpuId, globalIndices);
+            }
             state.lastInsertIndexHost = insertIndexHost;
             state.lastPageSizesHost = pageSizesHost;
             state.lastPageIndexHost = pageIndexHost;
@@ -2019,9 +2518,24 @@ namespace fastllm {
                 Qwen3CudaConvertToDataType(cudaRunner, buf.embedOutput, buf.hiddenStates, computeType);
             }
 
+            if (gated.enabled()) {
+                Qwen3CudaRMSNorm(cudaRunner, buf.hiddenStates,
+                                 *requireLocal(weight["model.embed_norm.weight"], "model.embed_norm.weight"),
+                                 rms_norm_eps, buf.hiddenStates);
+            }
             bool generatedAppendParams = false;
             bool generatedDecodeParams = false;
+            if (verify) buf.features.resize(block_cnt);
             for (int i = 0; i < block_cnt; i++) {
+                if (verify && gatedCapture->inputs[i]) {
+                    auto &dst = buf.features[i];
+                    Qwen3CudaPrepareLocalOutput(dst, gpuId);
+                    dst.dataType = buf.hiddenStates.dataType;
+                    dst.UpdateUnitSize();
+                    dst.Resize(buf.hiddenStates.dims);
+                    dst.Allocate(false);
+                    FastllmCudaCopyFromDeviceToDevice(dst.cudaData, buf.hiddenStates.cudaData, buf.hiddenStates.GetBytes());
+                }
                 std::string inputRmsName = "model.layers." + std::to_string(i) + ".input_layernorm.weight";
                 std::string mergeQkvWeightName = "model.layers." + std::to_string(i) + ".self_attn.mergeqkv.weight";
                 std::string mergeQkvBiasName = "model.layers." + std::to_string(i) + ".self_attn.mergeqkv.bias";
@@ -2034,10 +2548,6 @@ namespace fastllm {
                 std::string downWeightName = "model.layers." + std::to_string(i) + ".mlp.down_proj.weight";
                 std::string downBiasName = "model.layers." + std::to_string(i) + ".mlp.down_proj.bias";
 
-                Qwen3CudaRMSNorm(cudaRunner, buf.hiddenStates,
-                                 *requireLocal(weight[inputRmsName], inputRmsName),
-                                 rms_norm_eps, buf.attenInput);
-
                 Data *localMergeW = requireLocal(weight[mergeQkvWeightName], mergeQkvWeightName);
                 int group = num_attention_heads / num_key_value_heads;
                 int localKVHeads = localMergeW->tpKVHeads > 0 ?
@@ -2046,9 +2556,17 @@ namespace fastllm {
                     localMergeW->tpQHeads : localKVHeads * group;
                 AssertInFastLLM(localKVHeads > 0 && localQHeads > 0,
                                 "Qwen3 ForwardSingleGPU graph got empty local attention shard.\n");
+                const int packedWidth = (2 * localQHeads + 2 * localKVHeads) * head_dim;
+                const bool mergedQkvGate = gated.enabled() && localMergeW->dims.size() == 2 &&
+                    localMergeW->dims[0] == packedWidth;
+                if (!gated.enabled() || i == 0) {
+                    PrepareAttentionInput(cudaRunner, buf.hiddenStates, *requireLocal(weight[inputRmsName], inputRmsName),
+                        *localMergeW, mergedQkvGate, rms_norm_eps, buf.attenInput, buf.projections);
+                }
 
                 const bool enableStableFlashInferGraphPlan = true;
                 const int flashInferCudaGraph = 1;
+                auto local = [&](const std::string &name) -> Data & { return *requireLocal(weight[name], name); };
                 Qwen3CudaAttentionPagedBlock(
                     cudaRunner,
                     &buf.attenInput,
@@ -2060,33 +2578,45 @@ namespace fastllm {
                     requireLocal(weight[qNormName], qNormName),
                     requireLocal(weight[kNormName], kNormName),
                     requireLocal(weight[oWeightName], oWeightName),
-                    requireLocal(GetThreadTensorParallelBias(oBiasName), oBiasName),
                     &state.positionIds,
                     &pastKeyValues,
                     &buf.batchPastKeys, &buf.batchPastValues,
                     &buf.qkv, &buf.q, &buf.attenOutput, &buf.attenLastOutput,
                     &buf.qForAttentionHolder,
-                    &buf.insertIndexs, &buf.insertPositions,
-                    &buf.qSizes, &buf.pageSizes, &buf.pageIndexs, &buf.lastPageLens,
+                    gated.fullTable(i) ? &buf.global.insertIndexs : &buf.insertIndexs, &buf.insertPositions,
+                    &buf.qSizes, gated.fullTable(i) ? &buf.global.pageSizes : &buf.pageSizes,
+                    gated.fullTable(i) ? &buf.global.pageIndexs : &buf.pageIndexs, &buf.lastPageLens,
                     &generatedAppendParams, &generatedDecodeParams,
                     batch, block_cnt, i,
                     seqLens,
                     localQHeads, localKVHeads, head_dim,
-                    rotary_dim, rms_norm_eps,
+                    gated.enabled() ? gated.rotaryDims[i] : rotary_dim, rms_norm_eps,
                     rope_base, rope_factor, RopeReferenceLength(),
                     rope_type, YarnConfig(),
                     GetKVCacheInCPU(),
-                    false,
+                    verify,
                     &buf.hiddenStates,
                     true,
                     false,
                     pagedCacheLayerOffset,
                     true,
-                    true,
                     enableStableFlashInferGraphPlan,
-                    flashInferCudaGraph
+                    flashInferCudaGraph,
+                    gated.enabled() ? gated.windowLeft[i] : -1,
+                    gated.enabled() ? &local("model.layers." + std::to_string(i) + ".self_attn.gate_proj.weight") : nullptr,
+                    &buf.mlpPart, buf.projections
                 );
 
+                if (gated.enabled()) {
+                    RunGatedDecoderTail(cudaRunner, local, i, block_cnt, rms_norm_eps, gated.postNormEps, gpuId, tensorParallel,
+                        buf.hiddenStates, buf.attenInput, buf.attenOutput, buf.attenLastOutput,
+                        buf.gateupResult, buf.swigluResult,
+                        mergedQkvGate ? buf.qkv : buf.mlpPart,
+                        mergedQkvGate ? buf.qkv.dims.back() : 0,
+                        mergedQkvGate ? (localQHeads + 2 * localKVHeads) * head_dim : 0,
+                        packedWidth, buf.projections);
+                    continue;
+                }
                 Qwen3CudaLinearResidualReduce(
                     cudaRunner, buf.attenOutput,
                     *requireLocal(weight[oWeightName], oWeightName),
@@ -2132,10 +2662,25 @@ namespace fastllm {
                                           "lm_head.weight.tp_bias"),
                             state.logitsHalf);
             Qwen3CudaConvertToDataType(cudaRunner, state.logitsHalf, state.logits, DataType::FLOAT32);
+            if (gated.enabled()) FastllmCudaSoftcapLogits((float *)state.logits.cudaData, state.logits.Count(0),
+                                                         gated.outputMultiplier, gated.softcap);
         };
 
         auto finishWithLogits = [&]() {
-            Qwen3PrepareGraphCudaTensor(logits, state.logits, gpuId);
+            if (!verify) {
+                Qwen3PrepareGraphCudaTensor(logits, state.logits, gpuId);
+                return;
+            }
+            // Both views are consumed before the next launch of this graph.
+            for (int i = 0; i < block_cnt; ++i) {
+                if (auto *dst = gatedCapture->inputs[i]) {
+                    auto &src = state.buffers.features[i];
+                    dst->FakeFrom(src, 0);
+                    dst->Resize(src.dims);
+                }
+            }
+            logits.FakeFrom(state.logits, 0);
+            logits.Resize(state.logits.dims);
         };
 
         auto runWithoutGraph = [&]() {
@@ -2165,15 +2710,44 @@ namespace fastllm {
         }
 
         void *capturedGraph = nullptr;
+        // The FP8 gated path borrows temporary pool buffers. Pin them for
+        // replay and retire pending events before entering stream capture.
+        const bool ownPool = gated.enabled() && !tensorParallel;
+        if (gated.enabled() && tensorParallel && !FastllmCudaGraphMemoryPoolActive()) {
+            runWithoutGraph();
+            return true;
+        }
+        // Verification batches on this single-device model replay serially.
+        // Only transient scratch can alias. Inputs, logits and captured features
+        // have already been allocated by the uncaptured warmup pass.
+        std::unique_ptr<FastllmCudaGraphScratchGroup> scratchGroup;
+        if (verify) scratchGroup.reset(new FastllmCudaGraphScratchGroup(this));
+        if (ownPool) {
+            ForceDeviceSync();
+            if (!FastllmCudaGraphMemoryPoolBegin()) {
+                runWithoutGraph();
+                return true;
+            }
+        }
         if (!FastllmCudaGraphBeginCapture()) {
+            if (ownPool) FastllmCudaGraphMemoryPoolAbort();
             printf("Warning: Qwen3 CUDA graph begin capture failed on gpu %d: %s. Disable graph for this GPU.\n",
                    gpuId, FastllmCudaGraphLastError());
             state.disabled = true;
             runWithoutGraph();
             return true;
         }
-        runGraphBody();
-        if (!FastllmCudaGraphEndCapture(&capturedGraph) || capturedGraph == nullptr) {
+        try {
+            runGraphBody();
+        } catch (...) {
+            FastllmCudaGraphEndCapture(&capturedGraph);
+            if (ownPool) FastllmCudaGraphMemoryPoolAbort();
+            if (capturedGraph) FastllmCudaGraphDestroy(capturedGraph);
+            throw;
+        }
+        const bool captured = FastllmCudaGraphEndCapture(&capturedGraph);
+        const bool pinned = !ownPool || FastllmCudaGraphMemoryPoolEnd(state.scratch);
+        if (!captured || !pinned || capturedGraph == nullptr) {
             printf("Warning: Qwen3 CUDA graph end capture failed on gpu %d: %s. Disable graph for this GPU.\n",
                    gpuId, FastllmCudaGraphLastError());
             if (capturedGraph != nullptr) {
@@ -2257,7 +2831,7 @@ namespace fastllm {
         if (precomputedHiddenStates != nullptr) {
             hiddenStatesPtr = requireLocal(*precomputedHiddenStates, "precomputedHiddenStates");
         } else {
-            if (ForwardSingleGPUDecodeGraph(gpuId, ratios, batch, inputIds, positionIds,
+            if ((!gatedCapture || gatedCapture->verify) && ForwardSingleGPUDecodeGraph(gpuId, ratios, batch, inputIds, positionIds,
                                             seqLens, pastKeyValues, all1, isPrefill,
                                             tensorParallel, firstTensorParallelRank,
                                             pagedCacheLayerOffset, logits)) {
@@ -2274,14 +2848,25 @@ namespace fastllm {
             Qwen3CudaToDataType(cudaRunner, hiddenStates, computeType);
         }
 
+        if (gated.enabled()) {
+            Qwen3CudaRMSNorm(cudaRunner, hiddenStates,
+                             *requireLocal(weight["model.embed_norm.weight"], "model.embed_norm.weight"),
+                             rms_norm_eps, hiddenStates);
+        }
         Data attenInput, qkv, q, attenOutput, attenLastOutput;
         Data gateupResult, swigluResult, mlpPart;
         Data qSizes, pageSizes, pageIndexs, lastPageLens, insertIndexs, insertPositions;
         std::vector<Data*> batchPastKeys(batch), batchPastValues(batch);
         bool generatedAppendParams = false;
         bool generatedDecodeParams = false;
+        Qwen3GlobalPages global;
+        bool globalAppend = false, globalDecode = false;
+        GatedProjectionBuffers projections;
 
         for (int i = 0; i < block_cnt; i++) {
+            if (gatedCapture && gatedCapture->inputs[i]) {
+                gatedCapture->inputs[i]->CopyFrom(hiddenStates);
+            }
             std::string inputRmsName = "model.layers." + std::to_string(i) + ".input_layernorm.weight";
             std::string mergeQkvWeightName = "model.layers." + std::to_string(i) + ".self_attn.mergeqkv.weight";
             std::string mergeQkvBiasName = "model.layers." + std::to_string(i) + ".self_attn.mergeqkv.bias";
@@ -2294,10 +2879,6 @@ namespace fastllm {
             std::string downWeightName = "model.layers." + std::to_string(i) + ".mlp.down_proj.weight";
             std::string downBiasName = "model.layers." + std::to_string(i) + ".mlp.down_proj.bias";
 
-            Qwen3CudaRMSNorm(cudaRunner, hiddenStates,
-                             *requireLocal(weight[inputRmsName], inputRmsName),
-                             rms_norm_eps, attenInput);
-
             Data *localMergeW = requireLocal(weight[mergeQkvWeightName], mergeQkvWeightName);
             int group = num_attention_heads / num_key_value_heads;
             int localKVHeads = localMergeW->tpKVHeads > 0 ?
@@ -2306,7 +2887,27 @@ namespace fastllm {
                 localMergeW->tpQHeads : localKVHeads * group;
             AssertInFastLLM(localKVHeads > 0 && localQHeads > 0,
                             "Qwen3 ForwardSingleGPU got empty local attention shard.\n");
+            const int packedWidth = (2 * localQHeads + 2 * localKVHeads) * head_dim;
+            const bool mergedQkvGate = gated.enabled() && localMergeW->dims.size() == 2 &&
+                localMergeW->dims[0] == packedWidth;
+            if (!gated.enabled() || i == 0) {
+                PrepareAttentionInput(cudaRunner, hiddenStates, *requireLocal(weight[inputRmsName], inputRmsName),
+                    *localMergeW, mergedQkvGate, rms_norm_eps, attenInput, projections);
+            }
 
+            auto local = [&](const std::string &name) -> Data & { return *requireLocal(weight[name], name); };
+            const bool full = gated.fullTable(i);
+            int maxPages = -1;
+            if (kvMemConfig.nativePaged && !full) {
+                // Each resident request can be in a different phase of a
+                // chunked prefill. Keep one partial page and one write block.
+                const int page = GetPageLen();
+                const int append = std::max(GetChunkedPrefillSize(), 16);
+                const auto peak = int64_t(GetKVCacheRetainedTokens(i)) + page - 1 + append;
+                const auto bounded = ((peak + page - 1) / page) * std::max(batch, maxBatch);
+                const int64_t limit = GetMaxTokens();
+                maxPages = int(limit > 0 ? std::min(bounded, (limit + page - 1) / page) : bounded);
+            }
             Qwen3CudaAttentionPagedBlock(
                 cudaRunner,
                 &attenInput,
@@ -2318,19 +2919,19 @@ namespace fastllm {
                 requireLocal(weight[qNormName], qNormName),
                 requireLocal(weight[kNormName], kNormName),
                 requireLocal(weight[oWeightName], oWeightName),
-                requireLocal(GetThreadTensorParallelBias(oBiasName), oBiasName),
                 requireLocal((Data&)positionIds, "positionIds"),
                 &pastKeyValues,
                 &batchPastKeys, &batchPastValues,
                 &qkv, &q, &attenOutput, &attenLastOutput,
                 nullptr,
-                &insertIndexs, &insertPositions,
-                &qSizes, &pageSizes, &pageIndexs, &lastPageLens,
-                &generatedAppendParams, &generatedDecodeParams,
+                full ? &global.insertIndexs : &insertIndexs, &insertPositions,
+                &qSizes, full ? &global.pageSizes : &pageSizes,
+                    full ? &global.pageIndexs : &pageIndexs, &lastPageLens,
+                full ? &globalAppend : &generatedAppendParams, full ? &globalDecode : &generatedDecodeParams,
                 batch, block_cnt, i,
                 seqLens,
                 localQHeads, localKVHeads, head_dim,
-                rotary_dim, rms_norm_eps,
+                gated.enabled() ? gated.rotaryDims[i] : rotary_dim, rms_norm_eps,
                 rope_base, rope_factor, RopeReferenceLength(),
                 rope_type, YarnConfig(),
                 GetKVCacheInCPU(),
@@ -2339,10 +2940,22 @@ namespace fastllm {
                 true,
                 false,
                 pagedCacheLayerOffset,
-                true,
-                false
+                false, false, -1,
+                gated.enabled() ? gated.windowLeft[i] : -1,
+                gated.enabled() ? &local("model.layers." + std::to_string(i) + ".self_attn.gate_proj.weight") : nullptr,
+                &mlpPart, projections, maxPages
             );
 
+            if (gated.enabled()) {
+                RunGatedDecoderTail(cudaRunner, local, i, block_cnt, rms_norm_eps, gated.postNormEps, gpuId, tensorParallel,
+                    hiddenStates, attenInput, attenOutput, attenLastOutput,
+                    gateupResult, swigluResult,
+                    mergedQkvGate ? qkv : mlpPart,
+                    mergedQkvGate ? qkv.dims.back() : 0,
+                    mergedQkvGate ? (localQHeads + 2 * localKVHeads) * head_dim : 0,
+                    packedWidth, projections);
+                continue;
+            }
             Qwen3CudaLinearResidualReduce(
                 cudaRunner, attenOutput,
                 *requireLocal(weight[oWeightName], oWeightName),
@@ -2382,7 +2995,7 @@ namespace fastllm {
 
         Data lastHiddenStates;
         Data *headInput = &hiddenStates;
-        if (!all1) {
+        if (!all1 && !(gatedCapture && gatedCapture->verify)) {
             int total = 0;
             std::vector<Data> lastToks(seqLens.size());
             std::vector<Data*> lastTokPointers;
@@ -2407,6 +3020,8 @@ namespace fastllm {
                                       "lm_head.weight.tp_bias"),
                         logits);
         Qwen3CudaToDataType(cudaRunner, logits, DataType::FLOAT32);
+        if (gated.enabled()) FastllmCudaSoftcapLogits((float *)logits.cudaData, logits.Count(0),
+                                                     gated.outputMultiplier, gated.softcap);
 #endif
     }
 
@@ -2440,8 +3055,10 @@ namespace fastllm {
         if (this->weight.dicts.find("rope_scaling.factor") != this->weight.dicts.end()) {
             rope_factor = atof(this->weight.dicts["rope_scaling.factor"].c_str());
         }
-        InitContextParams(rope_type, rope_base, rope_factor, rotary_dim);
-        if (!YarnConfig()) {
+        // The gated decoder has per-layer RoPE/NoPE and uses the paged
+        // kernels directly. Its context limits do not override those bases.
+        if (!gated.enabled()) InitContextParams(rope_type, rope_base, rope_factor, rotary_dim);
+        if (!gated.enabled() && !YarnConfig()) {
             std::pair<std::vector<float>, std::vector<float>> &&pair = this->UpdateRotaryPosEmb(rope_base, rope_factor, std::max(max_positions, 16384));
             sinData.ToDevice(DataDevice::CPU);
             cosData.ToDevice(DataDevice::CPU);
@@ -2680,7 +3297,7 @@ namespace fastllm {
             return ForwardV2(batch, inputIds, attentionMask, positionIds, seqLens,
                              pastKeyValues, generationConfigs, lastTokens, retLogits);
         }
-        PrepareKvMemCaches(batch, (int)devices.size(), pastKeyValues);
+        if (!kvMemConfig.nativePaged) PrepareKvMemCaches(batch, (int)devices.size(), pastKeyValues);
         bool tensorParallel = devices.size() > 1;
         bool useCpuEmbedding = !GetCudaEmbedding() || GetLowMemMode();
         const DataType computeType = ResolveQwen3ThreadTpComputeType(this->dataType);
@@ -2730,10 +3347,11 @@ namespace fastllm {
             }
             allPositionIds.CopyFrom(Data(DataType::FLOAT32, {1, (int)vPositionIds.size()}, vPositionIds));
         }
+        const bool hasEmbeddings = gated.enabled() && inputIds.dims.size() == 3;
         Data gpuInputIds;
-        gpuInputIds.CopyFrom(inputIds);
+        if (!hasEmbeddings) gpuInputIds.CopyFrom(inputIds);
         if (tensorParallel) {
-            PrepareMultiCudaReplicatedData(gpuInputIds, devices, true);
+            if (!hasEmbeddings) PrepareMultiCudaReplicatedData(gpuInputIds, devices, true);
             PrepareMultiCudaReplicatedData(allPositionIds, devices, true);
         }
         std::vector<DivisionScheme> localKvHeadSchemes;
@@ -2763,6 +3381,7 @@ namespace fastllm {
                         prepareReplicated("model.embed_tokens.weight");
                     }
                     prepareReplicated("model.norm.weight");
+                    if (gated.enabled()) prepareReplicated("model.embed_norm.weight");
 
                     threadTpKVHeadSchemes.assign(block_cnt, DivisionScheme());
                     for (int i = 0; i < block_cnt; i++) {
@@ -2802,6 +3421,26 @@ namespace fastllm {
                         int qWidth = num_attention_heads * head_dim;
                         DivisionScheme qScheme = ExtractQwen3FirstRangeScheme(qkvScheme);
                         threadTpKVHeadSchemes[i] = ExtractQwen3KVHeadScheme(qkvScheme, qWidth, head_dim);
+                        if (gated.enabled()) {
+                            const auto p = "model.layers." + std::to_string(i) + ".";
+                            prepareReplicated(p + "pre_feedforward_layernorm.weight");
+                            prepareReplicated(p + "post_feedforward_layernorm.weight");
+                            auto &gate = weight[p + "self_attn.gate_proj.weight"];
+                            auto &bias = GetThreadTensorParallelBias(p + "self_attn.gate_proj.bias");
+                            devCopy = devices;
+                            AssertInFastLLM(SplitMultiCudaWeight(gate, bias, devCopy, qScheme, 0),
+                                            "Failed to shard attention gate with Q.\n");
+                            if (mergeB.dims.empty() && bias.dims.empty()) {
+                                for (int dev : devices) {
+                                    auto mIt = mergeW.multiDeviceDatas.find(dev);
+                                    auto gIt = gate.multiDeviceDatas.find(dev);
+                                    if (mIt != mergeW.multiDeviceDatas.end() && mIt->second != nullptr &&
+                                        gIt != gate.multiDeviceDatas.end() && gIt->second != nullptr) {
+                                        TryMergeMuseQkvGateShard(*mIt->second, *gIt->second, head_dim, dev);
+                                    }
+                                }
+                            }
+                        }
                         Data &oB = GetThreadTensorParallelBias(oBiasName);
                         devCopy = devices;
                         AssertInFastLLM(SplitMultiCudaWeight(weight[oWeightName], oB, devCopy, qScheme, 1),
@@ -2854,6 +3493,20 @@ namespace fastllm {
                         mergeW.tpQHeads = num_attention_heads;
                         mergeW.tpKVHeads = num_key_value_heads;
                         mergeW.tpHeadDim = head_dim;
+                        if (gated.enabled()) {
+                            const std::string p = "model.layers." + std::to_string(i) + ".";
+                            const std::string mergeQkvBiasName = p + "self_attn.mergeqkv.bias";
+                            const std::string gateWeightName = p + "self_attn.gate_proj.weight";
+                            const std::string gateBiasName = p + "self_attn.gate_proj.bias";
+                            auto mbIt = weight.weight.find(mergeQkvBiasName);
+                            auto gbIt = weight.weight.find(gateBiasName);
+                            auto gwIt = weight.weight.find(gateWeightName);
+                            if (gwIt != weight.weight.end() &&
+                                (mbIt == weight.weight.end() || mbIt->second.dims.empty()) &&
+                                (gbIt == weight.weight.end() || gbIt->second.dims.empty())) {
+                                TryMergeMuseQkvGateShard(mergeW, gwIt->second, head_dim, devices[0]);
+                            }
+                        }
                         weight[swigluWeightName].tpLinearType = TP_LINEAR_ROW;
                         weight[swigluWeightName].tpPackType = TP_PACK_GATEUP;
                         weight["model.layers." + std::to_string(i) + ".mlp.down_proj.weight"].tpLinearType =
@@ -2869,11 +3522,15 @@ namespace fastllm {
         }
         Data cpuEmbeddingHiddenStates;
         Data *precomputedHiddenStates = nullptr;
-        if (useCpuEmbedding) {
-            Data cpuInputIds;
-            cpuInputIds.CopyFrom(inputIds);
-            Qwen3CpuEmbeddingDirect(cpuInputIds, weight["model.embed_tokens.weight"],
-                                    cpuEmbeddingHiddenStates, computeType);
+        if (hasEmbeddings || useCpuEmbedding) {
+            if (hasEmbeddings) {
+                cpuEmbeddingHiddenStates.CopyFrom(inputIds);
+            } else {
+                Data cpuInputIds;
+                cpuInputIds.CopyFrom(inputIds);
+                Qwen3CpuEmbeddingDirect(cpuInputIds, weight["model.embed_tokens.weight"],
+                                        cpuEmbeddingHiddenStates, computeType);
+            }
             PrepareQwen3CpuEmbeddingHiddenStates(cpuEmbeddingHiddenStates, devices, threadTpWorkerGroup);
             precomputedHiddenStates = &cpuEmbeddingHiddenStates;
         }
@@ -2971,6 +3628,10 @@ namespace fastllm {
             }
         }
 
+        if (gatedCapture && gatedCapture->verify) {
+            AssertInFastLLM(devices.size() == 1, "Packed verification requires single-device logits.");
+            return gatedCapture->verify(localLogits.front());
+        }
         int vocabSize = lmHead.dims[0];
         bool allSimpleCudaSampling = true;
         int cudaSamplingTopK = 1;
@@ -3150,11 +3811,13 @@ namespace fastllm {
             allPositionIds.CopyFrom(Data(DataType::FLOAT32, {1, (int)vPositionIds.size()}, vPositionIds));
         }
 
-        EmbeddingBlock((Data*)&inputIds, 
-            &this->weight["model.embed_tokens.weight"], &hiddenStates, this->dataType);
-        // Embedding(inputIds, this->weight["model.embed_tokens.weight"], embeddingResult);
-        // ToDataType(embeddingResult, hiddenStates, this->dataType);
+        if (gated.enabled() && inputIds.dims.size() == 3) {
+            hiddenStates.CopyFrom(inputIds);
+        } else {
+            EmbeddingBlock((Data*)&inputIds, &weight["model.embed_tokens.weight"], &hiddenStates, dataType);
+        }
 
+        if (gated.enabled()) RMSNorm(hiddenStates, weight["model.embed_norm.weight"], rms_norm_eps, hiddenStates);
         int seqlen = hiddenStates.dims[1];
         for (int i = 0; i < block_cnt; i++) {
             ApplyDeviceMap(this->deviceMap, i + 1, block_cnt);
@@ -3202,15 +3865,30 @@ namespace fastllm {
                 batch, block_cnt, i,
                 seqLens,
                 num_attention_heads, num_key_value_heads, head_dim,
-                rotary_dim, rms_norm_eps,
+                gated.enabled() ? gated.rotaryDims[i] : rotary_dim, rms_norm_eps,
                 rope_base, rope_factor, RopeReferenceLength(),
                 rope_type, YarnConfig(),
                 GetKVCacheInCPU(),
                 isPrefill,
                 &hiddenStates,
-                true,
-                false
+                true, false, 0, gated.enabled(), false, true,
+                gated.enabled() ? gated.windowLeft[i] : -1
             );
+            if (gated.enabled()) {
+                const auto p = "model.layers." + std::to_string(i) + ".";
+                Linear(attenInput, weight[p + "self_attn.gate_proj.weight"], *GetEmptyData(), v);
+                SigmoidMulTo(attenOutput, v);
+                Linear(attenOutput, weight[oWeightName], *GetEmptyData(), attenLastOutput);
+                RMSNorm(attenLastOutput, weight[postRmsName], gated.postNormEps, attenLastOutput);
+                AddTo(hiddenStates, attenLastOutput);
+                RMSNorm(hiddenStates, weight[p + "pre_feedforward_layernorm.weight"], rms_norm_eps, attenInput);
+                LinearSwigluBlock(&attenInput, &weight[swigluWeightName], GetEmptyData(), &v, &q);
+                Linear(q, weight[downWeightName], *GetEmptyData(), attenLastOutput);
+                RMSNorm(attenLastOutput, weight[p + "post_feedforward_layernorm.weight"],
+                        gated.postNormEps, attenLastOutput);
+                AddTo(hiddenStates, attenLastOutput);
+                continue;
+            }
 
             RMSNorm(hiddenStates, this->weight[postRmsName], rms_norm_eps, attenInput);
             MLPBlock(&attenInput, &weight[swigluWeightName], &weight[downWeightName], &v, &q, &hiddenStates);
@@ -3222,7 +3900,8 @@ namespace fastllm {
             &weight["model.norm.weight"], &weight["lm_head.weight"],
             rms_norm_eps, batch, all1, seqLens,
             pastKeyValues, generationConfigs, lastTokens,
-            retLogits, lastRet
+            retLogits, lastRet, nullptr, nullptr, nullptr, nullptr, false,
+            gated.outputMultiplier, gated.softcap
         );
         return lastRet;
     }

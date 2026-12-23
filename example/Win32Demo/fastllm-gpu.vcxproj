@@ -227,6 +227,7 @@
     <ClInclude Include="..\..\include\models\phi3.h" />
     <ClInclude Include="..\..\include\models\qwen.h" />
     <ClInclude Include="..\..\include\models\qwen3.h" />
+    <ClInclude Include="..\..\include\models\muse_glimmer.h" />
     <ClInclude Include="..\..\include\models\qwen3_moe.h" />
     <ClInclude Include="..\..\include\models\xlmroberta.h" />
     <ClInclude Include="..\..\include\template.h" />
@@ -273,6 +274,8 @@
     <ClCompile Include="..\..\src\models\phi3.cpp" />
     <ClCompile Include="..\..\src\models\qwen.cpp" />
     <ClCompile Include="..\..\src\models\qwen3.cpp" />
+    <ClCompile Include="..\..\src\models\muse_glimmer.cpp" />
+    <ClCompile Include="..\..\src\models\muse_glimmer_vision.cpp" />
     <ClCompile Include="..\..\src\models\qwen3_moe.cpp" />
     <ClCompile Include="..\..\src\models\xlmroberta.cpp" />
     <ClCompile Include="..\..\src\template.cpp" />

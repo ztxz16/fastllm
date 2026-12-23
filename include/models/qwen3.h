@@ -110,6 +110,28 @@ namespace fastllm {
         std::pair<std::vector<float>, std::vector<float>> UpdateRotaryPosEmb(float base, float factor, int seqLen = 0); // 更新位置编码
 
     protected:
+        // Optional post-normalized, gated decoder. Empty for ordinary Qwen3.
+        struct GatedDecoder {
+            std::vector<int> windowLeft, rotaryDims;
+            int fullLayer = -1;
+            bool fullTable(int layer) const { return fullLayer >= 0 && windowLeft[layer] < 0; }
+            float postNormEps = 0, outputMultiplier = 1, softcap = 0;
+            bool enabled() const { return !windowLeft.empty(); }
+        } gated;
+        // Optional hooks for a packed speculative pass on one CUDA device.
+        // The caller owns the feature buffers for the duration of ForwardGPU.
+        struct GatedCapture {
+            std::vector<Data *> inputs;
+            std::function<std::vector<int>(Data &)> verify;
+            int blockSize = 0;
+            // Per-shape graph storage includes full-vocabulary logits. Bound
+            // total resident rows as active requests enter and leave a batch.
+            static bool CacheBatch(int batch, int peak) {
+                return batch > 0 && batch <= 32 &&
+                    (batch <= 4 || batch == peak || (batch & (batch - 1)) == 0);
+            }
+        };
+        GatedCapture *gatedCapture = nullptr;
         bool IsThreadTensorParallelEnabled() const;
 
         std::vector <int> ForwardV2ThreadTensorParallel(

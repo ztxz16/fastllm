@@ -1341,7 +1341,7 @@ extern "C" {
         std::vector <float> imageInput;
         std::map<std::string, std::vector<fastllm::Data *>> multimodalInput;
         std::string mode = multimodal_config["mode"].string_value();
-        if (mode == "deepseek_v41" || mode == "inkling2") {
+        if (mode == "deepseek_v41" || mode == "inkling2" || mode == "muse_glimmer") {
             // These models receive already-expanded image token spans. Speculative
             // decoding needs the complete prompt length to honor output limits.
             config.input_token_length = input.size();
@@ -1378,7 +1378,7 @@ extern "C" {
             multimodalInput[name].push_back(tensorData);
         };
         auto parseDataType = [&](const std::string &dtype) {
-            if (mode == "inkling2" && dtype == "uint8") return fastllm::DataType::INT8;
+            if ((mode == "inkling2" || mode == "muse_glimmer") && dtype == "uint8") return fastllm::DataType::INT8;
             if (dtype == "float32") {
                 return fastllm::DataType::FLOAT32;
             }
@@ -1455,7 +1455,7 @@ extern "C" {
             fastllm::Data *mmTokenTypeIdsData = new fastllm::Data();
             mmTokenTypeIdsData->CopyFrom(fastllm::Data(fastllm::DataType::FLOAT32, mmTypeShape, mmTokenTypeIds));
             multimodalInput["mm_token_type_ids"].push_back(mmTokenTypeIdsData);
-        } else if (mode == "qwen35" || mode == "deepseek_v41" || mode == "inkling2") {
+        } else if (mode == "qwen35" || mode == "deepseek_v41" || mode == "inkling2" || mode == "muse_glimmer") {
             if (multimodal_config["tensors"].is_array()) {
                 for (auto &tensorNode : multimodal_config["tensors"].array_items()) {
                     addTypedPayloadTensor(

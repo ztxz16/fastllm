@@ -35,6 +35,7 @@
 #include "moe.h"
 #include "qwen2.h"
 #include "qwen3.h"
+#include "muse_glimmer.h"
 #include "qwen3_moe.h"
 #include "hy_v3.h"
 #include "hy4_flash.h"
@@ -1080,6 +1081,8 @@ namespace fastllm {
         } else if (modelType == "qwen2") {
             model = (basellm*)(new Qwen2Model());
             model->model_type = "qwen2";
+        } else if (modelType == "muse_glimmer" || modelType == "muse_glimmer_text") {
+            model = new MuseGlimmerModel();
         } else if (modelType == "qwen3") {
             model = new Qwen3Model();
             model->model_type = "qwen3";
@@ -5559,8 +5562,9 @@ namespace fastllm {
         }
         if (!dflashPath.empty()) {
             AssertInFastLLM(
-                model->model_struct == "qwen3_5" || model->model_struct == "qwen4_exp" || modelType == "qwen3_5",
-                "DFlash requires a supported Qwen target.");
+                model->model_struct == "qwen3_5" || model->model_struct == "qwen4_exp" ||
+                model->model_struct == "muse_glimmer" || modelType == "qwen3_5",
+                "Unsupported DFlash target.");
             std::string dflashConfigError;
             auto dflashConfig = json11::Json::parse(
                 ReadAllFile(dflashPath + "config.json"),
@@ -5901,7 +5905,7 @@ namespace fastllm {
                         if (tensor.bytes != (uint64_t)tensor.intShape[0] * tensor.intShape[1] * sizeof(uint16_t))
                             throw std::runtime_error("Invalid projection weight size: " + weightName);
                         projectionFormats[{tensorName, weightName}] = format;
-                        if (weightName == "lm_head.weight" && !dflashPath.empty()) {
+                        if (weightName == "lm_head.weight" && !dflashPath.empty() && model->model_struct != "muse_glimmer") {
                             // Keep the checkpoint head until the draft prepares its own native or quantized shards.
                             model->weight.AddEmptyWeight(QwenDFlashCheckpointHead, tensor.intShape,
                                                          dataType == BFLOAT16 ? BFLOAT16 : FLOAT16);
