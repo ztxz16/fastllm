@@ -39,6 +39,9 @@
 #include <optional>
 #ifndef USE_ROCM
 #include <cooperative_groups.h>
+#ifndef CUDA_NO_TENSOR_CORE
+#include <mma.h>
+#endif
 #include "fastllm-cuda-ordered-reduce.cuh"
 #include "fastllm-cuda-router-topk.cuh"
 #include "devices/cuda/fastllm-cuda-launch.cuh"
@@ -19779,6 +19782,7 @@ bool FastllmCudaDFlashReducePeer(const fastllm::Data &local, const fastllm::Data
 
 namespace {
 struct DFlashPeerPartials { const __nv_bfloat16 *ptrs[8]; };
+struct DFlashPeerHalfPartials { const DFlashHalfChannels *ptrs[8]; };
 struct alignas(16) DFlashU16x8 { uint16_t v[8]; };
 
 __device__ __forceinline__ float DFlashFastBf16ToFloat(uint16_t b) {
@@ -19819,10 +19823,66 @@ __global__ void DFlashSumPeerPartials(DFlashPeerPartials partials, int ranks,
         sum = __float2bfloat16_rn(__bfloat162float(sum) + __bfloat162float(partials.ptrs[r][i]));
     out[i] = sum;
 }
+
+template <bool OutHalf>
+__global__ void DFlashSumPeerHalfPartials(DFlashPeerHalfPartials partials, int ranks,
+                                          void *out, size_t packs) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= packs) return;
+    const DFlashHalfChannels p0 = partials.ptrs[0][i];
+    float2 acc[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) acc[j] = __half22float2(p0.pairs[j]);
+    for (int r = 1; r < ranks; ++r) {
+        const DFlashHalfChannels pr = partials.ptrs[r][i];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 f = __half22float2(pr.pairs[j]);
+            acc[j].x += f.x;
+            acc[j].y += f.y;
+        }
+    }
+    if constexpr (OutHalf) {
+        DFlashHalfChannels res;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) res.pairs[j] = __floats2half2_rn(acc[j].x, acc[j].y);
+        static_cast<DFlashHalfChannels *>(out)[i] = res;
+    } else {
+        DFlashBf16Channels res;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) res.pairs[j] = __floats2bfloat162_rn(acc[j].x, acc[j].y);
+        static_cast<DFlashBf16Channels *>(out)[i] = res;
+    }
+}
 }
 bool FastllmCudaDFlashSumPeers(const std::vector<const fastllm::Data *> &partials, fastllm::Data &out) {
-    if (partials.size() < 2 || partials.size() > 8 || out.dataType != fastllm::BFLOAT16 ||
+    if (partials.size() < 2 || partials.size() > 8 ||
         !out.cudaData || !FastllmCudaDataHasDenseStrides(out)) return false;
+    const size_t count = out.Count(0);
+    if (!count) return false;
+    if (partials[0] && partials[0]->dataType == fastllm::FLOAT16 &&
+        (out.dataType == fastllm::FLOAT16 || out.dataType == fastllm::BFLOAT16) &&
+        (count & 7) == 0 && (uintptr_t(out.cudaData) & 15) == 0) {
+        DFlashPeerHalfPartials args{};
+        for (size_t i = 0; i < partials.size(); ++i) {
+            const auto *p = partials[i];
+            if (!p || p->dataType != fastllm::FLOAT16 || p->dims != out.dims || !p->cudaData ||
+                (uintptr_t(p->cudaData) & 15) != 0 || !FastllmCudaDataHasDenseStrides(*p)) return false;
+            args.ptrs[i] = static_cast<const DFlashHalfChannels *>(p->cudaData);
+        }
+        const size_t packs = count >> 3;
+        constexpr int threads = 256;
+        if (out.dataType == fastllm::FLOAT16) {
+            DFlashSumPeerHalfPartials<true><<<(packs + threads - 1) / threads, threads, 0, cudaStreamPerThread>>>(
+                args, (int)partials.size(), out.cudaData, packs);
+        } else {
+            DFlashSumPeerHalfPartials<false><<<(packs + threads - 1) / threads, threads, 0, cudaStreamPerThread>>>(
+                args, (int)partials.size(), out.cudaData, packs);
+        }
+        checkCudaErrors("DFlash peer half partial sum", cudaGetLastError());
+        return true;
+    }
+    if (out.dataType != fastllm::BFLOAT16) return false;
     DFlashPeerPartials args{};
     for (size_t i = 0; i < partials.size(); ++i) {
         const auto *p = partials[i];
@@ -19830,8 +19890,6 @@ bool FastllmCudaDFlashSumPeers(const std::vector<const fastllm::Data *> &partial
             !FastllmCudaDataHasDenseStrides(*p)) return false;
         args.ptrs[i] = static_cast<const __nv_bfloat16 *>(p->cudaData);
     }
-    const size_t count = out.Count(0);
-    if (!count) return false;
     if (FastllmCudaRuntimeArch() == 70 && partials.size() == 4 && (count & 7) == 0 &&
         ((uintptr_t(out.cudaData) | uintptr_t(args.ptrs[0]) | uintptr_t(args.ptrs[1]) |
           uintptr_t(args.ptrs[2]) | uintptr_t(args.ptrs[3])) & 15) == 0) {
@@ -32029,6 +32087,176 @@ bool FastllmChunkGatedDeltaRuleVarlenPrefillNative(
     return true;
 }
 
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+// Fused SM75 WMMA Tensor Core chunked GatedDeltaRule prefill kernel (chunk=64, kdim=128, vdim=128, FP16).
+// Keeps the [128, 32] recurrent state slice resident in SMEM across all chunks.
+__global__ void FastllmChunkGatedDeltaRuleWmmaPrefillKernel(
+        const half * __restrict__ q,
+        const half * __restrict__ k,
+        const half * __restrict__ v,
+        const half * __restrict__ g,
+        const half * __restrict__ attn,
+        const half * __restrict__ k_cumdecay,
+        half * __restrict__ last_recurrent_state,
+        half * __restrict__ core_attn_out,
+        int chunks) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    using namespace nvcuda;
+    const int vTile = blockIdx.x;   // 0..3 (BV = 32 across vdim = 128)
+    const int bh = blockIdx.y;      // 0..(batch * heads - 1)
+    const int vStart = vTile * 32;
+    const int tid = threadIdx.x;    // 0..255 (8 warps = 4x2 over 64x32)
+    const int warp = tid >> 5;
+    const int wm = warp >> 1;       // 0..3 -> rows [wm*16 .. wm*16+15]
+    const int wn = warp & 1;        // 0..1 -> cols [wn*16 .. wn*16+15]
+
+    // Padded strides (multiples of 8 halfs = 16B) avoid shared-memory bank conflicts.
+    constexpr int LD_S = 40;
+    constexpr int LD_A = 72;
+    __shared__ alignas(16) half sState[128 * LD_S];
+    __shared__ alignas(16) half sVNew[64 * LD_S];
+    __shared__ alignas(16) half sA[64 * LD_A];
+    __shared__ alignas(16) float sAcc[64 * 32];
+    __shared__ float sExpG[64];
+    __shared__ float sGScale[64];
+
+    const size_t stateBase = (size_t)bh * 128 * 128;
+    // Load initial recurrent state slice [128, 32] into shared memory once.
+    for (int idx = tid; idx < 128 * 32; idx += 256) {
+        const int d = idx >> 5;
+        const int vo = idx & 31;
+        sState[d * LD_S + vo] = last_recurrent_state[stateBase + (size_t)d * 128 + vStart + vo];
+    }
+    __syncthreads();
+
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fragA;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> fragB;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+
+    for (int ci = 0; ci < chunks; ++ci) {
+        const size_t chunkIdx = (size_t)bh * chunks + ci;
+        const half *qChunk = q + chunkIdx * 64 * 128;
+        const half *kChunk = k + chunkIdx * 64 * 128;
+        const half *vChunk = v + chunkIdx * 64 * 128;
+        const half *gChunk = g + chunkIdx * 64;
+        const half *attnChunk = attn + chunkIdx * 64 * 64;
+        const half *kCumChunk = k_cumdecay + chunkIdx * 64 * 128;
+        half *outChunk = core_attn_out + chunkIdx * 64 * 128;
+
+        const float gLast = __half2float(gChunk[63]);
+        const float gLastExp = expf(gLast);
+        if (tid < 64) {
+            const float gt = __half2float(gChunk[tid]);
+            sExpG[tid] = expf(gt);
+            sGScale[tid] = expf(gLast - gt);
+        }
+
+        // Step 1: vNew[64, 32] = v[64, 32] - kCum[64, 128] @ state[128, 32]
+        wmma::fill_fragment(acc, 0.0f);
+        for (int ks = 0; ks < 128; ks += 64) {
+            for (int idx = tid; idx < 64 * 64; idx += 256) {
+                const int t = idx >> 6;
+                const int kk = idx & 63;
+                sA[t * LD_A + kk] = kCumChunk[t * 128 + ks + kk];
+            }
+            __syncthreads();
+#pragma unroll
+            for (int kb = 0; kb < 64; kb += 16) {
+                wmma::load_matrix_sync(fragA, &sA[(wm * 16) * LD_A + kb], LD_A);
+                wmma::load_matrix_sync(fragB, &sState[(ks + kb) * LD_S + wn * 16], LD_S);
+                wmma::mma_sync(acc, fragA, fragB, acc);
+            }
+            __syncthreads();
+        }
+        wmma::store_matrix_sync(&sAcc[(wm * 16) * 32 + wn * 16], acc, 32, wmma::mem_row_major);
+        __syncthreads();
+        for (int idx = tid; idx < 64 * 32; idx += 256) {
+            const int t = idx >> 5;
+            const int vo = idx & 31;
+            sVNew[t * LD_S + vo] = __float2half_rn(
+                __half2float(vChunk[t * 128 + vStart + vo]) - sAcc[idx]);
+        }
+        __syncthreads();
+
+        // Step 2: out[64, 32] = (q * exp(g))[64, 128] @ state[128, 32] + attn[64, 64] @ vNew[64, 32]
+        wmma::fill_fragment(acc, 0.0f);
+        for (int ks = 0; ks < 128; ks += 64) {
+            for (int idx = tid; idx < 64 * 64; idx += 256) {
+                const int t = idx >> 6;
+                const int kk = idx & 63;
+                sA[t * LD_A + kk] = __float2half_rn(
+                    __half2float(qChunk[t * 128 + ks + kk]) * sExpG[t]);
+            }
+            __syncthreads();
+#pragma unroll
+            for (int kb = 0; kb < 64; kb += 16) {
+                wmma::load_matrix_sync(fragA, &sA[(wm * 16) * LD_A + kb], LD_A);
+                wmma::load_matrix_sync(fragB, &sState[(ks + kb) * LD_S + wn * 16], LD_S);
+                wmma::mma_sync(acc, fragA, fragB, acc);
+            }
+            __syncthreads();
+        }
+        for (int idx = tid; idx < 64 * 64; idx += 256) {
+            const int t = idx >> 6;
+            const int s = idx & 63;
+            sA[t * LD_A + s] = attnChunk[idx];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kb = 0; kb < 64; kb += 16) {
+            wmma::load_matrix_sync(fragA, &sA[(wm * 16) * LD_A + kb], LD_A);
+            wmma::load_matrix_sync(fragB, &sVNew[kb * LD_S + wn * 16], LD_S);
+            wmma::mma_sync(acc, fragA, fragB, acc);
+        }
+        __syncthreads();
+        wmma::store_matrix_sync(&sAcc[(wm * 16) * 32 + wn * 16], acc, 32, wmma::mem_row_major);
+        __syncthreads();
+        for (int idx = tid; idx < 64 * 32; idx += 256) {
+            const int t = idx >> 5;
+            const int vo = idx & 31;
+            outChunk[t * 128 + vStart + vo] = __float2half_rn(sAcc[idx]);
+        }
+
+        // Step 3: state[128, 32] = state[128, 32] * exp(gLast) + kScaled^T[128, 64] @ vNew[64, 32]
+        for (int ds = 0; ds < 128; ds += 64) {
+            for (int idx = tid; idx < 64 * 64; idx += 256) {
+                const int t = idx >> 6;
+                const int kk = idx & 63;
+                sA[kk * LD_A + t] = __float2half_rn(
+                    __half2float(kChunk[t * 128 + ds + kk]) * sGScale[t]);
+            }
+            __syncthreads();
+            wmma::fill_fragment(acc, 0.0f);
+#pragma unroll
+            for (int kb = 0; kb < 64; kb += 16) {
+                wmma::load_matrix_sync(fragA, &sA[(wm * 16) * LD_A + kb], LD_A);
+                wmma::load_matrix_sync(fragB, &sVNew[kb * LD_S + wn * 16], LD_S);
+                wmma::mma_sync(acc, fragA, fragB, acc);
+            }
+            __syncthreads();
+            wmma::store_matrix_sync(&sAcc[(wm * 16) * 32 + wn * 16], acc, 32, wmma::mem_row_major);
+            __syncthreads();
+            for (int idx = tid; idx < 64 * 32; idx += 256) {
+                const int r = idx >> 5;
+                const int vo = idx & 31;
+                const int sIdx = (ds + r) * LD_S + vo;
+                sState[sIdx] = __float2half_rn(
+                    __half2float(sState[sIdx]) * gLastExp + sAcc[idx]);
+            }
+            __syncthreads();
+        }
+    }
+
+    // Write final recurrent state slice [128, 32] back to DRAM once.
+    for (int idx = tid; idx < 128 * 32; idx += 256) {
+        const int d = idx >> 5;
+        const int vo = idx & 31;
+        last_recurrent_state[stateBase + (size_t)d * 128 + vStart + vo] = sState[d * LD_S + vo];
+    }
+#endif
+}
+#endif
+
 void FastllmChunkGatedDeltaRulePrefill(fastllm::Data &q, fastllm::Data &k, fastllm::Data &v,
     fastllm::Data &g, fastllm::Data &attn, fastllm::Data &k_cumdecay,
     fastllm::Data &last_recurrent_state, fastllm::Data &core_attn_out) {
@@ -32120,6 +32348,24 @@ void FastllmChunkGatedDeltaRulePrefill(fastllm::Data &q, fastllm::Data &k, fastl
     float *gScaleData = nullptr;
     float *gLastExpData = nullptr;
 
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+    static const bool enableWmmaGdn = []() {
+        const char *e = std::getenv("FASTLLM_GDN_PREFILL_WMMA");
+        return !(e && e[0] == '0');
+    }();
+    const bool useWmmaFused = enableWmmaGdn && matchingState &&
+        q.dataType == fastllm::DataType::FLOAT16 &&
+        chunk_size == 64 && kdim == 128 && vdim == 128 && chunks >= 1 &&
+        bhCount >= 1 && bhCount <= 65535 && FastllmCudaRuntimeArch() == 75;
+    if (useWmmaFused) {
+        dim3 grid(4, (unsigned int)bhCount);
+        FastllmChunkGatedDeltaRuleWmmaPrefillKernel<<<grid, 256, 0, cudaStreamPerThread>>>(
+            (const half *)qData, (const half *)kData, (const half *)vData,
+            (const half *)gData, (const half *)attnData, (const half *)kCumData,
+            (half *)stateData, (half *)outData, chunks);
+        checkCudaErrors("CUDA WMMA fused chunk GDN prefill", cudaGetLastError());
+    } else
+#endif
     if (useBatchedGemm) {
         size_t qScaledElems = (size_t)bhCount * chunkWindowCapacity *
                               qChunkStride;
