@@ -2,6 +2,8 @@
 #define FASTLLM_CUDA_SAMPLING_H
 #include <cstddef>
 
+void FastllmCudaSoftcapLogits(float *logits, int count, float multiplier, float cap);
+
 enum class FastllmCudaSamplingPolicy {
     TopKWithTies,
     LLMSampling // Exact-k and reciprocal-temperature scaling; probability sums stay FP64.

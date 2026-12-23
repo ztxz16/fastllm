@@ -159,7 +159,7 @@ bool FastllmCudaVisionAttention(fastllm::Data &qkv, fastllm::Data &positionH,
     }
     bool flash = false;
 #ifdef FASTLLM_ENABLE_FLASHINFER
-    flash = spatial >= 256 && (dim == 72 || dim == 128) && FastllmCudaFlashInferSupported();
+    flash = spatial >= 256 && (dim == 72 || dim == 96 || dim == 128) && FastllmCudaFlashInferSupported();
 #endif
 
     const int headStep = std::max(1, std::min(heads, FastllmVisionAttentionHeadRows / spatial));

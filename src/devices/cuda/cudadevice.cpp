@@ -6367,7 +6367,12 @@ namespace fastllm {
         int dimsLen = input.dims.size();
         axis = (axis % dimsLen + dimsLen) % dimsLen;
         output.Allocate();
-        FastllmCudaLayerNorm(input, gamma, beta, output, axis);
+        if (floatParams.count("eps")) {
+            AssertInFastLLM(axis == dimsLen - 1 && FastllmCudaLayerNormWithEpsilon(
+                input, gamma, beta, output, floatParams.at("eps")), "Unsupported CUDA LayerNorm with epsilon.");
+        } else {
+            FastllmCudaLayerNorm(input, gamma, beta, output, axis);
+        }
     }
 
     bool CudaEmbedding::CanRun(const std::string &opType, const DataDict &datas, const FloatDict &floatParams, const IntDict &intParams) {
@@ -11667,12 +11672,13 @@ namespace fastllm {
             CudaEnvFlagDefaultEnabled(
                 "FASTLLM_CUDA_PAGED_CACHE_MULTI_PAGE_COPY", true) &&
             seqLen > 0 && appendPageCount > 1 && appendPageCount <= 256;
-        if (useMultiPageCopy) {
-            std::vector<int> appendPages;
-            appendPages.reserve(appendPageCount);
+        // A fused producer can write straight to the reserved pages. It needs
+        // exactly the same page ownership and partial-page accounting as a copy.
+        const bool reserveOnly = intParams.count("reserveOnly") && intParams.at("reserveOnly");
+        if (useMultiPageCopy || reserveOnly) {
+            const size_t firstPage = cache.pageIndex.size() - (useCurrentPage ? 1 : 0);
             int remaining = seqLen;
             if (useCurrentPage) {
-                appendPages.push_back(cache.pageIndex.back());
                 int copyLen = std::min(firstPageCapacity, remaining);
                 cache.lastPageLen += copyLen;
                 remaining -= copyLen;
@@ -11681,13 +11687,13 @@ namespace fastllm {
                 int newPageIdx =
                     cache.pagedKVCacheData->GetUnusedPageIndex(true);
                 cache.pageIndex.push_back(newPageIdx);
-                appendPages.push_back(newPageIdx);
                 int copyLen = std::min(pageLen, remaining);
                 cache.lastPageLen = copyLen;
                 remaining -= copyLen;
             }
+            if (reserveOnly) return;
             bool launched = FastllmCudaPagedCacheCopyMultiPage(
-                pagedData, appendPages.data(), (int)appendPages.size(),
+                pagedData, cache.pageIndex.data() + firstPage, appendPageCount,
                 firstPageOffset, pageLen, numHeads, headDim,
                 pagedKVCache->dataType, inputData, input.dataType, seqLen);
             AssertInFastLLM(

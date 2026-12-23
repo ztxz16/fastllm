@@ -110,7 +110,8 @@ namespace fastllm {
         int pagedCacheLayerOffset = 0,
         bool skipOutputProjection = false,
         bool externalDecodeMeta = false,
-        bool attentionPagedBatchSync = true
+        bool attentionPagedBatchSync = true,
+        int windowLeft = -1
     );
     /*
     MergeMOE with optional activation type conversion:
@@ -170,7 +171,8 @@ namespace fastllm {
         const std::map<int, void*> *precomputedReadyEvents = nullptr,
         // CUDA Graph outputs retain their storage. Read-only greedy sampling
         // can use them directly; other sampling modes receive an owned copy.
-        bool preservePrecomputedLogits = false
+        bool preservePrecomputedLogits = false,
+        float logitMultiplier = 1, float softcap = 0
     );
 }
 

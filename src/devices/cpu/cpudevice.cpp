@@ -6118,7 +6118,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         int channels = input.dims[axis];
         int inner = input.strides[axis];
 
-        float *mean = new float[inner], *var = new float[inner];
+        const double eps = floatParams.count("eps") ? floatParams.at("eps") : (inner == 1 ? 1e-10 : 1e-5);
         float *inputData = (float *) input.cpuData;
         float *outputData = (float *) output.cpuData;
         float *gammaData = (float *) gamma.cpuData;
@@ -6168,7 +6168,7 @@ ops += (long long)lines * inputDim * interDim * 2;
                     s2 += inputData[j] * inputData[j];
                 }
                 mean /= channels;
-                var = sqrt(s2 / channels - mean*mean + 1e-10);
+                var = sqrt(s2 / channels - mean*mean + eps);
                 j = 0;
 #ifdef __aarch64__
                 float32x4_t means = vdupq_n_f32(mean);
@@ -6190,6 +6190,7 @@ ops += (long long)lines * inputDim * interDim * 2;
             }
             return;
         } else {
+            float *mean = new float[inner], *var = new float[inner];
             for (int i = 0; i < outer; i++) {
                 std::fill(mean, mean + inner, 0.f);
                 std::fill(var, var + inner, 0.f);
@@ -6210,7 +6211,7 @@ ops += (long long)lines * inputDim * interDim * 2;
                     }
                 }
                 for (int k = 0; k < inner; k++) {
-                    var[k] = sqrt(var[k] / channels + 1e-5);
+                    var[k] = sqrt(var[k] / channels + eps);
                 }
 
                 inputWalk = inputData;
@@ -10967,9 +10968,16 @@ ops += (long long)lines * inputDim * interDim * 2;
                                 : position / pow(ropeTheta, (float)(2 * j) / rotaryDim);
                             float curSin = sin(freq);
                             float curCos = cos(freq);
-                            float a = fp16tofp32.dict[d[j]], b = fp16tofp32.dict[d[j + half]];
-                            d[j] = float_to_half(a * curCos - b * curSin);
-                            d[j + half] = float_to_half(a * curSin + b * curCos);
+                            if (dataType == DataType::BFLOAT16) {
+                                float a = BFloat16BitsToFloat32(d[j]);
+                                float b = BFloat16BitsToFloat32(d[j + half]);
+                                d[j] = Float32ToBFloat16RNEBits(a * curCos - b * curSin);
+                                d[j + half] = Float32ToBFloat16RNEBits(a * curSin + b * curCos);
+                            } else {
+                                float a = fp16tofp32.dict[d[j]], b = fp16tofp32.dict[d[j + half]];
+                                d[j] = float_to_half(a * curCos - b * curSin);
+                                d[j + half] = float_to_half(a * curSin + b * curCos);
+                            }
                         }
                         d += m;
                     }
@@ -12053,6 +12061,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         uint8_t *kPagedData, *vPagedData;
         const std::vector<int> *kPageIndex, *vPageIndex;
         int kLastPageLen, vLastPageLen;
+        int windowLeft = -1;
 
         MultiThreadPagedAttentionFloat32Op(
             float *qHead, float *oHead, float *maskHead, float scale,
@@ -12089,7 +12098,7 @@ ops += (long long)lines * inputDim * interDim * 2;
                             kvTokenIdx++;
                             continue;
                         }
-                        if (!maskHead && (base + i) < j) {
+                        if ((!maskHead && base + i < j) || (windowLeft >= 0 && j < base + i - windowLeft)) {
                             qk[j] = -10000.0f;
                             kvTokenIdx++;
                             continue;
@@ -12185,6 +12194,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         uint8_t *kPagedData, *vPagedData;
         const std::vector<int> *kPageIndex, *vPageIndex;
         int kLastPageLen, vLastPageLen;
+        int windowLeft = -1;
         DataType kCacheDataType, vCacheDataType;
 
         MultiThreadPagedAttentionFloat16Op(
@@ -12230,7 +12240,7 @@ ops += (long long)lines * inputDim * interDim * 2;
                                 continue;
                             }
                         }
-                        if (!maskHead && (base + i) < j) {
+                        if ((!maskHead && base + i < j) || (windowLeft >= 0 && j < base + i - windowLeft)) {
                             qk[j] = -10000.0f;
                             kvTokenIdx++;
                             continue;
@@ -12340,6 +12350,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         uint8_t *kPagedData, *vPagedData;
         const std::vector<int> *kPageIndex, *vPageIndex;
         int kLastPageLen, vLastPageLen;
+        int windowLeft = -1;
         DataType kCacheDataType, vCacheDataType;
 
         MultiThreadPagedAttentionBFloat16Op(
@@ -12387,7 +12398,7 @@ ops += (long long)lines * inputDim * interDim * 2;
                                 continue;
                             }
                         }
-                        if (!maskHead && (base + i) < j) {
+                        if ((!maskHead && base + i < j) || (windowLeft >= 0 && j < base + i - windowLeft)) {
                             qk[j] = -10000.0f;
                             kvTokenIdx++;
                             continue;
@@ -12568,6 +12579,7 @@ ops += (long long)lines * inputDim * interDim * 2;
                         kPagedData, vPagedData,
                         &k.pageIndex, &v.pageIndex,
                         k.lastPageLen, v.lastPageLen));
+                    if (intParams.count("windowLeft")) ops.back()->windowLeft = intParams.at("windowLeft");
                 }
                 for (int st = 0; st < (int)ops.size(); st += threads) {
                     int end = std::min(st + threads, (int)ops.size());
@@ -12609,6 +12621,7 @@ ops += (long long)lines * inputDim * interDim * 2;
                         &k.pageIndex, &v.pageIndex,
                         k.lastPageLen, v.lastPageLen,
                         k.pagedKVCacheData->dataType, v.pagedKVCacheData->dataType));
+                    if (intParams.count("windowLeft")) ops.back()->windowLeft = intParams.at("windowLeft");
                 }
                 for (int st = 0; st < (int)ops.size(); st += threads) {
                     int end = std::min(st + threads, (int)ops.size());
@@ -12653,6 +12666,7 @@ ops += (long long)lines * inputDim * interDim * 2;
                         &k.pageIndex, &v.pageIndex,
                         k.lastPageLen, v.lastPageLen,
                         k.pagedKVCacheData->dataType, v.pagedKVCacheData->dataType));
+                    if (intParams.count("windowLeft")) ops.back()->windowLeft = intParams.at("windowLeft");
                 }
                 for (int st = 0; st < (int)ops.size(); st += threads) {
                     int end = std::min(st + threads, (int)ops.size());
@@ -12879,6 +12893,7 @@ ops += (long long)lines * inputDim * interDim * 2;
             fastllm::FloatDict tempFloatParams = {{"scale", scale}};
             fastllm::IntDict tempIntParams = {{"group", group}, {"attentionType", attentionType}};
 
+            if (intParams.count("windowLeft")) tempIntParams["windowLeft"] = intParams.at("windowLeft");
             pagedOp.Reshape("AttentionPaged", tempDatas, tempFloatParams, tempIntParams);
             pagedOp.Run("AttentionPaged", tempDatas, tempFloatParams, tempIntParams);
 

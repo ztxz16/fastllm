@@ -54,7 +54,8 @@ namespace fastllm {
         int pagedCacheLayerOffset,
         bool skipOutputProjection,
         bool externalDecodeMeta,
-        bool attentionPagedBatchSync
+        bool attentionPagedBatchSync,
+        int windowLeft
     ) {
         // 1. Linear QKV projection
         bool mergedQkv = (mergeQkvWeight->dims.size() > 0);
@@ -133,6 +134,8 @@ namespace fastllm {
             return DataType::FLOAT16;
         };
         auto preparePagedAttentionQ = [&](Data &src, DataType cacheType, Data &casted) -> Data& {
+            if (src.dataDevice == DataDevice::CPU && cacheType == FLOAT32 && src.dataType == FLOAT32)
+                return src;
             DataType targetType = resolvePagedAttentionQType(cacheType, src.dataType);
             if (src.dataType == targetType) {
                 return src;
@@ -167,10 +170,12 @@ namespace fastllm {
                 RMSNorm(*q, *qNormWeight, rms_norm_eps, *q);
                 RMSNorm(k, *kNormWeight, rms_norm_eps, k);
             }
-            if (ropeConfig) ApplyYarnRope(*q, *allPositionIds, *ropeConfig);
-            else RopeEncoding(*q, *allPositionIds, rotary_dim, curRopeTheta, ropeScale);
-            if (ropeConfig) ApplyYarnRope(k, *allPositionIds, *ropeConfig);
-            else RopeEncoding(k, *allPositionIds, rotary_dim, curRopeTheta, ropeScale);
+            if (rotary_dim > 0) {
+                if (ropeConfig) ApplyYarnRope(*q, *allPositionIds, *ropeConfig);
+                else RopeEncoding(*q, *allPositionIds, rotary_dim, curRopeTheta, ropeScale);
+                if (ropeConfig) ApplyYarnRope(k, *allPositionIds, *ropeConfig);
+                else RopeEncoding(k, *allPositionIds, rotary_dim, curRopeTheta, ropeScale);
+            }
 
             // 2.4 Permute [bsz, seqlen, num_heads, head_dim] -> [bsz, num_heads, seqlen, head_dim]
             PermuteSelf(*q, {0, 2, 1, 3});
@@ -248,7 +253,7 @@ namespace fastllm {
                     kCaches, vCaches,
                     *qSizes, *pageSizes, *pageIndexs, *lastPageLens,
                     *attenOutput, num_attention_heads / num_key_value_heads, 1.0 / sqrt(head_dim), 1,
-                    layerIdx > 0, attentionPagedBatchSync);
+                    layerIdx > 0, attentionPagedBatchSync, windowLeft);
             }
 
             // 2.8 AttentionPagedBatch 输出形状为 [seqlen, num_heads, head_dim]
@@ -325,7 +330,7 @@ namespace fastllm {
                 kCaches, vCaches, 
                 *qSizes, *pageSizes, *pageIndexs, *lastPageLens,
                 *attenOutput, num_attention_heads / num_key_value_heads, 1.0 / sqrt(head_dim), 1,
-                layerIdx > 0, attentionPagedBatchSync);
+                layerIdx > 0, attentionPagedBatchSync, windowLeft);
 
             // 9. Reshape + Permute
             attenOutput->Reshape({seqlen, bsz, -1});

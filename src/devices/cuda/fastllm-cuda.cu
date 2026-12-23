@@ -5063,7 +5063,7 @@ __global__ void FastllmLayerNormKernelInner1(float *input, float *gamma, float *
 }
 
 template <int THREAD_PER_BLOCK>
-__global__ void FastllmLayerNormKernelInner1(half *input, float *gamma, float *beta, half *output, int outer, int channels) {
+__global__ void FastllmLayerNormKernelInner1(half *input, float *gamma, float *beta, half *output, int outer, int channels, double epsilon = 1e-10) {
     int o = blockIdx.x;
     input = input + o * channels;
     output = output + o * channels;
@@ -5098,7 +5098,7 @@ __global__ void FastllmLayerNormKernelInner1(half *input, float *gamma, float *b
     if (tid == 0) {
         mean = sdata[0] / channels;
         var = sdata2[0] + mean * mean * channels - 2 * mean * channels * mean;
-        var = sqrt(var / channels + 1e-10);
+        var = sqrt(var / channels + epsilon);
     }
     __syncthreads();
 
@@ -13011,16 +13011,23 @@ bool FastllmCudaLayerNormWithEpsilon(const fastllm::Data &input,
         const fastllm::Data &gamma, const fastllm::Data &beta,
         fastllm::Data &output, float epsilon) {
     using namespace fastllm;
-    if (input.dataType != FLOAT32 || gamma.dataType != FLOAT32 ||
-        beta.dataType != FLOAT32 || output.dataType != FLOAT32 ||
+    if ((input.dataType != FLOAT32 && input.dataType != FLOAT16) || gamma.dataType != FLOAT32 ||
+        beta.dataType != FLOAT32 || output.dataType != input.dataType ||
         input.dataDevice != DataDevice::CUDA || gamma.dataDevice != DataDevice::CUDA ||
         beta.dataDevice != DataDevice::CUDA || output.dataDevice != DataDevice::CUDA ||
-        input.dims.empty() || input.dims.back() != 128 || output.dims != input.dims ||
-        gamma.Count(0) != 128 || beta.Count(0) != 128 || epsilon <= 0 ||
+        input.dims.empty() || input.dims.back() <= 0 || output.dims != input.dims ||
+        gamma.Count(0) != input.dims.back() || beta.Count(0) != input.dims.back() || epsilon <= 0 ||
         !input.cudaData || !gamma.cudaData || !beta.cudaData || !output.cudaData) return false;
-    FastllmLayerNormKernelInner1<64><<<input.Count(0) / 128, 64>>>(
-        (float *)input.cudaData, (float *)gamma.cudaData, (float *)beta.cudaData,
-        (float *)output.cudaData, input.Count(0) / 128, 128, epsilon);
+    const int channels = input.dims.back(), rows = input.Count(0) / channels;
+    if (input.dataType == FLOAT16) {
+        FastllmLayerNormKernelInner1<512><<<rows, 512>>>(
+            (half *)input.cudaData, (float *)gamma.cudaData, (float *)beta.cudaData,
+            (half *)output.cudaData, rows, channels, epsilon);
+    } else {
+        FastllmLayerNormKernelInner1<64><<<rows, 64>>>(
+            (float *)input.cudaData, (float *)gamma.cudaData, (float *)beta.cudaData,
+            (float *)output.cudaData, rows, channels, epsilon);
+    }
     return cudaGetLastError() == cudaSuccess;
 }
 

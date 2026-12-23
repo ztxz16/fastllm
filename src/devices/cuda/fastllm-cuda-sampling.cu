@@ -11,6 +11,17 @@
 #include "sampling/fastllm-sharded-logits.cuh"
 
 namespace {
+__global__ void SoftcapLogits(float *logits, int count, float multiplier, float cap) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) logits[i] = cap * tanhf(logits[i] * multiplier / cap);
+}
+}
+
+void FastllmCudaSoftcapLogits(float *logits, int count, float multiplier, float cap) {
+    SoftcapLogits<<<(count + 255) / 256, 256>>>(logits, count, multiplier, cap);
+}
+
+namespace {
 constexpr int Threads = 256, Items = 4, Tile = Threads * Items;
 struct Rows {
     static constexpr int Capacity = 32;

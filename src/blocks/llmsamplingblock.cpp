@@ -806,7 +806,8 @@ namespace fastllm {
         Data *precomputedGreedyIds,
         Data *precomputedGreedyScores,
         const std::map<int, void*> *precomputedReadyEvents,
-        bool preservePrecomputedLogits
+        bool preservePrecomputedLogits,
+        float logitMultiplier, float softcap
     ) {
         Data ownedLogits;
         Data &sourceLogits = precomputedLogits == nullptr ? ownedLogits : *precomputedLogits;
@@ -831,6 +832,18 @@ namespace fastllm {
             RMSNorm(*hiddenStates, *normWeight, rms_norm_eps, *hiddenStates);
             Linear(*hiddenStates, *lmHeadWeight, *GetEmptyData(), sourceLogits);
             ToDataType(sourceLogits, DataType::FLOAT32);
+            if (softcap > 0) {
+#ifdef USE_CUDA
+                if (sourceLogits.dataDevice == DataDevice::CUDA) {
+                    FastllmCudaSoftcapLogits((float *)sourceLogits.cudaData, sourceLogits.Count(0), logitMultiplier, softcap);
+                } else
+#endif
+                {
+                    float *p = (float *)sourceLogits.cpuData;
+                    for (size_t i = 0; i < sourceLogits.Count(0); ++i)
+                        p[i] = softcap * std::tanh(p[i] * logitMultiplier / softcap);
+                }
+            }
         } else {
             AssertInFastLLM(sourceLogits.dataType == DataType::FLOAT32,
                             "Precomputed sampling logits must use FLOAT32.\n");
