@@ -96,6 +96,7 @@ For standalone chat, run `ftllm webui --api_base http://127.0.0.1:8080/v1 --api_
 | Model | Guide |
 | --- | --- |
 | Qwen4-Exp / Qwen3.8-Flash-Next | [Flash-Next user guide](docs/qwen3.8-flash-next/README_EN.md) |
+| Muse Glimmer 30B FP8 | [Deployment and tests (Chinese)](docs/muse_glimmer.md) |
 | Qwen3.5 / Qwen3.6 / Qwen3.8 | [Qwen guide](docs/qwen3_en.md) |
 | DeepSeek-V4 / V4-Flash | [DeepSeek-V4 guide](docs/deepseek_en.md) |
 | DeepSeek-V4.1-Flash 1017 (original / Unsloth / GSQ-RCO / EXL3) | [Formats, automatic deployment, and DSpark](docs/deepseek_v41_en.md) |

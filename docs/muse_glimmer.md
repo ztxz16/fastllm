@@ -1,0 +1,128 @@
+# Muse Glimmer 30B FP8 部署
+
+本页适用于 [RedHatAI/Muse-Glimmer-30B-FP8-block](https://huggingface.co/RedHatAI/Muse-Glimmer-30B-FP8-block) 的 Hugging Face 目录。保留两个权重分片、索引、配置、分词器、聊天模板和媒体处理器文件。原模型说明见 [Meta Muse Glimmer 30B](https://huggingface.co/meta-models/Muse-Glimmer-30B)。
+
+## 运行服务
+
+先用当前源码重新构建并安装 FastLLM。Linux NVIDIA CUDA 后端需要编入 FlashInfer 以执行滑动窗口注意力。验证环境使用 SM120、CUDA 13.5 和 Python 3.12。Muse 文本和视觉推理都由 FastLLM 原生执行，无需安装 PyTorch、torchvision 或 TorchCodec。分词和聊天模板通过 `tokenizers`、Jinja2 直接读取本地文件，图像预处理使用 NumPy 和 Pillow。
+
+```bash
+ftllm server /data/models/Muse-Glimmer-30B-FP8-block \
+  --auto --model_name muse --host 127.0.0.1 --port 8000
+```
+
+`--auto` 读取模型配置中的 128 × 128 分块 FP8 量化信息，使用 BF16 激活和 KV 缓存，默认并发 4。双卡条件合适时优先使用 TP2。每层有两个 KV 头，自动分配最多使用两张卡。单会话最长 131072 个 token，自动规划会按显存预算缩短窗口。
+
+| 需求 | 参数 |
+| --- | --- |
+| 限制单会话上下文和并发 | `--max_context_length 8192 --max_batch 2` |
+| 固定双卡 | `--tp cuda:0,1` |
+| 降低预填充的临时显存占用 | `--chunked_prefill_size 1024` |
+| 指定视觉设备 | `--vision_device cpu` 或 `--vision_device cuda:0` |
+| 关闭默认思考 | `--enable_thinking false` |
+| 使用 FP8 KV 缓存 | `--kv_cache_dtype fp8_e4m3`，会改变数值，解码走非图路径 |
+
+权重分片合计约 34.4 GB。显存不足时可以在内存充足的机器上显式使用 CPU。运行下列命令时按实际物理核心数调整线程数。
+
+```bash
+ftllm server /data/models/Muse-Glimmer-30B-FP8-block \
+  --device cpu --threads 40 --tokens 8192 --chunked_prefill_size 128 \
+  --max_batch 1 --model_name muse --host 127.0.0.1 --port 8000
+```
+
+## 对话和媒体
+
+```bash
+curl http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"muse","messages":[{"role":"user","content":"2+2 等于多少？只输出数字。"}],"temperature":0,"reasoning_effort":"none","max_tokens":32}'
+```
+
+- 支持普通和流式响应。内置聊天模板使用 ATEM，服务端将思考、答案和工具调用分别放进 `reasoning_content`、`content` 和 `tool_calls`。多轮工具调用可直接传回 OpenAI 格式的 JSON 字符串参数。
+- 默认开启思考。无工具时，`reasoning_effort: "none"` 会在输入末尾指定直接面向用户回答。有工具时保留接收方选择，模型可能继续产生思考内容。请给思考和工具参数留出足够的生成长度。
+- 图片和视频使用 OpenAI 消息中的 `image_url`、`video_url`。处理 MP4 等视频文件时需将 `ffmpeg` 和 `ffprobe` 加入 PATH。视觉权重随模型载入内存，首次媒体请求时按需转入显存。自动选择视觉设备时，GPU 空闲显存不足会使用 CPU。
+- 文本解码由 FastLLM 执行。该权重没有内置 MTP。外部 DFlash2 支持文本推测解码。上下文上限仍为原生长度。
+
+## 并发 DFlash2 与原生窗口 KVMem
+
+文本服务可以选用 [Muse Glimmer DFlash2](https://huggingface.co/z-lab/Muse-Glimmer-30B-DFlash2) 外部草稿，也可以单独启用 KVMem。两项功能都要求单卡 CUDA、BF16 激活和 BF16 KV，建议显式设置批大小、总池和预填充分块。下例同时开启两项功能。
+
+```bash
+ftllm server /data/models/Muse-Glimmer-30B-FP8-block \
+  --device cuda --atype bfloat16 --kv_cache_dtype bfloat16 \
+  --max_batch 16 --tokens 131072 --chunked_prefill_size 1024 \
+  --speculative_algorithm dflash --draft /data/models/Muse-Glimmer-30B-DFlash2 \
+  --draft_tokens 15 --kvmem 4096 \
+  --model_name muse --host 127.0.0.1 --port 8000
+```
+
+- 仅使用 DFlash2 时去掉 `--kvmem 4096`。仅使用 KVMem 时去掉 `--speculative_algorithm`、`--draft` 和 `--draft_tokens` 及其参数。启用任一功能后关闭跨请求的前缀复用。
+- 草稿权重保持 BF16，与目标模型共享词嵌入和输出头。每个请求有独立的草稿状态。调度器合批产生候选并验证，按请求回退未接受的 KV，支持不同生成长度、中途取消和新请求加入。`--draft_tokens` 是候选数上限，范围为 1 到 15，验证时还包含一个锚点。当前批次不超过 8 路时可用满 15 个候选。超过 8 路时，草稿词表投影和目标验证最多使用 7 个候选。每条请求按自己的输出上限截断，未提交的 KV 在本轮结束时回退。
+- 在 `--device cuda` 下启用 Muse DFlash2 时，命令行默认开启 CUDA Graph。可用 `FASTLLM_CUDA_GRAPH=0` 显式关闭。自动设备规划使用其选定的图设置。
+- 开启 CUDA Graph 时，贪心和采样共用草稿图，目标验证和普通解码使用独立的图。目标验证按实际批大小缓存 1 至 4 路、8 路、16 路、32 路和不超过 32 的配置峰值。其他批大小保留常规批量验证。图按需创建，同一进程内应分别记录第一轮和后续各轮耗时。
+- 支持批量贪心和采样。采样用目标概率和草稿概率做拒绝采样。需要完整 logits、重复惩罚、严格思考掩码、工具约束或混合贪心与采样的批次走普通目标计算。推测验证的矩阵形状会改变浮点舍入，接近并列的 token 可能与普通贪心不同。高并发下建议分别测量开启与关闭草稿的吞吐。
+- KVMem 保留 13 个全局层的全部 KV。39 个局部层按原生 2048 token 窗口回收过期整页。全局 KV 仍受 `--tokens` 总池限制。长请求共享这个池，每条请求的可用上下文取决于同时在用的容量。详见 [KVMem](kvmem.md#回收-muse-glimmer-的局部窗口)。
+
+## 验证
+
+在仓库根目录执行下列命令。第一条无需模型权重。第二条需要已运行的服务，默认检查四路并发、思考模式、工具调用和跨 2048 token 局部窗口的检索。`--vision` 追加两张图片顺序测试，`--video` 通过 FFmpeg 生成短视频并测试图文、视频混合输入。服务已分配完整 131072 上下文时可以再加 `--long`。
+
+```bash
+python -m pytest -q test/api/test_muse_glimmer.py test/api/test_auto_config.py
+python test/api/muse_glimmer_probe.py --url http://127.0.0.1:8000/v1 --model muse --vision
+```
+
+### 原生并发与逐位对照
+
+以下脚本一次提交多个独立请求。先比较相同预填充分块与入队间隔下的普通目标和 KVMem。每个 `.f32` 文件保存一路请求每步的完整 FP32 logits。两次运行请使用新的输出目录。前缀命中或分批变化可能改变浮点运算顺序，排查差异时应核对控制台打印的实际预填充长度。
+
+```bash
+target=/data/models/Muse-Glimmer-30B-FP8-block
+draft=/data/models/Muse-Glimmer-30B-DFlash2
+bench=test/benchmark/muse_glimmer_concurrent.py
+common="--batch 4 --tokens 65536 --steps 24 --stagger-ms 8 --cases text ragged window long short"
+python "$bench" "$target" $common --logits full --output full.jsonl
+python "$bench" "$target" $common --kvmem 4096 --logits ring --output ring.jsonl --reference full.jsonl
+diff -qr full ring
+
+python "$bench" "$target" --batch 16 --tokens 131072 --steps 32 \
+  --draft "$draft" --draft-tokens 7 --kvmem 4096 --output concurrent.jsonl
+```
+
+最后一条覆盖异长请求、窗口边界、采样和取消后补位。日志中的 `peak_batch` 表示该请求实际参与的最大联合验证批次。`accepted / proposed` 统计已通过目标校验的候选比例。脚本中的文本提示循环使用四条样例，接受率只适用于这些输入。
+
+比较单路和 16 路时，可在同一模型进程里重复每组请求。下面用首轮观察首次开销，再取后续三轮的中位数。`e2e_tps` 从提交首个请求开始计时。等长且未取消的批次还会输出 `decode_tps`，以整批收到首个 token 后的时间估算持续解码吞吐。异步返回时，该值可能包含部分提前生成的 token。用 `--no-graph` 可复测关闭 CUDA Graph 的路径。`tail` 用不同的输出上限检查某些请求仅剩一个 token 时的处理。
+
+```bash
+for batch in 1 16; do
+  python "$bench" "$target" --batch "$batch" --tokens 131072 --steps 128 \
+    --draft "$draft" --draft-tokens 15 --kvmem 4096 --stagger-ms 4 \
+    --cases text short prose tail --repeat 4 --output "muse-${batch}.jsonl"
+done
+```
+
+### CUDA 性能复测
+
+`test/benchmark/muse_glimmer.py` 直接调用 FastLLM 的批量生成接口，在单卡上使用 CUDA Graph、原始 FP8 权重、BF16 激活及 KV 缓存。输入是固定种子生成的 token ID，适合逐个比较两次运行的输出 ID。每个并发档先预热，首 token 延迟从首个请求提交前计到整批收到首个 token，持续解码吞吐从第 4 个 token 之后计到最后一个 token。结果文件包含各轮耗时和完整输出序列。请为不同构建使用不同的文件名。
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python test/benchmark/muse_glimmer.py /data/models/Muse-Glimmer-30B-FP8-block \
+  --batches 1 2 4 8 16 --length 1024 --steps 128 --repeat 3 --output before.jsonl
+
+# 切换到待验证的 FastLLM 构建后执行
+CUDA_VISIBLE_DEVICES=0 python test/benchmark/muse_glimmer.py /data/models/Muse-Glimmer-30B-FP8-block \
+  --batches 1 2 4 8 16 --length 1024 --steps 128 --repeat 3 --output after.jsonl --reference before.jsonl
+```
+
+`--reference` 按并发数、输入长度、输出长度和随机种子匹配基线，计时结束后逐步检查各请求的输出 token。缺少匹配记录或出现差异会以非零状态退出。此项检查适用于相同配置下的回归测试。随机输入的 token 一致性无法衡量任务准确率。
+
+`e2e_tps` 为整批输出 token 总数除以从首个请求提交到最后一个 token 返回的秒数，包含预填充。`times` 记录整批收到每一步 token 时的累计用时，单位为秒。按相同的步数比较两次运行的累计用时，可以观察不同输出长度下预填充和解码对总延迟的影响。
+
+Linux 下可用 Nsight Systems 单独采集每个并发档的 kernel。运行以下命令前将 CUDA 的 `libcudart.so` 所在路径加入动态库搜索路径。采集覆盖一次预填充和之后的解码，分析稳定解码时跳过第一个解码步。多路请求可能分批进入预填充，按实际批次划分时间区间。
+
+```bash
+CUDA_VISIBLE_DEVICES=0 nsys profile --sample=none --cpuctxsw=none --trace=cuda \
+  --cuda-graph-trace=node --capture-range=cudaProfilerApi --capture-range-end=stop \
+  --export=sqlite -o muse4 python test/benchmark/muse_glimmer.py /data/models/Muse-Glimmer-30B-FP8-block \
+  --profile --batches 4 --output muse4.jsonl
+```

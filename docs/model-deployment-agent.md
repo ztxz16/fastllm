@@ -6,10 +6,11 @@
 
 混合推理优先使用 `--auto`。它会在启动时读取可见 GPU、显存、主机内存和模型配置，联合选择主干设备、MoE 专家设备、专家缓存、上下文容量和分块 prefill。显式参数覆盖自动规划器，适合在第一次启动失败或需要固定实验条件时使用。
 
-当前 `--auto` 支持 Linux NVIDIA CUDA 上的 Qwen3 dense、Qwen3.5 架构的稠密 HF 模型、Qwen4/Flash-Next、GLM-5.3 和 DeepSeek-V4.1。Qwen3.8-27B-FP8 已验证自动 TP2、内置 MTP5、并发 4 和原生 262144 上下文；其他 Qwen3.5 checkpoint 需分别验证。
+当前 `--auto` 支持 Linux NVIDIA CUDA 上的 Muse Glimmer 30B FP8、Qwen3 dense、Qwen3.5 架构的稠密 HF 模型、Qwen4/Flash-Next、GLM-5.3 和 DeepSeek-V4.1。Qwen3.8-27B-FP8 已验证自动 TP2、内置 MTP5、并发 4 和原生 262144 上下文；其他 Qwen3.5 checkpoint 需分别验证。
 
 | 模型簇 | 推荐入口 | 适合的下载项 |
 | --- | --- | --- |
+| [Muse Glimmer 30B FP8](muse_glimmer.md) | 自动选择单卡或 TP2，默认并发 4，原生窗口 131072 | `RedHatAI/Muse-Glimmer-30B-FP8-block` |
 | Qwen3.8 27B FP8 | `--auto`；纯 GPU TP、MTP、并发 4、尽量使用原生上下文 | `Qwen/Qwen3.8-27B-FP8` |
 | Qwen3.8 27B 其他格式 | 手动 CUDA / TP，按量化格式单独验证 | `Qwen/Qwen3.8-27B`、`QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4` |
 | Qwen3.8-Flash-Next GSQ-RCO | `--auto`；GGUF 需要把首个分片作为模型路径 | `Q2_0`、`IQ2_XS`、`IQ3_XXS`、`IQ3_S`，下载时保留对应子目录和 `mmproj` |

@@ -15,6 +15,7 @@ ftllm server /path/to/model --auto
 | 模型 | 部署方式 |
 | --- | --- |
 | Qwen3 稠密模型 | 支持 `--auto`，不使用 MoE 专家缓存 |
+| Muse Glimmer 30B FP8 | 自动选择单卡或 TP2，默认并发 4，见 [Muse Glimmer 指南](muse_glimmer.md) |
 | Qwen3.5 架构的稠密 HF 模型（含 Qwen3.8-27B-FP8） | 优先 `--auto`；其他量化格式需分别验证，见 [Qwen 指南](qwen3.md) |
 | Qwen4 / Qwen3.8-Flash-Next | 优先 `--auto`，见 [Flash-Next 指南](qwen3.8-flash-next/README.md) |
 | GLM-5.3-Flash | 优先 `--auto`，见 [GLM 指南](glm5.md) |

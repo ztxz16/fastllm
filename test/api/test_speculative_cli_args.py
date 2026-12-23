@@ -70,6 +70,36 @@ class SpeculativeDraftCliAliasesTest(unittest.TestCase):
                     with self.assertRaises(SystemExit):
                         parser.parse_args([flag, value])
 
+    def test_muse_dflash2_kvmem_config_and_limits(self):
+        with tempfile.TemporaryDirectory() as target, tempfile.TemporaryDirectory() as draft:
+            self.write_draft_config(target, {"model_type": "muse_glimmer", "architectures": ["MuseGlimmerForConditionalGeneration"]})
+            self.write_draft_config(draft, {"architectures": ["DFlash2DraftModel"], "dflash_config": {"block_size": 16}})
+            parser = make_normal_parser("test")
+            api = types.ModuleType("ftllm")
+            api.llm = MagicMock()
+            model = api.llm.model.return_value
+            model.get_type.return_value = "muse_glimmer"
+            model.get_max_input_len.return_value = 131072
+            opts = [target, "--draft", draft, "--draft_tokens", "3", "--kvmem", "4096",
+                    "--tokens", "65536", "--chunked_prefill_size", "1024", "--max_batch", "4"]
+            with patch.dict(sys.modules, {"ftllm": api}), patch.dict(os.environ, {}, clear=True), redirect_stdout(io.StringIO()):
+                args = parser.parse_args([*opts, "--device", "cuda"])
+                make_normal_llm_model(args)
+                self.assertEqual((args.speculative_algorithm, args.atype), ("dflash", "bfloat16"))
+                self.assertEqual(os.environ["FASTLLM_DFLASH_BLOCK_SIZE"], "4")
+                model.set_kvmem.assert_called_once_with(resident_tokens=4096, max_tokens=65536,
+                                                         host_mib="auto", prefill_tokens=1024)
+                api.llm.set_cuda_graph.assert_called_once_with(True)
+                with patch.dict(os.environ, {"FASTLLM_CUDA_GRAPH": "0"}):
+                    make_normal_llm_model(parser.parse_args([*opts, "--device", "cuda"]))
+                    api.llm.set_cuda_graph.assert_called_with(False)
+                for extra, message in ((["--device", "cpu"], "single CUDA"),
+                                       (["--device", "cuda", "--tp", "cuda:0,1"], "single CUDA"),
+                                       (["--device", "cuda", "--atype", "float16"], "BF16"),
+                                       (["--device", "cuda", "--kv_cache_dtype", "fp8_e4m3"], "BF16")):
+                    with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, message):
+                        make_normal_llm_model(parser.parse_args([*opts, *extra]))
+
     def test_qwen4_dflash_passes_threshold_to_loader(self):
         with tempfile.TemporaryDirectory() as target, tempfile.TemporaryDirectory() as draft:
             self.write_draft_config(target, {"model_type": "qwen4_moe", "architectures": ["Qwen4MoeForConditionalGeneration"]})

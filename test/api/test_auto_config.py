@@ -728,6 +728,67 @@ class AutoConfigTest(unittest.TestCase):
         self.assertEqual(p['resident_layers'], self.g.layers)
         self.assertEqual((p['moe_device_layers'], p['moe_cuda_cache']), (0, 0))
 
+    def test_muse_glimmer_dflash2_and_native_kvmem_use_single_cuda(self):
+        text = dict(model_type="muse_glimmer_text", num_hidden_layers=52, hidden_size=6656,
+                    num_attention_heads=32, num_key_value_heads=2, head_dim=128,
+                    intermediate_size=19968, max_position_embeddings=131072, vocab_size=202048)
+        target = dict(model_type="muse_glimmer", text_config=text)
+        draft = dict(architectures=["DFlash2DraftModel"], hidden_size=6656, vocab_size=202048,
+                     num_hidden_layers=5, num_key_value_heads=2, head_dim=128, sliding_window=2048,
+                     dflash_config=dict(block_size=16, target_layer_ids=[1, 13, 25, 37, 49]))
+        tensors = [memory.Tensor("model.language_model.layers.0.self_attn.q_proj.weight",
+                                 (4096, 6656), 4096 * 6656 * 2, "BF16")]
+        sidecar = [memory.Tensor("fc.weight", (6656, 33280), 6656 * 33280 * 2, "BF16")]
+        for flags in (["--kvmem", "4096"], ["--draft", "draft"],
+                      ["--draft", "draft", "--kvmem", "4096"]):
+            args = self.args("--tokens", "8192", *flags)
+            if "--draft" in flags:
+                args.speculative_algorithm = "dflash"
+                args.speculative_num_draft_tokens = 4
+            env = {"FASTLLM_CUDA_GRAPH": "off"} if "--draft" in flags else {}
+            with self.subTest(flags=flags), patch.dict(os.environ, env, clear=True), \
+                    patch.object(memory, "inventory", side_effect=[(target, tensors), (draft, sidecar)]), \
+                    redirect_stdout(io.StringIO()):
+                auto.apply_model_defaults(args, target)
+                plan = auto.resolve(args, self.gpu.__getitem__, hardware=self.hardware,
+                                    ram=self.ram, use_numa=True)
+                self.assertEqual((args.atype, args.kv_cache_dtype, args.max_batch), ("bfloat16", "bfloat16", 4))
+                self.assertEqual(len(plan["gpu_budget_bytes"]), 1)
+                self.assertEqual(args.tp, "off")
+                self.assertEqual(bool(args.kvmem), "--kvmem" in flags)
+                self.assertNotIn("mtp_verify_cuda_graph", plan["automatic"])
+                self.assertNotIn("FASTLLM_QWEN35_MTP_VERIFY_CUDA_GRAPH", os.environ)
+                if "--draft" in flags:
+                    self.assertFalse(plan["automatic"]["cuda_graph"])
+
+    def test_muse_glimmer_fp8_tp_uses_text_geometry_and_lazily_budgets_vision(self):
+        metadata = dict(model_type="muse_glimmer", text_config=dict(
+            model_type="muse_glimmer_text", num_hidden_layers=52, hidden_size=6656,
+            num_attention_heads=32, num_key_value_heads=2, head_dim=128,
+            intermediate_size=19968, max_position_embeddings=131072))
+        prefix = "model.language_model.layers.0.self_attn.q_proj"
+        weight = memory.Tensor(prefix + ".weight", (4096, 6656), 4096 * 6656, "F8_E4M3")
+        scale = memory.Tensor(prefix + ".weight_scale", (32, 52), 32 * 52 * 4, "F32")
+        vision = memory.Tensor("model.vision_tower.proj.weight", (128, 128), 32768, "BF16")
+        tensors = [weight, scale, vision]
+        g = memory.geometry(metadata, "bfloat16", 0)
+        self.assertEqual(sum(g.kv), 52 * 2 * 128 * 2 * 2)
+        self.assertEqual(g.tp_kv_heads, 2)
+        with self.assertRaises(ValueError):
+            memory.geometry(metadata, "bfloat16", 1)
+        args = self.args("--tokens", "8192")
+        with patch.object(memory, "inventory", return_value=(metadata, tensors)), \
+                patch.dict(os.environ, {}, clear=True), redirect_stdout(io.StringIO()):
+            auto.apply_model_defaults(args, metadata)
+            plan = auto.resolve(args, self.gpu.__getitem__, hardware=self.hardware, ram=self.ram, use_numa=True)
+        self.assertEqual((args.atype, args.kv_cache_dtype), ("bfloat16", "bfloat16"))
+        self.assertEqual((args.tp, args.max_batch, args.mtp), ("cuda:0,1", 4, 0))
+        self.assertTrue(args.cuda_embedding)
+        self.assertEqual(plan["max_context_length"], 8192)
+        costs = memory.weight_costs(tensors, g, args)
+        self.assertEqual(sum(costs[1]), weight.bytes + scale.bytes)
+        self.assertEqual(costs[3], vision.bytes)
+
     def test_dense_qwen3_uses_real_gqa_geometry_and_budgets_a_tied_output_head(self):
         metadata = dict(model_type="qwen3", num_hidden_layers=28, hidden_size=1024,
                         num_attention_heads=16, num_key_value_heads=8, head_dim=128,
