@@ -1,6 +1,7 @@
 #pragma once
 
 #include "qwen3.h"
+#include "utils/adaptive_draft.h"
 
 namespace fastllm {
     class QwenDFlashRuntime;
@@ -55,6 +56,13 @@ namespace fastllm {
             std::vector<std::pair<Data *, Data *>> &cache, const std::vector<GenerationConfig> &configs,
             const LastTokensManager &history, std::vector<std::vector<float> *> *logits);
         std::unique_ptr<QwenDFlashRuntime> draft;
+        struct DraftStats {
+            AdaptiveDraftWindow window;
+            DraftPathCost cost;
+        };
+        bool adaptiveDraft = false;
+        std::map<std::pair<int, bool>, DraftStats> draftStats;
+        DraftWidths AllowedDrafts(int batch) const;
         std::mutex draftMutex;
         std::map<Data *, std::shared_ptr<MuseDraftRequest>> draftRequests;
         std::shared_ptr<MuseDraftRequest> DraftRequest(Data *key);

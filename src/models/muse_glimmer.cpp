@@ -1,7 +1,9 @@
 #include "muse_glimmer.h"
 #include "devices/cuda/fastllm-cuda-lt-policy.h"
 #include "qwen_dflash_runtime.h"
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <numeric>
 #include "json11.hpp"
 #include "blocks/baseblock.h"
@@ -16,6 +18,8 @@ namespace fastllm {
         std::deque<int> suffix;
         uint64_t proposed = 0, accepted = 0, rounds = 0;
         int peakBatch = 0;
+        int minDraft = 0, maxDraft = 0;
+        uint64_t plainRounds = 0;
     };
 
     MuseGlimmerModel::~MuseGlimmerModel() = default;
@@ -44,10 +48,13 @@ namespace fastllm {
             done = std::move(it->second);
             draftRequests.erase(it);
         }
-        if (verbose && done->rounds) {
+        if (verbose && (done->rounds || done->plainRounds)) {
             printf("[Muse DFlash2] rounds=%llu proposed=%llu accepted=%llu peak_batch=%d\n",
                    (unsigned long long)done->rounds, (unsigned long long)done->proposed,
                    (unsigned long long)done->accepted, done->peakBatch);
+            if (adaptiveDraft)
+                printf("[Muse auto] min_k=%d max_k=%d plain=%llu\n", done->minDraft, done->maxDraft,
+                       (unsigned long long)done->plainRounds);
             fflush(stdout);
         }
     }
@@ -74,6 +81,14 @@ namespace fastllm {
         return !draft && !kvMemConfig.nativePaged && Qwen3Model::UseGenericHistoryCache();
     }
 
+    DraftWidths MuseGlimmerModel::AllowedDrafts(int batch) const {
+        const int limit = draft->DFlashBatchBlockSize(batch) - 1;
+        if (!adaptiveDraft) return {limit, {limit}};
+        // Keep the wide shape available for streams with high acceptance.
+        if (batch <= 8) return {limit, {limit, 7, 4, 2, 1}};
+        return {limit, {7, 3, 2, 1}};
+    }
+
     long long MuseGlimmerModel::GetAutoWarmupCudaRuntimeReserveBytes(int device, int batch) const {
         long long bytes = Qwen3Model::GetAutoWarmupCudaRuntimeReserveBytes(device, batch);
         if (!draft || batch <= 0) return bytes;
@@ -86,8 +101,11 @@ namespace fastllm {
         if (GetFastllmEnv().cudaGraph) {
             for (int b = 1; b <= std::min(batch, 32); ++b) {
                 if (!GatedCapture::CacheBatch(b, maxBatch)) continue;
-                const int graphRows = b * draft->DFlashBatchBlockSize(b);
-                bytes += graphRows * logitsBytes + draft->PrefillFeatureBytes(graphRows, BFLOAT16);
+                for (int k : AllowedDrafts(b)) {
+                    const int graphRows = b * (k + 1);
+                    bytes += graphRows * logitsBytes + draft->PrefillFeatureBytes(graphRows, BFLOAT16);
+                    if (adaptiveDraft) bytes += b * k * logitsBytes;
+                }
             }
         }
         for (auto &entry : weight.weight) {
@@ -273,14 +291,45 @@ namespace fastllm {
         // Only a request's own output budget can truncate its accepted prefix.
         // Other requests keep the full verification shape even on the last step.
         if (decode && *std::max_element(remaining.begin(), remaining.end()) == 1) return normal();
-        if (decode && (width < 2 || draft->DraftableAfterCommit(sessions, std::vector<int>(batch)) != batch ||
-                       !MuseVerifyFits(cache, batch, block_cnt, width))) width = 1;
+        DraftStats *stats = nullptr;
+        using Clock = std::chrono::steady_clock;
+        Clock::time_point started;
+        if (decode && width >= 2) {
+            if (draft->DraftableAfterCommit(sessions, std::vector<int>(batch)) != batch) {
+                width = 1;
+            } else if (adaptiveDraft) {
+                const auto allowed = AllowedDrafts(batch);
+                auto &state = draftStats[{batch, greedy}];
+                // A single dense forward is dominated by weight reads. At
+                // K=7..15 on SM120 we measured ~0.5% extra per verify row.
+                state.window.Reset(allowed.Max(), std::min(0.15, 0.005 * batch));
+                int chosen = state.window.SelectWidth(batch, allowed, [&](int lane) -> const DraftHistory & {
+                    return sessions[lane]->history;
+                }, greedy);
+                // Never create a graph for an arbitrary tail width. Try a
+                // smaller legal shape before falling back to ordinary decode.
+                const int cap = std::min(chosen, width - 1);
+                width = 1 + allowed.Fitting(cap, [&](int k) {
+                    return MuseVerifyFits(cache, batch, block_cnt, k + 1);
+                });
+                if (width > 1) {
+                    stats = &state;
+                    // Avoid an initial detour through ordinary decode on
+                    // easy prompts. Start pricing it if acceptance collapses.
+                    if (chosen == 1 && state.cost.usePlain(batch == 1))
+                        width = 1;
+                    started = Clock::now();
+                }
+            } else if (!MuseVerifyFits(cache, batch, block_cnt, width)) {
+                width = 1;
+            }
+        }
 
         // Capture the residual stream following each requested layer, before
         // its successor's RMSNorm. Retain a packed buffer per feature so the
         // draft runtime can gather different accepted lengths in one pass.
         GatedCapture pass;
-        pass.blockSize = block;
+        pass.blockSize = adaptiveDraft ? width : block;
         pass.inputs.resize(block_cnt, nullptr);
         std::vector<Data> features(block_cnt);
         for (int i = 0; i < block_cnt; ++i) {
@@ -302,7 +351,11 @@ namespace fastllm {
                 AssertInFastLLM(requests[b]->device >= 0 && requests[b]->suffix.empty(),
                                 "Missing Muse draft context or unconsumed suffix.");
             }
-            auto proposed = draft->DraftBatch(*this, requests.front()->device, sessions, anchors, sampling);
+            // Only retain several proposal graphs for the same bounded batch
+            // buckets as the target. Other batches share one full draft shape.
+            const int maxDrafts = stats && GatedCapture::CacheBatch(batch, maxBatch) ? width - 1 : 0;
+            auto proposed = draft->DraftBatch(*this, requests.front()->device, sessions, anchors, sampling,
+                                              nullptr, maxDrafts);
             AssertInFastLLM(int(proposed.size()) == batch, "Incomplete Muse draft batch.");
             std::vector<float> packed;
             std::vector<Data> pos(batch);
@@ -382,6 +435,11 @@ namespace fastllm {
                     req.rounds++;
                     req.proposed += valid - 1;
                     req.accepted += keep - 1;
+                    if (stats) {
+                        req.session.history.Observe(valid - 1, keep - 1);
+                        if (!req.minDraft || width - 1 < req.minDraft) req.minDraft = width - 1;
+                        req.maxDraft = std::max(req.maxDraft, width - 1);
+                    }
                 }
                 return first;
             };
@@ -411,6 +469,17 @@ namespace fastllm {
         }
         int device = draft->AppendBatch(*this, sessions, committed);
         for (auto &req : requests) req->device = device;
+        if (stats) {
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
+            if (width == 1) {
+                for (auto &req : requests) ++req->plainRounds;
+                stats->cost.plain.observe(ms, batch, batch == 1);
+            } else {
+                stats->window.ObserveTime(width - 1, ms);
+                const int tokens = std::accumulate(committed.begin(), committed.end(), 0);
+                stats->cost.speculative.observe(ms, tokens, batch == 1);
+            }
+        }
         return result;
 #endif
     }
@@ -497,6 +566,8 @@ namespace fastllm {
                             std::stoi(d.at("dflash.dflash_config.mask_token_id")) < std::stoi(d.at("vocab_size")),
                             "Incompatible Muse Glimmer DFlash2 checkpoint.");
             draft = std::make_unique<QwenDFlashRuntime>(*this);
+            const char *mode = std::getenv("FASTLLM_DFLASH_ADAPTIVE");
+            adaptiveDraft = mode && std::strcmp(mode, "1") == 0;
         }
         eos_token_ids.insert(eos_token_id);
         eos_token_ids.insert(200008); // ATEM end of turn, distinct from end of text.

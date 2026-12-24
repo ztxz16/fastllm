@@ -93,6 +93,16 @@ class SpeculativeDraftCliAliasesTest(unittest.TestCase):
                 with patch.dict(os.environ, {"FASTLLM_CUDA_GRAPH": "0"}):
                     make_normal_llm_model(parser.parse_args([*opts, "--device", "cuda"]))
                     api.llm.set_cuda_graph.assert_called_with(False)
+                self.assertNotIn("FASTLLM_DFLASH_ADAPTIVE", os.environ)
+                make_normal_llm_model(parser.parse_args([*opts, "--device", "cuda", "--draft_min_p", "auto"]))
+                self.assertEqual(os.environ["FASTLLM_DFLASH_ADAPTIVE"], "1")
+                self.assertNotIn("FASTLLM_QWEN4_MTP_MIN_P", os.environ)
+                make_normal_llm_model(parser.parse_args([*opts, "--device", "cuda", "--draft_min_p", "0"]))
+                self.assertEqual(os.environ["FASTLLM_DFLASH_ADAPTIVE"], "0")
+                make_normal_llm_model(parser.parse_args([*opts, "--device", "cuda"]))
+                self.assertNotIn("FASTLLM_DFLASH_ADAPTIVE", os.environ)
+                with self.assertRaisesRegex(ValueError, "--draft_min_p requires"):
+                    make_normal_llm_model(parser.parse_args([*opts, "--device", "cuda", "--draft_min_p", "0.5"]))
                 for extra, message in ((["--device", "cpu"], "single CUDA"),
                                        (["--device", "cuda", "--tp", "cuda:0,1"], "single CUDA"),
                                        (["--device", "cuda", "--atype", "float16"], "BF16"),

@@ -13,7 +13,11 @@ from ftllm import llm
 from ftllm.muse_glimmer import MuseTokenizer
 
 
-def run(model, prompts, counts, *, stagger=False, sample=False, scores=None, stagger_ms=0):
+SAMPLING = {"sample": (0.9, 64, 0.7), "high_temp": (1.0, 128, 2.0)}
+
+
+def run(model, prompts, counts, *, stagger=False, sampling=None, scores=None, stagger_ms=0):
+    top_p, top_k, temperature = sampling or (1.0, 1, 1.0)
     lib = llm.fastllm_lib
     stop = model.stop_token_ctypes(None)
     tokens = [[] for _ in prompts]
@@ -25,8 +29,8 @@ def run(model, prompts, counts, *, stagger=False, sample=False, scores=None, sta
         prompt = prompts[i]
         handle = lib.launch_response_llm_model(
             model.model, len(prompt), (ctypes.c_int * len(prompt))(*prompt),
-            counts[i], counts[i], sample, 0.9 if sample else 1.0, 64 if sample else 1,
-            0.7 if sample else 1.0, 1.0, scores is not None, *stop)
+            counts[i], counts[i], sampling is not None, top_p, top_k, temperature,
+            1.0, scores is not None, *stop)
         if handle < 0 or handle in active.values():
             raise RuntimeError(f"invalid response handle {handle}")
         active[i] = handle
@@ -59,7 +63,7 @@ def run(model, prompts, counts, *, stagger=False, sample=False, scores=None, sta
             submit(initial)
     elapsed = time.perf_counter() - start
     return dict(batch=initial, lengths=list(map(len, prompts)), requested=counts,
-                cancelled=cancelled, sampled=sample, first_ms=[round(first[i] * 1e3, 2) for i in range(len(prompts))],
+                cancelled=cancelled, sampled=sampling is not None, first_ms=[round(first[i] * 1e3, 2) for i in range(len(prompts))],
                 elapsed=elapsed, e2e_tps=sum(map(len, tokens)) / elapsed, ids=tokens)
 
 
@@ -68,6 +72,7 @@ def main():
     parser.add_argument("model")
     parser.add_argument("--draft", type=Path)
     parser.add_argument("--draft-tokens", type=int, default=3)
+    parser.add_argument("--adaptive", action="store_true", help="enable adaptive DFlash2 width")
     parser.add_argument("--kvmem", type=int)
     parser.add_argument("--tokens", type=int, default=32768)
     parser.add_argument("--chunk", type=int, default=1024)
@@ -75,7 +80,7 @@ def main():
     parser.add_argument("--steps", type=int, default=24)
     parser.add_argument("--repeat", type=int, default=1, help="repeat each case in the same model process")
     parser.add_argument("--cases", nargs="+", default=["text", "ragged", "churn", "window", "sample"],
-                        choices=["text", "ragged", "churn", "window", "sample", "long", "short", "roll", "tail", "prose"])
+                        choices=["text", "ragged", "churn", "window", *SAMPLING, "long", "short", "roll", "tail", "prose"])
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--logits", type=Path, help="save full target logits for fixed greedy runs")
@@ -87,11 +92,14 @@ def main():
         parser.error("repeat must be positive")
     if args.steps < 8 or args.batch < 1 or ("churn" in args.cases and args.batch < 2):
         parser.error("use at least 8 steps and at least two requests for churn")
-    if args.logits and (args.draft or {"churn", "sample"}.intersection(args.cases)):
+    if args.logits and (args.draft or {"churn", *SAMPLING}.intersection(args.cases)):
         parser.error("--logits needs ordinary deterministic runs without cancellation or speculation")
     if args.logits:
         args.logits.mkdir(exist_ok=True, parents=True)
+    if args.adaptive and not args.draft:
+        parser.error("--adaptive requires --draft")
     if args.draft:
+        os.environ["FASTLLM_DFLASH_ADAPTIVE"] = "1" if args.adaptive else "0"
         if not 1 <= args.draft_tokens <= 15:
             parser.error("draft width must be in [1,15]")
         os.environ["FASTLLM_DFLASH_MODEL_PATH"] = str(args.draft.resolve())
@@ -147,7 +155,7 @@ def main():
                 # One row has only the anchor left when its peers can still speculate.
                 limits = [(2, 3, 8, args.steps)[i % 4] for i in range(n)]
             scores = [[] for _ in prompts] if args.logits else None
-            row = run(model, prompts, limits, stagger=case == "churn", sample=case == "sample",
+            row = run(model, prompts, limits, stagger=case == "churn", sampling=SAMPLING.get(case),
                       scores=scores, stagger_ms=args.stagger_ms)
             if scores is not None:
                 stem = case if args.repeat == 1 else f"{case}.{rep}"
@@ -156,6 +164,7 @@ def main():
                         frozen.writelines(frames)
             row["case"] = case
             row["rep"] = rep
+            row["adaptive"] = args.adaptive
             if row["cancelled"] is None and len(set(limits)) == 1:
                 elapsed = row["elapsed"] - max(row["first_ms"]) / 1000
                 if elapsed > 0:
@@ -163,7 +172,7 @@ def main():
             row["torch_installed"] = importlib.util.find_spec("torch") is not None
             print(json.dumps(row), file=out, flush=True)
             print("MUSE_RUN", json.dumps({k: v for k, v in row.items() if k != "ids"}), flush=True)
-            if args.reference and case != "sample":
+            if args.reference and case not in SAMPLING:
                 expected = refs[case, rep]
                 assert expected["lengths"] == row["lengths"] and expected["requested"] == limits
                 for i, seq in enumerate(row["ids"]):

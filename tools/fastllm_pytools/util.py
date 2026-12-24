@@ -1247,7 +1247,7 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     parser.add_argument("--mtp", type = int, default = 0, help = "支持MTP的模型每步生成的draft token数，0表示关闭（默认），当前最大8")
     parser.add_argument("--draft_min_p", "--draft-min-p", "--mtp_min_p", "--mtp-min-p",
                         dest = "mtp_min_p", type = _draft_probability, default = None,
-                        help = "草稿置信度阈值，默认 0 关闭。Qwen4 DFlash2 / MTP 非贪婪采样、Nano MTP 贪婪解码和采样可设 auto 按实测耗时自适应。"
+                        help = "草稿置信度阈值，默认 0 关闭。Muse 和 Qwen4 DFlash2、Nano MTP 的贪婪解码与采样，以及 Qwen4 MTP 非贪婪采样可设 auto 自适应调整草稿长度。"
                                "数字阈值下至少验证一个草稿，"
                                "后续位置的最高提议概率低于阈值时截短，全批使用共同宽度。也支持 Qwen4 / GLM-5.3 贪婪 MTP。")
     parser.add_argument("--mtp_fp8_draft_head", "--mtp-fp8-draft-head",
@@ -2475,14 +2475,19 @@ def make_normal_llm_model(args, startup_progress = None):
     if mtp_min_p is not None:
         mtp_min_p = _draft_probability(mtp_min_p)
         qwen4_draft = is_qwen38_flash_next_model and (speculative_algorithm == "dflash" or mtp > 0)
+        muse_draft = muse_cuda_extensions and speculative_algorithm == "dflash"
         if mtp_min_p == "auto":
-            if not qwen4_draft:
-                raise ValueError("--draft_min_p auto requires Qwen4 DFlash2 or Qwen4 MTP")
+            if not (qwen4_draft or muse_draft):
+                raise ValueError("--draft_min_p auto requires Muse DFlash2, Qwen4 DFlash2 or Qwen4 MTP")
         elif mtp_min_p > 0 and not (qwen4_draft or (is_glm5_next_model and mtp > 0)):
             raise ValueError("--draft_min_p requires Qwen4 DFlash2, Qwen4 MTP or GLM-5.3 MTP")
-        name = "FASTLLM_GLM5_NEXT_MTP_MIN_P" if is_glm5_next_model else "FASTLLM_QWEN4_MTP_MIN_P"
-        _draft_probability_overrides[name] = (os.environ.get(name), str(mtp_min_p))
-        os.environ[name] = str(mtp_min_p)
+        if muse_draft:
+            name, value = "FASTLLM_DFLASH_ADAPTIVE", "1" if mtp_min_p == "auto" else "0"
+        else:
+            name = "FASTLLM_GLM5_NEXT_MTP_MIN_P" if is_glm5_next_model else "FASTLLM_QWEN4_MTP_MIN_P"
+            value = str(mtp_min_p)
+        _draft_probability_overrides[name] = (os.environ.get(name), value)
+        os.environ[name] = value
     os.environ["FASTLLM_GLM5_NEXT_ENABLE_MTP"] = str(mtp)
     graph = None
     if (args.custom != ""):
