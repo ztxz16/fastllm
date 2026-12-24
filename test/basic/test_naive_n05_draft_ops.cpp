@@ -347,6 +347,10 @@ int main() {
         DirectDraftProbabilities(3, 65537, 65537);
         for (int steps : {1, 3, 5, 7}) FusedBatchSampling(33, 257, steps);
         FusedBatchSampling(65, 16385, 3);
+        FusedBatchSampling(1, 65536, 3);
+        FusedBatchSampling(2, 65540, 3);
+        FusedBatchSampling(32, 65536, 3);
+        FusedBatchSampling(33, 65536, 3);
         FusedBatchSampling(64, 65537, 3);
         FusedBatchSampling(40, 262145, 1);
         FusedBatchSampling(256, 152576, 3);

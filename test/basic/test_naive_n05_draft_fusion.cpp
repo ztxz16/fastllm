@@ -64,24 +64,32 @@ static void OwnerDraftHeadReplay(int owners) {
         FastllmCudaMtpCreateDraftSamplerBatch(owners, V, temperature.data(), topK.data(), topP.data()), FastllmCudaMtpDestroyDraftSampler);
     Require(bool(sampler), "create owner sampler");
     DraftProjectedHead head{base,w1,w2,ids,q,sampler.get()};
-    auto prepare = [&] {
-        Require(FastllmCudaMtpPrepareDraftReplay(sampler.get(), (float *)ids.cudaData, owners, anchor.data(), temperature.data()),
-                "prepare owner replay");
+    auto prepare = [&](int seed = 0) {
+        float *deviceIds = static_cast<float *>(ids.cudaData);
+        const bool prepared = seed
+            ? FastllmCudaMtpPreviewDraftReplay(sampler.get(), deviceIds, owners, anchor.data(), temperature.data(), seed)
+            : FastllmCudaMtpPrepareDraftReplay(sampler.get(), deviceIds, owners, anchor.data(), temperature.data());
+        Require(prepared, "prepare owner replay");
         Require(cudaMemcpyAsync(refIds.cudaData, ids.cudaData, size_t(owners)*sizeof(float), cudaMemcpyDeviceToDevice,
                 cudaStreamPerThread) == cudaSuccess, "reference anchor");
     };
     prepare();
     Require(!TryCudaDraftHead(head,S-1), "mismatched head shape");
-    if (!TryCudaDraftHead(head,S)) return; // Device cannot keep this vocabulary grid resident.
+    if (!TryCudaDraftHead(head,S)) {
+        // Only multi-owner kernels require the full vocabulary grid to be resident.
+        Require(owners > 1, "single owner head unavailable");
+        return;
+    }
     void *graph = nullptr, *exec = nullptr;
     Require(FastllmCudaGraphBeginCapture() && TryCudaDraftHead(head,S) && FastllmCudaGraphEndCapture(&graph) &&
             FastllmCudaGraphInstantiate(graph,&exec), "owner head capture");
-    for (float t : {.4f, 1.f, 1.5f}) {
+    auto replay = [&](float t, int seed = 0) {
         for (int owner = 0; owner < owners; ++owner) {
             temperature[owner] = t + .03f * owner;
             anchor[owner] += 31 + owner;
         }
-        prepare();
+        if (seed) anchor[0] = 19 + 31 * seed;
+        prepare(seed);
         Require(FastllmCudaGraphLaunch(exec), "owner head replay");
         for (int j = 0; j < S; ++j) {
             Data token(FLOAT32, {1, owners}), latent;
@@ -103,6 +111,7 @@ static void OwnerDraftHeadReplay(int owners) {
         };
         Require(read(ids) == read(refIds), "fused draw differs from seeded reference");
         const auto got = read(q), want = read(ref);
+        if (owners == 1) Require(got == want, "single owner probability mismatch");
         for (int j = 0; j < owners*S; ++j) {
             double mass = 0., err = 0., norm = 0.;
             for (int i = j*V; i < (j+1)*V; ++i) {
@@ -110,6 +119,12 @@ static void OwnerDraftHeadReplay(int owners) {
             }
             Require(std::abs(mass-1.) < 2e-5 && std::sqrt(err/norm) < 1e-3, "owner head distribution");
         }
+    };
+    for (float t : {.4f, 1.f, 1.5f}) replay(t);
+    if (owners == 1) {
+        // Draws near CDF boundaries that exposed rounding differences.
+        replay(.4f, 85);
+        for (int seed : {96, 99, 228}) replay(1.5f, seed);
     }
     std::printf("OWNER_HEAD_PASS owners=%d replay_temperatures=3\n", owners);
     FastllmCudaGraphExecDestroy(exec); FastllmCudaGraphDestroy(graph);

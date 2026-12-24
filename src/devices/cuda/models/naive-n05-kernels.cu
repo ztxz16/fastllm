@@ -4595,9 +4595,20 @@ __global__ void BatchDraftQKV128(FASTLLM_DRAFT_GRID_CONST Batch batch, const flo
         const float *norm = isKey ? sKNorm : sQNorm;
         const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(src + d0));
         const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(src + d1));
-        float ss = f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y;
-        ss = __shfl_sync(0xffffffffu, WarpSum(ss), 0);
-        const float inv = rsqrtf(ss / 128.0f + eps);
+        // A half warp holds 32 adjacent values. Reduce even and odd lanes
+        // separately to reproduce DraftQKVNormRopeBody's four warp sums.
+        float x0 = f0.x * f0.x, y0 = f0.y * f0.y;
+        float x1 = f1.x * f1.x, y1 = f1.y * f1.y;
+        #pragma unroll
+        for (int delta = 8; delta; delta >>= 1) {
+            x0 += __shfl_down_sync(0xffffffffu, x0, delta, 16);
+            y0 += __shfl_down_sync(0xffffffffu, y0, delta, 16);
+            x1 += __shfl_down_sync(0xffffffffu, x1, delta, 16);
+            y1 += __shfl_down_sync(0xffffffffu, y1, delta, 16);
+        }
+        float ss = (x0 + y0) + (x1 + y1);
+        ss += __shfl_down_sync(0xffffffffu, ss, 16);
+        const float inv = rsqrtf(__shfl_sync(0xffffffffu, ss, 0) / 128.0f + eps);
         const float a0 = (float)__float2bfloat16(RoundBF16(f0.x * inv) * norm[d0]);
         const float a1 = (float)__float2bfloat16(RoundBF16(f0.y * inv) * norm[d0 + 1]);
         const float b0 = (float)__float2bfloat16(RoundBF16(f1.x * inv) * norm[d1]);

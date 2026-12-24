@@ -1,5 +1,6 @@
 #pragma once
 #include <cooperative_groups.h>
+#include "devices/cuda/fastllm-bf16-warp-dot.cuh"
 #include <cub/block/block_reduce.cuh>
 #include <cub/block/block_scan.cuh>
 #include <cub/thread/thread_reduce.cuh>
@@ -27,21 +28,21 @@ struct Proposal {
     int vocab, steps;
 };
 
-__device__ __forceinline__ uint4 LoadU4Stream(const void *ptr) {
-    uint4 v;
-    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(ptr));
-    return v;
-}
-__device__ __forceinline__ void StoreF2Stream(void *ptr, float2 v) {
-    asm volatile("st.global.cs.v2.f32 [%0], {%1, %2};" : : "l"(ptr), "f"(v.x), "f"(v.y));
+// Fuse the indexed BF16 projection with bias addition, preserving both
+// BF16 roundings before the common normalization and seeded draw.
+__global__ void SingleDraftLogits(const B *base, const B *embedding, const B *weight,
+                                  const float *id, float *logits, int vocab) {
+    int prev = int(*id);
+    if (prev < 0 || prev >= vocab) prev = 0;
+    FastllmBf16WarpDot256<8>(embedding + size_t(prev) * 256, weight, vocab, []{}, [&](int i, float value) {
+        logits[i] = float(B(float(base[i]) + float(B(value))));
+    });
 }
 
 // The already allocated sampler buffer holds tile statistics.
 // Each step publishes the same normalized distribution from which it draws the next ID.
-template<int TilesPerBlock, int Rows = 1>
-__device__ __forceinline__ void Propose(Proposal a) {
+__global__ __launch_bounds__(Threads, 4) void FusedDraftHeadProposalBatch(Proposal a) {
+    constexpr int Rows = 2, TilesPerBlock = 2;
     const auto maximumOf = [](auto a, auto b) { return max(a, b); };
     auto grid = cooperative_groups::this_grid();
     __shared__ union { Reduce::TempStorage reduce; Scan::TempStorage scan; } scratch;
@@ -71,50 +72,30 @@ __device__ __forceinline__ void Propose(Proposal a) {
             const int tile = blockIdx.x + slot * gridDim.x;
             if (tile >= tiles) break;
             const int begin = tile * Tile, end = min(begin + Tile, a.vocab);
-            // Keep the first ~44 MiB of the 74.5 MiB weight table pinned in Hopper's 50 MiB L2
-            // across all draft steps by streaming the remaining tiles with evict-first (.cs).
-            // The MMA query columns interleave request embeddings and share the vocabulary weight load.
-            // Keep the reference's two BF16 rounding boundaries around the base addition.
-            auto projectTile = [&](auto streamWeight) {
-                for (int group = begin + tid / 32 * 16; group < end; group += (Threads / 32) * 16) {
-                    const int n = group + lane / 4;
-                    const B *w = a.weight + size_t(n) * 256;
-                    float sum[4] = {};
-                    #pragma unroll
-                    for (int k0 = 0; k0 < 256; k0 += 32) {
-                        const int k = k0 + (lane % 4) * 8;
-                        uint4 lo, hi;
-                        if constexpr (decltype(streamWeight)::value) {
-                            lo = LoadU4Stream(w + k);
-                            hi = LoadU4Stream(w + 8 * 256 + k);
-                        } else {
-                            lo = *reinterpret_cast<const uint4 *>(w + k);
-                            hi = *reinterpret_cast<const uint4 *>(w + 8 * 256 + k);
-                        }
-                        const uint4 v = latentSmem[inputRow][k / 8];
-                        using fastllm::cuda::low_latency::projection::mma_bf16_16816;
-                        mma_bf16_16816(sum, lo.x,hi.x,lo.y,hi.y,v.x,v.y);
-                        mma_bf16_16816(sum, lo.z,hi.z,lo.w,hi.w,v.z,v.w);
-                    }
-                    if (lane % 4 == 0) {
+            // Interleave owner embeddings to share the vocabulary load.
+            for (int group = begin + tid / 32 * 16; group < end; group += (Threads / 32) * 16) {
+                const int n = group + lane / 4;
+                const B *w = a.weight + size_t(n) * 256;
+                float sum[4] = {};
+                #pragma unroll
+                for (int k0 = 0; k0 < 256; k0 += 32) {
+                    const int k = k0 + (lane % 4) * 8;
+                    const uint4 lo = *reinterpret_cast<const uint4 *>(w + k);
+                    const uint4 hi = *reinterpret_cast<const uint4 *>(w + 8 * 256 + k);
+                    const uint4 v = latentSmem[inputRow][k / 8];
+                    using fastllm::cuda::low_latency::projection::mma_bf16_16816;
+                    mma_bf16_16816(sum, lo.x,hi.x,lo.y,hi.y,v.x,v.y);
+                    mma_bf16_16816(sum, lo.z,hi.z,lo.w,hi.w,v.z,v.w);
+                }
+                if (lane % 4 == 0) {
 #pragma unroll
-                        for (int row = 0; row < Rows; ++row) {
-                            const B *base = a.base + size_t(row * a.steps + step) * a.vocab;
-                            const float scale = 1.f / a.temperature[row];
-                            logits[row][n - begin] = float(B(float(base[n]) + float(B(sum[row])))) * scale;
-                            logits[row][n + 8 - begin] = float(B(float(base[n + 8]) + float(B(sum[2 + row])))) * scale;
-                        }
+                    for (int row = 0; row < Rows; ++row) {
+                        const B *base = a.base + size_t(row * a.steps + step) * a.vocab;
+                        const float scale = 1.f / a.temperature[row];
+                        logits[row][n - begin] = float(B(float(base[n]) + float(B(sum[row])))) * scale;
+                        logits[row][n + 8 - begin] = float(B(float(base[n + 8]) + float(B(sum[2 + row])))) * scale;
                     }
                 }
-            };
-            if constexpr (TilesPerBlock == 2 && Rows == 1) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1000
-                if (slot == 1 && tile >= 352) projectTile(std::true_type{});
-                else
-#endif
-                projectTile(std::false_type{});
-            } else {
-                projectTile(std::false_type{});
             }
             __syncthreads();
 #pragma unroll
@@ -185,10 +166,7 @@ __device__ __forceinline__ void Propose(Proposal a) {
                 const float factor = float(expf(stats[tile].x - globalMax) / total);
                 x *= factor; y *= factor;
                 if (col < end) {
-                    if constexpr (Rows == 1)
-                        StoreF2Stream(q + col, make_float2(x, y));
-                    else
-                        *reinterpret_cast<float2 *>(q + col) = make_float2(x, y);
+                    *reinterpret_cast<float2 *>(q + col) = make_float2(x, y);
                 }
                 if (tile == selectedTile) {
                     Scan(scratch.scan).ExclusiveSum(double(x) + y, prefix);
@@ -204,20 +182,10 @@ __device__ __forceinline__ void Propose(Proposal a) {
                     if (!tid) a.ids[(step + 1) * Rows + row] = float(picked == INT_MAX ? max(0, lastPositive) : picked);
                 }
             }
-            if constexpr (Rows > 1) __syncthreads();
+            __syncthreads();
         }
         grid.sync();
     }
-}
-// Keep the single-tile kernel's original register policy on larger devices.
-__global__ __launch_bounds__(Threads) void FusedDraftHeadProposal(Proposal a) { Propose<1>(a); }
-
-// Two vocabulary tiles per CTA fit a full proposal on smaller Hopper grids.
-__global__ __launch_bounds__(Threads, 4) void FusedDraftHeadProposalPaired(Proposal a) {
-    Propose<2>(a);
-}
-__global__ __launch_bounds__(Threads, 4) void FusedDraftHeadProposalBatch(Proposal a) {
-    Propose<2, 2>(a);
 }
 // Each warp projects 16 vocabulary entries for all requests. One warp per
 // request normalizes the tile, retaining its exponentials in registers.
