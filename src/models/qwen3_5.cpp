@@ -34409,7 +34409,7 @@ namespace fastllm {
             const std::vector<int> &anchorTokens,
             const std::vector<const GenerationConfig*> &generationConfigs,
             const std::vector<DFlashContext*> &contexts,
-            DFlashDraftBatchAsync *asyncOut) {
+            DFlashDraftBatchAsync *asyncOut, int maxDrafts) {
 #ifndef USE_CUDA
         (void)device;
         (void)devices;
@@ -34448,7 +34448,7 @@ namespace fastllm {
                 activeContexts.push_back(ctx);
             }
             if (!lanes.empty()) {
-                auto active = RunDFlashDraftBatch(device, devices, activeAnchors, activeConfigs, activeContexts);
+                auto active = RunDFlashDraftBatch(device, devices, activeAnchors, activeConfigs, activeContexts, nullptr, maxDrafts);
                 for (size_t i = 0; i < lanes.size(); ++i) proposals[lanes[i]] = std::move(active[i]);
             }
             return proposals;
@@ -34478,7 +34478,10 @@ namespace fastllm {
                 [](const GenerationConfig *config) { return config && config->IsSimpleGreedy(); });
         AssertInFastLLM(HasDFlashWeights(),
                         "DFlash draft weights are incomplete.\n");
-        const int runtimeBlockSize = DFlashBatchBlockSize(batch);
+        // Keep the checkpoint's attention geometry. The selector, vocabulary
+        // projection and proposal graph need only the chosen prefix.
+        const int cap = DFlashBatchBlockSize(batch);
+        const int runtimeBlockSize = maxDrafts > 0 ? std::min(cap, maxDrafts + 1) : cap;
         const int blockSize = dflashCheckpointBlockSize;
         const int slots = runtimeBlockSize - 1;
         const int totalTokens = batch * blockSize;

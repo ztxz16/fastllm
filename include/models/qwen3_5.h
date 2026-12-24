@@ -672,7 +672,7 @@ namespace fastllm {
                 const std::vector<int> &anchorTokens,
                 const std::vector<const GenerationConfig*> &generationConfigs,
                 const std::vector<DFlashContext*> &contexts,
-                DFlashDraftBatchAsync *asyncOut = nullptr);
+                DFlashDraftBatchAsync *asyncOut = nullptr, int maxDrafts = 0);
         void PrepareDFlashTp2DraftHeads(
                 const std::vector<int> &devices,
                 const std::vector<Data*> &lmHeadShards);

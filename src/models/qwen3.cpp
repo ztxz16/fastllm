@@ -634,7 +634,7 @@ namespace fastllm {
             state.lastPastKeyHosts.clear();
         }
 
-        using Qwen3CudaGraphStateKey = std::tuple<const Qwen3Model*, int, int>;
+        using Qwen3CudaGraphStateKey = std::tuple<const Qwen3Model*, int, int, int>;
 
         static std::mutex &Qwen3CudaGraphStatesMutex() {
             static std::mutex statesMutex;
@@ -646,10 +646,10 @@ namespace fastllm {
             return states;
         }
 
-        static Qwen3CudaGraphDecodeState &GetQwen3CudaGraphDecodeState(const Qwen3Model *model, int gpuId, int batch) {
+        static Qwen3CudaGraphDecodeState &GetQwen3CudaGraphDecodeState(const Qwen3Model *model, int gpuId, int batch, int width = 1) {
             std::lock_guard<std::mutex> guard(Qwen3CudaGraphStatesMutex());
             auto &states = Qwen3CudaGraphStates();
-            auto key = std::make_tuple(model, gpuId, batch);
+            auto key = std::make_tuple(model, gpuId, batch, width);
             auto &state = states[key];
             if (state == nullptr) {
                 state.reset(new Qwen3CudaGraphDecodeState());
@@ -2297,7 +2297,7 @@ namespace fastllm {
             return false;
         }
         // Keep verification graphs independent of ordinary single-token decode.
-        Qwen3CudaGraphDecodeState &state = GetQwen3CudaGraphDecodeState(this, gpuId, verify ? -batch : batch);
+        Qwen3CudaGraphDecodeState &state = GetQwen3CudaGraphDecodeState(this, gpuId, batch, width);
         std::unique_lock<std::mutex> graphLock(state.mutex);
         if (state.disabled) {
             return false;

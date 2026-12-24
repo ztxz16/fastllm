@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/qwen3_5.h"
+#include "utils/adaptive_draft.h"
 #include "utils.h"
 #ifdef USE_CUDA
 #include "fastllm-cuda.cuh"
@@ -135,7 +136,7 @@ namespace fastllm {
                                                  const std::vector<QwenDFlashSession*> &sessions,
                                                  const std::vector<int> &anchors,
                                                  const std::vector<const GenerationConfig*> &configs,
-                                                 DraftBatchAsync *asyncOut = nullptr);
+                                                 DraftBatchAsync *asyncOut = nullptr, int maxDrafts = 0);
         std::vector<std::vector<int>> FinishDraftBatch(DraftBatchAsync &state);
         void SetBatchPendingProposals(DraftBatchAsync &state) const;
         DFlashDeviceProposalView PendingProposal(const QwenDFlashSession &session) const;
@@ -164,6 +165,7 @@ namespace fastllm {
 
     struct QwenDFlashSession {
         QwenDFlashRuntime::Session proposal;
+        DraftHistory history;
         std::vector<Data> features;
     };
 
@@ -532,7 +534,7 @@ namespace fastllm {
             const std::vector<QwenDFlashSession*> &sessions,
             const std::vector<int> &anchors,
             const std::vector<const GenerationConfig*> &configs,
-            DraftBatchAsync *asyncOut) {
+            DraftBatchAsync *asyncOut, int maxDrafts) {
 #ifdef USE_CUDA
         if (sessions.empty()) return {};
         EnsureBound(target, device);
@@ -540,7 +542,7 @@ namespace fastllm {
         for (size_t b = 0; b < sessions.size(); ++b) contexts[b] = &sessions[b]->proposal;
         const std::vector<int> draftDevs =
             (dflashTpPairedMlpPrepared && boundTpDevices.size() > 1) ? boundTpDevices : std::vector<int>{device};
-        return RunDFlashDraftBatch(device, draftDevs, anchors, configs, contexts, asyncOut);
+        return RunDFlashDraftBatch(device, draftDevs, anchors, configs, contexts, asyncOut, maxDrafts);
 #else
         (void)target; (void)device; (void)sessions; (void)anchors; (void)configs; (void)asyncOut;
         ErrorInFastLLM("DFlash requires CUDA.");
