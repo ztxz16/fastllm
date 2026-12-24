@@ -3291,14 +3291,25 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
         return r->verify && !r->config->IsSimpleGreedy();
     }) ? DraftWindow(int(requests.size())) : nullptr;
     const double verifyStart = window && threadTpRank <= 0 ? Qwen4DraftClock() : 0;
-    if ((minP > 0.f || window) && (!attentionDpExpertGroup || !attentionDpExpertGroup->dpVerifyWave)) {
+    auto *greedyWindow = adaptive && blockDraft && std::all_of(requests.begin(), requests.end(), [](const auto *r) {
+        return r->verify && r->config->IsSimpleGreedy();
+    }) ? DraftWindow(int(requests.size())) : nullptr;
+    if ((minP > 0.f || window || greedyWindow) && (!attentionDpExpertGroup || !attentionDpExpertGroup->dpVerifyWave)) {
         // A common prefix keeps all lanes in a single rectangular verification
         // graph. Each position depends only on the preceding proposal prefix.
         int width = std::numeric_limits<int>::max();
         for (auto *r : requests) {
             if (!r->verify) continue;
             auto &mtp = *r->state->mtpState;
-            width = ConfidentDrafts(mtp, width, minP, window && blockDraft ? &mtp.draftPeaks : nullptr);
+            width = greedyWindow ? std::min(width, int(mtp.proposals.size())) :
+                ConfidentDrafts(mtp, width, minP, window && blockDraft ? &mtp.draftPeaks : nullptr);
+        }
+        if (greedyWindow && threadTpRank <= 0 && std::all_of(requests.begin(), requests.end(),
+                [](const auto *r) { return bool(r->state->mtpState->dflashSession); })) {
+            width = greedyWindow->SelectWidth(int(requests.size()), DraftWidths::Block(width),
+                [&](int lane) -> const DraftHistory & {
+                    return requests[lane]->state->mtpState->dflashSession->history;
+                }, true);
         }
         if (window && blockDraft && threadTpRank <= 0 && std::all_of(requests.begin(), requests.end(),
                 [&](const auto *r) { return int(r->state->mtpState->draftPeaks.size()) >= width; })) {
@@ -3446,7 +3457,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
         const int rows = requests.front()->input.dims[1];
         const bool verify = requests.front()->verify;
         const bool planned = (rows == (verify ? servingCache->verifyLookahead + 1 : 1) ||
-            ((minP > 0 || window) && verify && rows >= 2 && rows <= servingCache->verifyLookahead + 1)) &&
+            ((minP > 0 || window || greedyWindow) && verify && rows >= 2 && rows <= servingCache->verifyLookahead + 1)) &&
             std::all_of(requests.begin(), requests.end(), [&](const BatchedRequest *request) {
                 return request->verify == verify && request->input.dims[1] == rows;
             });
@@ -3554,7 +3565,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             for (auto *rp : verifyReqs) {
                 auto &r = *rp;
                 auto &mtp = *r.state->mtpState;
-                r.outputEnd = FinishVerifiedOutput(*r.config, mtp, r.verified, r.accepted, r.output);
+                r.outputEnd = FinishVerifiedOutput(*r.config, mtp, r.verified, r.accepted, r.output, greedyWindow);
                 if (!mtp.targetCheckpoint.transfer) {
                     mtp.targetCheckpoint.transfer.reset(new Qwen4RuntimeTensorTransfer());
                 }
@@ -3767,7 +3778,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             for (auto *rp : verifyReqs) {
                 auto &r = *rp;
                 auto &mtp = *r.state->mtpState;
-                r.outputEnd = FinishVerifiedOutput(*r.config, mtp, r.verified, r.accepted, r.output);
+                r.outputEnd = FinishVerifiedOutput(*r.config, mtp, r.verified, r.accepted, r.output, greedyWindow);
                 if (!mtp.targetCheckpoint.transfer) {
                     mtp.targetCheckpoint.transfer.reset(new Qwen4RuntimeTensorTransfer());
                 }
@@ -3869,7 +3880,7 @@ void Qwen4ExpModel::ForwardMtpBatch(const std::vector<BatchedRequest*> &requests
             dflash->ClearPendingProposal(*mtp.dflashSession);
         }
 #endif
-        r.outputEnd = FinishVerifiedOutput(*r.config, mtp, r.verified, r.accepted, r.output);
+        r.outputEnd = FinishVerifiedOutput(*r.config, mtp, r.verified, r.accepted, r.output, greedyWindow);
         const int committed = int(r.output.size());
         if (dflash) {
             bool allowAsyncDraft = false;

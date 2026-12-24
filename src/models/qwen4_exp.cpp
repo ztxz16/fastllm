@@ -9424,7 +9424,12 @@ namespace fastllm {
                         "Qwen4-Exp verifier returned an invalid shape.");
         size_t n = 0;
         while (n < draft.size() && (greedy ? verified[n] == draft[n] : accepted[n] != 0)) ++n;
-        if (window) window->ObservePrefix(mtp.draftPeaks, int(draft.size()), int(n));
+        if (window) {
+            if (greedy && mtp.dflashSession)
+                mtp.dflashSession->history.Observe(int(draft.size()), int(n));
+            else
+                window->ObservePrefix(mtp.draftPeaks, int(draft.size()), int(n));
+        }
         output.assign(draft.begin(), draft.begin() + n);
         output.push_back(verified[n]);
 
@@ -11793,8 +11798,16 @@ namespace fastllm {
         auto *window = adaptive && !generationConfig.IsSimpleGreedy() ? DraftWindow(1) : nullptr;
         const double verifyStart = window && threadTpRank <= 0 ? Qwen4DraftClock() : 0;
         const bool blockDraft = HasDFlashDraft();
-        if (minP > 0.f || (window && blockDraft)) {
-            int width = ConfidentDrafts(mtp, int(mtp.proposals.size()), minP, window ? &mtp.draftPeaks : nullptr);
+        auto *greedyWindow = adaptive && blockDraft && generationConfig.IsSimpleGreedy() ? DraftWindow(1) : nullptr;
+        if (minP > 0.f || (window && blockDraft) || greedyWindow) {
+            int width = int(mtp.proposals.size());
+            if (greedyWindow) {
+                if (threadTpRank <= 0 && mtp.dflashSession)
+                    width = greedyWindow->SelectWidth(1, DraftWidths::Block(width),
+                        [&](int) -> const DraftHistory & { return mtp.dflashSession->history; }, true);
+            } else {
+                width = ConfidentDrafts(mtp, width, minP, window ? &mtp.draftPeaks : nullptr);
+            }
             if (window && int(mtp.draftPeaks.size()) == width)
                 width = window->BlockWidth(1, width, [&](int, int pos) { return mtp.draftPeaks[pos]; });
 #ifdef USE_CUDA
@@ -11909,7 +11922,7 @@ namespace fastllm {
             window->ObserveTime(verifiedWidth, Qwen4DraftClock() - verifyStart);
         std::vector<int> verifiedOutputs;
         const bool outputEnd = FinishVerifiedOutput(generationConfig, mtp, targetTokens,
-            verificationAccepted, verifiedOutputs, threadTpRank <= 0 ? window : nullptr);
+            verificationAccepted, verifiedOutputs, threadTpRank <= 0 ? (greedyWindow ? greedyWindow : window) : nullptr);
         const int committedInputs = int(verifiedOutputs.size());
         auto finishDFlash = [&] {
             MaybeRecordPrefixSnapshot(pastKeyValues, *requestState, generationConfig.input_token_length, outputEnd);
