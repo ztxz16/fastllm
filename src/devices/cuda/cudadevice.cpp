@@ -5534,9 +5534,12 @@ namespace fastllm {
             injectionWeight.dims[0] != groups) {
             return false;
         }
-        const int rows = (int)(input.Count(0) / input.dims.back());
-        return input.dataType == DataType::FLOAT32 ||
-               (input.dataType == DataType::FLOAT16 && rows >= 8);
+        if (input.dataType == DataType::FLOAT32) return true;
+        if (input.dataType != DataType::FLOAT16 || input.dims.back() <= 0) return false;
+        const auto rows = input.Count(0) / input.dims.back();
+        // UseHyperProjectionStorage also produces FP16 for short SM80+ prompts.
+        // Sending these to the CPU makes TP ranks compete for the same worker pool.
+        return rows >= 8 || (rows >= 2 && FastllmCudaRuntimeArch() >= 80);
     }
 
     void CudaQwen4HyperProjectOp::Run(

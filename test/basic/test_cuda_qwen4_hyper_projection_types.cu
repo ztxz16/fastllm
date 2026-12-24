@@ -43,6 +43,27 @@ static void Compare(const Data &reference, const Data &actual, double tolerance)
     Check(std::sqrt(error / std::max(sum, 1e-30)) <= tolerance, "HC projection output mismatch");
 }
 
+// Exercise the executor as well as the direct kernel. A CPU fallback for
+// a short FP16 projection can deadlock concurrent tensor-parallel workers.
+static void ShortHyperProjectionDispatch() {
+    if (FastllmCudaRuntimeArch() < 80) return;
+    constexpr int width = 128, rank = 32, groups = 4;
+    Data down(FLOAT16, {rank, width}), inject(FLOAT16, {groups, width});
+    Allocate(down); Allocate(inject);
+    Fill(down, 53, .25f); Fill(inject, 59, .25f);
+    for (int rows : {2, 6, 7, 8}) {
+        Data x(FLOAT16, {1, rows, width}), actual, gate;
+        Data ref(FLOAT32, {1, rows, rank}), refGate(FLOAT32, {1, rows, groups});
+        Allocate(x); Allocate(ref); Allocate(refGate);
+        Fill(x, 41, .5f);
+        Check(FastllmCudaQwen4HyperProject(x, down, inject, ref, refGate, groups), "short HC reference");
+        Qwen4HyperProject(x, down, inject, groups, actual, gate, FLOAT32);
+        Check(actual.dataDevice == CUDA && gate.dataDevice == CUDA, "short HC left CUDA");
+        Compare(ref, actual, 0.0);
+        Compare(refGate, gate, 0.0);
+    }
+}
+
 // One row forces the shared-input cuBLAS fallback even on newer SMs.
 static void HalfHyperProjectionOutput() {
     constexpr int width = 128, rank = 24, groups = 4;
@@ -298,6 +319,7 @@ int main() {
 #endif
         CompactHeadLifecycle();
 #endif
+        ShortHyperProjectionDispatch();
         HalfHyperProjectionOutput();
         HalfHyperMixInput();
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)

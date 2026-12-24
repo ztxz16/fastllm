@@ -23,6 +23,12 @@ def examples():
     yield "mixed", [varied[:8192], repeated[:8192], varied[97:8289], reset[:8192]]
     yield "short", [varied[:37], repeated[:127], varied[50:514]]
     yield "reuse", [repeated[:8193], reset]
+    # Prepared half-precision hyper projections start at two rows on SM80+.
+    # Keep both ranks on CUDA below the eight-row prefill GEMM threshold.
+    tiny = [[4199, 635, 12570, 7515, 944, 30], [727, 1698, 2200, 64792, 82, 7008, 1590],
+            [39113, 264, 3255, 883, 264, 21128, 13]]
+    yield "tiny", tiny
+    yield "tiny_reuse", tiny
 
 
 def generate(lib, model, prompts):
