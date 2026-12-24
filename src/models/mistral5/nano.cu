@@ -108,44 +108,6 @@ struct PrefixRecord {
     std::vector<unsigned char> data;
 };
 
-// Compare time per committed token at each concurrency, including proposal
-// and rollback. Ignore the first sample for each path (graph construction).
-struct BatchCost {
-    struct Sample {
-        double ms = 0, output = 0;
-        int count = 0;
-        void observe(double elapsed, int tokens, bool single) {
-            if (++count == 1) return;
-            if (single) {
-                // A long, successful round commits more tokens. Average the
-                // two totals separately so one rejection has the right weight.
-                double weight = count <= 5 ? 1.0 / (count - 1) : 0.125;
-                if (ms) elapsed = std::min(elapsed, 2 * ms);
-                ms += weight * (elapsed - ms);
-                output += weight * (tokens - output);
-                return;
-            }
-            double value = elapsed / tokens;
-            if (count <= 4) ms = ms ? std::min(ms, value) : value;
-            else ms += 0.2 * (std::min(value, 2 * ms) - ms);
-        }
-    } plain, speculative;
-
-    bool usePlain(bool single) const {
-        if (plain.count < 3) return true;
-        if (speculative.count < 4) return false;
-        // Probe the other path periodically as content and acceptance change.
-        if (single) {
-            // Re-evaluate soon when code follows low-acceptance prose.
-            int round = plain.count + speculative.count;
-            if (plain.ms * speculative.output < speculative.ms) return round % 5 != 0;
-            return round % 64 == 0;
-        }
-        bool preferPlain = plain.ms < speculative.ms;
-        return (plain.count + speculative.count) % 32 ? preferPlain : !preferPlain;
-    }
-};
-
 class Nano {
     std::unique_ptr<TensorParallel> tp;
     int rank = 0;
@@ -153,7 +115,7 @@ class Nano {
     Draft draft{};
     Sampler sampler;
     AdaptiveDraftWindow windows[2][4];
-    BatchCost costs[2][4];
+    DraftPathCost costs[2][4];
     std::map<std::vector<int>, Graph> batchGraphs;
     int *batchChoices = nullptr;
     BF *wire = nullptr;
@@ -939,7 +901,7 @@ public:
             longest = std::max(longest, base[j]);
         }
         const bool single = batch == 1;
-        BatchCost *cost = minP < 0 ? &costs[params != nullptr][batch-1] : nullptr;
+        DraftPathCost *cost = minP < 0 ? &costs[params != nullptr][batch-1] : nullptr;
         double started = cost ? nowMs() : 0;
         if (cost && cost->usePlain(single)) {
             if (single) out[0] = runLocked(nullptr, 1, false, nullptr, nullptr, lanes[0], nullptr, 0, params);

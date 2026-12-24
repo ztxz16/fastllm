@@ -298,9 +298,54 @@ static void CheckAdaptiveDraftWindow() {
     Require(policy.Limit() == 4, "New-limit Reset updates configured cap");
 }
 
+static void CheckAdaptiveShapes() {
+    const DraftWidths tiers(7, {15, 7, 4, 2, 1});
+    Require(std::vector<int>(tiers.begin(), tiers.end()) == std::vector<int>({7, 4, 2, 1}),
+            "Clamp and deduplicate graph shapes");
+    Require(tiers.Fitting(6, [](int k) { return k < 4; }) == 2, "Try smaller graphs under memory pressure");
+    Require(tiers.Fitting(1, [](int) { return false; }) == 0, "No graph fits: ordinary decode");
+    Require(DraftWidths::Block(0).Max() == 0 && DraftWidths::Block(1).Min() == 1,
+            "Respect disabled and single-draft configurations");
+
+    AdaptiveDraftWindow window;
+    window.Reset(7);
+    DraftHistory lanes[2];
+    auto select = [&](int n, bool greedy = true) {
+        return window.SelectWidth(n, tiers, [&](int i) -> const DraftHistory & { return lanes[i]; }, greedy);
+    };
+    Require(select(1) == 7, "Begin at the configured width");
+    lanes[0].Observe(7, 0);
+    Require(lanes[0].Probability(1) == lanes[1].Probability(1), "A rejected prefix censors its suffix");
+    for (int i = 0; i < 30; ++i) lanes[0].Observe(7, 0);
+    Require(select(1) == 1, "Repeated rejections shorten the verification graph");
+    for (int i = 0; i < 20; ++i) lanes[1].Observe(7, 7);
+    Require(select(2) == 7, "Aggregate live requests, not the worst request");
+    for (int i = 0; i < 30; ++i) {
+        const int k = select(1);
+        lanes[0].Observe(k, k);
+    }
+    Require(select(1) == 7, "Recover wide verification on a new high-acceptance segment");
+    for (int i = 0; i < 5; ++i) {
+        window.ObserveTime(7, 30);
+        window.ObserveTime(4, 5);
+    }
+    Require(select(1) == 7, "Greedy width must be independent of wall time");
+    Require(select(1, false) == 4, "Sampling should learn a slow verification shape");
+    DraftPathCost cost;
+    for (int i = 0; i < 4; ++i) {
+        cost.plain.observe(1, 1, true);
+        cost.speculative.observe(4, 2, true);
+    }
+    Require(cost.usePlain(true), "Prefer a cheaper ordinary step");
+    cost.plain.observe(1, 1, true);
+    cost.plain.observe(1, 1, true);
+    Require(!cost.usePlain(true), "Periodically retry speculative decoding");
+}
+
 int main() {
     try {
         CheckAdaptiveDraftWindow();
+        CheckAdaptiveShapes();
         CheckFullVocabularySampling();
         std::mt19937_64 random(42);
         auto uniform = [&]() { return std::generate_canonical<double, 53>(random); };

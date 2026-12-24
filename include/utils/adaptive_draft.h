@@ -1,5 +1,6 @@
 #pragma once
 
+#include "draft_widths.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -7,11 +8,79 @@
 
 namespace fastllm {
 
+// Compare time per committed token at each concurrency, including proposal
+// and rollback. Ignore the first sample for each path (graph construction).
+struct DraftPathCost {
+    struct Sample {
+        double ms = 0, output = 0;
+        int count = 0;
+        void observe(double elapsed, int tokens, bool single) {
+            if (++count == 1) return;
+            if (single) {
+                // A long, successful round commits more tokens. Average the
+                // two totals separately so one rejection has the right weight.
+                double weight = count <= 5 ? 1.0 / (count - 1) : 0.125;
+                if (ms) elapsed = std::min(elapsed, 2 * ms);
+                ms += weight * (elapsed - ms);
+                output += weight * (tokens - output);
+                return;
+            }
+            double value = elapsed / tokens;
+            if (count <= 4) ms = ms ? std::min(ms, value) : value;
+            else ms += 0.2 * (std::min(value, 2 * ms) - ms);
+        }
+    } plain, speculative;
+
+    bool usePlain(bool single) const {
+        if (plain.count < 3) return true;
+        if (speculative.count < 4) return false;
+        // Probe the other path periodically as content and acceptance change.
+        if (single) {
+            // Re-evaluate soon when code follows low-acceptance prose.
+            int round = plain.count + speculative.count;
+            if (plain.ms * speculative.output < speculative.ms) return round % 5 != 0;
+            return round % 64 == 0;
+        }
+        bool preferPlain = plain.ms < speculative.ms;
+        return (plain.count + speculative.count) % 32 ? preferPlain : !preferPlain;
+    }
+};
+
+// Per-request history for parallel drafters. Each entry is conditional on the
+// previous candidates having passed verification. A short successful round
+// tells us nothing about the next position. Let stale estimates recover.
+class DraftHistory {
+    std::vector<double> acceptance;
+    // Fallback for rarely reached positions. A constant high prior at every
+    // unseen position badly overprices long suffixes on high-entropy text.
+    double hits = 3.2, trials = 4.0;
+
+public:
+    void Observe(int proposed, int accepted) {
+        if (proposed <= 0 || accepted < 0 || accepted > proposed) return;
+        const double prior = hits / trials;
+        if (int(acceptance.size()) < proposed) acceptance.resize(proposed, prior);
+        for (int i = 0; i < int(acceptance.size()); ++i) {
+            if (i < proposed && i <= accepted)
+                acceptance[i] += 0.25 * (double(i < accepted) - acceptance[i]);
+            else
+                acceptance[i] += 0.05 * (prior - acceptance[i]);
+        }
+        // Count only the accepted prefix and the first rejection.
+        hits = 0.875 * hits + accepted;
+        trials = 0.875 * trials + std::min(proposed, accepted + 1);
+    }
+
+    double Probability(int index) const {
+        return index < int(acceptance.size()) ? acceptance[index] : hits / trials;
+    }
+};
+
 // One owner per execution shape (model, draft algorithm and live batch size).
 // The caller supplies wall times in milliseconds. No device or sampler state
 // is owned here. A window counts proposals, excluding the mandatory target row.
 class AdaptiveDraftWindow {
-    static constexpr double fallbackSlope = 0.05;
+    double fallbackSlope = 0.05;
     static constexpr double residualAgeDecay = 0.996;
     static constexpr int maxResidualAge = 512;
     static constexpr double continuationAgeDecay = 0.975;
@@ -177,10 +246,13 @@ public:
     enum class Action { Discard, Finish, Continue };
 
     int Limit() const { return int(positions.size()); }
-    void Reset(int limit) {
+    // Initial relative cost per additional verified position. Dense and
+    // expert-routed projections have quite different marginal costs.
+    void Reset(int limit, double relativeCost = 0.05) {
         limit = std::max(0, limit);
-        if (limit == Limit()) return;
+        if (limit == Limit() && fallbackSlope == relativeCost) return;
         *this = AdaptiveDraftWindow();
+        fallbackSlope = relativeCost;
         positions.resize(limit);
         verify.resize(limit + 1);
     }
@@ -260,6 +332,33 @@ public:
                 return i;
         }
         return limit;
+    }
+
+    // Select a common graph shape BEFORE drawing proposals. Only completed
+    // rounds contribute, so the chosen prefix cannot depend on a future draw.
+    // Greedy batches use a reproducible relative cost. Sampling can learn
+    // end-to-end latency per width without introducing any extra device fences.
+    template<class History>
+    int SelectWidth(int batch, const DraftWidths &allowed, History history, bool greedy) {
+        if (batch < 1) return 0;
+        survival.assign(batch, 1.0);
+        double tokens = batch, best = 0;
+        int width = 0;
+        for (int k = 1; k <= std::min(allowed.Max(), Limit()); ++k) {
+            for (int lane = 0; lane < batch; ++lane) {
+                survival[lane] *= history(lane).Probability(k - 1);
+                tokens += survival[lane];
+            }
+            if (!allowed.Contains(k)) continue;
+            const double cost = greedy ? 1 + fallbackSlope * (k - 1) : VerifyCost(k);
+            // Avoid switching graphs to save a marginal estimated cost.
+            const double margin = std::min(0.05, 0.5 * fallbackSlope * (k - 1));
+            if (tokens > best * cost || (k == allowed.Max() && tokens >= (1 - margin) * best * cost)) {
+                width = k;
+                best = tokens / cost;
+            }
+        }
+        return width;
     }
 
     void BeginSequence(int batch, double now) {
