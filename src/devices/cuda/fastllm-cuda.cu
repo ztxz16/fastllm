@@ -27473,27 +27473,30 @@ int FastllmCudaGetDevice() {
 }
 
 int GetPointerDeviceId(void *ptr) {
-    cudaPointerAttributes attributes;
-    cudaError_t err = cudaPointerGetAttributes(&attributes, ptr);
-
-    if (err == cudaSuccess) {
-#if (CUDART_VERSION < 10000) && !(defined(USE_ROCM))
-        if (attributes.memoryType == cudaMemoryTypeDevice) {
-#else
-        if (attributes.type == cudaMemoryTypeDevice) {
-#endif
-            int device = attributes.device;
-            // printf("Pointer belongs to device %d\n", device);
-            return device;
-        } else {
-            printf("Pointer is not device memory\n");
-            return -1;
-        }
-    } else {
+    cudaPointerAttributes attributes{};
+    const cudaError_t err = cudaPointerGetAttributes(&attributes, ptr);
+    if (err != cudaSuccess) {
         printf("Error: %s\n", cudaGetErrorString(err));
         cudaGetLastError();
         return -1;
     }
+#if (CUDART_VERSION < 10000) && !defined(USE_ROCM)
+    const auto type = attributes.memoryType;
+#else
+    const auto type = attributes.type;
+#endif
+    if (type == cudaMemoryTypeDevice) return attributes.device;
+
+    // KVMem can expose mapped host storage to CUDA. Its registration device
+    // is not an owning GPU, even when the current GPU can use this address.
+    if (type == cudaMemoryTypeHost && ptr && attributes.devicePointer == ptr) return -1;
+
+    static std::once_flag warnOnce;
+    std::call_once(warnOnce, [type] {
+        fprintf(stderr, "[Fastllm] GetPointerDeviceId: no owning GPU for memory type %d "
+                        "(further non-device pointer warnings suppressed).\n", static_cast<int>(type));
+    });
+    return -1;
 }
 
 int FastllmCudaGetHostNumaNode(int device) {
