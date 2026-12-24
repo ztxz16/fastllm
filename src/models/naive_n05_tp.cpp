@@ -1229,7 +1229,10 @@ void NaiveN05FlashModel::PrepareTensorParallelServing() {
     std::vector<std::pair<int, int>> widths{{baseWidth, maxRows}};
     if (adaptiveDraft) {
         const int peakRows = std::min<int64_t>(maxRows, int64_t(NaiveDraftWidth::narrowAt - 1) * attentionDP);
-        widths.emplace_back(NaiveDraftWidth::wide + 1, DecodeGraphBatch::Select(peakRows, serving->batchBuckets).graphRows);
+        for (int k : NaiveDraftWidth::Tiers(1)) {
+            if (k + 1 != baseWidth)
+                widths.emplace_back(k + 1, DecodeGraphBatch::Select(peakRows, serving->batchBuckets).graphRows);
+        }
     }
     for (const auto &[width, rowLimit] : widths) for (int rows : batches) {
         if (rows > rowLimit) continue;

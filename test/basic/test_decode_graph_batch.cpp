@@ -6,6 +6,10 @@
 
 int main() {
     using namespace fastllm;
+    const auto low = NaiveDraftWidth::Tiers(1);
+    const auto high = NaiveDraftWidth::Tiers(NaiveDraftWidth::narrowAt);
+    assert(low.Min() == 3 && low.Max() == 7 && !low.Contains(5));
+    assert(high.Min() == 3 && high.Max() == 3 && !high.Contains(7));
     NaiveDraftWidth policy;
     int width = NaiveDraftWidth::narrow;
     auto round = [&](int batch) { return width = policy.Next(width, batch); };

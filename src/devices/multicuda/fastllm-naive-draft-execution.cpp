@@ -3947,10 +3947,13 @@ void NaiveN05FlashModel::PrepareDraftServingMemory(bool history) {
     if (adaptiveDraft && !pdPrefillOnly) {
         // Grow shared arenas before capturing either sampler. The backbone block
         // is identical at both widths, while the sampler graph key includes steps.
-        draftTokens = NaiveDraftWidth::wide;
-        (this->*DraftOps().warm)(history);
-        SetIdleDraftContexts({});
-        draftTokens = NaiveDraftWidth::narrow;
+        const auto tiers = NaiveDraftWidth::Tiers(1);
+        for (int k : tiers) {
+            draftTokens = k;
+            (this->*DraftOps().warm)(history);
+            if (k != tiers.Min()) SetIdleDraftContexts({});
+        }
+        return;
     }
     (this->*DraftOps().warm)(history);
 #endif
