@@ -53,10 +53,16 @@ bool EnableGraphPeers(const std::vector<int> &devices) {
         if (!supported)
             return false;
         auto err = cudaDeviceEnablePeerAccess(devices[i - 1], 0);
-        if (err == cudaErrorPeerAccessAlreadyEnabled)
+        if (err == cudaErrorPeerAccessAlreadyEnabled) {
             cudaGetLastError();
-        else
+        } else if (err == cudaErrorPeerAccessUnsupported || err == cudaErrorTooManyPeers ||
+                   err == cudaErrorNotSupported || err == cudaErrorNotPermitted || err == cudaErrorInvalidDevice) {
+            // Topology may allow access even when the peer mapping cannot be installed.
+            cudaGetLastError();
+            return false;
+        } else {
             Check(err);
+        }
     }
     return true;
 }
