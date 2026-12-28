@@ -8158,9 +8158,15 @@ namespace fastllm {
         const bool clampedGGUF = !deepSeekV4Mode && swigluLimit > 0.f && !weights[0] &&
             weights[2] && weights[2]->dataType == DATA_GGUF_FORMAT;
         const bool skipRedundantCrossSwiglu = useDeepSeekV4PostOps || fp8EagerMode || bf16ExpertMode || clampedGGUF;
+        // V4.1 verifier routes use independent 32-value FP8 activation
+        // blocks. A 2304-wide intermediate on four nodes gives 576
+        // columns per worker group, aligned to 32 but not to 128.
+        const int prepareAlignment =
+            perRouteOutput != nullptr && activationQuantBlock == 32 &&
+            downInputDataType == DataType::BFLOAT16 ? 32 : 128;
         const bool useParallelDeepSeekV4Prepare =
             quantizedPrepareBlock || (useDeepSeekV4LargeFast &&
-                             interDim % (128 * numaConfig->numaCnt) == 0);
+                             interDim % (prepareAlignment * numaConfig->numaCnt) == 0);
         const bool useParallelDeepSeekV4Store =
             useDeepSeekV4PostOps || (fp8EagerMode && bs >= 8);
 
