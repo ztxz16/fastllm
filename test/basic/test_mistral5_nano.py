@@ -54,6 +54,18 @@ class NanoConfigTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.parse(*flags)
 
+    def test_penalties_before_float_conversion(self):
+        from ftllm.mistral5 import NanoModel, from_args, validate_penalties
+
+        validate_penalties(repeat_penalty=1, repetition_penalty=1., frequency_penalty=0, presence_penalty=None)
+        model = NanoModel("nano", [0], 128, 1)
+        for key, value in (("frequency_penalty", 1e-50), ("presence_penalty", -1e-50),
+                           ("repetition_penalty", 1.000000001), ("repeat_penalty", .999999999)):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "penalty"):
+                next(model.stream_response("Hello", **{key: value}))
+        with self.assertRaisesRegex(ValueError, "penalty"):
+            from_args(argparse.Namespace(repeat_penalty=1.000000001))
+
     def test_sampling_lanes(self):
         from ftllm.mistral5 import _batch
 
@@ -323,8 +335,11 @@ def check_model(directory, device, check_chat, hybrid, elastic, runtime=False, p
     if hybrid or elastic:
         expected, reference = baseline(64, lengths)
     if hybrid:
+        # An explicit memory budget no longer implies a 64-row tile. Match
+        # baseline(64) for bitwise checks of host KV/evictions, then exercise
+        # the automatically sized tile with its own graph/direct comparison.
         with Nano(directory, device, max_context=2113, prefix_cache=True,
-                  kv_resident=33, gpu_budget_mib=32768) as model:
+                  kv_resident=33, gpu_budget_mib=32768, prefill_tokens=64) as model:
             stats = model.stats
             test.assertLess(stats["expert_slots"], 512)
             test.assertLess(stats["gpu_bytes"], 32768 << 20)
@@ -342,12 +357,19 @@ def check_model(directory, device, check_chat, hybrid, elastic, runtime=False, p
             test.assertEqual(model.stats["reused_tokens"], 0)
             test.assertGreater(model.stats["hits"], 0)
             test.assertGreater(model.stats["misses"], 0)
+        with Nano(directory, device, max_context=2113, kv_resident=33,
+                  gpu_budget_mib=32768) as model:
+            for n in (65, 513, 2113):
+                graph = evaluate(model, ids[:n], True)
+                direct = evaluate(model, ids[:n], True, trace=True)
+                np.testing.assert_array_equal(graph, direct)
+                test.assertEqual(graph.argmax(), reference[n].argmax())
         print("PASS hybrid GPU expert cache, staged KV, prefix reuse and invalidation")
     if elastic:
         # One expert per MoE layer occupies exactly 11424 positions of GPU KV.
         # Limit the budget to one slot below full residency at maximum length.
         with Nano(directory, device, max_context=13312, prefix_cache=True,
-                  gpu_budget_mib=56442) as model:
+                  gpu_budget_mib=56442, prefill_tokens=64) as model:
             test.assertEqual(model.stats["base_slots"], 511)
             for n, active in ((65, 512), (2113, 511), (65, 512), (2113, 511)):
                 np.testing.assert_array_equal(evaluate(model, ids[:n], True), reference[n])
@@ -355,7 +377,7 @@ def check_model(directory, device, check_chat, hybrid, elastic, runtime=False, p
             test.assertGreater(model.stats["misses"], 0)
         print("PASS elastic full-resident and hybrid graph transitions")
         with Nano(directory, device, 13312, max_batch=4, mtp=3, draft_min_p="auto",
-                  gpu_budget_mib=59000, prefix_cache=True, prefix_records=3) as model:
+                  gpu_budget_mib=59000, prefill_tokens=64, prefix_cache=True, prefix_records=3) as model:
             test.assertTrue(model.elastic)
             test.assertEqual(model.stats["base_slots"], 508)
             verify_batch(model)
@@ -365,7 +387,7 @@ def check_model(directory, device, check_chat, hybrid, elastic, runtime=False, p
             # The TP owner's expert rows cost half as much. Eight borrowed
             # slots across four lanes still leave 1,888 hot positions per lane.
             with Nano(directory, device, 13312, tensor_device=peer, tp_backend="nccl", mtp=3,
-                      draft_min_p="auto", max_batch=4, gpu_budget_mib=35420, prefix_cache=True,
+                      draft_min_p="auto", max_batch=4, gpu_budget_mib=35420, prefill_tokens=64, prefix_cache=True,
                       prefix_records=3) as model:
                 test.assertEqual(model.tp_backend, "nccl")
                 test.assertEqual(model.stats["base_slots"], 504)
@@ -373,6 +395,40 @@ def check_model(directory, device, check_chat, hybrid, elastic, runtime=False, p
                 test.assertEqual(model.stats["expert_slots"], 511)
                 verify_sampling(model)
             print("PASS NCCL TP with four-lane rejection sampling, adaptive MTP and elastic experts")
+
+
+def check_wide(directory, device, width):
+    """Check caller order, lane recycling and selective verification statistics."""
+    from ftllm.mistral5 import Nano
+
+    test = unittest.TestCase()
+    lanes = list(reversed(range(width)))
+    prompts = [[1, 1027, 3000+i, 1532] + [6536+13*i]*28 for i in range(width)]
+    with Nano(directory, device, max_context=256, prefill_tokens=256, max_batch=width,
+              mtp=2, draft_min_p="auto") as model:
+        test.assertGreaterEqual(model.decode_width, width)
+        first = [model._step(ids, True, lane=i) for i, ids in zip(lanes, prompts)]
+        for i in lanes:
+            model.release_lane(i)
+        test.assertEqual(model.prefill_batch(lanes, prompts), first)
+        ordinary = model.decode_batch(lanes)
+        for i in lanes:
+            model.release_lane(i)
+        test.assertEqual(model.prefill_batch(lanes, prompts), first)
+        test.assertEqual(model.decode_batch(lanes[::-1])[::-1], ordinary)
+        accepted = 0
+        for n in (width, width - 1, 5, 4, 2, width):
+            for _ in range(3):
+                groups = model.speculate_batch(lanes[:n])
+                test.assertEqual(len(groups), n)
+                for group in groups:
+                    test.assertTrue(1 <= len(group) <= (2 if n > 4 else 3))
+                    test.assertTrue(all(0 <= t < 262144 for t in group))
+                    accepted += len(group) - 1
+                test.assertEqual(model.accepted, accepted)
+                test.assertGreaterEqual(model.drafted, model.accepted)
+        test.assertGreater(model.drafted, 0)
+    print(f"PASS {width}-lane Prefill, decode, adaptive MTP and changing batch sizes")
 
 
 if __name__ == "__main__":
@@ -384,5 +440,8 @@ if __name__ == "__main__":
     parser.add_argument("--elastic", action="store_true", help="Also test borrowing and returning KV storage")
     parser.add_argument("--runtime", action="store_true", help="Also test batched decode, MTP and prefix reuse")
     parser.add_argument("--peer", type=int, help="Second visible CUDA device for the split checkpoint test")
+    parser.add_argument("--wide", type=int, choices=(8, 16, 32, 64), help="Also test wide SM120 decode")
     args = parser.parse_args()
     check_model(args.model, args.device, args.chat, args.hybrid, args.elastic, args.runtime, args.peer)
+    if args.wide:
+        check_wide(args.model, args.device, args.wide)

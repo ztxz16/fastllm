@@ -1,11 +1,20 @@
 #pragma once
 
-#include "kernels.cuh"
+#include "device.cuh"
 #if CUDART_VERSION >= 12080
 #include <cuda_fp4.h>
 #endif
 
 namespace fastllm::mistral5 {
+
+// W2 weights and scales share a 256-output strip and row permutation.
+__device__ inline int downOffset(int k, int row) {
+    return row / 256 * (256 * ExpertDim / 2) + k * 128 + row % 256 / 2;
+}
+
+__device__ inline int downScaleOffset(int k, int row) {
+    return row / 256 * (256 * ExpertDim / 32) + k / 32 * 256 + row % 256;
+}
 
 __device__ inline BF clampRelu2(float x) {
     float y = 16.f * tanhf(fmaxf(0.f, rounded(x)) * (1.f / 16.f));
@@ -18,6 +27,69 @@ __device__ inline float e2m1(unsigned x) {
     int v = x & 7;
     int twice = v < 4 ? v : (2 + (v & 1)) << ((v >> 1) - 1);
     return (x & 8) ? -.5f * twice : .5f * twice;
+}
+
+__device__ __forceinline__ float2 expertPair(unsigned q) {
+#if CUDART_VERSION >= 12080 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    __half2 pair = __nv_cvt_fp4x2_to_halfraw2(q, __NV_E2M1);
+    return __half22float2(pair);
+#else
+    return make_float2(e2m1(q), e2m1(q >> 4));
+#endif
+}
+
+// Expand four checkpoint E2M1 values with their original E8M0 scale.
+// The portable path looks up the magnitude and copies each sign bit.
+__device__ inline uint2 unpack4(unsigned q, unsigned scale) {
+#if CUDART_VERSION >= 13050 && defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH__ / 10 == 120
+    // Both nibbles use the same E8M0 exponent. Convert and scale in one instruction.
+    uint2 v;
+    unsigned short pair = scale * 0x101u;
+    asm("{ .reg .b8 x,y,z,t; "
+        "mov.b32 {x,y,z,t}, %2; "
+        "cvt.rn.scaled::n2::ue8m0.bf16x2.e2m1x2 %0,x,%3; "
+        "cvt.rn.scaled::n2::ue8m0.bf16x2.e2m1x2 %1,y,%3; }"
+        : "=r"(v.x), "=r"(v.y) : "r"(q), "h"(pair));
+    return v;
+#else
+    scale <<= 7;
+    unsigned lo = __byte_perm(0xc0800000u, 0xc0804000u, q);
+    unsigned hi = __byte_perm(0x3f3f3f00u, 0x40404040u, q);
+    unsigned a = __byte_perm(lo, hi, 0x5140) | ((q & 8) << 12) | ((q & 128) << 24);
+    unsigned b = __byte_perm(lo, hi, 0x7362) | ((q & 2048) << 4) | ((q & 32768) << 16);
+    auto mul = [=](unsigned x) {
+        __nv_bfloat162 pair(__ushort_as_bfloat16(x), __ushort_as_bfloat16(x >> 16));
+        __nv_bfloat162_raw v = __hmul2(pair, __bfloat162bfloat162(__ushort_as_bfloat16(scale)));
+        return unsigned(v.x) | (unsigned(v.y) << 16);
+    };
+    return make_uint2(mul(a), mul(b));
+#endif
+}
+
+// Feed both successive K steps from the four bytes of one FP4 word.
+// The scaled conversions can select each source byte directly.
+__device__ __forceinline__ uint4 unpack8(unsigned q, unsigned scale) {
+#if CUDART_VERSION >= 13050 && defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH__ / 10 == 120
+    uint4 v;
+    unsigned short pair = scale * 0x101u;
+    asm("{ .reg .b8 x,y,z,t; "
+        "mov.b32 {x,y,z,t}, %4; "
+        "cvt.rn.scaled::n2::ue8m0.bf16x2.e2m1x2 %0,x,%5; "
+        "cvt.rn.scaled::n2::ue8m0.bf16x2.e2m1x2 %1,y,%5; "
+        "cvt.rn.scaled::n2::ue8m0.bf16x2.e2m1x2 %2,z,%5; "
+        "cvt.rn.scaled::n2::ue8m0.bf16x2.e2m1x2 %3,t,%5; }"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(q), "h"(pair));
+    return v;
+#else
+    uint2 lo = unpack4(q, scale), hi = unpack4(q >> 16, scale);
+    return make_uint4(lo.x, lo.y, hi.x, hi.y);
+#endif
+}
+
+// Work with unscaled E2M1 during decode. Apply each original scale only
+// after the same eight FP32 FMAs as expertRows.
+__device__ __forceinline__ float2 bfPair(unsigned pair) {
+    return make_float2(__uint_as_float(pair << 16), __uint_as_float(pair & 0xffff0000u));
 }
 
 __device__ __forceinline__ int packedCol(int k) {
@@ -43,12 +115,14 @@ __device__ inline Vec8 unpackDown(const BF *src, int i, const short *fix) {
 
 // Pass the per-row inputs and accumulators by reference. Flattening even
 // the one-row case changes register allocation in the SM75 grouped W2 path.
-template <int Dim, int Rows, bool Swizzled = false>
+template <int Dim, int Rows, bool Swizzled = false, bool Unroll = false>
 __device__ inline void expertRows(const unsigned char *weight, const unsigned char *scale,
                                   const BF *const (&input)[Rows], int row, float (&sum)[Rows],
                                   const short *fix = nullptr) {
     int lane = threadIdx.x & 31;
-    #pragma unroll 2
+    // Short verification batches can issue more independent FP4 loads.
+    // Keep the per-lane FMA order and the warp reduction unchanged.
+    #pragma unroll (Unroll ? Dim / 256 : 2)
     for (int i = lane * 8; i < Dim; i += 256) {
         unsigned packed = *reinterpret_cast<const unsigned *>(weight + (row * Dim + i) / 2);
         float factor = __uint_as_float(unsigned(scale[(row * Dim + i) / 32]) << 23);
@@ -63,7 +137,10 @@ __device__ inline void expertRows(const unsigned char *weight, const unsigned ch
         }
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+#if CUDART_VERSION >= 12080 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+            __half2 pair = __nv_cvt_fp4x2_to_halfraw2(packed >> (8 * j), __NV_E2M1);
+            float2 v = __half22float2(pair);
+#else
             // E2M1 magnitudes map exactly to FP16 with a zero low byte.
             // One PRMT decodes four magnitudes. Reattach both sign bits,
             // including negative zero, then widen exactly before the FMA.
@@ -74,11 +151,6 @@ __device__ inline void expertRows(const unsigned char *weight, const unsigned ch
             unsigned signs = ((bits << 12) & 0x8000u) | ((bits << 24) & 0x80000000u);
             float2 v = __half22float2(__half2(__half2_raw{static_cast<unsigned short>(pair | signs),
                                                           static_cast<unsigned short>((pair | signs) >> 16)}));
-#elif CUDART_VERSION >= 12080 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-            __half2 pair = __nv_cvt_fp4x2_to_halfraw2(packed >> (8 * j), __NV_E2M1);
-            float2 v = __half22float2(pair);
-#else
-            float2 v = make_float2(e2m1(packed >> (8 * j)), e2m1(packed >> (8 * j + 4)));
 #endif
 #pragma unroll
             for (int t = 0; t < Rows; ++t) {
@@ -101,48 +173,7 @@ __device__ inline float expertDot(const unsigned char *weight, const unsigned ch
     return sum[0];
 }
 
-// Route from the original shortcut concurrently with the final mixer projection.
-// The top-10 rows directly address the packed experts; no token sort or padding.
-template <int Dim, bool Sharded = false>
-__global__ void OutputAndExperts(Work batch, Layer l) {
-    const Work w = batch.row(blockIdx.z);
-    int row = rowId();
-    if (row < Hidden) {
-        float x = dot<Dim>(l.output + row * Dim, w.mix);
-        if (!(threadIdx.x & 31)) w.update[row] = BF(x);
-    } else if constexpr (Sharded) {
-        row -= Hidden;
-        int slot = row / l.localShard.up;
-        int localRow = row - slot * l.localShard.up;
-        auto rec = l.localShard[w.routes[slot] * l.expertStride];
-        float x = expertDot<Latent>(rec.w1, rec.s1, w.latent, localRow);
-        if (!(threadIdx.x & 31)) w.expertUp[slot * ExpertDim + localRow] = clampRelu2(x);
-    } else {
-        row -= Hidden;
-        int e = w.routes[row / ExpertDim];
-        const auto &rec = l.expert(e);
-        float x = expertDot<Latent>(rec.w1, rec.s1, w.latent, row % ExpertDim);
-        if (!(threadIdx.x & 31)) w.expertUp[row] = clampRelu2(x);
-    }
-}
-
-template<int Dim>
-__global__ void SharedAndDown(Work batch, Layer l) {
-    const Work w = batch.row(blockIdx.z);
-    int row = rowId();
-    if (row < Dim) {
-        float x = dot<Hidden>(l.up + row * Hidden, w.input);
-        if (!(threadIdx.x & 31)) w.sharedUp[row] = clampRelu2(x);
-    } else {
-        row -= Dim;
-        int k = row / Latent;
-        const auto &rec = l.expert(w.routes[k]);
-        float x = expertDot<ExpertDim>(rec.w2, rec.s2, w.expertUp + k * ExpertDim, row % Latent);
-        if (!(threadIdx.x & 31)) w.expertDown[row] = BF(x);
-    }
-}
-
-template <bool Activate, bool Split = false>
+template<bool Activate, bool Split = false>
 __global__ void PrepareDown(Work batch, const BF *norm) {
     const Work w = batch.row(blockIdx.z);
     if (blockIdx.x || !norm) {
@@ -170,20 +201,6 @@ __global__ void PrepareDown(Work batch, const BF *norm) {
     for (int j = 0; j < 3; ++j) {
         int i = threadIdx.x + 256 * j;
         w.latent[i] = BF(value[j] * inv * float(norm[i]));
-    }
-}
-
-template<int Dim>
-__global__ void FinishFFN(Work batch, Layer l) {
-    const Work w = batch.row(blockIdx.z);
-    int r = rowId();
-    if (r < Hidden) {
-        float x = dot<Dim>(l.down + r * Dim, w.sharedUp);
-        if (!(threadIdx.x & 31)) w.update[r] = BF(x);
-    } else {
-        r -= Hidden;
-        float x = dot<Latent>(l.raise + r * Latent, w.latent);
-        if (!(threadIdx.x & 31)) w.extra[r] = BF(x);
     }
 }
 

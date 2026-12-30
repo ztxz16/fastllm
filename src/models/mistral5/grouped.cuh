@@ -1,117 +1,39 @@
 #pragma once
-#include "experts.cuh"
+#include "jobs.cuh"
 
 namespace fastllm::mistral5 {
 
-// W1 and W2 share the same route tiles. Tails have no padding reads.
-constexpr int TensorGroup = 32, TuringColumns = 64;
-struct Job {
-    // Offset into the route permutation, valid on both TP ranks.
-    int expert, count, first;
-};
-
-// The first row of each expert can start a job. Every additional job
-// requires another full group of rows for that expert.
-constexpr int maxJobs(int rows) {
-    return rows <= Experts ? rows : Experts + (rows - Experts) / TensorGroup;
-}
-
-__device__ inline void appendJobs(Job *jobs, int *total, int expert, int first, int count) {
-    int j = atomicAdd(total, (count + TensorGroup - 1) / TensorGroup);
-    for (int i = 0; i < count; i += TensorGroup)
-        jobs[j++] = {expert, min(TensorGroup, count - i), first + i};
-}
-
-// Keep each expert's tokens contiguous in both projections. Consume hits
-// before admitting misses, so an early tile cannot evict a later tile's hits.
-// All writes still use the original token and rank, including split batches.
-__global__ void SortRoutes(Work w, int n, const int *keyToSlot) {
-    __shared__ int offsets[Experts], hits, misses, total;
-    int e = threadIdx.x;
-    offsets[e] = 0;
-    if (!e) hits = misses = total = 0;
-    __syncthreads();
-    for (int i = e; i < n; i += Experts) atomicAdd(offsets + w.routes[i], 1);
-    __syncthreads();
-    bool hit = !keyToSlot || keyToSlot[e] >= 0;
-    int count = offsets[e];
-    int at = count ? atomicAdd(hit ? &hits : &misses, count) : 0;
-    __syncthreads();
-    offsets[e] = at + (hit ? 0 : hits);
-    if (!keyToSlot && count) appendJobs(w.jobs, &total, e, offsets[e], count);
-    __syncthreads();
-    if (!keyToSlot && !e) *w.numJobs = total;
-    for (int i = e; i < n; i += Experts) {
-        int id = w.routes[i];
-        int j = atomicAdd(offsets + id, 1);
-        w.order[j] = i;
-        if (keyToSlot) w.sorted[j] = id;
-    }
-}
-
-// Each tile is contiguous after SortRoutes. Cache replacement is one to
-// one within each protected tile, so adjacent equal IDs stay together.
-__global__ void GroupRoutes(const int *routes, int n, Job *jobs, int *numJobs, int first) {
-    __shared__ int total;
-    if (!threadIdx.x) total = 0;
-    __syncthreads();
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        if (i && routes[i - 1] == routes[i]) continue;
-        int end = i + 1;
-        while (end < n && routes[end] == routes[i]) ++end;
-        appendJobs(jobs, &total, routes[i], first + i, end - i);
-    }
-    __syncthreads();
-    if (!threadIdx.x) *numJobs = total;
-}
-
-// Expand four checkpoint E2M1 values with their original E8M0 scale.
-// The portable path looks up the magnitude and copies each sign bit.
-__device__ inline uint2 unpack4(unsigned q, unsigned scale) {
-#if CUDART_VERSION >= 13050 && defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH__ / 10 == 120
-    // Both nibbles use the same E8M0 exponent. Convert and scale in one instruction.
-    uint2 v;
-    unsigned short pair = scale * 0x101u;
-    asm("{ .reg .b8 x,y,z,t; "
-        "mov.b32 {x,y,z,t}, %2; "
-        "cvt.rn.scaled::n2::ue8m0.bf16x2.e2m1x2 %0,x,%3; "
-        "cvt.rn.scaled::n2::ue8m0.bf16x2.e2m1x2 %1,y,%3; }"
-        : "=r"(v.x), "=r"(v.y) : "r"(q), "h"(pair));
-    return v;
+// Four warps per block. The wide prefill kernels and column-packed W2
+// compute four 16-column fragments per warp. Other paths use two.
+constexpr int PairColumns = 256;
+#if FASTLLM_NANO_SM7X == 70
+constexpr int TensorColumns = 4;
+#elif FASTLLM_NANO_SM7X == 75
+constexpr int TensorColumns = 64;
 #else
-    scale <<= 7;
-    unsigned lo = __byte_perm(0xc0800000u, 0xc0804000u, q);
-    unsigned hi = __byte_perm(0x3f3f3f00u, 0x40404040u, q);
-    unsigned a = __byte_perm(lo, hi, 0x5140) | ((q & 8) << 12) | ((q & 128) << 24);
-    unsigned b = __byte_perm(lo, hi, 0x7362) | ((q & 2048) << 4) | ((q & 32768) << 16);
-    auto mul = [=](unsigned x) {
-        __nv_bfloat162 pair(__ushort_as_bfloat16(x), __ushort_as_bfloat16(x >> 16));
-        __nv_bfloat162_raw v = __hmul2(pair, __bfloat162bfloat162(__ushort_as_bfloat16(scale)));
-        return unsigned(v.x) | (unsigned(v.y) << 16);
-    };
-    return make_uint2(mul(a), mul(b));
+constexpr int TensorColumns = 4 * 16 * 2;
 #endif
+static_assert(ExpertDim % TensorColumns == 0 && Latent % TensorColumns == 0);
+
+// Within each 128-channel group, place the four lanes' first 16
+// values together, then their second 16. W1 scatters directly into
+// this order. W2 reads the same logical K sequence with closer loads.
+__host__ __device__ constexpr int interleavedColumn(int k) {
+    static_assert(ExpertDim % 128 == 0);
+    return (k & ~127) + (k & 16) * 4 + (k & 96) / 2 + (k & 15);
 }
 
-// A warp reuses 32 tokens across two 16-column fragments. Each lane
-// reads a complete 32-value E8M0 group once, in checkpoint order.
-constexpr int Fragments = 2, TensorColumns = 4 * 16 * Fragments;
-static_assert((ExpertDim / 2) % TensorColumns == 0 && (Latent / 2) % TensorColumns == 0);
-
-template<bool Up, int TileRows, class Record>
-__device__ __forceinline__ void tensorTile(Work w, const Record &rec, const Job &job, int offset) {
+template<bool Up, int TileRows, bool Pairs = false, int Fragments = Pairs ? 4 : 2, bool Interleave = false>
+__device__ __forceinline__ void tensorTile(Work w, const Expert &rec, const Job &job) {
     const int *order = w.order + job.first;
     const auto *weights = Up ? rec.w1 : rec.w2;
     const auto *scales = Up ? rec.s1 : rec.s2;
     constexpr int D = Up ? Latent : ExpertDim, Blocks = TileRows / 8;
     int lane = threadIdx.x % 32, r = lane / 4, sub = lane % 4;
-    int first = rowId() * 16 * Fragments + r;
-    int slots[2 * Blocks];
-    #pragma unroll
-    for (int i = 0; i < 2 * Blocks; ++i) {
-        int t = 8 * (i / 2) + 2 * sub + i % 2;
-        slots[i] = order[t < job.count ? t : 0];
-    }
+    // On wide W1, assign four consecutive output channels to each lane
+    // across two M fragments. The K traversal and checkpoint stay unchanged.
+    constexpr bool WideUp = Up && Fragments == 4;
+    int first = rowId() * 16 * Fragments + (WideUp ? 4 * r : r);
     const BF *input[Blocks];
     float acc[Fragments][Blocks][4] = {};
     #pragma unroll
@@ -120,32 +42,71 @@ __device__ __forceinline__ void tensorTile(Work w, const Record &rec, const Job 
         int slot = order[i < job.count ? i : 0];
         input[t] = Up ? w.latent + (slot / Selected) * D : w.expertUp + slot * D;
     }
+#if __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 1000
+    #pragma unroll 2
+#else
     #pragma unroll 1
+#endif
     for (int base = sub * 32; base < D; base += 128) {
         uint4 weightsLo[Fragments], weightsHi[Fragments];
-        unsigned scalesLo[Fragments], scalesHi[Fragments];
-        #pragma unroll
-        for (int col = 0; col < Fragments; ++col) {
-            int row = first + col * 16;
-            weightsLo[col] = *reinterpret_cast<const uint4 *>(weights + (row * D + base) / 2);
-            weightsHi[col] = *reinterpret_cast<const uint4 *>(weights + ((row + 8) * D + base) / 2);
-            scalesLo[col] = unsigned(scales[(row * D + base) / 32]);
-            scalesHi[col] = unsigned(scales[((row + 8) * D + base) / 32]);
+        unsigned scalesLo[Fragments], scalesHi[Fragments], data[32];
+        uint2 pairScale;
+        if constexpr (Pairs) {
+            static_assert(!Up && Fragments == 4 && PairColumns == 4 * 16 * Fragments);
+            int row = (first & ~63) + r * 8;
+            pairScale = *reinterpret_cast<const uint2 *>(scales + downScaleOffset(base, row));
+            #pragma unroll
+            for (int j = 0; j < 32; ++j)
+                data[j] = *reinterpret_cast<const unsigned *>(weights + downOffset(base + j, row));
+        } else {
+            #pragma unroll
+            for (int col = 0; col < Fragments; ++col) {
+                int row = first + (WideUp ? (col / 2) * 32 + (col % 2) * 2 : col * 16);
+                int next = row + (WideUp ? 1 : 8);
+                weightsLo[col] = *reinterpret_cast<const uint4 *>(weights + (row * D + base) / 2);
+                weightsHi[col] = *reinterpret_cast<const uint4 *>(weights + (next * D + base) / 2);
+                scalesLo[col] = unsigned(scales[(row * D + base) / 32]);
+                scalesHi[col] = unsigned(scales[(next * D + base) / 32]);
+            }
         }
         #pragma unroll
         for (int part = 0; part < 4; ++part) {
             int k = base + part * 8;
+            if constexpr (!Up && Interleave) k = interleavedColumn(k);
             uint4 x[Blocks];
             #pragma unroll
             for (int t = 0; t < Blocks; ++t) x[t] = *reinterpret_cast<const uint4 *>(input[t] + k);
             #pragma unroll
             for (int col = 0; col < Fragments; ++col) {
-                unsigned lo = reinterpret_cast<const unsigned *>(&weightsLo[col])[part];
-                unsigned hi = reinterpret_cast<const unsigned *>(&weightsHi[col])[part];
+                uint4 expandedLo, expandedHi;
+                if constexpr (WideUp) {
+                    expandedLo = unpack8(reinterpret_cast<const unsigned *>(&weightsLo[col])[part], scalesLo[col]);
+                    expandedHi = unpack8(reinterpret_cast<const unsigned *>(&weightsHi[col])[part], scalesHi[col]);
+                }
                 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
-                    uint2 a = unpack4(lo >> (j * 16), scalesLo[col]);
-                    uint2 b = unpack4(hi >> (j * 16), scalesHi[col]);
+                    uint2 a, b;
+                    if constexpr (Pairs) {
+                        // Four columns each contribute one nibble per output.
+                        // Transpose their low and high halves in parallel.
+                        int i = part * 8 + j * 4;
+                        constexpr unsigned mask = 0x0f0f0f0f;
+                        unsigned x0 = data[i], x1 = data[i + 1], y0 = data[i + 2], y1 = data[i + 3];
+                        unsigned u = col % 2 ? ((x0 >> 4) & mask) | (x1 & ~mask) : (x0 & mask) | ((x1 & mask) << 4);
+                        unsigned v = col % 2 ? ((y0 >> 4) & mask) | (y1 & ~mask) : (y0 & mask) | ((y1 & mask) << 4);
+                        unsigned q = __byte_perm(u, v, col < 2 ? 0x5140 : 0x7362);
+                        unsigned e = (col < 2 ? pairScale.x : pairScale.y) >> (8 * (col % 2));
+                        a = unpack4(q, e & 255);
+                        b = unpack4(q >> 16, (e >> 16) & 255);
+                    } else if constexpr (WideUp) {
+                        a = j ? make_uint2(expandedLo.z, expandedLo.w) : make_uint2(expandedLo.x, expandedLo.y);
+                        b = j ? make_uint2(expandedHi.z, expandedHi.w) : make_uint2(expandedHi.x, expandedHi.y);
+                    } else {
+                        unsigned lo = reinterpret_cast<const unsigned *>(&weightsLo[col])[part];
+                        unsigned hi = reinterpret_cast<const unsigned *>(&weightsHi[col])[part];
+                        a = unpack4(lo >> (j * 16), scalesLo[col]);
+                        b = unpack4(hi >> (j * 16), scalesHi[col]);
+                    }
                     #pragma unroll
                     for (int t = 0; t < Blocks; ++t)
                         mma16x8(acc[col][t], a, b, j ? x[t].z : x[t].x, j ? x[t].w : x[t].y);
@@ -153,29 +114,49 @@ __device__ __forceinline__ void tensorTile(Work w, const Record &rec, const Job 
             }
         }
     }
+    // The output permutation is independent of the input gather. Load
+    // it here so its indices do not stay live across the MMA loop.
+    int slots[2 * Blocks];
     #pragma unroll
-    for (int c = 0; c < Fragments; ++c) {
+    for (int i = 0; i < 2 * Blocks; ++i) {
+        int t = 8 * (i / 2) + 2 * sub + i % 2;
+        slots[i] = order[t < job.count ? t : 0];
+    }
+    if constexpr (WideUp) {
         #pragma unroll
-        for (int i = 0; i < 4 * Blocks; ++i) {
-            int t = (i / 4) * 8 + 2 * sub + i % 2;
-            if (t >= job.count) continue;
-            int dst = slots[2 * (i / 4) + i % 2];
-            int col = offset + first + 16 * c + ((i / 2) % 2) * 8;
-            float val = acc[c][i / 4][i % 4];
-            if (Up) w.expertUp[dst * ExpertDim + col] = clampRelu2(val);
-            else w.expertDown[dst * Latent + col] = BF(val);
+        for (int c = 0; c < Fragments; c += 2) {
+            int col = first + 16 * c;
+            if constexpr (Interleave) col = interleavedColumn(col);
+            #pragma unroll
+            for (int t = 0; t < 2 * Blocks; ++t) {
+                if (8 * (t / 2) + 2 * sub + t % 2 >= job.count) continue;
+                alignas(8) BF out[4];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    out[i] = clampRelu2(acc[c + i / 2][t / 2][t % 2 + 2 * (i % 2)]);
+                *reinterpret_cast<uint2 *>(w.expertUp + slots[t] * ExpertDim + col) =
+                    *reinterpret_cast<const uint2 *>(out);
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int c = 0; c < Fragments; ++c) {
+            #pragma unroll
+            for (int i = 0; i < 4 * Blocks; ++i) {
+                int t = (i / 4) * 8 + 2 * sub + i % 2;
+                if (t >= job.count) continue;
+                int dst = slots[2 * (i / 4) + i % 2];
+                int col = first + 16 * c + ((i / 2) % 2) * 8;
+                float val = acc[c][i / 4][i % 4];
+                if (Up) w.expertUp[dst * ExpertDim + col] = clampRelu2(val);
+                else w.expertDown[dst * Latent + col] = BF(val);
+            }
         }
     }
 }
 
-// For W2, keep a lossless representation in the routed activation buffer.
-// The common path stores exact shifted halves. Keep both the original BF16
-// and column for every value that cannot round-trip through this conversion.
-// Overflow rows remain in the original format for direct BF16 dot products.
-constexpr int FixStride = 512;
-constexpr int MaxFix = FixStride / 2 - 1;
-static_assert(Selected * FixStride <= DenseDim);
-__global__ void IndexTiny(Work w) {
+#if FASTLLM_NANO_SM7X == 75
+__global__ void IndexTiny(Work w, bool keepInexact = false) {
     int id = blockIdx.x;
     if (id >= *w.numJobs) return;
     const auto &job = w.jobs[id];
@@ -193,6 +174,16 @@ __global__ void IndexTiny(Work w) {
                 float x = float(a.a[j]) * 128.f;
                 if (x != float(__float2half_rn(x))) mask |= 1u << j;
             }
+            if (keepInexact) {
+                // Single-GPU W2 uses the same FP32 dot as the unpacked
+                // path if any element of this activation would change.
+                if (__any_sync(0xffffffff, mask != 0)) {
+                    count = MaxFix + 1;
+                    break;
+                }
+                continue;
+            }
+            if (!__any_sync(0xffffffff, mask != 0)) continue;
             int num = __popc(mask);
             int prefix = num;
 #pragma unroll
@@ -241,9 +232,6 @@ __global__ void IndexTiny(Work w) {
     }
 }
 
-constexpr int LatentStride = Latent + 8;
-static_assert(LatentStride <= Selected * FixStride);
-
 // Prepare one copy per input token for all its routed experts. The four
 // consecutive half pairs of each lane map directly to four m16n8k8 ops.
 // The BF16 latent is still intact for any row outside the exact range.
@@ -271,7 +259,7 @@ __global__ void PackLatent(Work w) {
 }
 
 #if __CUDA_ARCH__ == 750
-// Turing m16n8k8: one warp computes 16 output channels and up to 32 routes.
+// Turing m16n8k8: one warp computes 16 output channels for a route tile.
 __device__ __forceinline__ unsigned e2half(unsigned q, int e) {
     unsigned mag = __byte_perm(0x3e3c3800u, 0x46444240u, q & 0x77u);
     unsigned xy = __byte_perm(0u, mag, 0x5040) | ((q & 8) << 12) | ((q & 128) << 24);
@@ -287,14 +275,13 @@ __device__ __forceinline__ void tc75(float *c, uint2 a, unsigned b) {
                  : "r"(a.x), "r"(a.y), "r"(b));
 }
 
-template <bool Up, int Blocks, bool Packed, class Record>
-__device__ __forceinline__ void expertMma(Work w, const Record &rec, const Job &job, int off, int width) {
+template <bool Up, int Blocks, bool Packed>
+__device__ __forceinline__ void expertMma(Work w, const Expert &rec, const Job &job) {
     constexpr int D = Up ? Latent : ExpertDim;
     constexpr float XScale = Up ? 256.f : 128.f;
     int lane = threadIdx.x & 31, r = lane / 4, sub = lane % 4;
     int first = rowId() * 16;
-    if (first >= width) return;
-    int lower = first + r, upper = min(width - 1, lower + 8);
+    int lower = first + r, upper = lower + 8;
     const auto *q = Up ? rec.w1 : rec.w2;
     const auto *s = Up ? rec.s1 : rec.s2;
     int e0 = Up ? int(s[lower * (D / 32)]) : 112;
@@ -321,7 +308,9 @@ __device__ __forceinline__ void expertMma(Work w, const Record &rec, const Job &
                 packed[t] = reinterpret_cast<const uint4 *>(input[t]);
         }
     }
-#pragma unroll 1
+    // Pipeline two groups so loads can issue while the previous MMA
+    // group is consumed. Preserve the exact accumulation order.
+#pragma unroll 2
     for (int k = 0; k < D; k += 32) {
         int a = int(s[(lower * D + k) / 32]) - e0, b = int(s[(upper * D + k) / 32]) - e1;
         badA |= (a < -14 || b < -14 || a > 13 || b > 13);
@@ -361,7 +350,7 @@ __device__ __forceinline__ void expertMma(Work w, const Record &rec, const Job &
                         fp.y *= XScale;
                         __half2 h = __floats2half2_rn(fp.x, fp.y);
                         float2 bval = __half22float2(h);
-                        if (Up || !w.corrections) badB[t] |= (bval.x != fp.x || bval.y != fp.y);
+                        badB[t] |= (bval.x != fp.x || bval.y != fp.y);
                         __half2_raw xy = h;
                         tc75(c[t], j ? g : f, unsigned(xy.x) | unsigned(xy.y) << 16);
                     }
@@ -372,8 +361,9 @@ __device__ __forceinline__ void expertMma(Work w, const Record &rec, const Job &
     bool anyA = __any_sync(0xffffffff, badA);
 #pragma unroll
     for (int t = 0; t < Blocks; ++t) {
-        if (!Up && w.corrections && t * 8 + r < job.count)
-            badB[t] = reinterpret_cast<const short *>(w.corrections)[order[t * 8 + r] * FixStride] < 0;
+        if (t * 8 >= job.count) continue;
+        if (Packed && !Up && t * 8 + r < job.count)
+            badB[t] = w.corrections[order[t * 8 + r] * FixStride] < 0;
         unsigned bad = __ballot_sync(0xffffffff, badB[t]);
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -381,11 +371,10 @@ __device__ __forceinline__ void expertMma(Work w, const Record &rec, const Job &
             if (anyA || (bad & (15u << (within * 4)))) continue;
             if (idx >= job.count) continue;
             int row = first + r + (j / 2) * 8;
-            if (row >= width) continue;
             int dst = order[idx];
             float val = c[t][j] * __uint_as_float(unsigned(j >= 2 ? e1 : e0) << 23) / XScale;
-            if (!Up && w.corrections) {
-                auto fix = reinterpret_cast<const short *>(w.corrections) + dst * FixStride;
+            if constexpr (Packed && !Up) {
+                const auto *fix = w.corrections + dst * FixStride;
                 // clampRelu2 is in [0,256]. An inexact BF16 -> half conversion
                 // after the x128 shift has at most 2^-32 unscaled error. The
                 // representable W2 scale range caps |weight| at 6*2^-2.
@@ -404,16 +393,46 @@ __device__ __forceinline__ void expertMma(Work w, const Record &rec, const Job &
                     }
             }
             if (Up)
-                w.expertUp[dst * ExpertDim + off + row] = clampRelu2(val);
+                w.expertUp[dst * ExpertDim + row] = clampRelu2(val);
             else
-                w.expertDown[dst * Latent + off + row] = BF(val);
+                w.expertDown[dst * Latent + row] = BF(val);
+        }
+        if constexpr (Packed && !Up) {
+            // One bit per inexact BF16 row. Share each weight read among
+            // up to four such rows without changing their reduction order.
+            if (!anyA) {
+                int valid = min(8, job.count - t * 8);
+                unsigned mask = bad & 0x11111111u & (0xffffffffu >> (4 * (8 - valid)));
+                while (mask) {
+                    constexpr int Rows = 4;
+                    int count = min(Rows, __popc(mask)), dst[Rows];
+                    const BF *in[Rows];
+#pragma unroll
+                    for (int j = 0; j < Rows; ++j) {
+                        int idx = max(0, __ffs(mask) - 1) / 4;
+                        dst[j] = order[t * 8 + idx];
+                        in[j] = w.expertUp + dst[j] * D;
+                        mask &= mask - 1;
+                    }
+                    for (int row = first; row < first + 16; ++row) {
+                        float sum[Rows] = {};
+                        expertRows<D, Rows>(q, s, in, row, sum);
+                        if (!lane) {
+#pragma unroll
+                            for (int j = 0; j < Rows; ++j)
+                                if (j < count) w.expertDown[dst[j] * Latent + row] = BF(sum[j]);
+                        }
+                    }
+                }
+                continue;
+            }
         }
         if (anyA || bad) {
             for (int k = 0; k < 8 && t * 8 + k < job.count; ++k) {
                 if (!anyA && !(bad & (15u << (4 * k)))) continue;
                 int dst = order[t * 8 + k];
                 auto src = Up ? w.latent + (dst / Selected) * D : w.expertUp + dst * D;
-                for (int row = first; row < min(width, first + 16); row++) {
+                for (int row = first; row < first + 16; row++) {
                     float v;
                     if constexpr (Packed && !Up) {
                         const BF *arr[] = {src};
@@ -429,47 +448,87 @@ __device__ __forceinline__ void expertMma(Work w, const Record &rec, const Job &
                         v = expertDot<D>(q, s, src, row);
                     if (!lane) {
                         if (Up)
-                            w.expertUp[dst * ExpertDim + off + row] = clampRelu2(v);
+                            w.expertUp[dst * ExpertDim + row] = clampRelu2(v);
                         else
-                            w.expertDown[dst * Latent + off + row] = BF(v);
+                            w.expertDown[dst * Latent + row] = BF(v);
                     }
                 }
             }
         }
     }
 }
-#endif
 
-template <bool Up, class Record>
-__device__ __forceinline__ void groupedTile(Work w, const Record &rec, const Job &job, int first = 0,
-                                            int width = Up ? ExpertDim : Latent) {
-#if __CUDA_ARCH__ >= 800
-    if (job.count <= 16)
-        tensorTile<Up, 16>(w, rec, job, first);
-    else
-        tensorTile<Up, TensorGroup>(w, rec, job, first);
-#elif __CUDA_ARCH__ == 750
-    // Keep the packed fast path separate so that all tile widths
-    // return directly after the corresponding MMA kernel.
-    if (w.corrections) {
-        if (job.count <= 8) return expertMma<Up, 1, true>(w, rec, job, first, width);
-        if (job.count <= 16) return expertMma<Up, 2, true>(w, rec, job, first, width);
-        return expertMma<Up, 4, true>(w, rec, job, first, width);
-    }
+template<bool Up, bool Packed>
+__device__ __forceinline__ void expertTile75(Work w, const Expert &rec, const Job &job) {
     if (job.count <= 8)
-        expertMma<Up, 1, false>(w, rec, job, first, width);
+        expertMma<Up, 1, Packed>(w, rec, job);
     else if (job.count <= 16)
-        expertMma<Up, 2, false>(w, rec, job, first, width);
+        expertMma<Up, 2, Packed>(w, rec, job);
+    else if (job.count <= 32)
+        expertMma<Up, 4, Packed>(w, rec, job);
     else
-        expertMma<Up, 4, false>(w, rec, job, first, width);
-#endif
+        expertMma<Up, TensorGroup / 8, Packed>(w, rec, job);
 }
+#endif
+#endif
 
-template<bool Up>
-__global__ void TensorExpert(Work w, Layer l) {
+// On resident SM12 batches, reuse each W1 activation gather for twice
+// as many columns. Budget registers for three blocks per SM on both
+// projections. Each output retains its original FP32 accumulation order.
+template<bool Up, bool Interleave = false>
+__global__ __launch_bounds__(128, 3) void WideExpert(Work w, Layer l) {
+#if __CUDA_ARCH__ >= 800
     if (blockIdx.y >= *w.numJobs) return;
     const auto &job = w.jobs[blockIdx.y];
-    groupedTile<Up>(w, l.expert(job.expert), job);
+    const auto &rec = l.expert(job.expert);
+    if (Up && job.count == TensorGroup) {
+        // Constant bounds remove the tail checks on full W1 tiles.
+        tensorTile<Up, TensorGroup, !Up, 4, Interleave>(w, rec, {job.expert, TensorGroup, job.first});
+    } else if (job.count <= 16) tensorTile<Up, 16, !Up, 4, Interleave>(w, rec, job);
+    else tensorTile<Up, TensorGroup, !Up, 4, Interleave>(w, rec, job);
+#endif
 }
+
+template<bool Up, bool Pairs = false>
+__global__ void TensorExpert(Work w, Layer l, const Expert *stage = nullptr) {
+    if (blockIdx.y >= *w.numJobs) return;
+    const auto &job = w.jobs[blockIdx.y];
+    // A TP rank addresses borrowed KV slots after its entire permanent
+    // pool. Only the single-device staging path tags temporary IDs.
+    const auto &rec = stage && job.expert >= Experts ? stage[job.expert - Experts] : l.expert(job.expert);
+#if FASTLLM_NANO_SM7X == 70 && __CUDA_ARCH__ == 700
+    // Volta has neither BF16 MMA nor Turing's m16n8k8. Reuse a weight
+    // group across four routed tokens with the decode FP32 reduction.
+    int row = rowId();
+    constexpr int D = Up ? Latent : ExpertDim, Rows = 4;
+    for (int i = 0; i < job.count; i += Rows) {
+        int ids[Rows];
+        const BF *x[Rows];
+        float sums[Rows] = {};
+#pragma unroll
+        for (int j = 0; j < Rows; ++j) {
+            ids[j] = w.order[job.first + min(i + j, job.count - 1)];
+            x[j] = Up ? w.latent + ids[j] / Selected * D : w.expertUp + ids[j] * D;
+        }
+        expertRows<D, Rows>(Up ? rec.w1 : rec.w2, Up ? rec.s1 : rec.s2, x, row, sums);
+        if (!(threadIdx.x & 31)) {
+#pragma unroll
+            for (int j = 0; j < Rows; ++j) if (i + j < job.count) {
+                if (Up) w.expertUp[ids[j] * ExpertDim + row] = clampRelu2(sums[j]);
+                else w.expertDown[ids[j] * Latent + row] = BF(sums[j]);
+            }
+        }
+    }
+#elif __CUDA_ARCH__ >= 800
+    if (job.count <= 16)
+        tensorTile<Up, 16, Pairs>(w, rec, job);
+    else
+        tensorTile<Up, TensorGroup, Pairs>(w, rec, job);
+#elif FASTLLM_NANO_SM7X == 75 && __CUDA_ARCH__ == 750
+    if (w.corrections) expertTile75<Up, true>(w, rec, job);
+    else expertTile75<Up, false>(w, rec, job);
+#endif
+}
+
 
 } // namespace fastllm::mistral5

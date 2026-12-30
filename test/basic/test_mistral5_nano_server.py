@@ -1,5 +1,7 @@
 """End-to-end smoke test for a local ftllm server running Nano with --max_batch 4."""
 import argparse
+import asyncio
+import threading
 import base64
 import concurrent.futures
 import io
@@ -9,7 +11,106 @@ import urllib.error
 import urllib.request
 
 
-def check_server(url, model, images):
+class QueueTest(unittest.IsolatedAsyncioTestCase):
+    class Engine:
+        max_batch = decode_width = 16
+        elastic = False
+
+        def __init__(self):
+            self.groups = []
+
+        def prefill_batch(self, lanes, prompts, params, *, return_reused):
+            self.groups.append(tuple(lanes))
+            assert return_reused
+            return [(p[-1], lane * 64) for lane, p in zip(lanes, prompts)]
+
+        def _advance(self, lanes, remaining, sampling):
+            self.groups.append(tuple(lanes))
+            return [[lane, remaining] for lane in lanes]
+
+    async def test_prompt_groups_and_wide_decode(self):
+        from ftllm.mistral5_scheduler import DecodeQueue
+        engine = self.Engine()
+        prefill = DecodeQueue(engine, {engine: 16}, prefill=True)
+        decode = DecodeQueue(engine, {engine: 16})
+        lanes = list(reversed(range(16)))
+        values = await asyncio.gather(*(prefill.next(i, [1, i + 10], (0., 1, 1.)) for i in lanes))
+        self.assertEqual(values, [(i + 10, i * 64) for i in lanes])
+        self.assertEqual(engine.groups, [tuple(lanes[i:i+4]) for i in range(0, 16, 4)])
+        values = await asyncio.gather(*(decode.next(i, i + 5, (0., 1, 1.)) for i in lanes))
+        self.assertEqual(values, [[i, 5] for i in lanes])
+        self.assertEqual(engine.groups[-1], tuple(lanes))
+
+    async def test_cancelled_waiter_preserves_sibling(self):
+        from ftllm.mistral5_scheduler import DecodeQueue
+        engine = self.Engine()
+        queue = DecodeQueue(engine, {engine: 2}, prefill=True)
+        first, second = (asyncio.create_task(queue.next(i, [1, 10 + i], (0., 1, 1.))) for i in range(2))
+        await asyncio.sleep(0)
+        first.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await first
+        self.assertEqual(await second, (11, 64))
+        self.assertEqual(await queue.next(0, [1, 12], (0., 1, 1.)), (12, 0))
+
+    async def test_failed_lane_stays_unavailable(self):
+        from ftllm.mistral5_scheduler import NanoScheduler
+        from types import SimpleNamespace
+        engine = self.Engine()
+        engine.max_batch = 2
+        service = NanoScheduler()
+        service.model = SimpleNamespace(engines=[engine], options={})
+        service.init_fast_llm_model()
+        loop = asyncio.get_running_loop()
+        reports = []
+        previous = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _, context: reports.append(context["message"]))
+        self.addCleanup(loop.set_exception_handler, previous)
+        lanes = [await service.acquire([1], None) for _ in range(2)]
+        waiting = asyncio.create_task(service.acquire([1], None))
+        await asyncio.sleep(0)
+        for _, lane, _ in lanes:
+            failed = loop.create_future()
+            failed.set_exception(RuntimeError("release failed"))
+            service._recycle(engine, lane, failed)
+            self.assertNotIn((engine, lane), service.free)
+        with self.assertRaisesRegex(RuntimeError, "release failed"):
+            await asyncio.wait_for(waiting, timeout=2)
+        self.assertEqual(len(reports), 2)
+
+    async def test_release_precedes_lane_reuse(self):
+        from ftllm.mistral5_scheduler import NanoScheduler
+        from types import SimpleNamespace
+        engine = self.Engine()
+        service = NanoScheduler()
+        service.model = SimpleNamespace(engines=[engine], options={})
+        service.init_fast_llm_model()
+        _, lane, _ = await service.acquire([1], None)
+        release = threading.Event()
+        done = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def retire(i):
+            release.wait(5)
+            loop.call_soon_threadsafe(done.set)
+
+        engine.release_lane = retire
+        try:
+            service.release(engine, lane)
+            await asyncio.sleep(0)
+            self.assertNotIn((engine, lane), service.free)
+        finally:
+            release.set()
+        await asyncio.wait_for(done.wait(), timeout=5)
+        for _ in range(100):
+            if (engine, lane) in service.free:
+                break
+            await asyncio.sleep(.001)
+        self.assertIn((engine, lane), service.free)
+        self.assertEqual(service.active[engine], 0)
+
+
+def check_server(url, model, images, concurrency=4):
     test = unittest.TestCase()
     url = url.rstrip("/") + "/"
     with urllib.request.urlopen(url + "models", timeout=30) as response:
@@ -39,9 +140,30 @@ def check_server(url, model, images):
         reply = ask(messages=[dict(role="user", content=text)], max_tokens=256)
         test.assertEqual(reply["choices"][0]["message"]["content"].strip(), str(i + 19))
 
-    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+    def cancel_stream(i):
+        text = f"Explain the number {i} and nearby prime numbers in detail."
+        data = json.dumps(dict(model=model, messages=[dict(role="user", content=text)],
+                               stream=True, max_tokens=128)).encode()
+        request = urllib.request.Request(url + "chat/completions", data, {"Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=120) as response:
+            for line in response:
+                if line.startswith(b"data:") and b"[DONE]" not in line:
+                    msg = json.loads(line[5:])
+                    test.assertNotIn("error", msg)
+                    if msg["choices"] and any(k in msg["choices"][0]["delta"]
+                                              for k in ("content", "reasoning_content")):
+                        return
+        test.fail("stream ended without a generated delta")
+
+    if not 1 <= concurrency <= 64:
+        raise ValueError("concurrency must be between 1 and 64")
+    with concurrent.futures.ThreadPoolExecutor(concurrency) as pool:
         list(pool.map(question, [23, 21, 22, 25]))
-    print("PASS models and concurrent chat")
+        # Disconnect during decode, then submit a new wave before delayed
+        # lane reclamation completes. The next requests must not reuse stale KV.
+        list(pool.map(cancel_stream, range(concurrency)))
+        list(pool.map(question, (20 + i % 10 for i in range(concurrency))))
+    print("PASS models, concurrent chat and stream cancellation", concurrency)
 
     def sampled(i):
         temperature, top_k, top_p, limit = [(0, 0, 1, 19), (.85, 1, .8, 17),
@@ -128,5 +250,6 @@ if __name__ == "__main__":
     parser.add_argument("--url", default="http://127.0.0.1:8000/v1")
     parser.add_argument("--model", default="nano")
     parser.add_argument("--images", action="store_true")
+    parser.add_argument("--concurrency", type=int, default=4)
     args = parser.parse_args()
-    check_server(args.url, args.model, args.images)
+    check_server(args.url, args.model, args.images, args.concurrency)

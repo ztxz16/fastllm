@@ -20,6 +20,19 @@ class _Sampling(ct.Structure):
     _fields_ = [("temperature", ct.c_float), ("top_k", ct.c_int), ("top_p", ct.c_float)]
 
 
+class _Prompt(ct.Structure):
+    _fields_ = [("ids", ct.POINTER(ct.c_int)), ("count", ct.c_int), ("sampling", _Sampling),
+                ("lane", ct.c_int), ("token", ct.c_int), ("reused", ct.c_int)]
+
+
+def validate_penalties(*, repeat_penalty=None, repetition_penalty=None,
+                       frequency_penalty=None, presence_penalty=None):
+    # Compare before narrowing sampling parameters to the native float ABI.
+    if (repeat_penalty not in (None, 1) or repetition_penalty not in (None, 1) or
+            frequency_penalty not in (None, 0) or presence_penalty not in (None, 0)):
+        raise ValueError("Nano requires repetition_penalty=1 and frequency_penalty=presence_penalty=0")
+
+
 def sampling_params(temperature, top_k, top_p):
     top_k = operator.index(top_k)
     if not 0 <= temperature <= 100 or not 0 <= top_k <= VOCAB_SIZE or not 0 < top_p <= 1:
@@ -32,14 +45,14 @@ def _sampling(configs):
     return (_Sampling * len(rows))(*rows) if any(row.temperature for row in rows) else None
 
 
-def _batch(lanes, sampling, minimum, max_batch):
+def _batch(lanes, sampling, minimum, max_batch, width=4):
     # Native graphs are keyed by increasing lane ID. Keep sampling and
     # the output permutation tied to the same ordering.
     lanes = list(map(operator.index, lanes))
     n = len(lanes)
-    if (not minimum <= n <= 4 or len(set(lanes)) != n
+    if (not minimum <= n <= width or len(set(lanes)) != n
             or min(lanes) < 0 or max(lanes) >= max_batch):
-        raise ValueError(f"Expected {minimum}-4 distinct active lanes")
+        raise ValueError(f"Expected {minimum}-{width} distinct active lanes")
     if sampling is not None and len(sampling) != n:
         raise ValueError("Expected one sampling tuple per lane")
     order = sorted(range(n), key=lanes.__getitem__)
@@ -65,6 +78,17 @@ def _library():
     lib.fastllm_nano_batch.argtypes = [ct.c_void_p, ct.c_int, int_ptr, int_ptr, ct.POINTER(_Sampling)]
     lib.fastllm_nano_batch.restype = ct.c_int
     lib.fastllm_nano_open_v3.restype = ct.c_void_p
+    if hasattr(lib, "fastllm_nano_encode_image"):
+        lib.fastllm_nano_encode_image.argtypes = [
+            ct.c_void_p, ct.c_void_p, ct.c_int, ct.c_int, ct.c_int, ct.c_int, ct.POINTER(ct.c_void_p)]
+        lib.fastllm_nano_encode_image.restype = ct.c_int
+    if hasattr(lib, "fastllm_nano_decode_width"):
+        lib.fastllm_nano_prefill.argtypes = [ct.c_void_p, ct.POINTER(_Prompt), ct.c_int]
+        lib.fastllm_nano_prefill.restype = ct.c_int
+        lib.fastllm_nano_decode_width.argtypes = [ct.c_void_p]
+        lib.fastllm_nano_decode_width.restype = ct.c_int
+        lib.fastllm_nano_draft_stats.argtypes = [ct.c_void_p, ct.POINTER(ct.c_ulonglong)]
+        lib.fastllm_nano_draft_stats.restype = ct.c_int
     lib.fastllm_nano_release.argtypes = [ct.c_void_p, ct.c_int]
     lib.fastllm_nano_release.restype = ct.c_int
     lib.fastllm_nano_stats.argtypes = [ct.c_void_p, ct.POINTER(ct.c_ulonglong)]
@@ -115,7 +139,6 @@ class Nano:
         if not -1 <= peer < 2**31 or peer == device:
             raise ValueError("Invalid pipeline peer")
         self.max_batch = operator.index(max_batch)
-        self._vision = None
         if not 1 <= self.max_batch <= 128 or not 0 <= prefix_records < 2**31:
             raise ValueError("Invalid batch size or prefix cache limits")
         if not 0 <= prefix_bytes < 2**64 or not 0 <= host_bytes < 2**64:
@@ -141,7 +164,14 @@ class Nano:
 
         stats = self.stats
         self.elastic = bool(stats["elastic"])
-        self.tp_backend = ("none", "p2p", "nccl")[stats["tp_backend"]]
+        self.tp_backend = ("none", "p2p", "nccl", "host")[stats["tp_backend"]]
+        self.decode_width = min(4, self.max_batch)
+        if hasattr(self._lib, "fastllm_nano_decode_width"):
+            self.decode_width = self._lib.fastllm_nano_decode_width(self._handle)
+            if self.decode_width < 1:
+                raise RuntimeError(self._lib.fastllm_nano_error().decode())
+        if stats["base_slots"] < 512:
+            self.decode_width = min(self.decode_width, stats["base_slots"] // (20 if self.mtp else 10))
 
     @property
     def draft_min_p(self):
@@ -180,7 +210,6 @@ class Nano:
             if self._handle:
                 self._lib.fastllm_nano_free(self._handle)
                 self._handle = None
-                self._vision = None
 
     def __enter__(self):
         return self
@@ -226,26 +255,62 @@ class Nano:
             if not 0 < count <= self.max_context or any(not 0 <= i < VOCAB_SIZE for i in ids):
                 raise ValueError("Invalid prompt length or token ID")
             if images:
-                from .mistral5_vision import Vision
-                if self._vision is None:
-                    self._vision = Vision(self.path, self.device)
-                features = self._vision(images)
-                if ids.count(10) != len(features):
-                    raise ValueError("Inconsistent number of image tokens")
-                rows = iter(range(-1, -len(features) - 1, -1))
+                from .mistral5_vision import encode_images
+                image_rows = ids.count(10)
+                features = encode_images(self._lib, self._handle, images, image_rows)
+                rows = iter(range(-1, -image_rows - 1, -1))
                 ids = [next(rows) if i == 10 else i for i in ids]
             tokens = (ct.c_int * count)(*ids)
         token = self._lib.fastllm_nano_step(
             self._handle, lane, tokens, count, fresh, logits, states,
-            features.data_ptr() if images else None, len(features) if images else 0,
+            features if images else None, image_rows if images else 0,
             _sampling([sampling]) if sampling is not None else None)
         if token < 0:
             raise RuntimeError(self._lib.fastllm_nano_error().decode())
         return token
 
+    def prefill_batch(self, lanes, prompts, sampling=None, *, return_reused=False):
+        """Start text requests in idle lanes and return their first tokens in caller order."""
+        lanes = list(map(operator.index, lanes))
+        prompts = [list(map(operator.index, ids)) for ids in prompts]
+        if not lanes or len(lanes) != len(prompts) or len(set(lanes)) != len(lanes):
+            raise ValueError("Expected one distinct lane per Nano prompt")
+        if min(lanes) < 0 or max(lanes) >= self.max_batch:
+            raise ValueError("Nano prompt lane out of range")
+        if any(not 0 < len(ids) <= self.max_context or min(ids) < 0 or max(ids) >= VOCAB_SIZE
+               for ids in prompts):
+            raise ValueError("Invalid Nano text prompt")
+        params = [(0., 1, 1.)] * len(lanes) if sampling is None else [sampling_params(*p) for p in sampling]
+        if len(params) != len(lanes):
+            raise ValueError("Expected one sampling tuple per lane")
+        with self._lock:
+            if not self._handle:
+                raise RuntimeError("Nano session closed")
+            if not hasattr(self._lib, "fastllm_nano_prefill"):
+                result = []
+                for lane, ids, cfg in zip(lanes, prompts, params):
+                    token = self._step(ids, True, lane=lane, sampling=cfg)
+                    result.append((token, self.stats["reused_tokens"]) if return_reused else token)
+                return result
+            result = []
+            while len(result) < len(lanes):
+                start = len(result)
+                group = prompts[start:start+4]
+                desc = (_Prompt * len(group))()
+                for j, ids in enumerate(group):
+                    i = start + j
+                    desc[j] = _Prompt((ct.c_int * len(ids))(*ids), len(ids), _Sampling(*params[i]), lanes[i])
+                n = self._lib.fastllm_nano_prefill(self._handle, desc, len(group))
+                if n <= 0:
+                    raise RuntimeError(self._lib.fastllm_nano_error().decode())
+                for j in range(n):
+                    token = desc[j].token
+                    result.append((token, desc[j].reused) if return_reused else token)
+            return result
+
     def decode_batch(self, lanes, sampling=None):
-        """Advance two to four independent requests by one token."""
-        ids, order, params = _batch(lanes, sampling, 2, self.max_batch)
+        """Advance a group of independent requests by one token."""
+        ids, order, params = _batch(lanes, sampling, 2, self.max_batch, self.decode_width)
         out = (ct.c_int * len(ids))()
         with self._lock:
             if self._lib.fastllm_nano_batch(self._handle, len(ids), ids, out, params):
@@ -260,7 +325,9 @@ class Nano:
         limit = self.mtp if limit is None else operator.index(limit)
         if not 1 <= limit <= self.mtp:
             raise ValueError("Invalid MTP depth")
-        ids, order, params = _batch(lanes, sampling, 1, self.max_batch)
+        ids, order, params = _batch(lanes, sampling, 1, self.max_batch, self.decode_width)
+        if len(ids) > 4 and (self.draft_min_p != "auto" or params is not None):
+            raise ValueError("Wide MTP requires adaptive greedy decoding")
         batch = len(ids)
         threshold = -1.0 if self.draft_min_p == "auto" else self.draft_min_p
         out, counts = (ct.c_int * (batch * (limit + 1)))(), (ct.c_int * batch)()
@@ -270,8 +337,15 @@ class Nano:
             if width < 0:
                 raise RuntimeError(self._lib.fastllm_nano_error().decode())
             self.rounds += 1
-            self.drafted += width * batch
-            self.accepted += sum(counts) - batch
+            # Selective verification can propose a different number of tokens per lane.
+            if hasattr(self._lib, "fastllm_nano_draft_stats"):
+                totals = (ct.c_ulonglong * 2)()
+                if self._lib.fastllm_nano_draft_stats(self._handle, totals):
+                    raise RuntimeError(self._lib.fastllm_nano_error().decode())
+                self.drafted, self.accepted = totals
+            else:
+                self.drafted += width * batch
+                self.accepted += sum(counts) - batch
             key = (batch, width)
             self.mtp_batches[key] = self.mtp_batches.get(key, 0) + 1
         result = [None] * batch
@@ -284,6 +358,9 @@ class Nano:
         """One round, bounded by the shortest request in the batch."""
         with self._lock:
             if self.mtp and remaining > (self.mtp if self.max_batch == 1 else 1):
+                if len(lanes) > 4 and (self.draft_min_p != "auto" or any(cfg[0] for cfg in sampling)):
+                    return [ids for start in range(0, len(lanes), 4)
+                            for ids in self._advance(lanes[start:start+4], remaining, sampling[start:start+4])]
                 return self.speculate_batch(lanes, min(self.mtp, remaining - 1), sampling=sampling)
             if len(lanes) == 1:
                 return [[self._step(None, False, lane=lanes[0], sampling=sampling[0])]]
@@ -347,7 +424,7 @@ class NanoModel:
         self.default_generation_config = dict(temperature=0., top_p=1., top_k=0, repetition_penalty=1.)
         self.config = {"model_type": self.get_type()}
         from importlib.util import find_spec
-        self.supports_images = all(find_spec(pkg) for pkg in ("torch", "safetensors", "PIL"))
+        self.supports_images = find_spec("PIL") is not None
 
     def get_max_input_len(self):
         return self.max_context
@@ -370,6 +447,10 @@ class NanoModel:
     def stream_response(self, query, history=None, do_sample=False, **kwargs):
         """Interactive chat. The HTTP adapter schedules concurrent requests separately."""
         import codecs
+        validate_penalties(repeat_penalty=kwargs.get("repeat_penalty"),
+                           repetition_penalty=kwargs.get("repetition_penalty"),
+                           frequency_penalty=kwargs.get("frequency_penalty"),
+                           presence_penalty=kwargs.get("presence_penalty"))
 
         sampling = (kwargs.get("temperature", 1.) if do_sample else 0.,
                     max(0, kwargs.get("top_k", 0)), kwargs.get("top_p", 1.))
@@ -436,6 +517,7 @@ class NanoModel:
                 count = len(range(i, self.max_batch, len(self.devices)))
                 self.engines.append(Nano(self.path, device, self.max_context, max_batch=count, **self.options))
             self.tokenizer = self.engines[0].tokenizer
+            self.supports_images &= hasattr(self.engines[0]._lib, "fastllm_nano_encode_image")
         except BaseException:
             self.close()
             raise
@@ -451,6 +533,7 @@ class NanoModel:
 
 def from_args(args):
     from .util import _arg_enabled, _draft_probability, _kvmem_options, _thread_tp_cuda_device_ids
+    validate_penalties(repeat_penalty=getattr(args, "repeat_penalty", None))
 
     device = args.device or "cuda:0"
     if device == "cuda":

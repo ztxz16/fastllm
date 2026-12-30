@@ -7,14 +7,6 @@
 
 namespace fastllm::mistral5 {
 
-// One descriptor per request, in the same order as the active lanes.
-// A null array retains the greedy graph path.
-struct Sampling {
-    float temperature;
-    int topK;
-    float topP;
-};
-
 struct SamplingRows {
     float t[16]{}, p[16]{};
     int k[16]{};

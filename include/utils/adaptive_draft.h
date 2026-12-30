@@ -294,7 +294,8 @@ public:
         prevElapsed = bounded;
     }
 
-    void ObservePrefix(const std::vector<float> &peaks, int width, int accepted) {
+    template<class Peaks = std::vector<float>>
+    void ObservePrefix(const Peaks &peaks, int width, int accepted) {
         const int count = std::min({Limit(), width, accepted + 1, int(peaks.size())});
         for (int i = 0; i < count; ++i) {
             const double p = peaks[i];
@@ -370,8 +371,11 @@ public:
 
     // Only q at this position and earlier is visible. Never undo an earlier
     // decision after seeing a later distribution conditioned on that draw.
-    Action Step(int index, const float *peaks, double now) {
-        if (index < 0 || index >= Limit() || survival.empty()) return Action::Discard;
+    // A request near its context limit may permit fewer proposals than the
+    // trained window. Cap this round without clearing the cost observations.
+    Action Step(int index, const float *peaks, double now, int limit = -1) {
+        if (limit < 0 || limit > Limit()) limit = Limit();
+        if (index < 0 || index >= limit || survival.empty()) return Action::Discard;
         if (!peaks) return Action::Finish;
         auto &cost = index ? nextDraft : firstDraft;
         cost.Update(now - lastTime);
@@ -392,7 +396,7 @@ public:
         // Use the first step as a ceiling only until continuations warm up.
         const double step = nextDraft.Known() ? nextDraft.value :
             (nextDraft.value > 0 ? std::min(firstDraft.value, nextDraft.value) : firstDraft.value);
-        if (ShouldContinue(index, Limit(), expected, next, added, std::max(keep, drop), spent, step))
+        if (ShouldContinue(index, limit, expected, next, added, std::max(keep, drop), spent, step))
             return Action::Continue;
         return stop;
     }

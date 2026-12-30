@@ -1,63 +1,198 @@
 #pragma once
 
 #include "batch.cuh"
-#include "grouped.cuh"
+#include "routes.cuh"
 #include "weights.cuh"
-#include "sm75.cuh"
+#ifndef _WIN32
 #include <nccl.h>
+#endif
+#include "peer.cuh"
+#include <cstdio>
+#include <type_traits>
+#if FASTLLM_NANO_SM7X == 75
+#include "matrix.h"
+#endif
 
 namespace fastllm::mistral5 {
 
-// Each rank owns a range of output rows per routed matrix. Exchange
-// complete BF16 activations between W1 and W2 so no partial dot product
-// is rounded or reduced across devices.
-template <bool Up, bool Grouped>
-__global__ void ShardedExperts(Work w, Shard records, int stride, int first) {
+// After the victims have finished, the sorted route table is immutable.
+// A rank can build its own hit and miss lists without waiting on its peer.
+__global__ void EmitJobs(Work w, int phase, Placement placement = {}, bool peer = false) {
+    int i = threadIdx.x;
+    __shared__ int total;
+    if (!i) total = 0;
+    __syncthreads();
+    int slot = w.sorted[2 * Experts + i] - phase * Experts;
+    if ((unsigned)slot < Experts && w.sorted[Experts + i]) {
+        int id = placement.total ? placement.locate(slot) : slot;
+        if ((id < 0) == peer)
+            appendJobs(w.jobs, &total, peer ? ~id : id, w.sorted[i], w.sorted[Experts + i]);
+    }
+    __syncthreads();
+    if (!i) *w.numJobs = total;
+}
+
+// Compact prefill jobs on each rank without duplicating the permutation.
+__global__ void PlaceJobs(Work w, Placement placement, bool peer, const Job *input, const int *length) {
+    __shared__ int total;
+    if (!threadIdx.x) total = 0;
+    __syncthreads();
+    int count = *length;
+    for (int i = threadIdx.x; i < count; i += blockDim.x) {
+        Job job = input[i];
+        int id = placement.locate(job.expert);
+        if ((id < 0) != peer) continue;
+        job.expert = peer ? ~id : id;
+        w.jobs[atomicAdd(&total, 1)] = job;
+    }
+    __syncthreads();
+    if (!threadIdx.x) *w.numJobs = total;
+}
+
+template<bool Up, bool Peer>
+__global__ void LocalExpert(Work w, const Expert *records, Placement placement) {
     int i = blockIdx.y;
-    if constexpr (Grouped) {
-        if (i >= *w.numJobs) return;
-        const auto &job = w.jobs[i];
-        groupedTile<Up>(w, records[job.expert * stride], job, first, Up ? records.up : records.down);
+    int id = placement.locate(w.routes[i]);
+    if ((id < 0) != Peer) return;
+    const auto &rec = records[Peer ? ~id : id];
+    int row = rowId();
+    if constexpr (Up) {
+        float x = expertDot<Latent>(rec.w1, rec.s1, w.latent + i / Selected * Latent, row);
+        if (!(threadIdx.x & 31)) w.expertUp[i * ExpertDim + row] = clampRelu2(x);
     } else {
-        int row = rowId();
-        const auto &rec = records[w.routes[i] * stride];
-        if constexpr (Up) {
-            float x = expertDot<Latent>(rec.w1, rec.s1, w.latent + (i / Selected) * Latent, row);
-            if (!(threadIdx.x & 31)) w.expertUp[i * ExpertDim + row + first] = clampRelu2(x);
-        } else {
-            float x = expertDot<ExpertDim>(rec.w2, rec.s2, w.expertUp + i * ExpertDim, row);
-            if (!(threadIdx.x & 31)) w.expertDown[i * Latent + row + first] = BF(x);
+        float x = expertDot<ExpertDim>(rec.w2, rec.s2, w.expertUp + i * ExpertDim, row);
+        if (!(threadIdx.x & 31)) w.expertDown[i * Latent + row] = BF(x);
+    }
+}
+
+// Keep up to four byte offsets in one word. Jobs grow from either end of
+// the same preallocated array. The high half of numJobs counts misses.
+constexpr int DecodeRoutes = 256;
+template<bool Peer>
+__global__ void DecodeJobs(Work w, Placement placement, int routes, const int *dest = nullptr,
+                           const int *missCount = nullptr) {
+    __shared__ int slots[DecodeRoutes], misses[DecodeRoutes], total, pending;
+    int i = threadIdx.x;
+    int count = missCount ? *missCount : 0;
+    if (!i) total = pending = 0;
+    if (i < routes) slots[i] = w.routes[i];
+    if (i < count) misses[i] = dest[i];
+    __syncthreads();
+    if (i < routes) {
+        int slot = slots[i], id = placement.locate(slot);
+        if ((id < 0) == Peer) {
+            int before = 0;
+            for (int j = 0; j < i; ++j) before += slots[j] == slot;
+            if (!(before % 4)) {
+                unsigned offsets = i;
+                int size = 1;
+                for (int j = i + 1; j < routes && size < 4; ++j)
+                    if (slots[j] == slot) offsets |= unsigned(j) << (8 * size++);
+                bool wait = false;
+                for (int j = 0; j < count; ++j) wait |= slot == misses[j];
+                int job = wait ? routes - 1 - atomicAdd(&pending, 1) : atomicAdd(&total, 1);
+                w.jobs[job] = {Peer ? ~id : id, size, int(offsets)};
+            }
+        }
+    }
+    __syncthreads();
+    if (!i) *w.numJobs = total | (pending << 16);
+}
+
+template<bool Up, int N, bool SingleVerify>
+__device__ __forceinline__ void decodeRows(Work w, const Expert &rec, Job job) {
+    int row = rowId();
+    constexpr int D = Up ? Latent : ExpertDim;
+    int ids[N];
+    const BF *inputs[N];
+    float sum[N] = {};
+#pragma unroll
+    for (int t = 0; t < N; ++t) {
+        ids[t] = (unsigned(job.first) >> (t < job.count ? 8 * t : 0)) & 255;
+        inputs[t] = Up ? w.latent + ids[t] / Selected * D : w.expertUp + ids[t] * D;
+    }
+    expertRows<D, N, false, SingleVerify>(Up ? rec.w1 : rec.w2, Up ? rec.s1 : rec.s2, inputs, row, sum);
+    if (!(threadIdx.x & 31)) {
+#pragma unroll
+        for (int t = 0; t < N; ++t) if (t < job.count) {
+            if (Up) w.expertUp[ids[t] * ExpertDim + row] = clampRelu2(sum[t]);
+            else w.expertDown[ids[t] * Latent + row] = BF(sum[t]);
         }
     }
 }
 
-template<int Dim, bool Grouped>
-__global__ void ExchangeRows(Work w, BF *dst, const BF *src, int first, int count) {
-    int i = blockIdx.y;
-    if constexpr (Grouped) {
-        if (i >= *w.numJobs) return;
-        const auto &job = w.jobs[i];
-        if (blockIdx.z >= job.count) return;
-        i = w.order[job.first + blockIdx.z];
+template<bool Up, bool SingleVerify = false>
+__global__ void DecodeExperts(Work w, const Expert *records, int back) {
+    int count = (unsigned(*w.numJobs) >> (back ? 16 : 0)) & 65535;
+    for (int i = blockIdx.y; i < count; i += gridDim.y) {
+        Job job = w.jobs[back ? back - 1 - i : i];
+        auto &rec = records[job.expert];
+        if (job.count == 1) decodeRows<Up, 1, SingleVerify>(w, rec, job);
+        else if (job.count == 2) decodeRows<Up, 2, SingleVerify>(w, rec, job);
+        else decodeRows<Up, 4, SingleVerify>(w, rec, job);
     }
-    int col = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
-    if (col >= count) return;
-    size_t offset = size_t(i) * Dim + first + col;
-    *reinterpret_cast<uint4 *>(dst + offset) = *reinterpret_cast<const uint4 *>(src + offset);
 }
 
+inline void runDecodeJobs(Work w, const Expert *records, int routes, cudaStream_t s, bool pending = false) {
+    // A single W1 job already spans 1024 CTAs. Avoid launching the
+    // worst-case grid twice per layer, especially for rare misses.
+    int jobs = std::min(routes, pending ? 4 : 12);
+    int back = pending ? routes : 0;
+    DecodeExperts<true><<<dim3(ExpertDim / 4, jobs), 128, 0, s>>>(w, records, back);
+    DecodeExperts<false><<<dim3(Latent / 4, jobs), 128, 0, s>>>(w, records, back);
+}
+
+template<bool Peer>
+inline void decodeExperts(Work w, const Expert *records, Placement placement, int n, cudaStream_t s,
+                          bool singleVerify = false) {
+    int routes = n * Selected;
+    if (n == 1 || routes > DecodeRoutes) {
+        LocalExpert<true, Peer><<<dim3(ExpertDim / 4, routes), 128, 0, s>>>(w, records, placement);
+        LocalExpert<false, Peer><<<dim3(Latent / 4, routes), 128, 0, s>>>(w, records, placement);
+        return;
+    }
+    DecodeJobs<Peer><<<1, DecodeRoutes, 0, s>>>(w, placement, routes);
+    if (singleVerify) {
+        // Bound both grids while the mixer is active on the other stream.
+        // Even W2 has 192 CTAs per job. Each grid strides over all jobs.
+        constexpr int jobs = 6;
+        DecodeExperts<true, true><<<dim3(ExpertDim / 4, jobs), 128, 0, s>>>(w, records, 0);
+        DecodeExperts<false, true><<<dim3(Latent / 4, jobs), 128, 0, s>>>(w, records, 0);
+    } else runDecodeJobs(w, records, routes, s);
+}
+
+__global__ void ReturnExperts(Work w, BF *dst) {
+    if (blockIdx.y >= *w.numJobs) return;
+    const auto &job = w.jobs[blockIdx.y];
+    if (blockIdx.z >= job.count) return;
+    int row = w.order[job.first + blockIdx.z];
+    int offset = row * Latent + threadIdx.x * 8;
+    *reinterpret_cast<uint4 *>(dst + offset) = *reinterpret_cast<const uint4 *>(w.expertDown + offset);
+}
+
+// A hybrid tile may contain only part of the prompt. Gather just its
+// peer-owned routes, leaving earlier results and local rows untouched.
+template<bool Grouped>
+__global__ void GatherExperts(Work w, Placement p, const BF *remote) {
+    int row = blockIdx.y, id;
+    if constexpr (Grouped) {
+        if (row >= *w.numJobs) return;
+        const auto &job = w.jobs[row];
+        if (blockIdx.z >= job.count) return;
+        id = job.expert;
+        row = w.order[job.first + blockIdx.z];
+    } else id = w.routes[row];
+    if (p.locate(id) >= 0) return;
+    int offset = row * Latent + threadIdx.x * 8;
+    *reinterpret_cast<uint4 *>(w.expertDown + offset) = *reinterpret_cast<const uint4 *>(remote + offset);
+}
+
+#ifndef _WIN32
 inline void checkNccl(ncclResult_t status) {
     if (status != ncclSuccess)
         throw std::runtime_error(std::string("Nano TP NCCL: ") + ncclGetErrorString(status));
 }
-
-// A device kernel avoids queueing tiny cross-device copies behind
-// outstanding PCIe reads in a captured graph.
-template <class T>
-__global__ void PullTile(T *dst, const T *src, int count, int stride) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < count) dst[blockIdx.y * count + i] = src[blockIdx.y * stride + i];
-}
+#endif
 
 __global__ void PullRoutes(Work dst, Work src, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -65,15 +200,18 @@ __global__ void PullRoutes(Work dst, Work src, int n) {
     if (i < n * Latent / 8) reinterpret_cast<uint4 *>(dst.latent)[i] = reinterpret_cast<const uint4 *>(src.latent)[i];
 }
 
+#if FASTLLM_NANO_SM7X == 75
 // Keep entire K rows on the peer. Concatenate Q and the remaining
 // projections on the main GPU, scattering results into the normal GDP layout.
 template <int N, bool Peer>
 __global__ void ProjectGDP(Work w, Layer l) {
     int row = rowId();
     if constexpr (Peer) {
+        if (l.packedKeys.data) return packedDot<N>(w.input, l.packedKeys, row, w.projected + row, Keys);
         dotRows<N, Hidden>(l.peerKeys + row * Hidden, w.input, Hidden, w.projected + row, Keys);
     } else if (row < GDP - Keys) {
         int out = row < Q ? row : row + Keys;
+        if (l.packedProject.data) return packedDot<N>(w.input, l.packedProject, row, w.projected + out, GDP);
         dotRows<N, Hidden>(l.project + row * Hidden, w.input, Hidden, w.projected + out, GDP);
     } else {
         row -= GDP - Keys;
@@ -98,202 +236,248 @@ template <int N, int Dim, bool Up, bool Peer>
 __global__ void SplitFFN(Work w, Layer l, const BF *input) {
     int r = rowId();
     if constexpr (Up) {
-        auto weight = Peer ? l.peerUp : l.up;
-        dotRows<N, Hidden>(weight + r * Hidden, input, Hidden, w.sharedUp + (Peer ? Dim / 2 : 0) + r, DenseDim);
+        denseDot<N, Hidden>(Peer ? l.peerUp : l.up, Peer ? l.peerUp8 : l.up8, r, Dim / 2,
+                            input, Hidden, w.sharedUp + (Peer ? Dim / 2 : 0), DenseDim);
     } else if (r < Hidden / 2) {
-        auto weight = Peer ? l.peerDown : l.down;
-        dotRows<N, Dim>(weight + r * Dim, input, Peer ? Dim : DenseDim, w.update + (Peer ? Hidden / 2 : 0) + r, Hidden);
+        denseDot<N, Dim>(Peer ? l.peerDown : l.down, Peer ? l.peerDown8 : l.down8, r, Hidden / 2,
+                         input, Peer ? Dim : DenseDim, w.update + (Peer ? Hidden / 2 : 0), Hidden);
     } else if constexpr (!Peer) {
         r -= Hidden / 2;
         dotRows<N, Latent>(l.raise + r * Latent, w.latent, Latent, w.extra + r, Hidden);
     }
 }
+#endif
 
-struct TensorParallel {
+struct TensorParallel : PeerStream {
     // The two communicators are private to this session. Neither rank
     // dereferences memory on the other GPU in NCCL mode.
+#ifndef _WIN32
     ncclComm_t comm[2]{};
-    int scratchRows = 0;
-    int columns[2] = {TensorColumns, TensorColumns};
-    bool nccl = false, splitDense = false;
+#endif
+    // Both NCCL and pinned staging use rank-local expert and vocabulary buffers.
+    bool staged = false, hostLink = false;
+    unsigned char *bridge = nullptr;
+    size_t linkBytes = 0;
     BF *send[2]{}, *recv[2]{};
     int *cachePlan = nullptr;
-    float *headRows = nullptr;
-    int main, peer;
+    int main;
     Storage storage;
-    cudaStream_t stream = nullptr;
-    cudaEvent_t ready = nullptr, done = nullptr;
-    VocabHead head;
-    Shard local, pool;
-    MatrixEngine ownerGemm, peerGemm;
-    struct TransferLane {
-        cudaStream_t stream = nullptr;
-        cudaEvent_t done = nullptr;
-        void init() {
-            check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-            check(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
-        }
-        void close() {
-            if (stream) cudaStreamDestroy(stream);
-            if (done) cudaEventDestroy(done);
-        }
-    } transfers[2];
-    Work work{};
+    VocabHead head{};
+    bool overlapDecode = false;
+    bool compact = false;
+    Job *localJobs = nullptr, *peerJobs = nullptr;
+    int *localCount = nullptr, *peerCount = nullptr;
+#if FASTLLM_NANO_SM7X == 75
+    MatrixEngine peerGemm;
+    MatrixEngine *ownerGemm = nullptr;
+    BF *ownerScratch = nullptr;
+    SideStream relay;
+#endif
+    SideStream transfers[2], resident[2];
     size_t available = 0;
 
-    TensorParallel(int device, int other, int backend) : main(device), peer(other) {
+    TensorParallel(int device, int other, int backend) : PeerStream(other), main(device) {
         require(backend >= 0 && backend <= 2, "invalid tensor parallel backend");
-        int a = 0, b = 0;
-        if (backend != 2) {
-            check(cudaDeviceCanAccessPeer(&a, main, peer));
-            check(cudaDeviceCanAccessPeer(&b, peer, main));
+#ifdef _WIN32
+        require(backend != 2, "NCCL is unavailable on Windows");
+#endif
+        if (backend == 2) {
+            staged = true;
+            return;
         }
-        require(backend != 1 || (a && b), "P2P requires bidirectional access; use --tp-backend nccl");
-        nccl = !(a && b);
+        int a = 0, b = 0;
+        check(cudaDeviceCanAccessPeer(&a, main, peer));
+        check(cudaDeviceCanAccessPeer(&b, peer, main));
+        if (a && b && enable(main, peer) && enable(peer, main)) return;
+        require(backend != 1, "P2P requires bidirectional access; use --tp-backend auto");
+        staged = true;
+#ifdef _WIN32
+        hostLink = true;
+#else
+        // NCCL may try the same rejected mapping on a nominally connected pair.
+        hostLink = a && b;
+#endif
+        std::fprintf(stderr, "Nano TP2 transport=%s\n", hostLink ? "pinned host memory" : "NCCL");
     }
     TensorParallel(const TensorParallel &) = delete;
     ~TensorParallel() {
         int previous = main;
         cudaGetDevice(&previous);
+#ifndef _WIN32
         for (auto c : comm) if (c) ncclCommDestroy(c);
+#endif
         cudaSetDevice(peer);
-        transfers[1].close();
+#if FASTLLM_NANO_SM7X == 75
+        relay.close();
         peerGemm.close();
+#endif
+        resident[1].close();
+        transfers[1].close();
         if (stream) cudaStreamDestroy(stream);
         if (done) cudaEventDestroy(done);
         storage.clear();
         cudaSetDevice(main);
+        resident[0].close();
         transfers[0].close();
-        ownerGemm.close();
         if (ready) cudaEventDestroy(ready);
         cudaSetDevice(previous);
     }
 
-    static void enable(int to) {
+    static bool enable(int from, int to) {
+        DeviceGuard guard(from);
         auto status = cudaDeviceEnablePeerAccess(to, 0);
-        if (status == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
-        else check(status);
+        if (status == cudaSuccess) return true;
+        if (status == cudaErrorPeerAccessAlreadyEnabled) {
+            cudaGetLastError();
+            return true;
+        }
+        if (status == cudaErrorPeerAccessUnsupported || status == cudaErrorTooManyPeers ||
+            status == cudaErrorInvalidDevice || status == cudaErrorNotSupported || status == cudaErrorNotPermitted) {
+            cudaGetLastError();
+            return false;
+        }
+        check(status);
+        return false;
     }
 
-    void init(Checkpoint &ckpt, int chunk, size_t budget, Storage &gpu) {
-        scratchRows = chunk;
-        const size_t plane = size_t(chunk) * Selected * (ExpertDim / 2);
-        if (nccl) {
+    void init(Checkpoint &ckpt, size_t budget, Storage &gpu) {
+#ifndef _WIN32
+        if (staged && !hostLink) {
             int ids[] = {main, peer};
             DeviceGuard restore(main);
             checkNccl(ncclCommInitAll(comm, 2, ids));
             check(cudaSetDevice(main));
-            send[0] = gpu.make<BF>(plane);
-            recv[0] = gpu.make<BF>(plane);
-            headRows = gpu.make<float>(4 * (Vocab / 2));
-        } else enable(peer);
-
+        }
+#endif
+        localCount = gpu.make<int>(1);
         check(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
         DeviceGuard guard(peer);
-        if (!nccl) enable(main);
         cudaDeviceProp prop{};
         check(cudaGetDeviceProperties(&prop, peer));
-        require(prop.major * 10 + prop.minor >= 75, "TP peer requires SM75 or newer");
+        checkExpertTarget(prop.major * 10 + prop.minor);
         size_t total;
         check(cudaMemGetInfo(&available, &total));
-        if (budget) available = std::min(available, budget);
         check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-
         check(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
-        head = ckpt.vocabShard(storage, 1, prop);
-        if (nccl) {
-            send[1] = storage.make<BF>(plane);
-            recv[1] = storage.make<BF>(plane);
-            work.logits = storage.make<float>(4 * (Vocab / 2));
-        }
-        work.latent = storage.make<BF>(chunk * Latent);
-        // Decode receives route IDs, Prefill receives a permutation.
-        // The peer consumes only one of these arrays in each projection.
-        work.routes = work.order = storage.make<int>(chunk * Selected);
-        work.jobs = storage.make<Job>(maxJobs(chunk * Selected));
+        head = ckpt.vocabShard(storage, 1);
+        if (staged) peerCount = storage.make<int>(1);
         work.numJobs = storage.make<int>(1);
-        work.expertUp = storage.make<BF>(chunk * Selected * ExpertDim);
-        work.expertDown = storage.make<BF>(chunk * Selected * Latent);
-
+#if FASTLLM_NANO_SM7X == 75
         // The peer gets all GDP key rows and half of each FFN matrix.
         // Preserve the original path on other architectures and small peers.
         cudaDeviceProp owner{};
         check(cudaGetDeviceProperties(&owner, main));
-        cudaFuncAttributes kernel{};
-        check(cudaFuncGetAttributes(&kernel, TensorExpert<true>));
-        require(kernel.ptxVersion >= (prop.major == 7 ? 75 : 80), "incompatible Nano CUDA build on TP peer");
-        if (owner.major == 7) columns[0] = TuringColumns;
-        if (prop.major == 7) columns[1] = TuringColumns;
-        if (!nccl && owner.major == 7 && owner.minor == 5 && prop.major == 7 && prop.minor == 5) {
+        if (!staged && owner.major == 7 && owner.minor == 5 && prop.major == 7 && prop.minor == 5) {
             size_t denseRows = 0;
-            for (char c : ckpt.pattern) {
+            for (char c : Pattern) {
                 if (c == 'M') denseRows += Keys;
                 if (c == 'E') denseRows += ExpertDim;
                 if (c == '-') denseRows += DenseDim;
             }
-            size_t fixed = (denseRows * Hidden + 4 * (Keys + DenseDim)) * sizeof(BF);
-            splitDense = available >= storage.bytes + fixed + (size_t(2) << 30);
+            size_t fixed = (denseRows * Hidden + 16 * Keys + 16 * DenseDim) * sizeof(BF);
+            splitDense = (budget ? std::min(available, budget) : available) >= storage.bytes + fixed + (size_t(2) << 30);
         }
-        if (nccl || splitDense) cachePlan = storage.make<int>(2 * Experts + 1);
+#endif
+        // A compact miss also writes the victim back. Keep both directions
+        // local to each rank, even on P2P with an unsplit dense backbone.
+        cachePlan = storage.make<int>(2 * Experts + 1);
+#if FASTLLM_NANO_SM7X == 75
         if (splitDense) {
+            ckpt.split(storage);
             peerGemm.init(storage, stream);
-            // Expert evaluation and dense projections never overlap on
-            // the peer. Reload the affected workspace between phases.
+            relay.init();
             static_assert(size_t(MaxPrefill) * Selected * FixStride <= 2 * MatrixEngine::Elements);
             work.corrections = reinterpret_cast<short *>(peerGemm.a);
-            transfers[1].init();
+        }
+#endif
+        if (!staged) {
+            transfers[1].initTransfer();
+            resident[1].init();
             DeviceGuard ownerDevice(main);
-            transfers[0].init();
+            transfers[0].initTransfer();
+            resident[0].init();
         }
-        work.input = storage.make<BF>(4 * (splitDense ? DenseDim : Hidden));
-        if (splitDense) work.projected = storage.make<BF>(4 * Keys);
+        // Up to four lanes, each with an initial token and three drafts.
+        // Use separate inputs so an outstanding expert tile cannot alias
+        // the shared FFN when verifying more than four rows.
+        work.input = storage.make<BF>(splitDense ? 16 * DenseDim : 4 * Hidden);
+        if (splitDense) work.projected = storage.make<BF>(16 * Keys);
     }
 
-    // The main GPU also owns the dense layers and the KV pool. Choose
-    // the split that fits the most complete slots across both ranks.
-    // When capacity ties, keep W1 and W2 load proportional on each GPU.
-    // NCCL currently uses fixed-size half-width exchange buffers.
-    void balance(size_t mainBytes, size_t peerBytes, int limit) {
-        if (!splitDense) return;
-        auto capacity = [&](const Shard &a, const Shard &b) {
-            return int(std::min({size_t(limit), mainBytes / a.bytes(), peerBytes / b.bytes()}));
-        };
-        int best = capacity(local, pool), skew = 0;
-        if (best == limit) return;
-        // Eight BF16 elements per vectorized row exchange.
-        for (int up = 8; up < ExpertDim; up += 8) {
-            for (int down = 8; down < Latent; down += 8) {
-                Shard a{nullptr, up, down}, b{nullptr, ExpertDim - up, Latent - down};
-                int fit = capacity(a, b);
-                int delta = std::abs(up * Latent - down * ExpertDim);
-                if (fit > best || (fit == best && delta < skew)) {
-                    local = a;
-                    pool = b;
-                    best = fit;
-                    skew = delta;
-                }
+    // Use the same layout for the planner and for the final allocations.
+    template<class Alloc>
+    void workspace(Alloc &owner, Alloc &other, int chunk) {
+        scratchRows = chunk;
+        int routes = chunk * Selected;
+        size_t plane = std::max(size_t(routes) * Latent, 4 * size_t(Vocab / 2) * sizeof(float) / sizeof(BF));
+        if (staged) {
+            linkBytes = plane * sizeof(BF);
+            if constexpr (std::is_same_v<Alloc, Storage>) {
+                if (hostLink) bridge = static_cast<unsigned char *>(owner.host(linkBytes).Host());
             }
+            send[0] = owner.template make<BF>(plane);
+            recv[0] = owner.template make<BF>(plane);
         }
-    }
-
-    void allocate(size_t records) {
+        localJobs = owner.template make<Job>(maxJobs(routes));
         DeviceGuard guard(peer);
-        pool.data = storage.make<unsigned char>(records * pool.bytes());
+        if (staged) {
+            peerJobs = other.template make<Job>(maxJobs(routes));
+            send[1] = other.template make<BF>(plane);
+            recv[1] = other.template make<BF>(plane);
+        }
+        work.latent = other.template make<BF>(chunk * Latent);
+        // Decode receives route IDs, Prefill receives a permutation.
+        work.routes = work.order = other.template make<int>(routes);
+        work.jobs = other.template make<Job>(maxJobs(routes));
+        work.expertUp = other.template make<BF>((compact && splitDense ? std::max(chunk, 1024) : chunk) * Selected * ExpertDim);
+        // The peer produces either expert rows or vocabulary logits.
+        // Both can write the return plane directly, including during capture.
+        work.expertDown = staged ? send[1] : other.template make<BF>(routes * Latent);
     }
 
-    // Submit matching sends/receives together from the single host worker.
-    // Always close the group, including when one operation fails validation.
     struct Transfer {
         const void *src;
         void *dst;
         size_t bytes;
-        int from = 0;
     };
-    void exchange(cudaStream_t s, std::initializer_list<Transfer> transfers) {
+    void exchange(cudaStream_t s, std::initializer_list<Transfer> transfers, int from = 0) {
+        if (hostLink) {
+            // The sender cannot reuse the pinned plane until the receiver has
+            // consumed it. Both edges are stream dependencies, also in graphs.
+            size_t offset = 0;
+            {
+                DeviceGuard guard(from ? peer : main);
+                for (auto t : transfers) {
+                    require(t.bytes <= linkBytes - offset, "TP staging overflow");
+                    check(cudaMemcpyAsync(bridge + offset, t.src, t.bytes, cudaMemcpyDeviceToHost,
+                                          from ? stream : s));
+                    offset += t.bytes;
+                }
+            }
+            if (from) finish(s); else begin(s);
+            offset = 0;
+            {
+                DeviceGuard guard(from ? main : peer);
+                for (auto t : transfers) {
+                    check(cudaMemcpyAsync(t.dst, bridge + offset, t.bytes, cudaMemcpyHostToDevice,
+                                          from ? s : stream));
+                    offset += t.bytes;
+                }
+            }
+            if (from) begin(s); else finish(s);
+            return;
+        }
+        direct(s, transfers, from);
+    }
+
+    void direct(cudaStream_t s, std::initializer_list<Transfer> transfers, int a) {
+#ifdef _WIN32
+        throw std::runtime_error("NCCL is unavailable on Windows");
+#else
+        int b = 1 - a;
         checkNccl(ncclGroupStart());
         ncclResult_t error = ncclSuccess;
         for (auto t : transfers) {
-            int a = t.from, b = 1 - a;
             auto sent = ncclSend(t.src, t.bytes, ncclUint8, b, comm[a], a ? stream : s);
             auto received = ncclRecv(t.dst, t.bytes, ncclUint8, a, comm[b], b ? stream : s);
             if (sent != ncclSuccess) error = sent;
@@ -302,12 +486,7 @@ struct TensorParallel {
         auto status = ncclGroupEnd();
         checkNccl(error);
         checkNccl(status);
-    }
-
-    void begin(cudaStream_t s) {
-        check(cudaEventRecord(ready, s));
-        DeviceGuard guard(peer);
-        check(cudaStreamWaitEvent(stream, ready));
+#endif
     }
 
     void finish(cudaStream_t s) {
@@ -323,7 +502,7 @@ struct TensorParallel {
         Work part = row;
         part.input = work.input;
         size_t bytes = size_t(n) * Hidden * sizeof(BF);
-        if (!nccl) {
+        if (!staged) {
             fork(s, [&] {
                 part.logits += Vocab / 2;
                 copy(part.input, row.input, bytes);
@@ -337,32 +516,22 @@ struct TensorParallel {
         exchange(s, {{row.input, work.input, bytes}});
         {
             DeviceGuard guard(peer);
-            part.logits = work.logits;
+            part.logits = reinterpret_cast<float *>(send[1]);
             launch(part, head, stream, Vocab / 2);
         }
         launch(row, local, s, Vocab);
         constexpr size_t half = Vocab / 2 * sizeof(float);
-        exchange(s, {{work.logits, headRows, n * half, 1}});
-        check(cudaMemcpy2DAsync(row.logits + Vocab / 2, 2 * half, headRows, half,
+        exchange(s, {{send[1], recv[0], n * half}}, 1);
+        check(cudaMemcpy2DAsync(row.logits + Vocab / 2, 2 * half, recv[0], half,
                                 half, n, cudaMemcpyDeviceToDevice, s));
         finish(s);
     }
-
-    // Event edges join the second stream back into the owner's CUDA graph.
-    template<class Fn>
-    void fork(cudaStream_t owner, Fn fn) {
-        begin(owner);
-        DeviceGuard guard(peer);
-        fn();
-        check(cudaEventRecord(done, stream));
-    }
-
-    void join(cudaStream_t owner) { check(cudaStreamWaitEvent(owner, done)); }
 
     void copy(void *dst, const void *src, size_t bytes) {
         check(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream));
     }
 
+#if FASTLLM_NANO_SM7X == 75
     // Keep small P2P activation transfers on the same compute stream.
     void inputTile(BF *dst, const BF *src, int width, int stride, int n) {
         dim3 grid((width + 1023) / 1024, n);
@@ -370,34 +539,46 @@ struct TensorParallel {
                                            width / 8, stride / 8);
     }
 
-    // The peer's routed intermediate is dead during the mixer and shared FFN.
+    // In the mixer and shared FFN the previous routed tile is finished.
+    // Peer inputs occupy the front of the same buffer. Keep a full shard
+    // behind them, also for short spans and the last tile of a packed batch.
+    template<int K, int Width>
+    BF *peerScratch(int n) const {
+        static_assert(1024 * Selected * ExpertDim >= (1024 + Width) * K);
+        return work.expertUp + n * K;
+    }
+
     template <int K, int Width>
     void peerTile(int n, const BF *x, int pitch, const BF *matrix, BF *out, int ld) {
         static_assert(K <= Selected * ExpertDim);
         BF *scratch = work.expertUp;
         inputTile(scratch, x, K, pitch, n);
-        // Stream the final converted values straight into the peer's
-        // disjoint output columns. The owner waits before consuming them.
-        peerGemm.project<K>(n, Width, matrix, scratch, K, out, ld);
+        // The peer has room for a complete staging tile after the input
+        // and expanded weights. Only pay for a transfer stream when a
+        // following GEMM can overlap the copy of the previous tile.
+        static_assert(2048 * (Selected * ExpertDim - K - Width) >= Width * K);
+        if (n < 2048 || (n * Width <= MatrixEngine::Out && n * K <= MatrixEngine::Elements))
+            return peerGemm.multiply(n, Width, K, matrix, scratch, out, K, ld);
+        BF *stage = peerScratch<K, Width>(n) + Width * K;
+        peerGemm.relayTo(n, Width, K, matrix, scratch, stage, out, ld, relay);
     }
 
-    void prefillProject(Work w, Layer l, int n, cudaStream_t s) {
-        int whole = n / TileN * TileN;
-        if (whole) {
-            fork(s, [&] { peerTile<Hidden, Keys>(whole, w.input, Hidden, l.peerKeys, w.projected + Q, GDP); });
-            ownerGemm.project<Hidden>(whole, Q, l.project, w.input, Hidden, w.projected, GDP);
-            ownerGemm.project<Hidden>(whole, GDP - Q - Keys, l.project + Q * Hidden, w.input, Hidden,
-                                      w.projected + Q + Keys, GDP);
-            if (l.gateDown) {
-                ownerGemm.project<Hidden>(whole, Experts, l.gateDown, w.shortcut, 2 * Hidden, w.router, Experts);
-                ownerGemm.project<Hidden>(whole, Latent, l.gateDown + Experts * Hidden, w.shortcut, 2 * Hidden,
-                                          w.latent, Latent);
-            }
-            join(s);
-        }
-        int i = whole;
-        for (; i + 4 <= n; i += 4) project<4>(w.row(i), l, s);
-        for (; i < n; ++i) project<1>(w.row(i), l, s);
+    void prefillProject(BF *input, BF *out, Layer l, int n, cudaStream_t s) {
+        auto project = [](PackedRows packed, BF *plain, BF *scratch, int rows, cudaStream_t stream) {
+            if (!packed.data) return plain;
+            ExpandRows<<<rows, PackedRows::Blocks * 32, 0, stream>>>(packed, 0, scratch);
+            return scratch;
+        };
+        static_assert((GDP - Keys) * Hidden <= 1024 * Selected * ExpertDim);
+        fork(s, [&] {
+            BF *keys = project(l.packedKeys, l.peerKeys, peerScratch<Hidden, Keys>(n), Keys, stream);
+            peerTile<Hidden, Keys>(n, input, Hidden, keys, out + Q, GDP);
+        });
+        auto weight = project(l.packedProject, l.project, ownerScratch, GDP - Keys, s);
+        ownerGemm->multiply(n, Q, Hidden, weight, input, out, Hidden, GDP);
+        ownerGemm->multiply(n, GDP - Q - Keys, Hidden, weight + Q * Hidden, input,
+                            out + Q + Keys, Hidden, GDP);
+        join(s);
     }
 
     template <int N>
@@ -433,10 +614,20 @@ struct TensorParallel {
             constexpr int k = Up ? Hidden : Dim, rows = (Up ? Dim : Hidden) / 2;
             constexpr int pitch = Up ? Hidden : DenseDim, ld = Up ? DenseDim : Hidden;
             BF *x = Up ? w.input : w.sharedUp, *y = Up ? w.sharedUp : w.update;
-            fork(s, [&] { peerTile<k, rows>(j, x, pitch, Up ? l.peerUp : l.peerDown, y + rows, ld); });
-            ownerGemm.project<k>(j, rows, Up ? l.up : l.down, x, pitch, y, ld);
+            auto weight = [](BF *plain, const unsigned char *packed, BF *scratch, cudaStream_t stream) {
+                if (!packed) return plain;
+                ExpandDense<<<rows * k / (8 * 256), 256, 0, stream>>>(packed, scratch, rows, k, 0, rows);
+                return scratch;
+            };
+            fork(s, [&] {
+                auto matrix = weight(Up ? l.peerUp : l.peerDown, Up ? l.peerUp8 : l.peerDown8,
+                                     peerScratch<k, rows>(j), stream);
+                peerTile<k, rows>(j, x, pitch, matrix, y + rows, ld);
+            });
+            auto matrix = weight(Up ? l.up : l.down, Up ? l.up8 : l.down8, ownerScratch, s);
+            ownerGemm->multiply(j, rows, k, matrix, x, y, pitch, ld);
             if constexpr (!Up && Dim == ExpertDim)
-                ownerGemm.project<Latent>(j, Hidden, l.raise, w.latent, Latent, w.extra, Hidden);
+                ownerGemm->multiply(j, Hidden, Latent, l.raise, w.latent, w.extra, Latent, Hidden);
             join(s);
         }
         for (; j + 4 <= n; j += 4) ffnTile<4, Dim, Up>(w.row(j), l, s);
@@ -448,107 +639,97 @@ struct TensorParallel {
         }
     }
 
+    template <int Dim, int N>
+    void decodeFFN(Work w, Layer l, cudaStream_t s) {
+        static_assert(N <= 16);
+        ffnTile<N, Dim, true>(w, l, s);
+        if (l.placement.total) waitExperts(s);
+        PrepareDown<true, true><<<dim3(Dim / 256 + int(Dim == ExpertDim), 1, N), 256, 0, s>>>(w, l.latentNorm);
+        ffnTile<N, Dim, false>(w, l, s);
+    }
+
     template <int Dim>
     void sharedFFN(Work w, Layer l, int n, cudaStream_t s) {
         ffn<Dim, true>(w, l, n, s);
         PrepareDown<true, true><<<dim3(Dim / 256 + int(Dim == ExpertDim), 1, n), 256, 0, s>>>(w, l.latentNorm);
         ffn<Dim, false>(w, l, n, s);
     }
+#endif
 
-    // Compact strided output halves for NCCL, preserving the BF16 values.
-    // A hybrid tile writes a subset of slots. Earlier rows stay intact on
-    // both ranks, so the last gather includes every tile of the layer.
-    template<bool Up, bool Grouped>
-    void ncclProjection(Work w, Layer l, int n, int jobs, cudaStream_t s) {
-        constexpr int width = Up ? ExpertDim : Latent;
-        constexpr size_t half = width / 2 * sizeof(BF);
-        const int rows = n * Selected;
-        auto project = [&](int rank, Work r, cudaStream_t target) {
-            ShardedExperts<Up, Grouped><<<dim3(width / (Grouped ? 2 * columns[rank] : 8), jobs), 128, 0, target>>>(
-                r, rank ? l.peerShard : l.localShard, l.expertStride, rank * (width / 2));
-            if (Up || rank) {
-                BF *src = Up ? r.expertUp : r.expertDown;
-                check(cudaMemcpy2DAsync(send[rank], half, src + rank * (width / 2),
-                                        2 * half, half, rows, cudaMemcpyDeviceToDevice, target));
-            }
-        };
-        project(0, w, s);
-        {
-            DeviceGuard guard(peer);
-            project(1, work, stream);
+    template<class Fn>
+    void onExpertStreams(cudaStream_t owner, Fn run) {
+        check(cudaEventRecord(ready, owner));
+        for (int d = 0; d < 2; ++d) {
+            DeviceGuard guard(d ? peer : main);
+            auto &lane = transfers[d];
+            check(cudaStreamWaitEvent(lane.stream, ready));
+            run(d != 0, lane.stream);
+            check(cudaEventRecord(lane.done, lane.stream));
         }
-        if constexpr (Up) {
-            exchange(s, {{send[0], recv[1], rows * half}, {send[1], recv[0], rows * half, 1}});
-            DeviceGuard guard(peer);
-            check(cudaMemcpy2DAsync(work.expertUp, 2 * half, recv[1], half,
-                                    half, rows, cudaMemcpyDeviceToDevice, stream));
-        } else exchange(s, {{send[1], recv[0], rows * half, 1}});
-        auto dst = Up ? w.expertUp : w.expertDown;
-        check(cudaMemcpy2DAsync(dst + width / 2, 2 * half, recv[0], half,
-                                half, rows, cudaMemcpyDeviceToDevice, s));
+    }
+
+    void waitExperts(cudaStream_t s) const {
+        for (const auto &lane : transfers) lane.join(s);
+    }
+
+    template<bool Peer, bool Grouped>
+    void owned(Work w, Layer l, int n, int jobs, bool first, cudaStream_t s, int phase = 0) {
+        const auto *records = Peer ? l.peerRecords : l.records;
+        Work row = Peer ? work : w;
+        if constexpr (Grouped) {
+            if (Peer && first && !staged) {
+                copy(row.latent, w.latent, size_t(n) * Latent * sizeof(BF));
+                copy(row.order, w.order, size_t(n) * Selected * sizeof(int));
+            }
+            if (!Peer) {
+                row.jobs = localJobs;
+                row.numJobs = localCount;
+                if (splitDense) row.corrections = reinterpret_cast<short *>(row.sharedUp);
+            }
+            if (phase) {
+                row.sorted = w.sorted;
+                EmitJobs<<<1, Experts, 0, s>>>(row, phase, l.placement, Peer);
+            } else {
+                PlaceJobs<<<1, Experts, 0, s>>>(row, l.placement, Peer, Peer && staged ? peerJobs : w.jobs,
+                                              Peer && staged ? peerCount : w.numJobs);
+            }
+            if (Peer) l.records = l.peerRecords;
+            tensorExperts<false>(row, l, n, jobs, s);
+            if (Peer && !staged) ReturnExperts<<<dim3(1, jobs, TensorGroup), Latent / 8, 0, s>>>(row, w.expertDown);
+        } else {
+            if (Peer && !staged) {
+                PullRoutes<<<(n * (Latent / 8) + 127) / 128, 128, 0, s>>>(row, w, n);
+                row.expertDown = w.expertDown;
+            }
+            decodeExperts<Peer>(row, records, l.placement, n, s);
+        }
     }
 
     template <bool Grouped>
-    void experts(Work w, Layer l, int n, int jobs, cudaStream_t s, bool mixer = false, bool firstTile = true) {
-        if (nccl) {
+    void experts(Work w, Layer l, int n, int jobs, cudaStream_t s, bool firstTile = true) {
+        if (staged) {
             begin(s);
             Transfer inputs{w.latent, work.latent, size_t(n) * Latent * sizeof(BF)};
-            if constexpr (Grouped)
-                exchange(s, {inputs, {w.numJobs, work.numJobs, sizeof(int)},
-                             {w.jobs, work.jobs, jobs * sizeof(Job)},
-                             {w.order, work.order, size_t(n) * Selected * sizeof(int)}});
-            else exchange(s, {inputs, {w.routes, work.routes, jobs * sizeof(int)}});
-            ncclProjection<true, Grouped>(w, l, n, jobs, s);
-            ncclProjection<false, Grouped>(w, l, n, jobs, s);
+            if constexpr (Grouped) {
+                Transfer count{w.numJobs, peerCount, sizeof(int)};
+                Transfer tiles{w.jobs, peerJobs, jobs * sizeof(Job)};
+                if (firstTile)
+                    exchange(s, {inputs, count, tiles, {w.order, work.order, size_t(n) * Selected * sizeof(int)}});
+                else exchange(s, {count, tiles});
+            } else exchange(s, {inputs, {w.routes, work.routes, jobs * sizeof(int)}});
+            {
+                DeviceGuard guard(peer);
+                owned<true, Grouped>(w, l, n, jobs, false, stream);
+            }
+            owned<false, Grouped>(w, l, n, jobs, false, s);
+            exchange(s, {{work.expertDown, recv[0], size_t(n) * Selected * Latent * sizeof(BF)}}, 1);
             finish(s);
+            GatherExperts<Grouped><<<dim3(1, jobs, Grouped ? TensorGroup : 1), Latent / 8, 0, s>>>(
+                w, l.placement, recv[0]);
             return;
         }
-        const auto &a = l.localShard, &b = l.peerShard;
-        if (Grouped && splitDense) w.corrections = reinterpret_cast<short *>(w.sharedUp);
-        auto cols = [&](int n, int rank) { return Grouped ? (n + columns[rank] - 1) / columns[rank] : n / 4; };
-        dim3 up(cols(a.up, 0), jobs), down(cols(a.down, 0), jobs);
-        dim3 peerUp(cols(b.up, 1), jobs), peerDown(cols(b.down, 1), jobs);
-        dim3 exchange((std::max(a.up, b.up) + 1023) / 1024, jobs, Grouped ? TensorGroup : 1);
-        dim3 gather(1, jobs, Grouped ? TensorGroup : 1);
-        fork(s, [&] {
-            if constexpr (Grouped) {
-                if (firstTile) {
-                    copy(work.latent, w.latent, size_t(n) * Latent * sizeof(BF));
-                    copy(work.order, w.order, size_t(n) * Selected * sizeof(int));
-                }
-                copy(work.jobs, w.jobs, jobs * sizeof(Job));
-                copy(work.numJobs, w.numJobs, sizeof(int));
-            } else if (splitDense) {
-                PullRoutes<<<(n * (Latent / 8) + 127) / 128, 128, 0, stream>>>(work, w, n);
-            } else {
-                copy(work.latent, w.latent, size_t(n) * Latent * sizeof(BF));
-                copy(work.routes, w.routes, jobs * sizeof(int));
-            }
-            if (Grouped && splitDense) PackLatent<<<n, Latent / 8, 0, stream>>>(work);
-            ShardedExperts<true, Grouped><<<peerUp, 128, 0, stream>>>(work, b, l.expertStride, a.up);
-            ExchangeRows<ExpertDim, Grouped><<<exchange, 128, 0, stream>>>(work, w.expertUp, work.expertUp, a.up, b.up);
-        });
-        // Once the routing plan is known, neither W1 shard depends on
-        // the output projection. Fuse the local shard and run both ranks.
-        if (Grouped && splitDense) PackLatent<<<n, Latent / 8, 0, s>>>(w);
-        if (mixer) {
-            int blocks = (Hidden + Selected * a.up) / 4;
-            if (l.state)
-                OutputAndExperts<Heads * V, true><<<blocks, 128, 0, s>>>(w, l);
-            else
-                OutputAndExperts<Queries, true><<<blocks, 128, 0, s>>>(w, l);
-        } else
-            ShardedExperts<true, Grouped><<<up, 128, 0, s>>>(w, a, l.expertStride, 0);
-        ExchangeRows<ExpertDim, Grouped><<<exchange, 128, 0, s>>>(w, work.expertUp, w.expertUp, 0, a.up);
-        join(s);
-        fork(s, [&] {
-            if (Grouped && splitDense) IndexTiny<<<jobs, 256, 0, stream>>>(work);
-            ShardedExperts<false, Grouped><<<peerDown, 128, 0, stream>>>(work, b, l.expertStride, a.down);
-            ExchangeRows<Latent, Grouped>
-                <<<gather, 128, 0, stream>>>(work, w.expertDown, work.expertDown, a.down, b.down);
-        });
-        if (Grouped && splitDense) IndexTiny<<<jobs, 256, 0, s>>>(w);
-        ShardedExperts<false, Grouped><<<down, 128, 0, s>>>(w, l.localShard, l.expertStride, 0);
+        fork(s, [&] { owned<true, Grouped>(w, l, n, jobs, firstTile, stream); });
+        owned<false, Grouped>(w, l, n, jobs, firstTile, s);
         join(s);
     }
 };

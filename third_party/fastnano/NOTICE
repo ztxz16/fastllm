@@ -1,0 +1,17 @@
+fastnano
+
+Derived in part from FastLLM, https://github.com/ztxz16/fastllm
+Revision 4627e89b0c808800069bf3b4073a705a6d6c5634, Apache License 2.0.
+
+The fastnano CUDA kernels and execution path, GPU expert cache, mapped host
+storage, adaptive draft policy and kernel tests were extracted and adapted
+to a standalone C++ project. Changes include checkpoint input, memory
+planning, graph preparation, sampling, tokenization, vision and serving.
+
+The SM75 matrix kernels, sparse attention, lossless vocabulary packing,
+expert placement, transfer scheduling and single-lane draft selection
+also adapt work from FastLLM revision
+487a589be1f9da4c7006ac21d002a94e8823fabd under the same license.
+
+The model checkpoint and tokenizer data are separate and are not distributed
+with this code. Third-party dependencies retain their respective licenses.

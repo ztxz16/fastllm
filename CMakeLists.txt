@@ -401,7 +401,7 @@ if (USE_CUDA)
         endif()
         if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT USE_ROCM AND
             CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.0 AND
-            (FASTLLM_CUDA_ARCH_NUMBER STREQUAL "" OR FASTLLM_CUDA_ARCH_NUMBER GREATER_EQUAL 75))
+            (FASTLLM_CUDA_ARCH_NUMBER STREQUAL "" OR FASTLLM_CUDA_ARCH_NUMBER GREATER_EQUAL 70))
             set(FASTLLM_MISTRAL5_NANO ON)
         endif()
     endforeach()
@@ -604,7 +604,30 @@ if (USE_CUDA)
         list(APPEND FASTLLM_CUDA_SOURCES src/devices/cuda/linear/fastllm-linear-w8a8.cu)
     endif()
     if (FASTLLM_MISTRAL5_NANO)
-        list(APPEND FASTLLM_CUDA_SOURCES src/models/mistral5/nano.cu)
+        set(NANO_DIR src/models/mistral5)
+        set(NANO_SOURCES
+            ${NANO_DIR}/nano.cu ${NANO_DIR}/weights.cu
+            ${NANO_DIR}/attention.cu ${NANO_DIR}/grouped.cu ${NANO_DIR}/vision.cu
+            ${NANO_DIR}/loader.cpp ${NANO_DIR}/mapped.cpp)
+        # SM7x needs matching host-side packing. Do not set that ABI for
+        # a multi-architecture binary also targeting the BF16 kernels.
+        set(NANO_ARCHS "${FASTLLM_CUDA_ARCHITECTURES}")
+        if (NANO_ARCHS STREQUAL "native")
+            set(NANO_ARCHS "${CMAKE_CUDA_ARCHITECTURES_NATIVE}")
+        endif()
+        if (NANO_ARCHS MATCHES "^(70|75)(-real|-virtual)?$")
+            set(NANO_LEGACY_SM "${CMAKE_MATCH_1}")
+            list(APPEND NANO_SOURCES ${NANO_DIR}/matrix.cu)
+            set_property(SOURCE ${NANO_SOURCES} test/basic/test_mistral5_nano.cu
+                APPEND PROPERTY COMPILE_DEFINITIONS FASTLLM_NANO_SM7X=${NANO_LEGACY_SM})
+        endif()
+        set_property(SOURCE ${NANO_SOURCES} APPEND PROPERTY
+            INCLUDE_DIRECTORIES "${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}")
+        if (NOT FASTLLM_CUDA_ARCHITECTURES MATCHES "(^|;)[0-6][0-9](-real|-virtual)?(;|$)")
+            list(APPEND FASTLLM_CUDA_SOURCES ${NANO_SOURCES})
+        else()
+            set(FASTLLM_SEPARATE_NANO_ARCHS ON)
+        endif()
     endif()
 
     # The published E4M3 checkpoint uses cuda_fp8.h from CUDA 11.8.
@@ -1040,6 +1063,17 @@ if (USE_TOPS) # For suiyuan
     #target_link_libraries(main rtcu)
 endif()
 
+# A full wheel also contains Pascal images. Nano uses grid-constant
+# parameters and warp matching unavailable on those architectures.
+if (FASTLLM_SEPARATE_NANO_ARCHS)
+    set(NANO_TARGET_ARCHS ${CMAKE_CUDA_ARCHITECTURES})
+    list(FILTER NANO_TARGET_ARCHS EXCLUDE REGEX "^[0-6][0-9](-real|-virtual)?$")
+    add_library(fastllm_nano_cuda OBJECT ${NANO_SOURCES})
+    set_target_properties(fastllm_nano_cuda PROPERTIES
+        CUDA_ARCHITECTURES "${NANO_TARGET_ARCHS}" POSITION_INDEPENDENT_CODE ON)
+    set(FASTLLM_NANO_OBJECTS $<TARGET_OBJECTS:fastllm_nano_cuda>)
+endif()
+
 if (FASTLLM_CUDA_SM90_SOURCES)
     add_library(fastllm_cuda_sm90 OBJECT ${FASTLLM_CUDA_SM90_SOURCES})
     set_target_properties(fastllm_cuda_sm90 PROPERTIES
@@ -1464,7 +1498,7 @@ if (PY_API)
 
     include_directories(third_party/pybind11/include)
     file(GLOB FASTLLM_CXX_HEADERS include/**/*.h)
-    add_library(pyfastllm MODULE src/pybinding.cpp ${FASTLLM_LARGE_MODEL_SOURCES} ${FASTLLM_CXX_SOURCES} ${FASTLLM_CXX_HEADERS} ${FASTLLM_CUDA_SOURCES} ${FASTLLM_CUDA_SM120_OBJECTS} ${FASTLLM_QWEN4_GDN_PREFILL_OBJECTS} ${FASTLLM_CUDA_SM90_OBJECTS} ${FASTLLM_DSA_BLACKWELL_OBJECTS} ${FASTLLM_NAIVE_INDEXER_OBJECTS} ${FASTLLM_MXFP8_LINEAR_OBJECTS} ${FASTLLM_MIMO_EP8_MEGA_OBJECTS} ${FASTLLM_NAIVE_FLEX_OBJECTS} ${FASTLLM_GLM53_FLASHINFER_OBJECTS} ${FASTLLM_DSV41_FLASHINFER_OBJECTS} ${FASTLLM_TFACC_SOURCES} ${FASTLLM_TOPS_SOURCES})
+    add_library(pyfastllm MODULE src/pybinding.cpp ${FASTLLM_LARGE_MODEL_SOURCES} ${FASTLLM_CXX_SOURCES} ${FASTLLM_CXX_HEADERS} ${FASTLLM_CUDA_SOURCES} ${FASTLLM_NANO_OBJECTS} ${FASTLLM_CUDA_SM120_OBJECTS} ${FASTLLM_QWEN4_GDN_PREFILL_OBJECTS} ${FASTLLM_CUDA_SM90_OBJECTS} ${FASTLLM_DSA_BLACKWELL_OBJECTS} ${FASTLLM_NAIVE_INDEXER_OBJECTS} ${FASTLLM_MXFP8_LINEAR_OBJECTS} ${FASTLLM_MIMO_EP8_MEGA_OBJECTS} ${FASTLLM_NAIVE_FLEX_OBJECTS} ${FASTLLM_GLM53_FLASHINFER_OBJECTS} ${FASTLLM_DSV41_FLASHINFER_OBJECTS} ${FASTLLM_TFACC_SOURCES} ${FASTLLM_TOPS_SOURCES})
     target_link_libraries(pyfastllm PUBLIC pybind11::module ${FASTLLM_LINKED_LIBS})
     pybind11_extension(pyfastllm)
 else()
@@ -1479,6 +1513,9 @@ add_library(fastllm OBJECT
 # Compile the core once for executables and the Python shared library.
 set_target_properties(fastllm PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(fastllm PUBLIC ${FASTLLM_LINKED_LIBS})
+if (TARGET fastllm_nano_cuda)
+    target_link_libraries(fastllm INTERFACE ${FASTLLM_NANO_OBJECTS})
+endif()
 if (TARGET fastllm_naive_indexer_sm100)
     target_link_libraries(fastllm INTERFACE ${FASTLLM_NAIVE_INDEXER_OBJECTS})
 endif()
@@ -1651,10 +1688,14 @@ if (UNIT_TEST)
             foreach(name IN ITEMS mistral5_nano mistral5_nano_sampling)
                 add_executable(${name}_test test/basic/test_${name}.cu)
                 target_include_directories(${name}_test PRIVATE src/models/mistral5)
-                set_target_properties(${name}_test PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
                 add_test(NAME ${name} COMMAND ${name}_test)
                 set_tests_properties(${name} PROPERTIES LABELS cuda RUN_SERIAL TRUE TIMEOUT 90 SKIP_RETURN_CODE 77)
             endforeach()
+            set_target_properties(mistral5_nano_test PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+            if (FASTLLM_SEPARATE_NANO_ARCHS)
+                set_target_properties(mistral5_nano_test mistral5_nano_sampling_test PROPERTIES
+                    CUDA_ARCHITECTURES "${NANO_TARGET_ARCHS}")
+            endif()
             target_link_libraries(mistral5_nano_sampling_test PRIVATE fastllm)
             set_target_properties(mistral5_nano_sampling_test PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
         endif()

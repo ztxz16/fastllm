@@ -1,17 +1,16 @@
 """OpenAI chat adapter for Tekken controls and FastLLM's Nano CUDA sessions."""
 import asyncio
 import codecs
-import hashlib
 import json
 import secrets
 import time
 import uuid
-from array import array
 from contextlib import aclosing
 from copy import deepcopy
 from http import HTTPStatus
 
-from .mistral5 import sampling_params
+from .mistral5 import sampling_params, validate_penalties
+from .mistral5_scheduler import NanoScheduler
 from .openai_server.fastllm_completion import FastLLmCompletion
 from .openai_server.protocal.openai_protocol import ChatCompletionResponse
 
@@ -99,118 +98,7 @@ class Output:
         return {}
 
 
-class DecodeQueue:
-    """Coalesce ready streams without waiting indefinitely for a slow client."""
-
-    def __init__(self, engine, active):
-        self.engine = engine
-        self.waiting = []
-        self.runner = None
-        self.width = min(4, engine.max_batch, engine.stats["base_slots"] // (20 if engine.mtp else 10))
-        self.active = active
-        self.ready = asyncio.Event()
-
-    async def next(self, lane, remaining, sampling):
-        if self.width == 1:
-            result = await asyncio.to_thread(self.engine._advance, [lane], remaining, [sampling])
-            return result[0]
-        future = asyncio.get_running_loop().create_future()
-        self.waiting.append((lane, remaining, sampling, future))
-        self.ready.set()
-        if self.runner is None:
-            self.runner = asyncio.create_task(self._run())
-        return await future
-
-    async def _run(self):
-        try:
-            while self.waiting:
-                deadline = asyncio.get_running_loop().time() + 0.0015
-                while len(self.waiting) < min(self.width, self.active[self.engine]):
-                    self.ready.clear()
-                    try:
-                        await asyncio.wait_for(self.ready.wait(), deadline - asyncio.get_running_loop().time())
-                    except asyncio.TimeoutError:
-                        break
-                batch = self.waiting[:self.width]
-                del self.waiting[:self.width]
-                lanes, remaining, sampling, futures = zip(*batch)
-                try:
-                    values = await asyncio.to_thread(self.engine._advance, lanes, min(remaining), sampling)
-                    for future, value in zip(futures, values):
-                        if not future.done():
-                            future.set_result(value)
-                except Exception as exc:
-                    for future in futures:
-                        if not future.done():
-                            future.set_exception(exc)
-        finally:
-            self.runner = None
-
-
-class NanoCompletion(FastLLmCompletion):
-    def init_fast_llm_model(self):
-        self.available = asyncio.Event()
-        self.available.set()
-        self.free = []
-        self.prefixes = {}
-        self.active = {engine: 0 for engine in self.model.engines}
-        for lane in range(max(e.max_batch for e in self.model.engines)):
-            for engine in self.model.engines:
-                if lane < engine.max_batch:
-                    self.free.append((engine, lane))
-        self.cancelled = set()
-        self.batches = {e: DecodeQueue(e, self.active) for e in self.model.engines}
-
-    async def acquire(self, ids, images):
-        while not self.free:
-            await self.available.wait()
-        # Hash only for placement. Native code checks every token before
-        # restoring state. Keep no prompt text in the HTTP scheduler.
-        key = None
-        n = (len(ids) - 1) // 64 * 64
-        if n and not images and self.model.options.get("prefix_cache"):
-            tokens = memoryview(array("i", ids))
-            digests = {}
-
-            def digest(size):
-                if size not in digests:
-                    digests[size] = hashlib.blake2b(tokens[:size], digest_size=16).digest()
-                return digests[size]
-
-            key = (n, digest(n + bool(self.model.engines[0].mtp)))
-
-        def priority(slot):
-            engine, _ = slot
-            size, tag = self.prefixes.get(slot, (0, None))
-            hit = size if key and 0 < size <= n and digest(size + bool(engine.mtp)) == tag else 0
-            return self.active[engine], -hit
-
-        slot = min(self.free, key=priority)
-        self.free.remove(slot)
-        if not self.free:
-            self.available.clear()
-        self.prefixes.pop(slot, None)
-        engine, lane = slot
-        self.active[engine] += 1
-        return engine, lane, key
-
-    def release(self, engine, lane):
-        if engine.elastic:
-            # Wait for reclamation off the event loop. A new owner must never
-            # race a delayed release of the preceding request on this lane.
-            task = asyncio.get_running_loop().run_in_executor(None, engine.release_lane, lane)
-            task.add_done_callback(lambda done: self._recycle(engine, lane, done))
-        else:
-            self._recycle(engine, lane)
-
-    def _recycle(self, engine, lane, done=None):
-        self.active[engine] -= 1
-        self.batches[engine].ready.set()
-        self.free.append((engine, lane))
-        self.available.set()
-        if done is not None:
-            done.result()
-
+class NanoCompletion(NanoScheduler, FastLLmCompletion):
     def abort_conversation(self, conversation_id):
         if conversation_id not in self.conversation_handles:
             return False
@@ -238,8 +126,10 @@ class NanoCompletion(FastLLmCompletion):
             raise ValueError("Required tool missing from tools")
         if request.response_format and request.response_format.get("type") != "text":
             raise ValueError("Nano does not support constrained response formats")
-        if request.presence_penalty or request.frequency_penalty or request.min_tokens or request.repetition_penalty not in (None, 1):
-            raise ValueError("Unsupported Nano sampling constraint")
+        validate_penalties(repetition_penalty=request.repetition_penalty,
+                           presence_penalty=request.presence_penalty, frequency_penalty=request.frequency_penalty)
+        if request.min_tokens:
+            raise ValueError("Nano does not support min_tokens")
         if request.reasoning_effort is not None and request.reasoning_effort not in self.model.reasoning_efforts:
             raise ValueError("Expected low, high or max reasoning effort")
         chat = ChatCompletionRequest.from_openai(
@@ -291,7 +181,10 @@ class NanoCompletion(FastLLmCompletion):
                 if key in self.cancelled or (not request.stream and await raw.is_disconnected()):
                     raise asyncio.CancelledError()
                 if not step:
-                    pending = asyncio.create_task(asyncio.to_thread(prefill))
+                    if images or engine.max_batch == 1:
+                        pending = asyncio.create_task(asyncio.to_thread(prefill))
+                    else:
+                        pending = asyncio.create_task(self.prefills[engine].next(lane, ids, sampling))
                     token, cached = await asyncio.shield(pending)
                     if prefix:
                         self.prefixes[engine, lane] = prefix
