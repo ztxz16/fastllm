@@ -5,6 +5,7 @@
 #define _USE_MATH_DEFINES
 #include "devices/cpu/cpudevice.h"
 #include "exl3.h"
+#include "fractional_q4.h"
 #include "devices/cpu/deepseekv41-reference-math.h"
 #include "executor.h"
 #ifdef USE_NUMAS
@@ -5843,6 +5844,23 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
+    static void CompactNvfp4EmbeddingCPU(const Data &ids, const Data &w, Data &out) {
+        const int k = w.dims[1];
+        const size_t pitch = GetDataBytes(w.dataType, 1, k);
+        for (size_t i = 0; i < ids.Count(0); ++i) {
+            int row = int(fractional::value(ids, i));
+            AssertInFastLLM(row >= 0 && row < w.dims[0], "Invalid NVFP4 token ID.");
+            const uint8_t *p = w.cpuData + row * pitch;
+            float global;
+            memcpy(&global, p, sizeof(float));
+            for (int j = 0; j < k; ++j) {
+                const uint8_t *block = p + 4 + (j / 16) * 9;
+                int q = block[(j % 16) / 2] >> (j % 2 * 4);
+                fractional::write(out, i * k + j, NVFP4E2M1ToFloat(q & 15) * fp8e4m3tofp32.dict[block[8]] * global);
+            }
+        }
+    }
+
     void CpuEmbedding::Reshape(const std::string &opType, const fastllm::DataDict &datas,
                                const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
@@ -5853,6 +5871,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         AssertInFastLLM(weight.dataType == DataType::FLOAT32 ||
                         weight.dataType == DataType::FLOAT16 ||
                         weight.dataType == DataType::BFLOAT16 ||
+                        weight.dataType == FRACTIONAL_Q4 || weight.dataType == NVFP4_BLOCK_16_E4M3_PACKED ||
                         (weight.dataType == DataType::DATA_GGUF_FORMAT &&
                          !weight.IsRepacked && weight.ggmlType >= 0 &&
                          weight.ggmlType < GGML_TYPE_COUNT &&
@@ -5878,6 +5897,14 @@ ops += (long long)lines * inputDim * interDim * 2;
         Data &weight = *(datas.find("weight")->second);;
 
         output.Allocate();
+        if (weight.dataType == NVFP4_BLOCK_16_E4M3_PACKED) {
+            CompactNvfp4EmbeddingCPU(input, weight, output);
+            return;
+        }
+        if (weight.dataType == FRACTIONAL_Q4) {
+            FractionalQ4EmbeddingCPU(input, weight, output);
+            return;
+        }
 
         int vocabSize = weight.dims[0], embSize = weight.dims[1];
         uint64_t inputLen = input.Count(0);
@@ -6038,7 +6065,9 @@ ops += (long long)lines * inputDim * interDim * 2;
         AssertInFastLLM(weight.dims.size() == 2, "EmbeddingDirect's weight's dim should be 2.\n");
         AssertInFastLLM(weight.dataType == DataType::FLOAT32 ||
                         weight.dataType == DataType::FLOAT16 ||
-                        weight.dataType == DataType::BFLOAT16, "EmbeddingDirect's weight's type should be float32 or float16 or bfloat16.\n");
+                        weight.dataType == DataType::BFLOAT16 || weight.dataType == FRACTIONAL_Q4 ||
+                        weight.dataType == NVFP4_BLOCK_16_E4M3_PACKED,
+                        "Unsupported EmbeddingDirect weight format.\n");
         AssertInFastLLM(input.dataType == DataType::FLOAT32 ||
                         input.dataType == DataType::FLOAT16, 
                         "EmbeddingDirect's input's type should be float32 or float16.\n");
@@ -6048,7 +6077,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         std::vector <int> dims = input.dims;
         dims.push_back(embSize);
 
-        output.dataType = weight.dataType;
+        output.dataType = weight.dataType == FRACTIONAL_Q4 || weight.dataType == NVFP4_BLOCK_16_E4M3_PACKED
+                        ? BFLOAT16 : weight.dataType;
         output.Resize(dims);
     }
 
@@ -6059,6 +6089,14 @@ ops += (long long)lines * inputDim * interDim * 2;
         Data &weight = *(datas.find("weight")->second);;
 
         output.Allocate();
+        if (weight.dataType == NVFP4_BLOCK_16_E4M3_PACKED) {
+            CompactNvfp4EmbeddingCPU(input, weight, output);
+            return;
+        }
+        if (weight.dataType == FRACTIONAL_Q4) {
+            FractionalQ4EmbeddingCPU(input, weight, output);
+            return;
+        }
 
         int vocabSize = weight.dims[0], embSize = weight.dims[1];
         uint64_t inputLen = input.Count(0);
@@ -7391,6 +7429,8 @@ ops += (long long)lines * inputDim * interDim * 2;
     }
 
     void DoCpuLinear(Data &input, Data &weight, const Data &bias, Data &output) {
+        if (weight.dataType == INT8_PERCHANNEL) { Int8PerChannelLinearCPU(input, weight, bias, output); return; }
+        if (IsFractionalQ4(weight.dataType)) { FractionalQ4LinearCPU(input, weight, bias, output); return; }
         if (weight.dataType == DataType::EXL3) { Exl3LinearCPU(input, weight, bias, output); return; }
 //auto st = std::chrono::system_clock::now();
         output.Allocate();

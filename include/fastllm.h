@@ -388,6 +388,9 @@ namespace fastllm {
         FP8_E4M3_MARLIN = 1014, // Resident 128x128 block-scaled expert, Marlin byte order.
         // Resident Volta expert matrix: pair-group uint4 s884 E2M1 + tile-contiguous uint16 E4M3 scales + per-tile FP32 global scales.
         NVFP4_BLOCK_16_S884_E4M3 = 1015,
+        // 16 rows per tile. Both modes preserve the original 4-bit codes and FP16 scale/offset.
+        FRACTIONAL_Q4 = 1016,      // per-token INT8 activation
+        FRACTIONAL_Q4_BF16 = 1017, // BF16 activation (assistant)
         INF_INT8_PERCHANNEL = 2000, // 推理用的int8, per channel量化
         INF_INT8_GROUP128 = 2001, // 推理用的int8, per group量化，group = 128
         INF_INT8_GROUP32 = 2002, // 推理用的int8, per group量化，group = 32
@@ -395,6 +398,10 @@ namespace fastllm {
         DATA_AUTO_NONE = 99999, DATA_AUTO_LINEAR, DATA_AUTO_EMBEDDING, DATA_AUTO_CONV,
         DATA_AUTO_SOURCE // auto keeps scaled FP8 source weights, otherwise uses FLOAT16
     };
+
+    inline bool IsFractionalQ4(DataType type) {
+        return type == FRACTIONAL_Q4 || type == FRACTIONAL_Q4_BF16;
+    }
 
     std::string GetDataTypeName(DataType type);
 
@@ -650,7 +657,8 @@ namespace fastllm {
         void *ggmlTensor = nullptr;
         int ggmlType = -1;
         bool IsRepacked = false;
-        // CUDA-only in-place NVFP4 row-major codes + tiled E4M3 scales.
+        // CUDA-only in-place NVFP4 layout, selected by dataType. Block-16
+        // uses row-major codes and tiled scales, compact E4M3 tiles both.
         bool cudaNativeNvfp4Layout = false;
         bool disableGGUFRepack = false;
         bool forceGGUFFp32Dequant = false;

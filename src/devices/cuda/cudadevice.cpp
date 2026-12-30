@@ -15,6 +15,7 @@
 #include "devices/cuda/fastllm-cuda-gdn.h"
 #include "devices/cuda/fastllm-cuda-rmsnorm-small-linear.h"
 #include "devices/cuda/fastllm-cuda-fp8-linear-add.h"
+#include "devices/cuda/fastllm-cuda-w8a8.h"
 #include "devices/cuda/fastllm-fp8-fused.h"
 #include "devices/cuda/fastllm-cuda-nvfp4-fused.h"
 #include "devices/cuda/fastllm-cuda-native-prefill.h"
@@ -26,6 +27,7 @@
 #include "devices/cuda/cudadevice.h"
 
 #include "fastllm-cuda.cuh"
+#include "linear/packed-embedding.h"
 #ifdef FASTLLM_ENABLE_FP8_SMALL_SM120
 #include "devices/cuda/fastllm-fp8-small-sm120.h"
 #endif
@@ -6400,6 +6402,16 @@ namespace fastllm {
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);;
         output.Allocate();
+#ifndef USE_ROCM
+        if (weight.dataType == NVFP4_BLOCK_16_E4M3_PACKED) {
+            FastllmCudaCompactNvfp4Embedding(input, weight, output);
+            return;
+        }
+        if (weight.dataType == FRACTIONAL_Q4) {
+            FastllmCudaFractionalQ4Embedding(input, weight, output);
+            return;
+        }
+#endif
 
         FastllmCudaEmbedding(input, weight, output);
     }
@@ -6421,6 +6433,16 @@ namespace fastllm {
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);;
         output.Allocate();
+#ifndef USE_ROCM
+        if (weight.dataType == NVFP4_BLOCK_16_E4M3_PACKED) {
+            FastllmCudaCompactNvfp4Embedding(input, weight, output);
+            return;
+        }
+        if (weight.dataType == FRACTIONAL_Q4) {
+            FastllmCudaFractionalQ4Embedding(input, weight, output);
+            return;
+        }
+#endif
 
         FastllmCudaEmbeddingDirect(input, weight, output);
     }
@@ -6497,6 +6519,9 @@ namespace fastllm {
     }
 
     bool IsCudaLinearDataTypeSupported(DataType inputType, DataType weightType, DataType biasType) {
+#ifndef USE_ROCM
+        if (IsFractionalQ4(weightType) || weightType == INT8_PERCHANNEL) return inputType == BFLOAT16 && biasType == FLOAT32;
+#endif
         if (weightType == DataType::EXL3) return biasType == DataType::FLOAT32 &&
             (inputType == DataType::FLOAT32 || inputType == DataType::FLOAT16 || inputType == DataType::BFLOAT16);
         if (biasType != DataType::FLOAT32) {
@@ -6630,8 +6655,23 @@ namespace fastllm {
         if (weight.dataType == FLOAT16 && (weight.cudaHeadStorage || FastllmCudaGraphIsCapturingFast()) &&
             qwen4::TryCompactHeadLinear(input, weight, bias, output)) return;
 #endif
-        if (weight.cudaNativeNvfp4Layout && input.dataType != DataType::FLOAT16) FastllmCudaRestoreNativeNvfp4(weight);
+        if (weight.cudaNativeNvfp4Layout) {
+            DataType nativeInput = weight.dataType == NVFP4_BLOCK_16_E4M3_PACKED ? BFLOAT16 : FLOAT16;
+            if (input.dataType != nativeInput) FastllmCudaRestoreNativeNvfp4(weight);
+        }
         output.Allocate(false);
+#ifndef USE_ROCM
+        if (weight.dataType == INT8_PERCHANNEL) {
+            AssertInFastLLM(FastllmCudaInt8PerChannelLinear(input, weight, bias, output),
+                            "Unsupported INT8 per-channel projection.");
+            return;
+        }
+        if (IsFractionalQ4(weight.dataType)) {
+            AssertInFastLLM(bias.dims.empty() && FastllmCudaFractionalQ4Linear(input, weight, output),
+                            "Unsupported fractional_q4 projection.");
+            return;
+        }
+#endif
         if (weight.dataType == DataType::EXL3) {
             AssertInFastLLM(FastllmCudaExl3Linear(input, weight, bias, output), "EXL3 CUDA linear failed.");
             return;

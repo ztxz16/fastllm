@@ -687,6 +687,8 @@ namespace fastllm {
         {DataType::NVFP4_BLOCK_16_E4M3, {"nvfp4_block_16_e4m3"}},
         {DataType::INT4_GROUP32, {"int4_group32"}},
         {DataType::EXL3, {"exl3"}},
+        {DataType::FRACTIONAL_Q4, {"fractional_q4"}},
+        {DataType::FRACTIONAL_Q4_BF16, {"fractional_q4_bf16"}},
         {DataType::NVFP4_BLOCK_32_E8M0, {"nvfp4_block_32_e8m0"}},
         {DataType::INF_INT8_PERCHANNEL, {"inf_int8_perchannel"}}, {DataType::INF_INT8_GROUP128, {"inf_int8_group128"}},
         {DataType::INF_INT8_GROUP32, {"inf_int8_group32"}},
@@ -929,6 +931,9 @@ namespace fastllm {
             rows *= (columns / 128);
             columns = 128;
             return rows * (columns / 2 + 2 * sizeof(float));
+        } else if (IsFractionalQ4(type)) {
+            AssertInFastLLM(columns % 256 == 0, "fractional_q4 requires 256-column groups.");
+            return rows * (columns / 256) * 132;
         } else if (type == DataType::INT4_GROUP32) {
             AssertInFastLLM(columns % 32 == 0,
                             "INT4_GROUP32 columns should be divisible by 32.\n");
@@ -1724,8 +1729,9 @@ namespace fastllm {
             int groupCnt, int blockK, int blockM) {
         auto &data = *this;
         data.weightType = weightType;
-        if (dataType == DataType::EXL3) {
-            AssertInFastLLM(oriDataType == DataType::EXL3, "EXL3 is a source format, not a float quantizer.");
+        if (dataType == DataType::EXL3 || IsFractionalQ4(dataType) ||
+            (dataType == INT8_PERCHANNEL && oriDataType == dataType)) {
+            AssertInFastLLM(oriDataType == dataType, "This packed weight requires its native source format.");
             this->blockK = blockK; this->blockM = blockM;
             UpdateUnitSize(); Allocate(false);
             memcpy(cpuData, oriData, GetBytes());
@@ -2163,7 +2169,7 @@ namespace fastllm {
                    this->dataType == DataType::NVFP4_BLOCK_16_E4M3 ||
                    this->dataType == DataType::NVFP4_BLOCK_16_S884_E4M3 ||
                    this->dataType == DataType::NVFP4_BLOCK_32_E8M0 ||
-                   this->dataType == DataType::INT4_GROUP32) {
+                   IsFractionalQ4(dataType) || dataType == INT8_PERCHANNEL || this->dataType == DataType::INT4_GROUP32) {
             this->unitSize = 1;
             this->unitSizeDiv = 1;
         } else if (this->dataType == DataType::INT4 
@@ -2196,7 +2202,7 @@ namespace fastllm {
              this->dataType == DataType::NVFP4_BLOCK_16_E4M3 ||
              this->dataType == DataType::NVFP4_BLOCK_16_S884_E4M3 ||
              this->dataType == DataType::NVFP4_BLOCK_32_E8M0 ||
-             this->dataType == DataType::INT4_GROUP32) && this->dims.size() >= 2) {
+             IsFractionalQ4(dataType) || dataType == INT8_PERCHANNEL || this->dataType == DataType::INT4_GROUP32) && this->dims.size() >= 2) {
             size_t rows = 0, columns = 0;
             FastllmGetPackedRowsCols(this->dims, rows, columns);
             this->expansionBytes = GetDataBytes(this->dataType, rows, columns);
@@ -2438,7 +2444,7 @@ namespace fastllm {
              this->dataType == DataType::NVFP4_BLOCK_16_E4M3 ||
              this->dataType == DataType::NVFP4_BLOCK_16_S884_E4M3 ||
              this->dataType == DataType::NVFP4_BLOCK_32_E8M0 ||
-             this->dataType == DataType::INT4_GROUP32) && this->dims.size() >= 2) {
+             IsFractionalQ4(dataType) || dataType == INT8_PERCHANNEL || this->dataType == DataType::INT4_GROUP32) && this->dims.size() >= 2) {
             size_t rows = 0, columns = 0;
             FastllmGetPackedRowsCols(this->dims, rows, columns);
             return GetDataBytes(this->dataType, rows, columns);
@@ -2464,7 +2470,7 @@ namespace fastllm {
              this->dataType == DataType::NVFP4_BLOCK_16_E4M3 ||
              this->dataType == DataType::NVFP4_BLOCK_16_S884_E4M3 ||
              this->dataType == DataType::NVFP4_BLOCK_32_E8M0 ||
-             this->dataType == DataType::INT4_GROUP32) && this->dims.size() >= 2) {
+             IsFractionalQ4(dataType) || dataType == INT8_PERCHANNEL || this->dataType == DataType::INT4_GROUP32) && this->dims.size() >= 2) {
             size_t rows = 0, columns = 0;
             FastllmGetPackedRowsCols(this->dims, rows, columns);
             this->expansionBytes = GetDataBytes(this->dataType, rows, columns);
@@ -3427,6 +3433,12 @@ namespace fastllm {
     }
 
     // 计算形成Fastllm格式需要多少Bytes
+    // Parameters and scales are stored inside each row or tile. No extra
+    // scale tensors or auxiliary metadata are written for these formats.
+    static bool HasInlineProjectionParams(DataType type) {
+        return IsFractionalQ4(type) || type == INT8_PERCHANNEL || type == NVFP4_BLOCK_16_E4M3_PACKED;
+    }
+
     uint64_t Data::GetFastllmFormateBytes() {
         if (this->dataType == FLOAT16 || this->dataType == FLOAT32 || this->dataType == BFLOAT16) {
             return this->GetBytes();
@@ -3457,7 +3469,7 @@ namespace fastllm {
             int k = this->perChannelAxis == -1 ? 1 : this->dims[this->perChannelAxis];
             ret += k * this->group * 2 * sizeof(float);
             ret += this->GetBytes();
-        } else if (this->dataType == INT4_GROUP32) {
+        } else if (HasInlineProjectionParams(dataType) || this->dataType == INT4_GROUP32) {
             ret += this->GetBytes();
         } else if (this->dataType == DATA_GGUF_FORMAT) {
             ret += sizeof(int);
@@ -3517,7 +3529,7 @@ namespace fastllm {
                 writer.WriteFloat(this->scales[i]);
             }
             writer.WriteBytes(this->cpuData, this->GetBytes());
-        } else if (this->dataType == INT4_GROUP32) {
+        } else if (HasInlineProjectionParams(dataType) || this->dataType == INT4_GROUP32) {
             writer.WriteBytes(this->cpuData, this->GetBytes());
         } else if (this->dataType == DATA_GGUF_FORMAT) {
             writer.WriteInt(this->ggmlType);
@@ -3595,12 +3607,22 @@ namespace fastllm {
                     // this->zeros[i] = this->perChannelsConfigs[i].zeroPoint;
                 }
                 reader.ReadBytes(this->cpuData, this->GetBytes());
-            } else if (this->dataType == INT4_GROUP32) {
-                AssertInFastLLM(this->dims.size() == 2 && this->dims[1] % 32 == 0,
-                                "CreateFromFastllmFormat: invalid INT4_GROUP32 shape.\n");
-                this->perChannelAxis = 0;
-                this->groupCnt = 32;
-                this->group = this->dims[1] / 32;
+            } else if (HasInlineProjectionParams(dataType) || this->dataType == INT4_GROUP32) {
+                if (HasInlineProjectionParams(dataType)) {
+                    AssertInFastLLM(dims.size() == 2 && dims[0] > 0 && dims[1] > 0 &&
+                                    len == GetFastllmFormateBytes(), "Invalid packed projection size.");
+                    if (IsFractionalQ4(dataType)) {
+                        AssertInFastLLM(dims[0] % 16 == 0 && dims[1] % 256 == 0, "Invalid fractional_q4 shape.");
+                    } else if (dataType == NVFP4_BLOCK_16_E4M3_PACKED) {
+                        blockK = 1;
+                        blockM = 16;
+                    }
+                } else {
+                    AssertInFastLLM(dims.size() == 2 && dims[1] % 32 == 0, "Invalid packed INT4 shape.");
+                    perChannelAxis = 0;
+                    groupCnt = 32;
+                    group = dims[1] / groupCnt;
+                }
                 reader.ReadBytes(this->cpuData, this->GetBytes());
             } else if (this->dataType == DATA_GGUF_FORMAT) {
                 reader.ReadBytes(this->cpuData, this->GetBytes());

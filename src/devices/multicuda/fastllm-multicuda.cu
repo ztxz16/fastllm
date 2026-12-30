@@ -618,6 +618,11 @@ static size_t GetRowContiguousNumaGateUpRowBytes(const fastllm::Data &data, int 
 }
 
 static int GetMultiCudaSplitUnit(const fastllm::Data &data, int splitAxis) {
+    if (fastllm::IsFractionalQ4(data.dataType)) {
+        // Gate and up share their cut with the columns of down_proj.
+        const int unit = splitAxis || data.tpPackType == fastllm::TP_PACK_GATEUP ? 256 : 16;
+        return data.tpSplitUnit > 0 ? LcmInt(unit, data.tpSplitUnit) : unit;
+    }
     int unit = data.groupCnt <= 0 ? 128 : data.groupCnt;
     if (data.dataType == fastllm::DataType::FP8_E4M3) {
         int blockSize = splitAxis == 0 ? data.blockK : data.blockM;
@@ -1385,11 +1390,17 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                     }
                     curLen += copyLen;
                 }
-            } else if (weight.dataType == fastllm::DataType::NVFP4_BLOCK_16 ||
+            } else if (fastllm::IsFractionalQ4(weight.dataType) || weight.dataType == fastllm::INT8_PERCHANNEL ||
+                       weight.dataType == fastllm::DataType::NVFP4_BLOCK_16 ||
                        weight.dataType == fastllm::DataType::NVFP4_BLOCK_16_E4M3_PACKED ||
                        weight.dataType == fastllm::DataType::NVFP4_BLOCK_16_E8M0 ||
                        weight.dataType == fastllm::DataType::NVFP4_BLOCK_32_E8M0) {
                 size_t rowBytes = fastllm::GetDataBytes(weight.dataType, 1, m);
+                if (fastllm::IsFractionalQ4(weight.dataType)) {
+                    for (const auto &span : div)
+                        fastllm::AssertInFastLLM(span.first % 16 == 0 && span.second % 16 == 0,
+                                                 "fractional_q4 row splits must preserve 16-row tiles.");
+                }
                 if (mallocType == 0) {
                     cudaSetDevice(rootDevice);
                 }
@@ -1625,19 +1636,29 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                     }
                     curLen += copyLen;
                 }
-            } else if (weight.dataType == fastllm::DataType::NVFP4_BLOCK_16 ||
+            } else if (fastllm::IsFractionalQ4(weight.dataType) || weight.dataType == fastllm::INT8_PERCHANNEL ||
+                       weight.dataType == fastllm::DataType::NVFP4_BLOCK_16 ||
                        weight.dataType == fastllm::DataType::NVFP4_BLOCK_16_E4M3_PACKED ||
                        weight.dataType == fastllm::DataType::NVFP4_BLOCK_16_E8M0 ||
                        weight.dataType == fastllm::DataType::NVFP4_BLOCK_32_E8M0) {
-                const size_t packedBlock = weight.dataType ==
-                        fastllm::DataType::NVFP4_BLOCK_32_E8M0 ? 32 : 16;
-                const size_t blockBytes = weight.dataType ==
-                        fastllm::DataType::NVFP4_BLOCK_16 ?
+                // For Muse, one physical row is a group of sixteen logical rows.
+                const bool fractional = fastllm::IsFractionalQ4(weight.dataType);
+                const bool channel8 = weight.dataType == fastllm::INT8_PERCHANNEL;
+                const size_t tileRows = fractional ? 16 : 1;
+                const size_t packedBlock = channel8 ? 1 : fractional ? 256 :
+                    weight.dataType == fastllm::DataType::NVFP4_BLOCK_32_E8M0 ? 32 : 16;
+                const size_t blockBytes = channel8 ? 1 : fractional ? tileRows * 132 :
+                    weight.dataType == fastllm::DataType::NVFP4_BLOCK_16 ?
                     8 + sizeof(float) : packedBlock / 2 + sizeof(uint8_t);
-                size_t srcRowBytes = fastllm::GetDataBytes(weight.dataType, 1, m);
-                size_t dstRowBytes = fastllm::GetDataBytes(weight.dataType, 1, len);
+                size_t srcRowBytes = fastllm::GetDataBytes(weight.dataType, tileRows, m);
+                size_t dstRowBytes = fastllm::GetDataBytes(weight.dataType, tileRows, len);
                 const size_t header = weight.dataType ==
                     fastllm::DataType::NVFP4_BLOCK_16_E4M3_PACKED ? sizeof(float) : 0;
+                if (channel8) {
+                    state = FastllmCudaMemcpy2D((uint8_t*)deviceWeightData + len, dstRowBytes,
+                            (uint8_t*)sourceWeightData + m, srcRowBytes, 2 * sizeof(float), kSize,
+                            GetCudaMemcpyType(mallocType, sourceWeightType), deviceId, rootDevice);
+                }
                 if (header) {
                     state = FastllmCudaMemcpy2D(deviceWeightData, dstRowBytes,
                         sourceWeightData, srcRowBytes, header, kSize,
@@ -1649,7 +1670,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                     fastllm::AssertInFastLLM(
                         it.first % packedBlock == 0 &&
                             copyLen % packedBlock == 0,
-                        "Packed NVFP4 tensor parallel column split should "
+                        "Packed 4-bit tensor parallel column split should "
                         "align to its block size.\n");
                     if (mallocType == 0) {
                         cudaSetDevice(rootDevice);
@@ -1665,7 +1686,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                                                 (uint8_t*)sourceWeightData + srcOffsetBytes,
                                                 srcRowBytes,
                                                 copyBytes,
-                                                kSize, GetCudaMemcpyType(mallocType, sourceWeightType), deviceId, rootDevice);
+                                                kSize / tileRows, GetCudaMemcpyType(mallocType, sourceWeightType), deviceId, rootDevice);
                     if (state != cudaSuccess) {
                         break;
                     }

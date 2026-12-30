@@ -13,6 +13,7 @@
 //
 
 #include "fastllm-cuda.cuh"
+#include "packed-embedding.h"
 #ifdef FASTLLM_ENABLE_FP8_SMALL_SM120
 #include "devices/cuda/fastllm-fp8-small-sm120.h"
 #endif
@@ -4851,6 +4852,34 @@ __device__ __forceinline__ float FastllmCudaNVFP4E4M3ScaleToFloat(uint8_t value)
     return (value & 128) ? -magnitude : magnitude;
 }
 
+// Gather only the requested rows of the compact 9-byte blocks. Embeddings
+// share the same single copy of the weight with the draft and the target.
+template<typename T>
+__global__ void CompactNVFP4Embedding(const float *ids, const uint8_t *w, T *out, int n, int k, size_t pitch) {
+    int r = blockIdx.x, id = int(ids[r]);
+    if (id < 0 || id >= n) id = 0;
+    auto *row = w + id * pitch;
+    float global = *reinterpret_cast<const float *>(row);
+    for (int j = threadIdx.x; j < k; j += blockDim.x) {
+        auto *block = row + 4 + (j / 16) * 9;
+        uint8_t q = (block[(j % 16) / 2] >> ((j % 2) * 4)) & 15;
+        out[size_t(r) * k + j] = T(FastllmCudaNVFP4E2M1ToFloat(q) *
+                                   FastllmCudaNVFP4E4M3ScaleToFloat(block[8]) * global);
+    }
+}
+
+void FastllmCudaCompactNvfp4Embedding(const fastllm::Data &input, const fastllm::Data &weight,
+                                     fastllm::Data &output) {
+    auto launch = [&](auto *dst) {
+        CompactNVFP4Embedding<<<input.Count(0), 256>>>(
+            static_cast<const float *>(input.cudaData), static_cast<const uint8_t *>(weight.cudaData), dst,
+            weight.dims[0], weight.dims[1], fastllm::GetDataBytes(weight.dataType, 1, weight.dims[1]));
+    };
+    if (output.dataType == fastllm::BFLOAT16) launch(static_cast<__nv_bfloat16 *>(output.cudaData));
+    else if (output.dataType == fastllm::FLOAT16) launch(static_cast<half *>(output.cudaData));
+    else launch(static_cast<float *>(output.cudaData));
+}
+
 __device__ __forceinline__ float FastllmCudaNVFP4E8M0ToFloat(uint8_t v) {
     uint32_t bits = v == 0 ? 0x00400000u : ((uint32_t)v << 23);
     return __uint_as_float(bits);
@@ -6717,6 +6746,10 @@ bool FastllmCudaNvfp4Scope::IsBatched() {
 }
 
 #include "fastllm-nvfp4-wide-sm120.cuh"
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+#include "fastllm-bf16-lt.cuh"
+#include "compact-nvfp4-mma.cuh"
+#endif
 
 bool FastllmCudaBFloat16MatMulNVFP4Block16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
     FastllmCudaFP8E4M3Block128EnsureBFloat16BiasOnDevice(weight, bias, k);
@@ -6743,6 +6776,24 @@ bool FastllmCudaBFloat16MatMulNVFP4Block16(const fastllm::Data &input, fastllm::
         weight.blockK == 1 && weight.blockM == 16 &&
         (tryDraftDown() || nvfp4_wide_sm75::TryProject(cudaInput, weight.cudaData, cudaOutput, n, m, k) ||
          nvfp4_wide_sm120::TryProject(cudaInput, weight.cudaData, cudaOutput, n, m, k))) {
+        FastllmCudaFinishInput(input, cudaInput);
+        FastllmCudaFinishOutput(output, cudaOutput);
+        return true;
+    }
+    const bool canTile = compactScales && !nvfp4Scope && !cudaBiasData && !(uintptr_t(cudaInput) & 15) &&
+                         (m == 6656 || k == 6656);
+    if (compactScales && weight.cudaNativeNvfp4Layout && !canTile)
+        fastllm::FastllmCudaRestoreNativeNvfp4(weight);
+    const bool tiled = canTile && compact_mma::prepare(weight, k, m);
+    if (tiled && FastllmCudaNVFP4UseGemv(n)) {
+        compact_mma::tiledProject(cudaInput, static_cast<const uint8_t *>(weight.cudaData), cudaOutput, n, k, m);
+        FastllmCudaFinishInput(input, cudaInput);
+        FastllmCudaFinishOutput(output, cudaOutput);
+        return true;
+    }
+    // Preserve the canonical path for borrowed weights and other SMs.
+    if (canTile && !tiled &&
+        compact_mma::tryProject(cudaInput, static_cast<const uint8_t *>(weight.cudaData), cudaOutput, n, k, m)) {
         FastllmCudaFinishInput(input, cudaInput);
         FastllmCudaFinishOutput(output, cudaOutput);
         return true;
@@ -6791,7 +6842,7 @@ bool FastllmCudaBFloat16MatMulNVFP4Block16(const fastllm::Data &input, fastllm::
         useGemv = false;
     // The canonical draft down weight needs BF16 output range on every GPU.
     // Before Ampere, cuBLAS cannot run the BF16 GEMM used for larger batches.
-    if (!useGemv && weight.dataType == fastllm::NVFP4_BLOCK_16 && FastllmCudaRuntimeArch() < 80)
+    if (!useGemv && (compactScales || weight.dataType == fastllm::NVFP4_BLOCK_16) && FastllmCudaRuntimeArch() < 80)
         useGemv = true;
 #endif
     if (useGemv) {
@@ -6811,6 +6862,12 @@ bool FastllmCudaBFloat16MatMulNVFP4Block16(const fastllm::Data &input, fastllm::
     const int promptRows = compactScales && nvfp4Scope && nvfp4Scope->promptRows > 0 && n % nvfp4Scope->promptRows == 0
         ? nvfp4Scope->promptRows : n;
     int panelRows = k;
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+    if (tiled) {
+        panelRows = compact_mma::panelWidth(promptRows, k, m);
+        if (auto handle = getFastllmCublasFp32ReductionHandle()) fastllmCublasHandle = handle;
+    }
+#endif
 #ifndef USE_ROCM
     if (compactScales && promptRows >= 128 && promptRows <= 512 && promptRows % 64 == 0 && FastllmCudaRuntimeArch() == 120) {
         if (m == 4096 && (k == 12288 || k == 24576)) {
@@ -6868,6 +6925,13 @@ bool FastllmCudaBFloat16MatMulNVFP4Block16(const fastllm::Data &input, fastllm::
             if (kOff + kc == run.endRow) ++runIndex;
         }
 #ifndef USE_ROCM
+#ifndef CUDA_NO_TENSOR_CORE
+        if (tiled) {
+            auto *src = static_cast<const uint8_t *>(weight.cudaData) + kOff * packedBytesPerRow;
+            compact_mma::expand<<<dim3(m / 32, kc / 16), 64>>>(
+                src, reinterpret_cast<uint4 *>(cudaBF16Weight), m / 32);
+        } else
+#endif
         // Four consecutive nine-byte blocks keep row headers and vector reads aligned.
         if (compactScales && m % 64 == 0) {
             if (lateScale) {
@@ -6889,6 +6953,13 @@ bool FastllmCudaBFloat16MatMulNVFP4Block16(const fastllm::Data &input, fastllm::
         for (int row = 0; row < n; row += promptRows) {
             void *rowOutput = separateScale ? static_cast<void *>(static_cast<float *>(panelOutput) + size_t(row) * kc)
                                             : static_cast<void *>(static_cast<__nv_bfloat16 *>(panelOutput) + size_t(row) * k);
+#if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
+            // Request an unsplit FP32 reduction and validate the plan against
+            // the real row count and parent output stride before writing.
+            if (tiled && fastllm_bf16_lt::Matmul(cudaInput, cudaBF16Weight, rowOutput,
+                    promptRows, m, kc, CUDA_R_16BF, promptRows <= 512 ? 256 : 16384,
+                    true, CUBLAS_COMPUTE_32F, k)) continue;
+#endif
             status = cublasGemmEx(fastllmCublasHandle,
                                   CUBLAS_OP_T, CUBLAS_OP_N,
                                   kc, promptRows, m,

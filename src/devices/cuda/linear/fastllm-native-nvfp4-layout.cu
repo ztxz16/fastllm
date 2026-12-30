@@ -8,6 +8,7 @@
 #include <stdexcept>
 #if CUDART_VERSION >= 12080
 #include "fastllm-native-nvfp4-layout.cuh"
+#include "compact-nvfp4-layout.cuh"
 #ifndef CUDA_NO_TENSOR_CORE
 #include "fastllm-compact-nvfp4-gemv.cuh"
 #endif
@@ -354,6 +355,8 @@ bool FastllmCudaTryNativeNvfp4Linear(const Data &input, Data &weight, const Data
                 static_cast<const uint8_t *>(weight.cudaData), b, static_cast<half *>(output.cudaData), M, N, K);
         }
     }
+    if (weight.cudaNativeNvfp4Layout && weight.dataType == NVFP4_BLOCK_16_E4M3_PACKED)
+        FastllmCudaRestoreNativeNvfp4(weight);
     if (!weight.cudaNativeNvfp4Layout && !Prepare(weight))
         return false;
     if (!(weight.dims == std::vector<int>({N, K}) && input.dataType == DataType::FLOAT16 &&
@@ -374,7 +377,8 @@ bool FastllmCudaTryNativeNvfp4Linear(const Data &input, Data &weight, const Data
 bool FastllmCudaNativeNvfp4LayoutFusedCanRun(const Data &input, const Data &weight, const Data &bias,
                                              const Data &output, bool gate) {
     int device = 0;
-    if (!weight.cudaNativeNvfp4Layout || !bias.dims.empty() || weight.dims.size() != 2 ||
+    if (!weight.cudaNativeNvfp4Layout || weight.dataType != NVFP4_BLOCK_16 || !bias.dims.empty() ||
+        weight.dims.size() != 2 ||
         cudaGetDevice(&device) != cudaSuccess || input.dataType != DataType::FLOAT16 ||
         output.dataType != DataType::FLOAT16 || !Dense(input, device) || !Dense(weight, device) ||
         !Dense(output, device))
@@ -413,6 +417,11 @@ void FastllmCudaRestoreNativeNvfp4(Data &weight) {
     int device = weight.dataDeviceIds.empty() ? FastllmCudaGetDevice() : weight.dataDeviceIds[0];
     DeviceGuard deviceGuard(device);
     int N = weight.dims[0], K = weight.dims[1];
+    if (weight.dataType == NVFP4_BLOCK_16_E4M3_PACKED) {
+        if (!compact_mma::changeLayout<false>(weight))
+            throw std::runtime_error("Unable to restore compact NVFP4 projection");
+        return;
+    }
     size_t bytes = size_t(N) * K * 12 / 16;
     Temporary temporary(bytes);
     uint8_t *tmp = temporary.pointer;

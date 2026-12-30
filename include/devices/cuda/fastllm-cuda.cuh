@@ -650,6 +650,10 @@ bool FastllmCudaGGUFEmbedding(const fastllm::Data &input, const fastllm::Data &w
 bool FastllmCudaGGUFEmbeddingRepeat(const fastllm::Data &input, const fastllm::Data &weight,
                                    fastllm::Data &output, int repeats);
 bool FastllmCudaEmbedding(const fastllm::Data &input, const fastllm::Data &weight, fastllm::Data &output);
+bool FastllmCudaFractionalQ4Linear(const fastllm::Data &input, const fastllm::Data &weight,
+                                   fastllm::Data &output, bool swiglu = false);
+void FastllmCudaFractionalQ4Embedding(const fastllm::Data &input, const fastllm::Data &weight,
+                                      fastllm::Data &output);
 bool FastllmCudaEmbeddingDirect(const fastllm::Data &input, const fastllm::Data &weight, fastllm::Data &output);
 bool FastllmCudaAttention(const fastllm::Data &q, const fastllm::Data &k, const fastllm::Data &v,
                           const fastllm::Data &mask, const fastllm::Data &output, int group, float scale, int maskType);

@@ -84,13 +84,16 @@ __global__ __launch_bounds__(1024) void MusePostNormResidualKernel(
     constexpr int pairs = 6656 / 2;
     int offset = blockIdx.x * pairs;
     __shared__ float partial[2][32];
-    MusePair values[4];
+    MusePair values[4], residual[4];
+    float2 postScale[4], nextScale[4];
     float sum = 0.f;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         int i = threadIdx.x + j * 1024;
         if (i < pairs) {
             values[j] = projected[offset + i];
+            residual[j] = hidden[offset + i];
+            postScale[j] = postWeight[i];
             float2 v = __bfloat1622float2(values[j]);
             sum += v.x * v.x + v.y * v.y;
         }
@@ -101,13 +104,14 @@ __global__ __launch_bounds__(1024) void MusePostNormResidualKernel(
     for (int j = 0; j < 4; ++j) {
         int i = threadIdx.x + j * 1024;
         if (i < pairs) {
-            float2 v = __bfloat1622float2(values[j]), w = postWeight[i];
+            float2 v = __bfloat1622float2(values[j]), w = postScale[j];
             MusePair post = __floats2bfloat162_rn(v.x * scale * w.x, v.y * scale * w.y);
-            float2 a = __bfloat1622float2(hidden[offset + i]), b = __bfloat1622float2(post);
+            float2 a = __bfloat1622float2(residual[j]), b = __bfloat1622float2(post);
             values[j] = __floats2bfloat162_rn(a.x + b.x, a.y + b.y);
             hidden[offset + i] = values[j];
             float2 y = __bfloat1622float2(values[j]);
             sum += y.x * y.x + y.y * y.y;
+            if (nextWeight) nextScale[j] = nextWeight[i];
         }
     }
     if (!nextWeight) return;
@@ -116,7 +120,7 @@ __global__ __launch_bounds__(1024) void MusePostNormResidualKernel(
     for (int j = 0; j < 4; ++j) {
         int i = threadIdx.x + j * 1024;
         if (i < pairs) {
-            float2 v = __bfloat1622float2(values[j]), w = nextWeight[i];
+            float2 v = __bfloat1622float2(values[j]), w = nextScale[j];
             normalized[offset + i] = __floats2bfloat162_rn(v.x * scale * w.x, v.y * scale * w.y);
         }
     }
@@ -458,7 +462,9 @@ __global__ void MuseSigmoidMulToStridedKernel(
 
 void FastllmCudaMusePostNormResidual(const void *projected, void *hidden, const void *postWeight,
         const void *nextWeight, void *normalized, int rows, float postEps, float nextEps) {
-    if (rows <= 2048) {
+    // For decode, issue independent loads before the two row reductions.
+    // Both variants retain the same 1024-lane reduction and BF16 rounding.
+    if (rows > 16 && rows <= 2048) {
         MusePostNormResidual512Kernel<false><<<rows, 512>>>((const MusePair *)projected, (MusePair *)hidden,
             (const float2 *)postWeight, (const float2 *)nextWeight, (MusePair *)normalized,
             nullptr, nullptr, rows, postEps, nextEps);
@@ -498,10 +504,39 @@ void FastllmCudaMuseSigmoidMulToStrided(void *input, const void *gate,
 // A warp handles one head. Each half keeps its own 32 paired partials,
 // reproducing the two-warp RMSNorm reduction before the BF16 RoPE boundary.
 namespace {
+// Muse 1.5 fractional_q4 was trained with group-32 affine fake quantization
+// on global K (after normalization) and V. Keep the cache itself in BF16.
+__device__ __forceinline__ MusePair MuseFractionalPair(MusePair x) {
+    float2 p = __bfloat1622float2(x);
+    float low = fminf(p.x, p.y), high = fmaxf(p.x, p.y);
+#pragma unroll
+    for (int i = 8; i; i >>= 1) {
+        low = fminf(low, __shfl_xor_sync(0xffffffff, low, i));
+        high = fmaxf(high, __shfl_xor_sync(0xffffffff, high, i));
+    }
+    const float span = high > low ? high - low : fabsf(high);
+    const float scale = __half2float(__float2half_rn(fmaxf(__fdiv_rn(span, 15.f), 0x1p-24f)));
+    const float offset = __half2float(__float2half_rn(__fdiv_rn(low, scale)));
+    auto restore = [&](float v) {
+        float code = fminf(15.f, fmaxf(0.f, rintf(__fdiv_rn(v, scale) - offset)));
+        return (code + offset) * scale;
+    };
+    return __floats2bfloat162_rn(restore(p.x), restore(p.y));
+}
+
+__global__ void MuseFractionalKVKernel(MusePair *k, MusePair *v, int heads) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= heads * 64) return;
+    k[i] = MuseFractionalPair(k[i]);
+    v[i] = MuseFractionalPair(v[i]);
+}
+
+template<bool Fractional>
 __global__ void MusePrefillQkvKernel(const MusePair *packed, const float *positions,
         const float2 *qNorm, const float2 *kNorm, MusePair *q, MusePair *k, MusePair *v,
         int tokens, int heads, int kvHeads, int rotaryDim, float eps, float theta, float ropeScale,
-        const FastllmMusePageMap pages, int packedPairStride, const int *physicalSlots) {
+        const FastllmMusePageMap pages, int packedPairStride, const int *physicalSlots,
+        FastllmMuseDecodeSlots decode) {
     const int lane = threadIdx.x % 32;
     const int item = blockIdx.x * 4 + threadIdx.x / 32;
     const int stride = heads + 2 * kvHeads;
@@ -511,7 +546,13 @@ __global__ void MusePrefillQkvKernel(const MusePair *packed, const float *positi
     size_t dst = (size_t(dstHead) * tokens + token) * 64 + lane;
     if (head >= heads && physicalSlots) {
         // Speculative verification changes the write locations on every replay.
-        dst = (size_t(physicalSlots[token]) * kvHeads + dstHead) * 64 + lane;
+        int slot = physicalSlots[token];
+        if (decode.offsets) {
+            const int pos = decode.offsets[token];
+            if (slot < 0 || slot >= decode.pages || pos < 0 || pos >= decode.pageLen) return;
+            slot = slot * decode.pageLen + pos;
+        }
+        dst = (size_t(slot) * kvHeads + dstHead) * 64 + lane;
     } else if (head >= heads && pages.count) {
         // The search is warp-uniform and only runs for KV heads.
         int lo = 0, hi = pages.count - 1;
@@ -525,8 +566,8 @@ __global__ void MusePrefillQkvKernel(const MusePair *packed, const float *positi
     }
     const MusePair *src = packed + size_t(token) * packedPairStride + head * 64 + lane;
     if (head >= heads + kvHeads) {
-        v[dst] = src[0];
-        v[dst + 32] = src[32];
+        v[dst] = Fractional ? MuseFractionalPair(src[0]) : src[0];
+        v[dst + 32] = Fractional ? MuseFractionalPair(src[32]) : src[32];
         return;
     }
     const float2 *weight = head < heads ? qNorm : kNorm;
@@ -556,21 +597,31 @@ __global__ void MusePrefillQkvKernel(const MusePair *packed, const float *positi
         rotate(left.x, right.x, x);
         rotate(left.y, right.y, y);
     }
+    if (Fractional && head >= heads) {
+        left = MuseFractionalPair(left);
+        right = MuseFractionalPair(right);
+    }
     MusePair *out = head < heads ? q : k;
     out[dst] = left;
     out[dst + 32] = right;
 }
 }
 
+void FastllmCudaMuseFractionalKV(void *key, void *value, int heads) {
+    MuseFractionalKVKernel<<<(heads + 3) / 4, 256>>>((MusePair *)key, (MusePair *)value, heads);
+}
+
 void FastllmCudaMusePrefillQkv(const void *packed, const void *positions, const void *qNorm, const void *kNorm,
         void *q, void *k, void *v, int tokens, int heads, int kvHeads, int rotaryDim,
-        float eps, float theta, float ropeScale, const FastllmMusePageMap *pages, int packedStride, const int *physicalSlots) {
+        float eps, float theta, float ropeScale, const FastllmMusePageMap *pages, int packedStride, const int *physicalSlots,
+        bool fractionalKV, FastllmMuseDecodeSlots decode) {
     int items = tokens * (heads + 2 * kvHeads);
     int packedPairStride = (packedStride > 0 ? packedStride : (heads + 2 * kvHeads) * 128) / 2;
-    MusePrefillQkvKernel<<<(items + 3) / 4, 128>>>((const MusePair *)packed, (const float *)positions,
+    auto kernel = fractionalKV ? MusePrefillQkvKernel<true> : MusePrefillQkvKernel<false>;
+    kernel<<<(items + 3) / 4, 128>>>((const MusePair *)packed, (const float *)positions,
         (const float2 *)qNorm, (const float2 *)kNorm, (MusePair *)q, (MusePair *)k, (MusePair *)v,
         tokens, heads, kvHeads, rotaryDim, eps, theta, ropeScale, pages ? *pages : FastllmMusePageMap{},
-        packedPairStride, physicalSlots);
+        packedPairStride, physicalSlots, decode);
 }
 
 namespace {
@@ -602,9 +653,11 @@ __device__ __forceinline__ uint32_t MuseAttnPackBf16x2(float a, float b) {
     return *reinterpret_cast<const uint32_t *>(&v);
 }
 
-template<bool FUSE_FP8_QUANT>
+template<bool FUSE_FP8_QUANT, int numSplits>
 __global__ __launch_bounds__(128, 2)
 void MusePagedDecodeAttnTreeKernel(
+        const __nv_bfloat16 *__restrict__ normalizedQ, int qTokens,
+        const int32_t *__restrict__ qSizes, int requests,
         const __nv_bfloat16 *__restrict__ qkv,
         const __nv_bfloat16 *__restrict__ pagedK,
         const __nv_bfloat16 *__restrict__ pagedV,
@@ -618,7 +671,7 @@ void MusePagedDecodeAttnTreeKernel(
         float2 *__restrict__ partialML,
         int *__restrict__ doneCnt,
         int batch, int kvHeads, int qkvStride, int gateOffset,
-        int windowLeft, float scale, int numSplits) {
+        int windowLeft, float scale) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     const int pairIdx = blockIdx.x;
     const int splitIdx = blockIdx.y;
@@ -632,11 +685,23 @@ void MusePagedDecodeAttnTreeKernel(
     const int g = lane >> 2;
     const int t = lane & 3;
 
-    const int pageStart = pageSizes[b];
-    const int pageEnd = pageSizes[b + 1];
-    const int numPages = pageEnd - pageStart;
-    const int lastLen = lastPageLens[b];
-    const int kvLen = (numPages > 0) ? ((numPages - 1) * 128 + lastLen) : 0;
+    // Tentative K/V rows for the whole draft have already been appended.
+    // Hide later queries from this row before clipping to the sliding window.
+    int request = b, future = 0;
+    if (qSizes) {
+        int lo = 0, hi = requests - 1;
+        while (lo < hi) {
+            int mid = (lo + hi) / 2;
+            if (b < qSizes[mid + 1]) hi = mid;
+            else lo = mid + 1;
+        }
+        request = lo;
+        future = qSizes[request + 1] - b - 1;
+    }
+    const int pageStart = pageSizes[request];
+    const int numPages = pageSizes[request + 1] - pageStart;
+    const int lastLen = lastPageLens[request];
+    const int kvLen = numPages > 0 ? (numPages - 1) * 128 + lastLen - future : 0;
     const int kvStart = (windowLeft >= 0) ? max(0, kvLen - 1 - windowLeft) : 0;
     const int totalValid = max(0, kvLen - kvStart);
 
@@ -665,8 +730,11 @@ void MusePagedDecodeAttnTreeKernel(
     for (int d = 0; d < 16; ++d) oAcc[d][0] = oAcc[d][1] = oAcc[d][2] = oAcc[d][3] = 0.0f;
 
     if (tileStart + warp < tileEnd) {
-        const __nv_bfloat16 *qRow0 = qkv + size_t(b) * qkvStride + size_t(qHeadBase + g) * 128;
-        const __nv_bfloat16 *qRow1 = qkv + size_t(b) * qkvStride + size_t(qHeadBase + g + 8) * 128;
+        // Q is [batch, heads, tokens, 128]. The packed projection may
+        // still hold the unnormalized Q when the KV path is out of place.
+        const int row = qTokens == 1 ? b * qHeads : b;
+        const auto *qRow0 = normalizedQ + (row + (qHeadBase + g) * qTokens) * 128;
+        const auto *qRow1 = qRow0 + 8 * qTokens * 128;
         uint32_t qReg[8][4];
 #pragma unroll
         for (int kh = 0; kh < 2; ++kh) {
@@ -816,45 +884,9 @@ void MusePagedDecodeAttnTreeKernel(
         float4 v1 = *reinterpret_cast<const float4 *>(&smem.red.o[1][h][lane * 4]);
         float4 ov = {v0.x * e0 + v1.x * e1, v0.y * e0 + v1.y * e1, v0.z * e0 + v1.z * e1, v0.w * e0 + v1.w * e1};
 
-        if (numSplits == 1) {
-            float invL = (lSum > 0.f) ? (1.f / lSum) : 0.f;
-            const __nv_bfloat16 *gPtr = qkv + size_t(b) * qkvStride + gateOffset + size_t(qHeadBase + h) * 128 + lane * 4;
-            uint2 gRaw = *reinterpret_cast<const uint2 *>(gPtr);
-            float2 gf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&gRaw.x));
-            float2 gf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&gRaw.y));
-            float oArr[4] = {ov.x * invL, ov.y * invL, ov.z * invL, ov.w * invL};
-            float gArr[4] = {gf0.x, gf0.y, gf1.x, gf1.y};
-            float vals[4];
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                float ob = __bfloat162float(__float2bfloat16_rn(oArr[i]));
-                float gp = __bfloat162float(__float2bfloat16_rn(1.0f / (1.0f + expf(-gArr[i]))));
-                vals[i] = __bfloat162float(__float2bfloat16_rn(ob * gp));
-            }
-            if constexpr (FUSE_FP8_QUANT) {
-                float mx = fmaxf(fmaxf(fabsf(vals[0]), fabsf(vals[1])), fmaxf(fabsf(vals[2]), fabsf(vals[3])));
-#pragma unroll
-                for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_down_sync(0xffffffffu, mx, off));
-                mx = __shfl_sync(0xffffffffu, mx, 0);
-                float qScale = fmaxf(mx, 1.0e-10f) * (1.0f / 448.0f);
-                if (lane == 0) outScales[size_t(qHeadBase + h) * batch + b] = qScale;
-                float invS = 1.0f / qScale;
-                reinterpret_cast<uint32_t *>(outFp8 + size_t(b) * qHeads * 128 + size_t(qHeadBase + h) * 128)[lane] =
-                    MusePackFp8x4(vals[0] * invS, vals[1] * invS, vals[2] * invS, vals[3] * invS);
-            } else {
-                uint2 packed;
-                __nv_bfloat162 p0 = __floats2bfloat162_rn(vals[0], vals[1]);
-                __nv_bfloat162 p1 = __floats2bfloat162_rn(vals[2], vals[3]);
-                packed.x = *reinterpret_cast<const uint32_t *>(&p0);
-                packed.y = *reinterpret_cast<const uint32_t *>(&p1);
-                *reinterpret_cast<uint2 *>(outBf16 + size_t(b) * qHeads * 128 + size_t(qHeadBase + h) * 128 + lane * 4) = packed;
-            }
-        } else {
-            if (lane == 0) partialML[pairSplitBase * 16 + h] = {mMax, lSum};
-            *reinterpret_cast<float4 *>(partialO + (pairSplitBase * 16 + h) * 128 + lane * 4) = ov;
-        }
+        if (lane == 0) partialML[pairSplitBase * 16 + h] = {mMax, lSum};
+        *reinterpret_cast<float4 *>(partialO + (pairSplitBase * 16 + h) * 128 + lane * 4) = ov;
     }
-    if (numSplits == 1) return;
 
     __threadfence();
     __syncthreads();
@@ -867,18 +899,27 @@ void MusePagedDecodeAttnTreeKernel(
     __syncthreads();
     if (!isLast) return;
 
+    // Each warp pulls the statistics of four heads at once. Broadcast
+    // the split weights in order to retain the original FP32 accumulation.
     const size_t pairBase = size_t(pairIdx) * numSplits;
+    const int sh = lane % numSplits;
+    const int head = warp * 4 + ((lane / numSplits) & 3);
+    const float2 stat = partialML[(pairBase + sh) * 16 + head];
+    float peak = stat.x;
+#pragma unroll
+    for (int d = numSplits / 2; d; d >>= 1)
+        peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, d));
+    const float partWeight = (isinf(stat.x) || stat.y == 0.f) ? 0.f : exp2f(stat.x - peak);
+#pragma unroll 4
     for (int hi = 0; hi < 4; ++hi) {
         int h = warp * 4 + hi;
-        float mMax = -INFINITY;
-        for (int s = 0; s < numSplits; ++s) mMax = fmaxf(mMax, partialML[(pairBase + s) * 16 + h].x);
         float lTot = 0.0f;
         float4 oTot = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
         for (int s = 0; s < numSplits; ++s) {
-            float2 ml = partialML[(pairBase + s) * 16 + h];
-            if (isinf(ml.x) || ml.y == 0.0f) continue;
-            float w = exp2f(ml.x - mMax);
-            lTot += ml.y * w;
+            float w = __shfl_sync(0xffffffffu, partWeight, hi * numSplits + s);
+            float l = __shfl_sync(0xffffffffu, stat.y, hi * numSplits + s);
+            lTot += l * w;
             float4 os = *reinterpret_cast<const float4 *>(partialO + ((pairBase + s) * 16 + h) * 128 + lane * 4);
             oTot.x = fmaf(os.x, w, oTot.x); oTot.y = fmaf(os.y, w, oTot.y);
             oTot.z = fmaf(os.z, w, oTot.z); oTot.w = fmaf(os.w, w, oTot.w);
@@ -917,7 +958,7 @@ void MusePagedDecodeAttnTreeKernel(
         }
     }
 #else
-    (void)qkv; (void)pagedK; (void)pagedV; (void)pageSizes; (void)pageIndexs; (void)lastPageLens;
+    (void)qSizes; (void)requests; (void)normalizedQ; (void)qTokens; (void)qkv; (void)pagedK; (void)pagedV; (void)pageSizes; (void)pageIndexs; (void)lastPageLens;
     (void)outBf16; (void)outFp8; (void)outScales; (void)partialO; (void)partialML; (void)doneCnt;
     (void)batch; (void)kvHeads; (void)qkvStride; (void)gateOffset; (void)windowLeft; (void)scale; (void)numSplits;
 #endif
@@ -925,13 +966,17 @@ void MusePagedDecodeAttnTreeKernel(
 
 } // namespace
 
-bool FastllmCudaMusePagedDecodeAttentionGated(
+bool FastllmCudaMusePagedAttentionGated(
         fastllm::Data &workspace,
+        const void *normalizedQ, int qTokens, const int32_t *qSizes, int requests,
         const void *qkv, const void *pagedK, const void *pagedV,
         const int32_t *pageSizes, const int32_t *pageIndexs, const int32_t *lastPageLens,
         void *outBf16, void *outFp8, float *outScales,
         int batch, int kvHeads, int qkvStride, int gateOffset,
         int pageLen, int windowLeft, float scale, bool fuseFp8Quant) {
+    if (!normalizedQ || (reinterpret_cast<uintptr_t>(normalizedQ) & 15) ||
+        (qTokens != 1 && qTokens != batch) || requests <= 0 || requests > batch ||
+        (!qSizes && requests != batch)) return false;
     if (!qkv || !pagedK || !pagedV || !pageSizes || !pageIndexs || !lastPageLens) return false;
     if (fuseFp8Quant ? (!outFp8 || !outScales) : !outBf16) return false;
     if (batch <= 0 || batch > 32 || kvHeads <= 0 || pageLen != 128) return false;
@@ -939,31 +984,34 @@ bool FastllmCudaMusePagedDecodeAttentionGated(
     if ((reinterpret_cast<uintptr_t>(qkv) | reinterpret_cast<uintptr_t>(pagedK) |
          reinterpret_cast<uintptr_t>(pagedV)) & 15) return false;
     const int pairs = batch * kvHeads;
-    const int numSplits = (pairs <= 8) ? 8 : (pairs <= 32 ? 4 : 2);
+    // Match ordinary decode for the same active requests. Counting the
+    // uncommitted draft rows here would change the reduction order with k.
+    const int streams = requests * kvHeads;
+    const int numSplits = (streams <= 8) ? 8 : (streams <= 32 ? 4 : 2);
     const size_t heads = size_t(pairs) * numSplits * 16;
     int *done;
     if (!fastllm::PrepareSplitWorkspace(workspace, heads * (128 * sizeof(float) + sizeof(float2)), pairs, done))
         return false;
     auto *partialO = static_cast<float *>(workspace.cudaData);
     auto *partialML = reinterpret_cast<float2 *>(partialO + heads * 128);
-    if (fuseFp8Quant) {
-        MusePagedDecodeAttnTreeKernel<true><<<dim3(pairs, numSplits), 128>>>(
+    // Specialize the small split reduction. A warp can prefetch all K/V
+    // contributions without serializing the per-split address calculation.
+    auto launch = [&](auto count) {
+        constexpr int splits = decltype(count)::value;
+        auto kernel = fuseFp8Quant ? MusePagedDecodeAttnTreeKernel<true, splits>
+                                  : MusePagedDecodeAttnTreeKernel<false, splits>;
+        kernel<<<dim3(pairs, splits), 128>>>(
+            static_cast<const __nv_bfloat16 *>(normalizedQ), qTokens, qSizes, requests,
             static_cast<const __nv_bfloat16 *>(qkv),
             static_cast<const __nv_bfloat16 *>(pagedK),
             static_cast<const __nv_bfloat16 *>(pagedV),
             pageSizes, pageIndexs, lastPageLens,
-            nullptr, static_cast<uint8_t *>(outFp8), outScales,
+            static_cast<__nv_bfloat16 *>(outBf16), static_cast<uint8_t *>(outFp8), outScales,
             partialO, partialML, done,
-            batch, kvHeads, qkvStride, gateOffset, windowLeft, scale, numSplits);
-    } else {
-        MusePagedDecodeAttnTreeKernel<false><<<dim3(pairs, numSplits), 128>>>(
-            static_cast<const __nv_bfloat16 *>(qkv),
-            static_cast<const __nv_bfloat16 *>(pagedK),
-            static_cast<const __nv_bfloat16 *>(pagedV),
-            pageSizes, pageIndexs, lastPageLens,
-            static_cast<__nv_bfloat16 *>(outBf16), nullptr, nullptr,
-            partialO, partialML, done,
-            batch, kvHeads, qkvStride, gateOffset, windowLeft, scale, numSplits);
-    }
+            batch, kvHeads, qkvStride, gateOffset, windowLeft, scale);
+    };
+    if (numSplits == 8) launch(std::integral_constant<int, 8>{});
+    else if (numSplits == 4) launch(std::integral_constant<int, 4>{});
+    else launch(std::integral_constant<int, 2>{});
     return cudaGetLastError() == cudaSuccess;
 }

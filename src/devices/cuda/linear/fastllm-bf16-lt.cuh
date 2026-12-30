@@ -26,7 +26,9 @@ constexpr int untimedBf16Plan = -4; // Same workspace and FP32 reduction constra
 constexpr int maxCandidates = 8;
 constexpr int timingRepeats = 32;
 constexpr int timingSamples = 2;
-using Key = std::array<int, 8>; // M, N, K, alignments(A,B,C/D), storage, reference rows (0 = ordinary)
+// M, N, K, alignments(A,B,C/D), storage, reference rows, output stride.
+// An output panel shares the parent matrix's row stride, even for the tail.
+using Key = std::array<int, 9>;
 
 inline void CheckCuda(cudaError_t status) {
     if (status != cudaSuccess) {
@@ -330,7 +332,7 @@ inline bool MakeLayouts(Plan &p, const Key &key) {
         !CheckBlas(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSA, &trans, sizeof(trans))) ||
         !CheckBlas(cublasLtMatrixLayoutCreate(&p.a, operandType, K, N, K)) ||
         !CheckBlas(cublasLtMatrixLayoutCreate(&p.b, operandType, K, M, K)) ||
-        !CheckBlas(cublasLtMatrixLayoutCreate(&p.c, dtype, N, M, N))) return false;
+        !CheckBlas(cublasLtMatrixLayoutCreate(&p.c, dtype, N, M, key[8] ? key[8] : N))) return false;
     return true;
 }
 
@@ -541,9 +543,11 @@ inline void MakePlan(State &s, Plan &p, const Key &key,
 
 inline bool Matmul(const void *input, const void *weight, void *output, int M, int K, int N,
                    cudaDataType_t outputType = CUDA_R_16BF, int referenceRows = 0, bool heuristicOnly = false,
-                   cublasComputeType_t compute = CUBLAS_COMPUTE_32F) {
+                   cublasComputeType_t compute = CUBLAS_COMPUTE_32F, int outputStride = 0) {
     // This bounds tuning cost, not model/architecture-specific dispatch.
-    const bool prefill = referenceRows == prefillReferenceRows;
+    if (outputStride && (outputStride < N || !heuristicOnly || referenceRows <= 0 ||
+                         outputType != CUDA_R_16BF || compute != CUBLAS_COMPUTE_32F)) return false;
+    const bool prefill = referenceRows == prefillReferenceRows || outputStride != 0;
     if (M <= 0 || N <= 0 || K <= 0) return false;
     const bool halfCompute = compute == CUBLAS_COMPUTE_16F;
     const bool largeBf16 = outputType == CUDA_R_16BF && !heuristicOnly && !referenceRows &&
@@ -571,7 +575,7 @@ inline bool Matmul(const void *input, const void *weight, void *output, int M, i
     if (!s || (referenceRows && s->arch != (prefill ? 120 : 90))) return false;
     if (halfCompute && ((heuristicOnly && s->arch != 120) || (!heuristicOnly && s->arch != 70))) return false;
     if ((outputType == CUDA_R_32F || largeBf16) && s->arch != 103) return false;
-    Key key{M, N, K, Alignment(weight), Alignment(input), Alignment(output), static_cast<int>(outputType), halfCompute ? halfPrefillPlan : heuristicOnly ? -2 : referenceRows};
+    Key key{M, N, K, Alignment(weight), Alignment(input), Alignment(output), static_cast<int>(outputType), halfCompute ? halfPrefillPlan : (heuristicOnly && !outputStride) ? -2 : referenceRows, outputStride};
     if (s->arch == 120 && outputType == CUDA_R_16BF && key[7] == 0 && fastllm::CudaLtHeuristicScope::Active()) {
         key[7] = untimedBf16Plan;
     }

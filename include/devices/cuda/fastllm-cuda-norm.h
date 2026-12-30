@@ -39,17 +39,29 @@ struct FastllmMusePageMap {
     int count;
 };
 
+// For single-token decode, page indices and offsets live in separate arrays.
+// Verification instead supplies absolute physical token slots.
+struct FastllmMuseDecodeSlots {
+    const int *offsets = nullptr;
+    int pageLen = 0;
+    int pages = 0;
+};
+void FastllmCudaMuseFractionalKV(void *key, void *value, int heads);
 // Q remains head-major. When pages are supplied, K and V point at the cache pools.
 void FastllmCudaMusePrefillQkv(const void *packed, const void *positions, const void *qNorm, const void *kNorm,
         void *q, void *k, void *v, int tokens, int heads, int kvHeads, int rotaryDim,
         float eps, float theta, float ropeScale, const FastllmMusePageMap *pages = nullptr, int packedStride = 0,
-        const int *physicalSlots = nullptr);
+        const int *physicalSlots = nullptr, bool fractionalKV = false,
+        FastllmMuseDecodeSlots decode = {});
 
 namespace fastllm { class Data; }
 
-// Single-kernel GQA-16 paged decode attention + split-K merge + sigmoid(gate) (+ optional CUTLASS FP8 quant).
-bool FastllmCudaMusePagedDecodeAttentionGated(
+// GQA-16 paged attention, split-K reduction and gate. For a packed
+// verification/prompt, qSizes is the query prefix sum for each request.
+// Single-token decode passes nullptr and has one row per request.
+bool FastllmCudaMusePagedAttentionGated(
         fastllm::Data &workspace,
+        const void *normalizedQ, int qTokens, const int32_t *qSizes, int requests,
         const void *qkv, const void *pagedK, const void *pagedV,
         const int32_t *pageSizes, const int32_t *pageIndexs, const int32_t *lastPageLens,
         void *outBf16, void *outFp8, float *outScales,

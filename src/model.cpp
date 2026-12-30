@@ -4,6 +4,7 @@
 #include "model.h"
 #include "fastllm.h"
 #include "weights/safetensors_source.h"
+#include "weights/int8_perchannel_source.h"
 #include "weights/projection_quantization.h"
 #include "weights/hy4_flash_experts.h"
 #include "weights/row_concat.h"
@@ -2340,7 +2341,7 @@ namespace fastllm {
             sourceDataType == DataType::BFLOAT16 &&
             weight.dataType == DataType::FLOAT16;
         const bool supportedStorageType =
-            sourceDataType == DataType::FLOAT32 ||
+            IsFractionalQ4(sourceDataType) || sourceDataType == INT8_PERCHANNEL || sourceDataType == DataType::FLOAT32 ||
             sourceDataType == DataType::FLOAT16 ||
             sourceDataType == DataType::BFLOAT16;
         if (!hasUniqueMapping || needsTranspose || hasLora ||

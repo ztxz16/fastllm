@@ -1,12 +1,11 @@
 #include "devices/cpu/cpudevice.h"
-#include "devices/cpu/alivethreadpool.h"
+#include "parallel_range.h"
 #include "utils.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <functional>
 #include <limits>
 #include <numeric>
 #include <utility>
@@ -14,52 +13,6 @@
 
 namespace fastllm {
     namespace {
-        class Qwen4RangeTask final : public MultiThreadBaseOp {
-        public:
-            Qwen4RangeTask(int start, int end,
-                           const std::function<void(int, int)> &function)
-                : start(start), end(end), function(function) {}
-
-            void Run() override {
-                function(start, end);
-            }
-
-        private:
-            int start;
-            int end;
-            std::function<void(int, int)> function;
-        };
-
-        void Qwen4ParallelFor(int count,
-                              const std::function<void(int, int)> &function) {
-            if (count <= 0) {
-                return;
-            }
-            AliveThreadPool *pool = GetAlivePool();
-            const int firstThread = pool->curActivateThreadInterval.first;
-            const int availableThreads = std::max(
-                1, pool->curActivateThreadInterval.second - firstThread);
-            const int threadCount = std::min(count, availableThreads);
-            if (threadCount == 1) {
-                function(0, count);
-                return;
-            }
-
-            std::vector<Qwen4RangeTask*> tasks;
-            tasks.reserve(threadCount);
-            for (int thread = 0; thread < threadCount; thread++) {
-                const int start = (int)((int64_t)count * thread / threadCount);
-                const int end = (int)((int64_t)count * (thread + 1) /
-                                      threadCount);
-                tasks.push_back(new Qwen4RangeTask(start, end, function));
-                pool->PushOp(firstThread + thread, tasks.back());
-            }
-            for (int thread = 0; thread < threadCount; thread++) {
-                pool->Wait(firstThread + thread);
-                delete tasks[thread];
-            }
-        }
-
         bool Qwen4ActivationType(DataType type) {
             return type == DataType::FLOAT32 ||
                    type == DataType::FLOAT16 ||
@@ -158,7 +111,7 @@ namespace fastllm {
         const int groupChannels = channels / groups;
         const int rows = (int)(input.Count(0) / channels);
         const DataType type = input.dataType;
-        Qwen4ParallelFor(rows * groups, [&](int start, int end) {
+        CpuParallelFor(rows * groups, [&](int start, int end) {
             for (int item = start; item < end; item++) {
                 const int row = item / groups;
                 const int group = item % groups;
@@ -224,7 +177,7 @@ namespace fastllm {
         const float inverseSqrtHidden =
             1.0f / std::sqrt((float)groupChannels);
         float *outputValues = reinterpret_cast<float *>(output.cpuData);
-        Qwen4ParallelFor(rows * groups, [&](int start, int end) {
+        CpuParallelFor(rows * groups, [&](int start, int end) {
             for (int item = start; item < end; item++) {
                 const int row = item / groups;
                 const int group = item % groups;
@@ -309,7 +262,7 @@ namespace fastllm {
         float *nextHistory =
             reinterpret_cast<float *>(newHistory.cpuData);
 
-        Qwen4ParallelFor(sequence * channels, [&](int start, int end) {
+        CpuParallelFor(sequence * channels, [&](int start, int end) {
             for (int item = start; item < end; item++) {
                 const int token = item / channels;
                 const int channel = item % channels;
@@ -333,7 +286,7 @@ namespace fastllm {
             }
         });
 
-        Qwen4ParallelFor(historyLength * channels,
+        CpuParallelFor(historyLength * channels,
                          [&](int start, int end) {
             for (int item = start; item < end; item++) {
                 const int historyIndex = item / channels;
@@ -412,7 +365,7 @@ namespace fastllm {
         const int rows = (int)(normalized.Count(0) / channels);
         const DataType type = normalized.dataType;
         const DataType logitsType = effectiveLogits->dataType;
-        Qwen4ParallelFor(rows, [&](int start, int end) {
+        CpuParallelFor(rows, [&](int start, int end) {
             for (int row = start; row < end; row++) {
                 const uint64_t inputBase = (uint64_t)row * channels;
                 const uint64_t outputBase = (uint64_t)row * outputChannels;
@@ -508,7 +461,7 @@ namespace fastllm {
             injection.Allocate(false);
             const int activatedCount = (int)activated.Count(0);
             const int injectionCount = (int)injection.Count(0);
-            Qwen4ParallelFor(activatedCount, [&](int start, int end) {
+            CpuParallelFor(activatedCount, [&](int start, int end) {
                 for (int index = start; index < end; index++) {
                     Qwen4StoreCpu(activated.cpuData, activated.dataType,
                                   index, Qwen4LoadCpu(
@@ -516,7 +469,7 @@ namespace fastllm {
                                       linearActivated->dataType, index));
                 }
             });
-            Qwen4ParallelFor(injectionCount, [&](int start, int end) {
+            CpuParallelFor(injectionCount, [&](int start, int end) {
                 for (int index = start; index < end; index++) {
                     Qwen4StoreCpu(injection.cpuData, injection.dataType,
                                   index, Qwen4LoadCpu(
@@ -529,7 +482,7 @@ namespace fastllm {
         const DataType type = activated.dataType;
         const int activatedCount = (int)activated.Count(0);
         const float scale = 1.0f / groups;
-        Qwen4ParallelFor(activatedCount, [&](int start, int end) {
+        CpuParallelFor(activatedCount, [&](int start, int end) {
             for (int index = start; index < end; index++) {
                 const float scaled = Qwen4RoundCpu(
                     Qwen4LoadCpu(activated.cpuData, type, index) * scale,
@@ -542,7 +495,7 @@ namespace fastllm {
         });
 
         const int injectionCount = (int)injection.Count(0);
-        Qwen4ParallelFor(injectionCount, [&](int start, int end) {
+        CpuParallelFor(injectionCount, [&](int start, int end) {
             for (int index = start; index < end; index++) {
                 const float scaled = Qwen4RoundCpu(
                     Qwen4LoadCpu(injection.cpuData, type, index) / groups,
@@ -581,7 +534,7 @@ namespace fastllm {
         const DataType type = input.dataType;
         const int count = (int)input.Count(0);
         const float scale = 1.0f / groups;
-        Qwen4ParallelFor(count, [&](int start, int end) {
+        CpuParallelFor(count, [&](int start, int end) {
             for (int index = start; index < end; index++) {
                 const float scaled = Qwen4RoundCpu(
                     Qwen4LoadCpu(input.cpuData, type, index) * scale,
@@ -608,7 +561,7 @@ namespace fastllm {
         output.Allocate(false);
         const DataType type = input.dataType;
         const int count = (int)input.Count(0);
-        Qwen4ParallelFor(count, [&](int start, int end) {
+        CpuParallelFor(count, [&](int start, int end) {
             for (int index = start; index < end; index++) {
                 const float scaled = Qwen4RoundCpu(
                     Qwen4LoadCpu(input.cpuData, type, index) / groups, type);
@@ -646,7 +599,7 @@ namespace fastllm {
         const DataType type = hyperInput.dataType;
         const DataType blockType = blockOutput.dataType;
         const DataType injectionType = injection.dataType;
-        Qwen4ParallelFor(rows, [&](int start, int end) {
+        CpuParallelFor(rows, [&](int start, int end) {
             for (int row = start; row < end; row++) {
                 const uint64_t hyperBase = (uint64_t)row * channels;
                 const uint64_t blockBase = (uint64_t)row * blockChannels;
@@ -744,7 +697,7 @@ namespace fastllm {
         const DataType type = hyperInput.dataType;
         const DataType blockType = blockOutput.dataType;
         const DataType injectionType = injection.dataType;
-        Qwen4ParallelFor(rows * groups, [&](int start, int end) {
+        CpuParallelFor(rows * groups, [&](int start, int end) {
             for (int item = start; item < end; item++) {
                 const int row = item / groups;
                 const int group = item % groups;
@@ -918,7 +871,7 @@ namespace fastllm {
 
         const float *keyData = (const float*)compressedKeys.cpuData;
         const float inverseSqrt = 1.0f / std::sqrt((float)headDim);
-        Qwen4ParallelFor(rows, [&](int start, int end) {
+        CpuParallelFor(rows, [&](int start, int end) {
             for (int row = start; row < end; row++) {
                 const int visibleLength = queryStart >= 0
                     ? queryStart + row + 1 : keyLength;
@@ -1017,7 +970,7 @@ namespace fastllm {
         const int width = indices.dims[1];
         const int32_t *indexData =
             reinterpret_cast<const int32_t *>(indices.cpuData);
-        Qwen4ParallelFor(rows, [&](int start, int end) {
+        CpuParallelFor(rows, [&](int start, int end) {
             for (int row = start; row < end; row++) {
                 const uint64_t maskBase = (uint64_t)row * keyLength;
                 for (int token = 0; token < keyLength; token++) {
@@ -1081,7 +1034,7 @@ namespace fastllm {
         const DataType type = query.dataType;
         const float nativeScale = Qwen4RoundCpu(scale, type);
 
-        Qwen4ParallelFor(queryHeads * sequence, [&](int start, int end) {
+        CpuParallelFor(queryHeads * sequence, [&](int start, int end) {
             std::vector<float> logits(indexWidth);
             std::vector<float> probabilities(indexWidth);
             for (int row = start; row < end; row++) {
@@ -1240,7 +1193,7 @@ namespace fastllm {
         const int channels = input.dims[2];
         const float *weightData = (const float*)weight.cpuData;
         const int total = batch * sequence * channels;
-        Qwen4ParallelFor(total, [&](int start, int end) {
+        CpuParallelFor(total, [&](int start, int end) {
             for (int item = start; item < end; item++) {
                 const int channel = item % channels;
                 const int row = item / channels;
@@ -1277,7 +1230,7 @@ namespace fastllm {
             }
         });
 
-        Qwen4ParallelFor(batch * channels, [&](int start, int end) {
+        CpuParallelFor(batch * channels, [&](int start, int end) {
             for (int item = start; item < end; item++) {
                 const int batchIndex = item / channels;
                 const int channel = item % channels;
@@ -1334,7 +1287,7 @@ namespace fastllm {
         const float *weightData = (const float*)weight.cpuData;
         float *stateData = (float*)state.cpuData;
         float *outputData = (float*)output.cpuData;
-        Qwen4ParallelFor(total, [&](int start, int end) {
+        CpuParallelFor(total, [&](int start, int end) {
             for (int item = start; item < end; item++) {
                 const int channel = item % channels;
                 float *stateRow = stateData + (uint64_t)item * kernel;
@@ -1452,7 +1405,7 @@ namespace fastllm {
         const int repeat = valueHeads / keyHeads;
         const float inverseHead = 1.0f / std::sqrt((float)keyDim);
 
-        Qwen4ParallelFor(batch * valueHeads, [&](int start, int end) {
+        CpuParallelFor(batch * valueHeads, [&](int start, int end) {
             std::vector<float> key(keyDim);
             std::vector<float> query(keyDim);
             for (int item = start; item < end; item++) {

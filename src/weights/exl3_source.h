@@ -8,24 +8,8 @@
 #include <map>
 
 namespace fastllm {
-    struct Exl3SourceRange {
-        std::string file;
-        uint64_t offset = 0, bytes = 0;
-        void Read(uint8_t *destination) const {
-            FILE *stream = fopen(file.c_str(), "rb");
-            AssertInFastLLM(stream != nullptr, "EXL3: cannot open " + file);
-#if defined(_WIN32) || defined(_WIN64)
-            _fseeki64(stream, offset, SEEK_SET);
-#else
-            fseeko(stream, (off_t)offset, SEEK_SET);
-#endif
-            size_t got = fread(destination, 1, bytes, stream);
-            fclose(stream);
-            AssertInFastLLM(got == bytes, "EXL3: truncated tensor in " + file);
-        }
-    };
     struct Exl3SourcePart {
-        Exl3SourceRange trellis, inputScale, outputScale;
+        TensorFileRange trellis, inputScale, outputScale;
         int inputs = 0, outputs = 0, twiceBits = 0;
         uint64_t Bytes() const { return Exl3PartBytes(outputs, inputs, twiceBits); }
         void Read(uint8_t *destination) const {
@@ -90,7 +74,7 @@ namespace fastllm {
         std::map<std::string, std::vector<std::pair<int, Exl3SourcePart>>> grouped;
         std::vector<std::string> remove;
         auto range = [](const Item &item) {
-            return Exl3SourceRange{item.fileName, item.data_offsets.at(0), item.bytes};
+            return TensorFileRange{item.fileName, item.data_offsets.at(0), item.bytes};
         };
         for (const auto &entry : itmeDict) {
             const std::string &name = entry.first;
