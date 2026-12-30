@@ -1378,6 +1378,12 @@ static bool matmul_shared(
         if (rows < minimum) return false;
         output_cols = std::max(output_cols, widths[j]);
     }
+    // Eager MMQ can run on a MoE worker while another stream claims
+    // staging from the same pool. A launch is not the last use of scratch.
+    // During capture the graph pool owns reuse ordering.
+    auto release = [stream](void *ptr) {
+        if (ptr && !FastllmCudaFreeAfterStream(ptr, stream)) FastllmCudaFree(ptr);
+    };
     // Bound activation and FP32 output scratch independently of the prefill
     // length. Reuse it on the caller's stream, like the dense Marlin row loop,
     // instead of sending long inputs to the dequantized GEMM fallback.
@@ -1438,7 +1444,7 @@ static bool matmul_shared(
                     if (ok && hasHooksCublas && hooks->projected) hooks->projected(j);
                 }
                 if (savedStream && prevStream != stream) cublasSetStream(handle, prevStream);
-                FastllmCudaFree(wScratch);
+                release(wScratch);
                 if (ok && cudaGetLastError() == cudaSuccess) return true;
                 cudaGetLastError();
             }
@@ -1546,7 +1552,7 @@ static bool matmul_shared(
         if (!hasHooks && jobs >= 1 && jobs <= 3) {
             launch_q5_verify_direct_multi(weights, quantized, outputs, widths, jobs,
                 blocks256, rows, qRowStrideChunk, stream);
-            FastllmCudaFree(quantized);
+            release(quantized);
             return true;
         }
         for (int j = 0; j < jobs; ++j) {
@@ -1557,7 +1563,7 @@ static bool matmul_shared(
                 blocks256, rows, qRowStrideChunk, stream);
             if (hasHooks && hooks->projected) hooks->projected(j);
         }
-        FastllmCudaFree(quantized);
+        release(quantized);
         return true;
     }
     if (allQ8Direct && chunk_rows == rows) {
@@ -1569,7 +1575,7 @@ static bool matmul_shared(
         if (!hasHooks && (jobs == 2 || jobs == 3) && blocks128 >= 4) {
             launch_q8_verify_direct_multi(weights, quantized, outputs, widths, jobs,
                 blocks128, rows, qRowStrideChunk, stream);
-            FastllmCudaFree(quantized);
+            release(quantized);
             return true;
         }
         for (int j = 0; j < jobs; ++j) {
@@ -1577,7 +1583,7 @@ static bool matmul_shared(
                 outputs[j], blocks128, widths[j], rows, qRowStrideChunk, stream);
             if (hasHooks && hooks->projected) hooks->projected(j);
         }
-        FastllmCudaFree(quantized);
+        release(quantized);
         return true;
     }
     if (allQ6Direct && chunk_rows == rows) {
@@ -1591,7 +1597,7 @@ static bool matmul_shared(
                 outputs[j], blocks, widths[j], rows, qRowStrideChunk, stream);
             if (hasHooks && hooks->projected) hooks->projected(j);
         }
-        FastllmCudaFree(quantized);
+        release(quantized);
         return true;
     }
 
@@ -1635,8 +1641,8 @@ static bool matmul_shared(
         if (hooks->projected) for (int j = 0; j < jobs; ++j) hooks->projected(j);
     }
 
-    if (float_output) FastllmCudaFree(float_output);
-    FastllmCudaFree(quantized);
+    release(float_output);
+    release(quantized);
     return true;
 }
 

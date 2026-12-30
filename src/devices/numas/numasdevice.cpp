@@ -1232,8 +1232,27 @@ namespace fastllm {
         }
     };
 
+    // Independent NUMA nodes update their work counters in parallel. Keep a
+    // node's hot atomic off the cache lines written by other nodes.
+    struct NumasMoeQueueCursors {
+        struct alignas(64) Cursor { std::atomic<int> next; };
+        std::unique_ptr<Cursor[]> cursors;
+        int capacity = 0;
+
+        void Reserve(int count) {
+            if (count <= capacity) return;
+            cursors = std::make_unique<Cursor[]>(count);
+            capacity = count;
+        }
+        std::atomic<int> *Start(int node, int workers) {
+            auto &next = cursors[node].next;
+            next.store(workers, std::memory_order_relaxed);
+            return &next;
+        }
+    };
+
     struct DeepSeekV4NumasSchedulerWorkspace {
-        std::vector<std::unique_ptr<std::atomic<int>>> next;
+        NumasMoeQueueCursors queue;
         std::vector<MultiThreadDeepSeekV4NumasTaskQueueOp> workers;
         std::vector<int> workerThreadIds;
     };
@@ -1245,8 +1264,7 @@ namespace fastllm {
         auto *pool = GetHostMoePool();
         auto *numaConfig = GetNumaConfig();
         static thread_local DeepSeekV4NumasSchedulerWorkspace workspace;
-        workspace.next.resize(numaConfig->numaCnt);
-        auto &next = workspace.next;
+        workspace.queue.Reserve(numaConfig->numaCnt);
         auto &workers = workspace.workers;
         auto &workerThreadIds = workspace.workerThreadIds;
         workers.clear();
@@ -1261,16 +1279,10 @@ namespace fastllm {
             const auto &nodeThreads = numaConfig->numaToCpuDict[nid];
             int workerCount = std::min(
                 (int)nodeThreads.size(), (int)tasks[nid].size());
-            if (!next[nid]) {
-                next[nid] =
-                    std::make_unique<std::atomic<int>>(workerCount);
-            } else {
-                next[nid]->store(
-                    workerCount, std::memory_order_relaxed);
-            }
+            auto *next = workspace.queue.Start(nid, workerCount);
             for (int i = 0; i < workerCount; i++) {
                 workers.emplace_back(
-                    &tasks[nid], next[nid].get(), i);
+                    &tasks[nid], next, i);
                 workerThreadIds.push_back(nodeThreads[i].first);
             }
         }
@@ -1651,7 +1663,7 @@ namespace fastllm {
     };
 
     struct NumasMoeGemmSchedulerWorkspace {
-        std::vector<std::unique_ptr<std::atomic<int>>> next;
+        NumasMoeQueueCursors queue;
         std::vector<MultiThreadNumasMoeGemmQueueOp> workers;
         std::vector<int> workerThreadIds;
     };
@@ -1663,7 +1675,7 @@ namespace fastllm {
         auto *pool = GetHostMoePool();
         auto *numaConfig = GetNumaConfig();
         static thread_local NumasMoeGemmSchedulerWorkspace workspace;
-        workspace.next.resize(numaConfig->numaCnt);
+        workspace.queue.Reserve(numaConfig->numaCnt);
         auto &workers = workspace.workers;
         auto &workerThreadIds = workspace.workerThreadIds;
         workers.clear();
@@ -1677,16 +1689,10 @@ namespace fastllm {
                 numaConfig->numaToCpuDict[nid];
             int workerCount = std::min(
                 (int)nodeThreads.size(), context.TaskCount());
-            if (!workspace.next[nid]) {
-                workspace.next[nid] =
-                    std::make_unique<std::atomic<int>>(workerCount);
-            } else {
-                workspace.next[nid]->store(
-                    workerCount, std::memory_order_relaxed);
-            }
+            auto *next = workspace.queue.Start(nid, workerCount);
             for (int i = 0; i < workerCount; i++) {
                 workers.emplace_back(
-                    &context, workspace.next[nid].get(), i);
+                    &context, next, i);
                 workerThreadIds.push_back(nodeThreads[i].first);
             }
         }

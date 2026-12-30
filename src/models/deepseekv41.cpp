@@ -7553,9 +7553,12 @@ namespace fastllm {
                     } else {
                         logits.ToDevice(DataDevice::CPU);
                     }
-                    gateBias.ToDevice(DataDevice::CPU);
+                    // The text graph keeps this device address across media requests.
+                    Data cpuBias;
+                    if (gateBias.dataDevice != DataDevice::CPU || gateBias.multiDeviceData)
+                        V41ReplicaToCpu(cpuBias, gateBias, tpDevices);
                     const float *raw = (const float*)logitsCpu->cpuData;
-                    const float *bias = (const float*)gateBias.cpuData;
+                    const float *bias = (const float*)(cpuBias.cpuData ? cpuBias.cpuData : gateBias.cpuData);
                     std::vector<int> indices((uint64_t)seqlen * num_experts_per_tok);
                     std::vector<float> scores((uint64_t)seqlen * num_experts_per_tok);
                     std::vector<float> original(num_experts), select(num_experts);
@@ -7812,9 +7815,23 @@ namespace fastllm {
                 DsparkProjectHead(normed, allLogits);
                 ToDataType(allLogits, DataType::FLOAT32);
             }
-            std::vector<int> verified(numSegments);
-            const bool batchSampled = DsparkSampleVerifyBatch(*verifyLogits, segments, generationConfigsIn);
-            for (int i = 0; i < numSegments; ++i) {
+            // Padding is a suffix of independent graph-only requests. Do not
+            // draw random numbers, select drafts or publish decisions for it.
+            int live = numSegments;
+            while (live && segments[live - 1].spec->verifyPadding) --live;
+            Data liveLogits;
+            if (live < numSegments) {
+                const int rows = segments[live].offset, vocab = verifyLogits->dims.back();
+                liveLogits.FakeFrom(*verifyLogits, 0);
+                liveLogits.Resize({1, rows, vocab});
+                verifyLogits = &liveLogits;
+            }
+            std::vector<int> verified(live);
+            const bool batchSampled = live == numSegments
+                ? DsparkSampleVerifyBatch(*verifyLogits, segments, generationConfigsIn)
+                : DsparkSampleVerifyBatch(*verifyLogits, {segments.begin(), segments.begin() + live},
+                    {generationConfigsIn.begin(), generationConfigsIn.begin() + live});
+            for (int i = 0; i < live; ++i) {
                 const auto &seg = segments[i];
                 auto &scratch = *seg.spec;
                 if (batchSampled) {

@@ -1,0 +1,14 @@
+fastdsv41
+A model-specific derivative of FastLLM (https://github.com/ztxz16/fastllm).
+The engine was extracted on 2026-12-19 from the local hybrid optimization
+working tree based on 6d98860386e84c3a9f5abd27a386215b1a3176d4. That working
+tree includes downstream changes not represented by the base commit.
+
+See LICENSE for the Apache License, Version 2.0. Changes relative to the local
+tree in retained engine files are listed in engine-changes.txt. The build,
+runtime, native chat adapter, benchmark harness and tests target DeepSeek V4.1.
+Upstream copyrights, license terms and third-party notices, including those
+under engine/third_party, continue to apply to the respective files.
+
+No checkpoint weights, tokenizer assets, private prompt corpus, external
+compiler service or downloaded model code are distributed in this source tree.

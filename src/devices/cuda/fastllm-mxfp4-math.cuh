@@ -6,6 +6,13 @@
 // Shared BF16 x E2M1/UE8M0 arithmetic. Keep the pair accumulation and
 // 16-lane reduction identical in linear projections and expert kernels.
 namespace fastllm { namespace cuda { namespace mxfp4 {
+// Convert four E2M1 nibbles to signed DP4A bytes at twice their magnitude.
+__device__ __forceinline__ int signedFp4Bytes(unsigned q) {
+    const unsigned mag = __byte_perm(0x03020100, 0x0c080604, q & 0x7777);
+    const unsigned neg = __byte_perm(0x0000ff00, 0, (q >> 3) & 0x1111);
+    return __vsub4(mag ^ neg, neg);
+}
+
 __device__ inline float FP4(unsigned value, unsigned exponent) {
     // Normal E2M1 magnitudes 2..7 map to consecutive FP32 bit
     // patterns spaced by 1 << 22. Handle zero and the .5 subnormal

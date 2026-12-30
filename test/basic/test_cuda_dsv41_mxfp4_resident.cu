@@ -24,6 +24,37 @@ static cudaError_t LaunchGate(bool resident, const __nv_bfloat16 *input,
 }
 #define CK(x) do { cudaError_t e=(cudaError_t)(x); if(e!=cudaSuccess){fprintf(stderr,"%s:%d %s\n",__FILE__,__LINE__,cudaGetErrorString(e));exit(1);} } while(0)
 template<class T> T* alloc(size_t n) { T* p; CK(cudaMalloc(&p,n*sizeof(T))); return p; }
+static void TestRouteBinding() {
+    constexpr int n = 64, base = 3, experts = 11;
+    int keys[base + experts] = {};
+    for (int i = 0; i < experts; ++i) keys[base + i] = (i * 7 + 3) % experts;
+    int input[n], slots[n], order[n];
+    for (int i = 0; i < n; ++i) input[i] = (17 * i) % (experts + 2) - 1;
+    auto *buffer = alloc<int>(3 * n + base + experts);
+    CK(cudaMemcpy(buffer, input, sizeof(input), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(buffer + 3 * n, keys, sizeof(keys), cudaMemcpyHostToDevice));
+    for (int count : {1, 3, 6, 31, 32, 33, 48, 63, 64}) {
+        fastllm::cuda::dsv41_cache::SortBindCompleteNativeRoutes<n><<<1, n>>>(
+            buffer, buffer + 3 * n, base, experts, count, buffer + n, buffer + 2 * n);
+        CK(cudaGetLastError());
+        CK(cudaMemcpy(slots, buffer + n, count * sizeof(int), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(order, buffer + 2 * n, count * sizeof(int), cudaMemcpyDeviceToHost));
+        std::vector<std::pair<int, int>> expected;
+        for (int i = 0; i < count; ++i) {
+            int id = input[i];
+            expected.emplace_back(id < 0 || id >= experts ? -1 : keys[base + id], i);
+        }
+        std::sort(expected.begin(), expected.end());
+        for (int i = 0; i < count; ++i) {
+            if (expected[i] != std::make_pair(slots[i], order[i])) {
+                fprintf(stderr, "Route binding mismatch at %d of %d\n", i, count);
+                exit(1);
+            }
+        }
+    }
+    CK(cudaFree(buffer));
+}
+
 int main() {
     int devices = 0;
     const auto status = cudaGetDeviceCount(&devices);
@@ -31,6 +62,7 @@ int main() {
     CK(status);
     int device=0; cudaDeviceProp prop{};
     CK(cudaGetDevice(&device)); CK(cudaGetDeviceProperties(&prop,device));
+    TestRouteBinding();
     if(prop.major!=12 || prop.minor!=0) return 77;
     std::mt19937 rng(771);
     std::uniform_real_distribution<float> val(-1,1);

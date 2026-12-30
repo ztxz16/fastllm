@@ -13,6 +13,48 @@
 namespace fastllm {
 namespace cuda {
 namespace dsv41_cache {
+// One block replaces route initialization, radix sort and slot lookup for
+// small resident batches. Break ties by original token/top-k position.
+template <int N>
+__global__ void SortBindCompleteNativeRoutes(const int32_t *indices, const int32_t *keys,
+        int base, int count, int routes, int32_t *slots, int32_t *routeMap) {
+    __shared__ int32_t sSlot[N];
+    __shared__ int32_t sRoute[N];
+    const int i = threadIdx.x;
+    int32_t slot = INT32_MAX;
+    int32_t route = i;
+    if (i < routes) {
+        const int32_t expert = indices[i];
+        slot = (expert >= 0 && expert < count) ? keys[base + expert] : -1;
+    }
+    sSlot[i] = slot;
+    sRoute[i] = route;
+    __syncthreads();
+#pragma unroll
+    for (int width = 2; width <= N; width *= 2) {
+#pragma unroll
+        for (int dist = width / 2; dist > 0; dist /= 2) {
+            const int peer = i ^ dist;
+            const int32_t pSlot = sSlot[peer];
+            const int32_t pRoute = sRoute[peer];
+            __syncthreads();
+            const bool smaller = (pSlot < slot) || (pSlot == slot && pRoute < route);
+            const bool keepSmall = ((i & width) == 0) == ((i & dist) == 0);
+            if (smaller == keepSmall) {
+                slot = pSlot;
+                route = pRoute;
+            }
+            sSlot[i] = slot;
+            sRoute[i] = route;
+            __syncthreads();
+        }
+    }
+    if (i < routes) {
+        slots[i] = slot;
+        routeMap[i] = route;
+    }
+}
+
 // Stable prefix of nonresident routes, matching the CPU admission order.
 __device__ inline int NativeStagedSlot(unsigned resident, int route, int selected) {
     if (resident & (1u << route)) return -1;
@@ -47,31 +89,38 @@ __device__ inline float2 DotGateUp(const __nv_bfloat16 *input, const uint8_t *ga
     return make_float2(gs, us);
 }
 // Shared activation epilogue for ordinary and tiled single-token projections.
+__device__ __forceinline__ float ScoredGate(float2 pair, float score, float limit, const float *siluTable) {
+    float gate = BFloat(pair.x), up = BFloat(pair.y);
+    if (limit > 0) {
+        gate = fminf(gate, limit);
+        up = fmaxf(-limit, fminf(up, limit));
+    }
+    const float value = __fmul_rn(FastllmCudaBFloat16Silu(gate, siluTable), up);
+    return BFloat(__fmul_rn(value, score));
+}
+
+// A full warp quantizes one block of 32 channels.
+__device__ __forceinline__ void StoreGateBlock(float value, __nv_bfloat16 *activation,
+        int route, int inter, int lane) {
+    float amax = fmaxf(1e-4f, fabsf(value));
+    for (int delta = 16; delta; delta >>= 1)
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, delta));
+    const unsigned bits = __float_as_uint(amax / 448.0f);
+    const int exponent = int((bits >> 23) & 255) - 127 + ((bits & 0x7fffff) != 0);
+    const float scale = exp2f(float(exponent));
+    const float q = fmaxf(-448.0f, fminf(448.0f, value / scale));
+    activation[size_t(route) * inter + blockIdx.x * 32 + lane] =
+        __float2bfloat16_rn(float(__nv_fp8_e4m3(q)) * scale);
+}
+
 __device__ inline void StoreGate(float2 pair, float score, __nv_bfloat16 *activation,
         int route, int inter, float limit, const float *siluTable) {
-    float gate = BFloat(pair.x), up = BFloat(pair.y);
     __shared__ float values[32];
-    if ((threadIdx.x & 15) == 0) {
-        if (limit > 0) {
-            gate = fminf(gate, limit);
-            up = fmaxf(-limit, fminf(up, limit));
-        }
-        float value = __fmul_rn(FastllmCudaBFloat16Silu(gate, siluTable), up);
-        values[threadIdx.x / 16] = BFloat(__fmul_rn(value, score));
-    }
+    if ((threadIdx.x & 15) == 0)
+        values[threadIdx.x / 16] = ScoredGate(pair, score, limit, siluTable);
     __syncthreads();
-    if (threadIdx.x < 32) {
-        float value = values[threadIdx.x];
-        float amax = fmaxf(1e-4f, fabsf(value));
-        for (int delta = 16; delta; delta >>= 1)
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, delta));
-        const unsigned bits = __float_as_uint(amax / 448.0f);
-        const int exponent = int((bits >> 23) & 255) - 127 + ((bits & 0x7fffff) != 0);
-        const float scale = exp2f(float(exponent));
-        const float q = fmaxf(-448.0f, fminf(448.0f, value / scale));
-        activation[route * inter + blockIdx.x * 32 + threadIdx.x] =
-            __float2bfloat16_rn(float(__nv_fp8_e4m3(q)) * scale);
-    }
+    if (threadIdx.x < 32)
+        StoreGateBlock(values[threadIdx.x], activation, route, inter, threadIdx.x);
 }
 template <bool Batched = false, bool Disk = false>
 __global__ void Gate(const __nv_bfloat16 *input, const int32_t *slots, const uint8_t *records, const float *scores,

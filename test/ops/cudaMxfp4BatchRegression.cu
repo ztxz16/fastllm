@@ -32,7 +32,12 @@ static void Case(int rows,int topk,int h,int m,int reuse,bool planar){
  Buffer w(records.size()),x(input.size()*2),s(routes*4),r(routes*4),sc(routes*4),a(size_t(routes)*m*2),b(size_t(routes)*m*2),y(size_t(routes)*h*4),z(size_t(routes)*h*4);
  C(cudaMemcpy(w.p,records.data(),records.size(),cudaMemcpyHostToDevice));C(cudaMemcpy(s.p,slots.data(),routes*4,cudaMemcpyHostToDevice));C(cudaMemcpy(r.p,map.data(),routes*4,cudaMemcpyHostToDevice));C(cudaMemcpy(sc.p,scores.data(),routes*4,cudaMemcpyHostToDevice));
  auto launch=[&](bool shared){auto *act=(__nv_bfloat16*)(shared?b.p:a.p);auto *out=(float*)(shared?z.p:y.p);
-  if(shared){GateReuse<true><<<dim3(m/32,routes),512,0,cudaStreamPerThread>>>((__nv_bfloat16*)x.p,(int*)s.p,(uint8_t*)w.p,(float*)sc.p,act,h,m,stride,7,topk,(int*)r.p,routes,planar);
+  if (shared && planar) {
+   GatePlanarBatch<<<dim3(m/32,routes),512,0,cudaStreamPerThread>>>(
+       (__nv_bfloat16*)x.p,(int*)s.p,(uint8_t*)w.p,(float*)sc.p,act,h,m,stride,7,topk,(int*)r.p,routes);
+   DownPlanarBatch<<<dim3(h/16,routes),256,0,cudaStreamPerThread>>>(
+       act,(int*)s.p,(uint8_t*)w.p,out,h,m,stride,gateBytes,(int*)r.p,routes);
+  }else if(shared){GateReuse<true><<<dim3(m/32,routes),512,0,cudaStreamPerThread>>>((__nv_bfloat16*)x.p,(int*)s.p,(uint8_t*)w.p,(float*)sc.p,act,h,m,stride,7,topk,(int*)r.p,routes,planar);
    GateMmaBatch<<<dim3(m/32,(routes+15)/16),512,0,cudaStreamPerThread>>>((__nv_bfloat16*)x.p,(int*)s.p,(uint8_t*)w.p,(float*)sc.p,act,h,m,stride,7,topk,(int*)r.p,routes,planar);
    DownReuse<true><<<dim3(h/8,routes),128,0,cudaStreamPerThread>>>(act,(int*)s.p,(uint8_t*)w.p,out,h,m,stride,gateBytes,(int*)r.p,routes,planar);
    DownMmaBatch<<<dim3(h/16,(routes+15)/16),256,0,cudaStreamPerThread>>>(act,(int*)s.p,(uint8_t*)w.p,out,h,m,stride,gateBytes,(int*)r.p,routes,planar);
@@ -57,6 +62,12 @@ static void Case(int rows,int topk,int h,int m,int reuse,bool planar){
   printf("BENCH rows=%d topk=%d reuse=%d planar=%d which=%d rep=%d us=%.6f\n",rows,topk,reuse,int(planar),which,rep,ms*1000/30);fflush(stdout);}}
  for(int i=0;i<2;++i){C(cudaGraphExecDestroy(exec[i]));C(cudaGraphDestroy(graphs[i]));}
 }
-int main(int argc, char **argv){benchmark=argc>1 && std::strcmp(argv[1],"--bench")==0;try{int count=0;for(int rows:{3,6,9,12,16,17,24,33})for(int topk:{3,6})for(int reuse:{1,2,3,6,12,17})for(bool planar:{false,true}){Case(rows,topk,256,128,reuse,planar);++count;}
+int main(int argc, char **argv){
+ int devices = 0;
+ if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
+ cudaFuncAttributes attrs{};
+ C(cudaFuncGetAttributes(&attrs, GatePlanarBatch));
+ if (attrs.ptxVersion < 80) return 77;
+ benchmark=argc>1 && std::strcmp(argv[1],"--bench")==0;try{int count=0;for(int rows:{3,6,9,12,16,17,24,33})for(int topk:{3,6})for(int reuse:{1,2,3,6,12,17})for(bool planar:{false,true}){Case(rows,topk,256,128,reuse,planar);++count;}
  for(int rows:{6,12,24})for(int reuse:{1,2,3,6,12})for(bool planar:{false,true}){Case(rows,6,5120,2304,reuse,planar);++count;}printf("PASS %d MMA route cases, changed-input graph replay\n",count);return 0;
 }catch(const std::exception&e){fprintf(stderr,"FAIL %s\n",e.what());return 1;}}

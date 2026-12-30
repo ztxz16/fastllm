@@ -3,6 +3,7 @@
 #pragma once
 
 #include <mma.h>
+#include "../fastllm-mxfp4-math.cuh"
 
 namespace fastllm::volta_decode {
 namespace {
@@ -107,11 +108,7 @@ __global__ void packDigits(const float *src, float *scratch, int K) {
     }
 }
 
-__device__ __forceinline__ int signedFp4Bytes(unsigned q) {
-    const unsigned mag = __byte_perm(0x03020100, 0x0c080604, q & 0x7777);
-    const unsigned neg = __byte_perm(0x0000ff00, 0, (q >> 3) & 0x1111);
-    return __vsub4(mag ^ neg, neg);
-}
+using cuda::mxfp4::signedFp4Bytes;
 
 #if __CUDA_ARCH__ >= 610
 __device__ __forceinline__ int dotBlock(int4 w, int4 x) {

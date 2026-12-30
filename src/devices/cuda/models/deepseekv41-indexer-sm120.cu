@@ -1,10 +1,12 @@
-// Native FP4 indexer prefill. The caller supplies FP4-round-tripped BF16 Q
-// and the existing [64 payload bytes, 4 UE8M0 scales] key rows.
+// SM120 indexer scoring on the model's group-32 E2M1 grid. Prefill reads packed
+// keys. Verification can recover the same grid from an already-rounded BF16 cache.
 // This unit is isolated from generic CUDA targets: no external kernel runtime.
 #include "deepseekv41-indexer.cuh"
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cmath>
+#include <cooperative_groups.h>
+#include "deepseekv41-index-descriptor.cuh"
 
 namespace fastllm_v41_indexer {
 namespace {
@@ -122,7 +124,231 @@ __global__ __launch_bounds__(256) void ScoreFp4(const uint8_t *q, const float *w
         }
     }
 }
+
+// Four lanes recover the shared UE8M0 exponent of 32 already-rounded BF16 values.
+// Half-exponent steps in the BF16 magnitude encode the ordered E2M1 grid.
+__device__ __forceinline__ void PackRoundedGroupSlice(const __nv_bfloat16 *src, unsigned &codes,
+                                                      unsigned &exponent) {
+    const auto words = *reinterpret_cast<const uint4 *>(src);
+    const auto *bits = reinterpret_cast<const uint16_t *>(&words);
+    unsigned maxBits = 0;
+#pragma unroll
+    for (int j = 0; j < 8; j++)
+        maxBits = max(maxBits, unsigned(bits[j] & 32767));
+    maxBits = max(maxBits, __shfl_xor_sync(0xffffffff, maxBits, 1));
+    maxBits = max(maxBits, __shfl_xor_sync(0xffffffff, maxBits, 2));
+    exponent = max(1, int(maxBits >> 7) - 2 + int((maxBits & 127) > 64));
+    codes = 0;
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        int magnitude = bits[j] & 32767;
+        unsigned code = magnitude ? max(1, int(magnitude >> 6) + 2 - 2 * int(exponent)) : 0;
+        codes |= (code | ((bits[j] >> 12) & 8)) << (4 * j);
+    }
+}
+template <int Rows, bool WriteBlockMax>
+__global__ void V41VerifyFp4Score(const V41DecodeIndexDescriptor *rows, const uint8_t *packedQueries, int batch,
+                                  int ratio) {
+    __shared__ __align__(16) uint8_t keyTile[128][80], queryTile[Rows][32][80];
+    __shared__ float weights[Rows][32], headScores[32][136];
+    int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, first = blockIdx.x * 128,
+        firstQuery = blockIdx.y * Rows, queryCount = min(Rows, batch - firstQuery);
+    for (int i = tid; i < queryCount * 32 * 17; i += 256) {
+        const int head = i / 17, word = i % 17;
+        reinterpret_cast<unsigned *>(queryTile[head / 32][head % 32])[word] =
+            reinterpret_cast<const unsigned *>(packedQueries)[(firstQuery * 32 + head) * 20 + word];
+    }
+    for (int i = tid; i < queryCount * 32; i += 256)
+        weights[i / 32][i % 32] = rows[firstQuery + i / 32].weights[i % 32];
+    const __nv_bfloat16 *cachedHistory = nullptr;
+    int cachedKeys = 0;
+    unsigned keyFragment[2][4], keyScales = 0;
+    for (int querySlot = 0; querySlot < queryCount; querySlot++) {
+        const auto &row = rows[firstQuery + querySlot];
+        int visible = min(row.count, (row.position + 1) / ratio);
+        if constexpr (WriteBlockMax) {
+            int block = first / row.candidateBlockSize + tid;
+            if (tid < 128 / row.candidateBlockSize && block < row.blocks &&
+                block * row.candidateBlockSize >= visible)
+                row.blockScores[block] = -INFINITY;
+        }
+        if (first >= visible)
+            continue;
+        // Adjacent verification rows may belong to different requests or see a longer history.
+        if (cachedHistory != row.keys || cachedKeys < min(128, row.count - first)) {
+            for (int i = tid; i < 128 * 16; i += 256) {
+                int keyOffset = i / 16, slice = i % 16;
+                unsigned codes, exponent;
+                PackRoundedGroupSlice(
+                    row.keys + size_t(first + keyOffset < row.count ? first + keyOffset : 0) * 128 + slice * 8,
+                    codes, exponent);
+                reinterpret_cast<unsigned *>(keyTile[keyOffset])[slice] = codes;
+                if (slice % 4 == 0)
+                    keyTile[keyOffset][64 + slice / 4] = exponent;
+            }
+            __syncthreads();
+#pragma unroll
+            for (int k = 0; k < 2; k++)
+                Matrix4(keyFragment[k], keyTile[warp * 16 + (lane & 15)] + k * 32 + (lane >> 4) * 16);
+            keyScales = *reinterpret_cast<unsigned *>(keyTile[warp * 16 + lane / 4 + (lane & 1) * 8] + 64);
+            cachedHistory = row.keys;
+            cachedKeys = min(128, row.count - first);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int h = 0; h < 32; h += 8) {
+            unsigned queryScales = *reinterpret_cast<unsigned *>(queryTile[querySlot][h + lane / 4] + 64);
+            float acc[4]{};
+#pragma unroll
+            for (int k = 0; k < 2; k++) {
+                unsigned queryFragment[2];
+                Matrix2(queryFragment, queryTile[querySlot][h + (lane & 7)] + k * 32 + ((lane >> 3) & 1) * 16);
+                Dot64(acc, keyFragment[k], queryFragment, (keyScales >> (16 * k)) & 65535,
+                      (queryScales >> (16 * k)) & 65535);
+            }
+            int head = h + (lane % 4) * 2, key = warp * 16 + lane / 4;
+            headScores[head][key] = acc[0];
+            headScores[head + 1][key] = acc[1];
+            headScores[head][key + 8] = acc[2];
+            headScores[head + 1][key + 8] = acc[3];
+        }
+        __syncthreads();
+        if (tid < 128) {
+            // Match the original head order for weighted ReLU accumulation and Top-K ties.
+            float score = 0;
+#pragma unroll
+            for (int h = 0; h < 32; h++)
+                score += fmaxf(headScores[h][tid], 0.f) * weights[querySlot][h];
+            if (first + tid < visible)
+                row.scores[first + tid] = score;
+            if constexpr (WriteBlockMax) {
+                int blockSize = row.candidateBlockSize;
+                float maximum = first + tid < visible ? score : -INFINITY;
+                for (int off = blockSize / 2; off; off /= 2)
+                    maximum = fmaxf(maximum, __shfl_down_sync(0xffffffff, maximum, off, blockSize));
+                if (tid % blockSize == 0 && first + tid < visible)
+                    row.blockScores[(first + tid) / blockSize] =
+                        (first + tid) / blockSize == (visible - 1) / blockSize ? INFINITY : maximum;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// A warp evaluates 16 consecutive history keys. Load the native MXFP4 MMA
+// operands directly from the 68-byte key rows and the padded query heads.
+template<bool BlockMax>
+__global__ void V41PackedIndexScore(const V41DecodeIndexDescriptor *rows, const uint8_t *queries, int ratio) {
+    const auto &row = rows[blockIdx.y];
+    const int lane = threadIdx.x % 32, group = lane / 4, member = lane % 4;
+    const int visible = min(row.count, (row.position + 1) / ratio);
+    auto tile = [&](int first) {
+        if constexpr (BlockMax) {
+            const int size = row.candidateBlockSize, block = first / size + lane;
+            if (lane < 16 / size && block < row.blocks && block * size >= visible)
+                row.blockScores[block] = -INFINITY;
+        }
+        if (first >= visible) return;
+        if constexpr (!BlockMax) {
+            if (row.useCandidates) {
+                // A whole warp owns one aligned tile. Masked keys are ignored by
+                // TopK, so avoid unpacking a tile with no selected block.
+                const int key = first + (lane & 15);
+                const bool selected = key < visible && row.candidates[key / row.candidateBlockSize];
+                if (!__any_sync(~0u, selected)) return;
+            }
+        }
+        const int last = min(15, row.count - first - 1);
+        const auto *keys = reinterpret_cast<const unsigned *>(row.packedKeys) + size_t(first) * 17;
+        const auto *lower = keys + min(group, last) * 17;
+        const auto *upper = keys + min(group + 8, last) * 17;
+        unsigned keyFragment[2][4];
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int word = k * 8 + member;
+            keyFragment[k][0] = lower[word]; keyFragment[k][1] = upper[word];
+            keyFragment[k][2] = lower[word + 4]; keyFragment[k][3] = upper[word + 4];
+        }
+        const unsigned keyScales = (lane & 1) ? upper[16] : lower[16];
+        const auto *query = reinterpret_cast<const unsigned *>(queries) + size_t(blockIdx.y) * 32 * 20;
+        float lo = 0.f, hi = 0.f;
+#pragma unroll
+        for (int head = 0; head < 32; head += 8) {
+            const auto *q = query + (head + group) * 20;
+            const unsigned queryScales = q[16];
+            float dots[4]{};
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const unsigned b[2] = {q[k * 8 + member], q[k * 8 + member + 4]};
+                Dot64(dots, keyFragment[k], b, (keyScales >> (k * 16)) & 65535,
+                      (queryScales >> (k * 16)) & 65535);
+            }
+            const float w0 = row.weights[head + member * 2], w1 = row.weights[head + member * 2 + 1];
+            // Relay the two running sums through the four lanes in ascending head
+            // order, preserving the original FP32 FMA sequence through near ties.
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                lo = __shfl_sync(0xffffffff, fmaf(fmaxf(dots[1], 0.f), w1, fmaf(fmaxf(dots[0], 0.f), w0, lo)), j, 4);
+                hi = __shfl_sync(0xffffffff, fmaf(fmaxf(dots[3], 0.f), w1, fmaf(fmaxf(dots[2], 0.f), w0, hi)), j, 4);
+            }
+        }
+        const float lowerSum = __shfl_sync(0xffffffff, lo, (lane % 8) * 4);
+        const float upperSum = __shfl_sync(0xffffffff, hi, (lane % 8) * 4);
+        if (lane >= 16) return;
+        const int key = first + lane;
+        const float score = lane < 8 ? lowerSum : upperSum;
+        if (key < visible) row.scores[key] = score;
+        if constexpr (BlockMax) {
+            const int size = row.candidateBlockSize;
+            float maximum = key < visible ? score : -INFINITY;
+            for (int offset = size / 2; offset; offset /= 2)
+                maximum = fmaxf(maximum, __shfl_down_sync(0xffff, maximum, offset, size));
+            if (lane % size == 0 && key < visible)
+                row.blockScores[key / size] = key / size == (visible - 1) / size ? INFINITY : maximum;
+        }
+    };
+    // Replay uses a fixed capacity. Avoid dispatching thousands of empty
+    // CTAs when only the beginning of a large context is live.
+    const int stride = gridDim.x * (blockDim.x / 32) * 16;
+    for (int first = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * 16;
+         first < row.count; first += stride)
+        tile(first);
+}
+
+#include "deepseekv41-indexer-cluster.cuh"
 } // namespace
+
+bool CanClusterTopK(int rows) {
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3(rows * 4);
+    cfg.blockDim = dim3(512);
+    int active = 0;
+    auto rc = cudaOccupancyMaxActiveClusters(&active, V41ClusterTopK<4, 512, 12>, &cfg);
+    if (rc != cudaSuccess)
+        cudaGetLastError();
+    return rc == cudaSuccess && active > 0;
+}
+void ClusterTopK(const V41DecodeIndexDescriptor *rows, int batch, int ratio, int blockSize) {
+    V41ClusterTopK<4, 512, 12><<<batch * 4, 512, 0, cudaStreamPerThread>>>(rows, ratio, blockSize);
+}
+
+void Fp4Verify(const V41DecodeIndexDescriptor *rows, const uint8_t *query, int batch, int capacity, int ratio,
+               bool blockMax, bool packedKeys) {
+    if (packedKeys) {
+        dim3 grid(min(256, (capacity + 63) / 64), batch);
+        if (blockMax)
+            V41PackedIndexScore<true><<<grid, 128, 0, cudaStreamPerThread>>>(rows, query, ratio);
+        else
+            V41PackedIndexScore<false><<<grid, 128, 0, cudaStreamPerThread>>>(rows, query, ratio);
+        return;
+    }
+    constexpr int perTile = 2;
+    dim3 grid((capacity + 127) / 128, (batch + perTile - 1) / perTile);
+    if (blockMax)
+        V41VerifyFp4Score<perTile, true><<<grid, 256, 0, cudaStreamPerThread>>>(rows, query, batch, ratio);
+    else
+        V41VerifyFp4Score<perTile, false><<<grid, 256, 0, cudaStreamPerThread>>>(rows, query, batch, ratio);
+}
 
 // scratch is caller-owned and remains live until its CUDA stream completes.
 bool Fp4Prefill(const void *q, const float *weights, const uint8_t *keys,

@@ -128,6 +128,7 @@ namespace fastllm {
     struct DeepSeekV41SpecScratch {
         bool captureMain = false;     // 采集 dspark_target_layer_ids 各层的 main hidden
         bool deferWindow = false;     // 滑窗写入延后到接受长度确定之后
+        bool verifyPadding = false;   // Synthetic KV must not consume RNG or publish decisions.
         bool wantAllTokens = false;   // head 对本片段的每个位置计算目标 logits
         int mainHiddenStartPos = -1;  // bounded prefill 只采集末尾窗口，记录其绝对起点
         const void *packedMainOwner = nullptr;

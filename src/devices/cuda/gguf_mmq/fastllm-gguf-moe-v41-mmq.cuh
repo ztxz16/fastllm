@@ -46,52 +46,64 @@ __device__ void Load(const char *x, int *tile, const int &block,
     NO_DEVICE_CODE;
 #endif
 }
+
+// IQ1_S needs eight (scale, delta) pairs per row rather than Q2_K's
+// sixteen. Preserve the MMA bank padding and reuse the space for the grid.
+constexpr int kIQ1Pitch = MMQ_MMA_TILE_X_K_Q2_K - 2*QI1_S;
+static_assert(kIQ1Pitch >= 2*WARP_SIZE + 2*QI1_S && kIQ1Pitch%8 == 4);
+
 template <int mmq_y, int nwarps, bool need_check> static __device__ __forceinline__ void LoadIQ1S(
     const char * __restrict__ x, int * __restrict__ x_tile, const int & kbx0, const int & i_max, const int & stride) {
 
-    int   * x_qs = (int   *)  x_tile;
-    float2 * x_ds = (float2 *) (x_qs + WARP_SIZE*2);
-
-
-    const int kqsx = threadIdx.x % QI1_S;
-
+    const uint32_t *grid_table = iq1s_grid_gpu;
+    if constexpr (mmq_y*(MMQ_MMA_TILE_X_K_Q2_K - kIQ1Pitch) >= NGRID_IQ1S) {
+        auto *table = reinterpret_cast<uint32_t *>(x_tile + mmq_y*kIQ1Pitch);
+        // Native V4.1 Matmul owns the complete K range, starting at zero.
+        if (kbx0 == 0) {
 #pragma unroll
-    for (int i0 = 0; i0 < mmq_y; i0 += nwarps * WARP_SIZE/QI1_S) {
-        int i = i0 + threadIdx.y*(WARP_SIZE/QI1_S) + threadIdx.x/QI1_S;
-
-        if (need_check) {
-            i = min(i, i_max);
+            for (int i = threadIdx.y*WARP_SIZE+threadIdx.x; i < NGRID_IQ1S; i += nwarps*WARP_SIZE)
+                table[i] = iq1s_grid_gpu[i];
+            __syncthreads();
         }
+        grid_table = table;
+    }
 
-        const block_iq1_s * bxi = (const block_iq1_s *)(x + i*stride) + kbx0;
-
-        const uint32_t qs_packed = (uint32_t)get_int_b2(bxi->qs, kqsx);
-
-        const int qh = bxi->qh[kqsx];
-
-    #pragma unroll
+    // Issue independent block reads before the dependent IQ1 grid lookups.
+    // Only clamp the source: each lane must still own its padded destination.
+    constexpr int step = nwarps*WARP_SIZE/QI1_S;
+    static_assert(mmq_y%step == 0);
+    constexpr int groups = mmq_y/step;
+    const int lane = threadIdx.x%QI1_S;
+    const int first = threadIdx.y*(WARP_SIZE/QI1_S)+threadIdx.x/QI1_S;
+    uint32_t packed[groups];
+    int high[groups];
+    float base[groups];
+#pragma unroll
+    for (int n = 0; n < groups; ++n) {
+        const int i = first+n*step;
+        const auto &w = reinterpret_cast<const block_iq1_s *>(x+(need_check ? min(i, i_max) : i)*stride)[kbx0];
+        packed[n] = get_int_b2(w.qs, lane);
+        high[n] = w.qh[lane];
+        base[n] = __half2float(w.d);
+    }
+#pragma unroll
+    for (int n = 0; n < groups; ++n) {
+        const int i = first+n*step;
+        const int qh = high[n];
+        int *out = x_tile+i*kIQ1Pitch;
+#pragma unroll
         for (int l = 0; l < QR1_S/2; ++l) {
-            const unsigned q = (qs_packed >> (8u*(unsigned)l)) & 0xffu;
-            const int grid = iq1s_grid_gpu[q | (((qh >> (3*l)) & 0x07) << 8)];
-
-            const int grid0 = (grid >> 0) & 0x0F0F0F0F;
-            const int grid1 = (grid >> 4) & 0x0F0F0F0F;
-
-            x_qs[i*MMQ_MMA_TILE_X_K_Q2_K + 8*kqsx + (2*l+0)] = grid0;
-            x_qs[i*MMQ_MMA_TILE_X_K_Q2_K + 8*kqsx + (2*l+1)] = grid1;
-
+            const int grid = grid_table[((packed[n] >> (8*l)) & 255) | (((qh >> (3*l)) & 7) << 8)];
+            out[8*lane+2*l] = grid & 0x0f0f0f0f;
+            out[8*lane+2*l+1] = (grid>>4) & 0x0f0f0f0f;
         }
-
-        const float  d1q   = __half2float(bxi->d) * (((qh >> 11) & 0x0E) + 1);
-        const float  delta = -1.0f + IQ1S_DELTA - (qh & 0x8000) * (2.0f*IQ1S_DELTA/0x8000);
-
-        x_ds[i*(MMQ_MMA_TILE_X_K_Q2_K/2) + 2*kqsx] = make_float2(d1q, delta);
-        x_ds[i*(MMQ_MMA_TILE_X_K_Q2_K/2) + 2*kqsx+1] = make_float2(d1q, delta);
-
+        const float scale = base[n]*(((qh>>11)&14)+1);
+        const float delta = -1.0f + IQ1S_DELTA - (qh & 0x8000)*(2.0f*IQ1S_DELTA/0x8000);
+        reinterpret_cast<float2 *>(out+2*WARP_SIZE)[lane] = make_float2(scale, delta);
     }
 }
 
-template <int mmq_x, int mmq_y, int nwarps, bool Block32 = false, bool IQ1S = false>
+template <int mmq_x, int mmq_y, int nwarps, bool Block32 = false>
 static __device__ __forceinline__ void DotV41(
     const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int & k00) {
 #ifdef INT8_MMA_AVAILABLE
@@ -148,7 +160,7 @@ static __device__ __forceinline__ void DotV41(
 
 #pragma unroll
     for (int j0 = 0; j0 < mmq_x; j0 += ntx*mma_C::J) {
-        float dB[mma_C::ne/2], sB[mma_C::ne/2];
+        float dB[mma_C::ne/2];
 
 #pragma unroll
         for (int l = 0; l < mma_C::ne/2; ++l) {
@@ -165,11 +177,7 @@ static __device__ __forceinline__ void DotV41(
 #pragma unroll
                 for (int l = 0; l < mma_C::ne/2; ++l) {
                     const int j = j0 + mma_C::get_j(l);
-                    if constexpr (IQ1S) {
-                        const float2 ds = __half22float2(reinterpret_cast<const half2 *>(y)[j*MMQ_TILE_Y_K + k01/QI8_1]);
-                        dB[l] = ds.x;
-                        sB[l] = ds.y;
-                    } else dB[l] = y_df[j*MMQ_TILE_Y_K + k01/QI8_1];
+                    dB[l] = y_df[j*MMQ_TILE_Y_K + k01/QI8_1];
                 }
             }
             mma_B B[2];
@@ -178,13 +186,11 @@ static __device__ __forceinline__ void DotV41(
             B[1].load(y_qs + j0*MMQ_TILE_Y_K + (k01 + mma_B::K), MMQ_TILE_Y_K);
 
             mma_C Cm[2];
-            if constexpr (!IQ1S) {
-                mma_A A1;
-                A1.x[0] = 0x01010101;
-                A1.x[1] = 0x01010101;
-                Cm[0].mma_K4(A1, B[0]);
-                Cm[1].mma_K4(A1, B[1]);
-            }
+            mma_A A1;
+            A1.x[0] = 0x01010101;
+            A1.x[1] = 0x01010101;
+            Cm[0].mma_K4(A1, B[0]);
+            Cm[1].mma_K4(A1, B[1]);
 
 #pragma unroll
             for (int n = 0; n < ntx; ++n) {
@@ -195,18 +201,9 @@ static __device__ __forceinline__ void DotV41(
 
 #pragma unroll
                 for (int l = 0; l < mma_C::ne; ++l) {
-                    if constexpr (IQ1S) {
-                        // Match GEMV's d1q * (Q8 scale * integer dot +
-                        // rounded real-input sum * delta), without extra
-                        // FP16 rounding of the expanded weight scales.
-                        const float tmp = dA[n][l/2][k01/4] *
-                            (dB[l%2]*(Cd[0].x[l] + Cd[1].x[l]) + sB[l%2]*mA[n][l/2][k01/4]);
-                        sum[(j0/mma_C::J + n)*mma_C::ne + l] += tmp;
-                    } else {
-                        float tmp = Cd[0].x[l]*dA[n][l/2][k01/4 + 0] + Cd[1].x[l]*dA[n][l/2][k01/4 + 1];
-                        tmp -= Cm[0].x[l]*mA[n][l/2][k01/4 + 0] + Cm[1].x[l]*mA[n][l/2][k01/4 + 1];
-                        sum[(j0/mma_C::J + n)*mma_C::ne + l] += tmp*dB[l%2];
-                    }
+                    float tmp = Cd[0].x[l]*dA[n][l/2][k01/4 + 0] + Cd[1].x[l]*dA[n][l/2][k01/4 + 1];
+                    tmp -= Cm[0].x[l]*mA[n][l/2][k01/4 + 0] + Cm[1].x[l]*mA[n][l/2][k01/4 + 1];
+                    sum[(j0/mma_C::J + n)*mma_C::ne + l] += tmp*dB[l%2];
                 }
             }
         }
@@ -216,6 +213,60 @@ static __device__ __forceinline__ void DotV41(
     GGML_UNUSED(x); GGML_UNUSED(y); GGML_UNUSED(sum);
     NO_DEVICE_CODE;
 #endif // INT8_MMA_AVAILABLE
+}
+
+// IQ1_S uses one weight scale and delta per 32 elements. Accumulate
+// both K16 halves in integer MMA before applying the scale once. mma_K8
+// falls back to K16 instructions on Turing. Keep the original FP32 order
+// and the FP16-rounded activation sum; do not fold delta into the weights.
+template<int X>
+static __device__ __forceinline__ void DotIQ1S(
+        const int *__restrict__ x, const int *__restrict__ y, float *__restrict__ sum, const int &k00) {
+#ifdef INT8_MMA_AVAILABLE
+    using A = mma_int_A_I16K8;
+    using B = mma_int_B_J8K8;
+    using C = mma_int_C_I16J8;
+    constexpr int pitch = kIQ1Pitch;
+    constexpr int groups = 2*mmq_get_granularity_device(X)/C::I;
+    const int base = (threadIdx.y/groups)*groups*C::I;
+    y += (threadIdx.y%groups)*C::J*MMQ_TILE_Y_K;
+    const auto *scales = reinterpret_cast<const float2 *>(x+2*WARP_SIZE);
+#pragma unroll
+    for (int k = 0; k < WARP_SIZE; k += QI8_1) {
+        A a[groups];
+        float2 dm[groups][2];
+#pragma unroll
+        for (int n = 0; n < groups; ++n) {
+            const int i = base + n*C::I;
+            a[n].load(x+i*pitch+k00+k, pitch);
+#pragma unroll
+            for (int l = 0; l < 2; ++l)
+                dm[n][l] = scales[(i+C::get_i(2*l))*(pitch/2)+(k00+k)/QI8_1];
+        }
+#pragma unroll
+        for (int j = 0; j < X; j += groups*C::J) {
+            B b;
+            b.load(y+j*MMQ_TILE_Y_K+4+k, MMQ_TILE_Y_K);
+            float2 ds[2];
+#pragma unroll
+            for (int l = 0; l < 2; ++l)
+                ds[l] = __half22float2(reinterpret_cast<const half2 *>(y)[(j+C::get_j(l))*MMQ_TILE_Y_K+k/QI8_1]);
+#pragma unroll
+            for (int n = 0; n < groups; ++n) {
+                C dot;
+                dot.mma_K8(a[n], b);
+#pragma unroll
+                for (int l = 0; l < C::ne; ++l) {
+                    const auto w = dm[n][l/2], q = ds[l%2];
+                    sum[(j/C::J+n)*C::ne+l] += w.x*(q.x*dot.x[l] + q.y*w.y);
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED(x); GGML_UNUSED(y); GGML_UNUSED(sum); GGML_UNUSED(k00);
+    NO_DEVICE_CODE;
+#endif
 }
 } // namespace v41_mmq
 
@@ -239,6 +290,6 @@ struct native_v41_mmq_type_traits : v41_mmq_type_traits<X,Y,Warps,Check,Type> {
 template<int X, int Y, int Warps, bool Check>
 struct native_v41_mmq_type_traits<X,Y,Warps,Check,GGML_TYPE_IQ1_S> {
     static constexpr load_tiles_mmq_t load_tiles = v41_mmq::LoadIQ1S<Y,Warps,Check>;
-    static constexpr vec_dot_mmq_t vec_dot_mma = v41_mmq::DotV41<X,Y,Warps,true,true>;
-    static constexpr vec_dot_mmq_t vec_dot_dp4a = v41_mmq::DotV41<X,Y,Warps,true,true>;
+    static constexpr vec_dot_mmq_t vec_dot_mma = v41_mmq::DotIQ1S<X>;
+    static constexpr vec_dot_mmq_t vec_dot_dp4a = v41_mmq::DotIQ1S<X>;
 };

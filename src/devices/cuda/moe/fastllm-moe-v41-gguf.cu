@@ -1,5 +1,6 @@
 // Resident V4.1 GGUF experts: full-batch routes and grouped compressed projections.
 #include "../fastllm-gguf-mmvq-common.cuh"
+#include "../fastllm-mxfp4-math.cuh"
 #include "../fastllm-gguf-q3-k-gemv.cuh"
 #include "../fastllm-gguf-iq1-dot.cuh"
 #include "fastllm-moe-gguf-q8.cuh"
@@ -39,9 +40,8 @@ __global__ void V41GGUFQuantize(const __nv_bfloat16 *input, block_q8_1 *output, 
     V41StoreQ8(x, q, c%32);
 }
 
-// E2M1 values multiplied by two are small signed integers. Four lanes
-// share a block and use the existing portable DP4A helper with Q8 activations.
-// The 17-byte GGUF blocks are not naturally aligned, so read their bytes explicitly.
+using fastllm::cuda::mxfp4::signedFp4Bytes;
+
 template<int LaneWidth>
 __device__ __forceinline__ float V41Mxfp4Dot(const uint8_t *weight,
         const block_q8_1 *input, int columns) {
@@ -49,22 +49,24 @@ __device__ __forceinline__ float V41Mxfp4Dot(const uint8_t *weight,
     float sum = 0;
     for (int b = lane / 4; b < columns / 32; b += LaneWidth / 4) {
         const auto *q = weight + size_t(b) * 17;
-        unsigned low = 0, high = 0;
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const unsigned packed = q[1+4*part+j];
-            const unsigned lo = packed & 15, hi = packed >> 4;
-            const int a = int((0x0c08060403020100ULL >> (8*(lo&7))) & 255);
-            const int c = int((0x0c08060403020100ULL >> (8*(hi&7))) & 255);
-            low |= unsigned(uint8_t(lo&8 ? -a : a)) << (8*j);
-            high |= unsigned(uint8_t(hi&8 ? -c : c)) << (8*j);
-        }
+        // GGUF interleaves K and K+16 in 17-byte blocks. Load unaligned
+        // bytes and transpose in registers, without repacking the weights.
+        const auto *p = q + 1 + 4 * part;
+        const int b01 = signedFp4Bytes(p[0] | (unsigned(p[1]) << 8));
+        const int b23 = signedFp4Bytes(p[2] | (unsigned(p[3]) << 8));
+        const int low = __byte_perm(b01, b23, 0x6420);
+        const int high = __byte_perm(b01, b23, 0x7531);
         int dot = ggml_cuda_dp4a(low, get_int_b4(input[b].qs, part), 0);
         dot = ggml_cuda_dp4a(high, get_int_b4(input[b].qs, part+4), dot);
         // Include the factor 1/2 from integer E2M1 in the exponent. E8M0
         // code zero is 2^-127; 255 represents NaN, not a finite scale.
-        sum += q[0] == 255 ? __int_as_float(0x7fc00000) :
-            ldexpf(float(dot) * __low2float(input[b].ds), int(q[0])-128);
+        const float value = float(dot) * __low2float(input[b].ds);
+        const int scale = q[0];
+        // A normal power of two is exact. Preserve ldexpf at subnormal
+        // scales and round before the existing lane-local accumulation.
+        sum += scale == 255 ? __int_as_float(0x7fc00000) :
+            scale < 2 ? ldexpf(value, scale - 128) :
+            __fmul_rn(value, __int_as_float((scale - 1) << 23));
     }
     #pragma unroll
     for (int mask = LaneWidth/2; mask; mask >>= 1)

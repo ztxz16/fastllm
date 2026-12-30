@@ -105,74 +105,6 @@ __global__ void GatherAttentionKV(const FastllmV41FullDecodeRequest *requests,
     DecodeAttentionKVVector(src, d, compressed, decoded + size_t(row) * 512 + d);
 }
 
-// Merge old-KV splits, sink, and the unquantized current token in one pass.
-// Only the final result is rounded to BF16; QK and the weighted sum use FP32.
-__global__ void MergeCurrent(const bf16 *q, const bf16 *current, const bf16 *partial, const float *lse,
-                             const float *sink, bf16 *output, float scale, int heads, int scratchHeads,
-                             int splits, int rowOffset = 0) {
-    const int h = blockIdx.x, t = threadIdx.x, token = rowOffset + blockIdx.y;
-    q += (size_t(token) * heads + h) * 512;
-    current += size_t(token) * 512;
-    partial += (size_t(token) * scratchHeads + h) * splits * 512;
-    lse += (size_t(token) * scratchHeads + h) * splits;
-    output += (size_t(token) * heads + h) * 512;
-    float dot = 0.f;
-#pragma unroll
-    for (int d = 0; d < 4; ++d)
-        dot = fmaf(float(q[t * 4 + d]), float(current[t * 4 + d]), dot);
-    for (int s = 16; s; s >>= 1)
-        dot += __shfl_down_sync(0xffffffff, dot, s);
-    __shared__ float sums[4], weights[34], currentWeight;
-    if ((t & 31) == 0)
-        sums[t / 32] = dot;
-    __syncthreads();
-    if (t < 32) {
-        const float score = (sums[0] + sums[1] + sums[2] + sums[3]) * scale * 1.4426950408889634f;
-        const float sinkScore = sink[h] * 1.4426950408889634f;
-        float maximum = fmaxf(score, sinkScore);
-        for (int i = t; i < splits; i += 32)
-            maximum = fmaxf(maximum, lse[i]);
-        for (int s = 16; s; s >>= 1)
-            maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, s));
-        float denominator = 0.f;
-        for (int i = t; i < splits; i += 32) {
-            float w = lse[i] > -1e29f ? exp2f(lse[i] - maximum) : 0.f;
-            weights[i] = w;
-            denominator += w;
-        }
-        for (int s = 16; s; s >>= 1)
-            denominator += __shfl_xor_sync(0xffffffff, denominator, s);
-        const float cw = exp2f(score - maximum);
-        const float inv = 1.f / (denominator + cw + exp2f(sinkScore - maximum));
-        for (int i = t; i < splits; i += 32)
-            weights[i] *= inv;
-        if (!t)
-            currentWeight = cw * inv;
-    }
-    __syncthreads();
-    float acc[4];
-#pragma unroll
-    for (int d = 0; d < 4; ++d)
-        acc[d] = currentWeight * float(current[t * 4 + d]);
-    for (int i = 0; i < splits; ++i) {
-        if (weights[i] == 0.f)
-            continue;
-        const uint2 packed = *reinterpret_cast<const uint2 *>(partial + size_t(i) * 512 + t * 4);
-        const auto *pairs = reinterpret_cast<const __nv_bfloat162 *>(&packed);
-#pragma unroll
-        for (int d = 0; d < 2; ++d) {
-            const float2 v = __bfloat1622float2(pairs[d]);
-            acc[d * 2] += weights[i] * v.x;
-            acc[d * 2 + 1] += weights[i] * v.y;
-        }
-    }
-    uint2 result;
-    auto *pairs = reinterpret_cast<__nv_bfloat162 *>(&result);
-    pairs[0] = __floats2bfloat162_rn(acc[0], acc[1]);
-    pairs[1] = __floats2bfloat162_rn(acc[2], acc[3]);
-    *reinterpret_cast<uint2 *>(output + t * 4) = result;
-}
-
 // Each verification row attends to the BF16 prefix of the same causal chunk.
 // The packed-cache kernel excludes those rows, so no ring commit or temporary
 // quantization is needed. Keep QK, softmax and the weighted sum in FP32.
@@ -226,7 +158,8 @@ void *FastllmV41FlashInferCreate(const FastllmV41FullDecodeConfig &c) {
     // Independent decode requests and one contiguous causal verification
     // chunk share the packed-cache kernel. Other cache formats retain native math.
     if (c.batch < 1 || (!c.verifying && c.batch > 128) || c.heads < 1 || c.heads > 128 || c.window != 128 ||
-        c.ringMode != 1 || c.ringRowBytes != 528 || c.cmpMode != 3 || c.cmpRowBytes != 288 || c.ratio < 0 ||
+        c.ringMode != 1 || c.ringRowBytes != 528 || (c.ratio && (c.cmpMode != 3 || c.cmpRowBytes != 288)) ||
+        c.ratio < 0 ||
         c.ratio > 2 || c.topK < 1 || c.topK > 1024 || !std::isfinite(c.softmaxScale) || c.softmaxScale <= 0.f)
         return nullptr;
     if (!(c.verifying ? KernelReady<true>(c.heads, c.ratio != 0)
@@ -362,21 +295,15 @@ cudaError_t FastllmV41FlashInferRun(void *handle, const FastllmV41FullDecodeBuff
         *history = {p->mid, p->midLse, p->scratchHeads, p->splits};
         return cudaSuccess;
     }
-    // Keep a single-query graph on the ordinary one-token reduction order.
+    // Match the eager causal merge, including its FP32 reduction order.
+    // Each independent decode request is a separate one-token chunk.
     for (int begin = 0; begin < p->batch;) {
-    const int rows = std::min(p->batch - begin, p->gridY);
-    if (p->verifying || p->batch == 1) {
+        const int rows = std::min(p->batch - begin, p->gridY);
         MergeVerify<<<dim3(p->heads, rows), 128, 0, stream>>>(
             static_cast<const bf16 *>(b.q), static_cast<const bf16 *>(b.kv), p->mid, p->midLse,
             static_cast<const float *>(b.sink), static_cast<bf16 *>(b.output), p->scale, p->heads,
-            p->scratchHeads, p->splits, p->batch, p->verifying ? request : nullptr, begin);
-    } else {
-        MergeCurrent<<<dim3(p->heads, rows), 128, 0, stream>>>(
-            static_cast<const bf16 *>(b.q), static_cast<const bf16 *>(b.kv), p->mid, p->midLse,
-            static_cast<const float *>(b.sink), static_cast<bf16 *>(b.output), p->scale, p->heads,
-            p->scratchHeads, p->splits, begin);
-    }
-    begin += rows;
+            p->scratchHeads, p->splits, p->verifying ? p->batch : 1, p->verifying ? request : nullptr, begin);
+        begin += rows;
     }
     return cudaGetLastError();
 }

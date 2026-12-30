@@ -29,6 +29,7 @@
 //
 
 #include "deepseekv41.h"
+#include "deepseekv41_execution.h"
 
 #include "baseblock.h"
 #include "executor.h"
@@ -3689,9 +3690,12 @@ namespace fastllm {
                     }
                     if (!routed) {
                         logits.ToDevice(DataDevice::CPU);
-                        gateBias.ToDevice(DataDevice::CPU);
+                        // The text graph keeps this device address across media requests.
+                        Data cpuBias;
+                        if (gateBias.dataDevice != DataDevice::CPU || gateBias.multiDeviceData)
+                            V41ReplicaToCpu(cpuBias, gateBias, v41DsparkTpDevices);
                         const float *raw = (const float*)logits.cpuData;
-                        const float *bias = (const float*)gateBias.cpuData;
+                        const float *bias = (const float*)(cpuBias.cpuData ? cpuBias.cpuData : gateBias.cpuData);
                         std::vector<int> indices((uint64_t)rows * v41DsparkTopk);
                         std::vector<float> scores((uint64_t)rows * v41DsparkTopk);
                         std::vector<float> original(v41DsparkExperts), select(v41DsparkExperts);

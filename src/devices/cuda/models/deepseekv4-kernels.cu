@@ -6405,8 +6405,10 @@ bool DeepSeekV4LaunchWoAByWeight(const fastllm::Data &o, const fastllm::Data &wo
                 return true;
             }
 #ifndef USE_ROCM
-            if (o.dataType == fastllm::DataType::BFLOAT16 && woA.blockK == 32 && woA.blockM == 32 &&
-                tokenTileEnabled && tokenTile == nullptr && rowTile == nullptr &&
+            // An explicit block32 override selects the original reduction order.
+            // Only automatic dispatch may choose the warp/MMA implementation.
+            if (!block32Decode && o.dataType == fastllm::DataType::BFLOAT16 &&
+                woA.blockK == 32 && woA.blockM == 32 && tokenTileEnabled && tokenTile == nullptr && rowTile == nullptr &&
                 fastllm::cuda::woa_small::CanLaunch(oData, weightData, totalTokens, groups, oRank, groupDim,
                                                     FastllmCudaRuntimeArch())) {
                 return fastllm::cuda::woa_small::Launch<false>(

@@ -93,7 +93,10 @@ void FastllmCudaV41IndexWeightKernels(void *&convert, void *&multiply);
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cub/block/block_scan.cuh>
+#include <cub/block/block_merge_sort.cuh>
 #include <cub/block/block_reduce.cuh>
+
+#include "deepseekv41-index-descriptor.cuh"
 
 namespace {
     using fastllm::Data;
@@ -1855,7 +1858,7 @@ namespace {
         uint8_t *packedWindow = nullptr;
     };
 
-    template <bool PackForProjection = false>
+    template <bool PackForProjection = false, bool PackForIndex = false>
     __device__ __forceinline__ void V41DecodeTransformRow(
             const V41DecodeTransformDescriptor &item, int row, int d,
             V41RopeTable rope, int ropeDim, int windowSize, uint8_t *codes = nullptr,
@@ -1907,7 +1910,16 @@ namespace {
                     scales[((group * 32 + block / 4) * pitch + token) * 4 + block % 4] = __float_as_uint(scale) >> 23;
                 return;
             }
-            v = V41QuantValueDev(v, scale, item.mode);
+            if constexpr (PackForIndex) {
+                // Slot 4 is always the 32-head, group-32 E2M1 index query.
+                const float rounded = V41Fp4RoundTripDev(V41QuantCodeInput(v, scale, 2));
+                const unsigned code = V41EncodeFp4Dev(rounded);
+                const unsigned next = __shfl_down_sync(0xffffffff, code, 1);
+                auto *packed = codes + (size_t(token) * 32 + row) * 80;
+                if ((d & 1) == 0) packed[d / 2] = code | (next << 4);
+                if ((d & 31) == 0) packed[64 + d / 32] = __float_as_uint(scale) >> 23;
+                v = rounded * scale;
+            } else v = V41QuantValueDev(v, scale, item.mode);
         }
         base[d] = __float2bfloat16_rn(v);
     }
@@ -1957,19 +1969,7 @@ namespace {
         out[(uint64_t)idx * dim + d] = __float2bfloat16_rn(normWeight[d] * pooled[d] * rsqrtv);
     }
 
-    struct V41DecodeIndexDescriptor {
-        const __nv_bfloat16 *query, *keys;
-        const float *weights;
-        float *scores, *blockScores;
-        uint8_t *candidates;
-        int32_t *output;
-        int heads, count, width, position, blocks;
-        bool writeCandidates, useCandidates;
-        int *candidateBlocks = nullptr, *candidateCount = nullptr;
-        int candidateBlockSize = 0;
-        const uint8_t *packedKeys = nullptr;
-        int keyMode = 0, keyRowBytes = 0, keyVectorUnpack = 0;
-    };
+
 
     // ---------------- IndexerScore ----------------
 
@@ -2905,11 +2905,12 @@ namespace {
                  compactCandidates ? (size_t)rows * sizeof(int) : 0);
         }
     };
-    V41TopKWorkspace V41TopKLayout(void *memory, int rows, int keys, int width, int blockSize, bool global = false, bool compactCandidates = false) {
+    V41TopKWorkspace V41TopKLayout(void *memory, int rows, int keys, int width, int blockSize, bool global = false,
+                                   bool compactCandidates = false, int shardKeys = kTopKShardKeys) {
         V41TopKWorkspace w;
         w.compactCandidates = compactCandidates;
         w.global = global;
-        w.shardSize = ((kTopKShardKeys + blockSize - 1) / blockSize) * blockSize;
+        w.shardSize = ((shardKeys + blockSize - 1) / blockSize) * blockSize;
         w.parts = (keys + w.shardSize - 1) / w.shardSize;
         w.width = width;
         if (memory) {
@@ -3202,6 +3203,8 @@ namespace {
         V41TopKSelect<BATCHED, LEVEL, THREADS>(score, candidates, seqlen, m, numBlocks, blockSize,
             blockShift, width, ratio, startPos, listCap, out, items, workspace);
     }
+
+    #include "deepseekv41-sm120-index-topk.cuh"
 
     // A monotone FP16 bucket is only a prefilter. Every retained value keeps
     // its FP32 bits; the existing selector resolves the exact boundary and ties.
@@ -4173,7 +4176,7 @@ namespace {
 #endif
     }
 
-    template <int VALUE_SPLITS, bool MATERIALIZED = false, bool BATCHED = false, bool PIPELINED = false>
+    template <int VALUE_SPLITS, bool MATERIALIZED = false, bool BATCHED = false, bool PIPELINED = false, bool PREFILL_Q8 = false>
     __global__ void __launch_bounds__(kMmaThreads)
     V41SparseAttentionMmaKernel(const __nv_bfloat16 *q, const __nv_bfloat16 *chunkKV, const __nv_bfloat16 *ringKV,
                                 const __nv_bfloat16 *compressedKV, const uint8_t *ringKV8, const uint8_t *compressedKV8,
@@ -4207,7 +4210,16 @@ namespace {
         const int warp = threadIdx.x >> 5;
         const int lane = threadIdx.x & 31;
 
-        if constexpr (!MATERIALIZED) {
+        // The eight live heads occupy the lower half of an MMA tile. Keep
+        // their unchanged Q fragments in registers across the candidate tiles.
+        uint32_t queryRegisters[PREFILL_Q8 ? kMmaDim / 8 : 1];
+        if constexpr (PREFILL_Q8) {
+            const auto *row = q + (size_t(t) * heads + lane / 4) * kMmaDim + (lane % 4) * 2;
+#pragma unroll
+            for (int j = 0; j < kMmaDim / 8; ++j)
+                queryRegisters[j] = *reinterpret_cast<const uint32_t *>(row + 8 * j);
+        }
+        if constexpr (!MATERIALIZED && !PREFILL_Q8) {
             for (int v = threadIdx.x; v < kMmaHeads * (kMmaDim / 8); v += kMmaThreads) {
                 int hh = v / (kMmaDim / 8), dv = v % (kMmaDim / 8);
                 *((float4*)&sh.qs[hh][dv * 8]) = h0 + hh < heads
@@ -4389,7 +4401,10 @@ namespace {
                         }
                     }
                 }
-                if (!ok) {
+                if constexpr (PREFILL_Q8) {
+                    for (int v = lane; v < kMmaDim / 8; v += 32)
+                        V41CopyAsync16(&tileData.kvs[slot][v * 8], ok ? src + v * 8 : chunkKV, ok);
+                } else if (!ok) {
                     for (int v = lane; v < loadDim / 8; v += 32) {
                         *((float4*)&tileData.kvs[slot][v * 8]) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                     }
@@ -4414,6 +4429,11 @@ namespace {
                 }
             }
             }
+            if constexpr (PREFILL_Q8) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
+#endif
+            }
             if constexpr (!PIPELINED) __syncthreads();
 
             if constexpr (PIPELINED) {
@@ -4431,12 +4451,18 @@ namespace {
                     float d0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                     float d1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                     uint32_t a[4], bb[2];
-    #pragma unroll 2
+    #pragma unroll (PREFILL_Q8 ? kMmaDim / 32 : 2)
                     for (int k = 0; k < kMmaDim; k += 32) {
-                        V41LdmX4(a, &sh.qs[qkARow][k + qkAColBlk]);
+                        if constexpr (PREFILL_Q8) {
+                            a[0] = queryRegisters[k / 8]; a[1] = 0;
+                            a[2] = queryRegisters[k / 8 + 1]; a[3] = 0;
+                        } else V41LdmX4(a, &sh.qs[qkARow][k + qkAColBlk]);
                         V41LdmX2(bb, &tileData.kvs[qkBRow][k + qkBColBlk]);
                         V41MmaBf16(d0, a, bb);
-                        V41LdmX4(a, &sh.qs[qkARow][k + 16 + qkAColBlk]);
+                        if constexpr (PREFILL_Q8) {
+                            a[0] = queryRegisters[k / 8 + 2]; a[1] = 0;
+                            a[2] = queryRegisters[k / 8 + 3]; a[3] = 0;
+                        } else V41LdmX4(a, &sh.qs[qkARow][k + 16 + qkAColBlk]);
                         V41LdmX2(bb, &tileData.kvs[qkBRow][k + 16 + qkBColBlk]);
                         V41MmaBf16(d1, a, bb);
                     }
@@ -4545,6 +4571,7 @@ namespace {
     }
 
     #include "deepseekv41-prefill-shared-kv.cuh"
+#include "deepseekv41-prefill-q8-sm120.cuh"
 
     // Check the compiled image as well as hardware. An SM75 PTX image JITed
     // on a newer GPU still contains the #if-disabled MMA body. Resource or
@@ -7143,25 +7170,80 @@ extern "C" bool FastllmCudaDeepSeekV41SparseAttention(const fastllm::Data &q, co
     }
 
 
-    // Reuse the gathered KV across two head groups without changing numerical
+    if (!referenceMath && !legacyAttention && heads == 8 && seqlen >= 128 &&
+        q.dataType == DataType::BFLOAT16 && V41IsSm<12, 0>()) {
+        if (hasCmp && chunkKV.dims == std::vector<int>({bsz, seqlen, dim}) && cmpIdx->dims[0] == bsz &&
+            cmpIdx->dims[1] == seqlen && compressedKV->dims[0] == bsz && (!hasRing || ringKV->dims[0] == bsz) &&
+            attnSink.Count(0) >= heads && int64_t(windowSize) + topWidth <= INT_MAX - 64 &&
+            int64_t(startPos) + seqlen <= INT_MAX) {
+            // Use the same transposed MMA and softmax tiles on packed KV. Only the
+            // producer changes: unpack directly to shared memory, without a dense cache.
+            auto launch = [&](auto packed) {
+                constexpr bool quantized = decltype(packed)::value;
+                if (!V41MmaKernelReady<V41PrefillQ8TransposedKernel<quantized>, 256,
+                                       sizeof(V41PrefillQ8Shared)>()) return false;
+                V41PrefillQ8TransposedKernel<quantized><<<dim3(bsz * seqlen), 256, sizeof(V41PrefillQ8Shared)>>>(
+                    (const __nv_bfloat16 *)q.cudaData, (const __nv_bfloat16 *)chunkKV.cudaData,
+                    hasRing ? (const __nv_bfloat16 *)ringKV->cudaData : nullptr,
+                    (const __nv_bfloat16 *)compressedKV->cudaData, (const int *)cmpIdx->cudaData,
+                    (const float *)attnSink.cudaData, seqlen, windowSize, cap, topWidth, startPos, softmaxScale,
+                    (__nv_bfloat16 *)output.cudaData, ringFp8);
+                return true;
+            };
+            if (!ringFp8 && !cmpFp8 && launch(std::false_type{}))
+                return V41CheckLaunch("PrefillQ8Transposed");
+            if (vecUnpack && cmpFp8 && cmpMode == 3 && cmpRowBytes == 288 &&
+                (!ringFp8 || (ringMode == 1 && ringRowBytes == 528)) && launch(std::true_type{}))
+                return V41CheckLaunch("PrefillQ8Packed");
+        }
+        if (!ringFp8 && !cmpFp8 &&
+            V41MmaKernelReady<V41SparseAttentionMmaKernel<1, false, false, false, true>, kMmaThreads,
+                              sizeof(V41MmaShared)>()) {
+            V41SparseAttentionMmaKernel<1, false, false, false, true>
+                <<<dim3(bsz * seqlen), kMmaThreads, sizeof(V41MmaShared)>>>(
+                    (const __nv_bfloat16 *)q.cudaData, (const __nv_bfloat16 *)chunkKV.cudaData,
+                    hasRing ? (const __nv_bfloat16 *)ringKV->cudaData : nullptr,
+                    hasCmp ? (const __nv_bfloat16 *)compressedKV->cudaData : nullptr, nullptr, nullptr,
+                    hasCmp ? (const int32_t *)cmpIdx->cudaData : nullptr, (const float *)attnSink.cudaData, seqlen,
+                    heads, windowSize, cap, topWidth, startPos, softmaxScale, (__nv_bfloat16 *)output.cudaData,
+                    ringMode, ringRowBytes, cmpMode, cmpRowBytes, 0);
+            return V41CheckLaunch("SparseAttentionPrefillQ8");
+        }
+    }
+
+    // Reuse the gathered KV across multiple head groups without changing numerical
     // boundaries. Resource/image checks happen before submission; unsupported
     // builds and shapes retain the generic MMA path below. The kernel only needs
     // SM80 BF16 MMA; V41MmaKernelReady also checks the compiled image, thread
     // limit and opt-in shared memory capacity before enabling it on SM80+.
     if (!legacyAttention && !referenceMath && q.dataType == DataType::BFLOAT16 &&
-        seqlen >= 128 && heads >= 32 &&
-        V41MmaKernelReady<V41SparseAttentionPrefillSharedKVKernel, 512, sizeof(V41PrefillSharedKV)>()) {
-        V41SparseAttentionPrefillSharedKVKernel<<<dim3(bsz * seqlen, (heads + 31) / 32), 512, sizeof(V41PrefillSharedKV)>>>(
-            (const __nv_bfloat16*)q.cudaData, (const __nv_bfloat16*)chunkKV.cudaData,
-            hasRing && !ringFp8 ? (const __nv_bfloat16*)ringKV->cudaData : nullptr,
-            hasCmp && !cmpFp8 ? (const __nv_bfloat16*)compressedKV->cudaData : nullptr,
-            ringFp8 ? (const uint8_t*)ringKV->cudaData : nullptr,
-            cmpFp8 ? (const uint8_t*)compressedKV->cudaData : nullptr,
-            hasCmp ? (const int32_t*)cmpIdx->cudaData : nullptr,
-            (const float*)attnSink.cudaData, seqlen, heads, windowSize, cap, topWidth, startPos,
-            softmaxScale, (__nv_bfloat16*)output.cudaData,
-            ringMode, ringRowBytes, cmpMode, cmpRowBytes, vecUnpack ? 1 : 0);
-        return V41CheckLaunch("SparseAttentionPrefillSharedKV");
+        seqlen >= 128 && heads >= 32 && !(uintptr_t(output.cudaData) & 3)) {
+        auto launch = [&](auto tag, auto initial) {
+            constexpr int h = decltype(tag)::value;
+            constexpr int bytes = sizeof(V41PrefillSharedKV<h>);
+            if (!V41MmaKernelReady<V41SparseAttentionPrefillSharedKVKernel<h, decltype(initial)::value>, 512, bytes>()) return false;
+            V41SparseAttentionPrefillSharedKVKernel<h, decltype(initial)::value><<<dim3(bsz * seqlen, (heads + h - 1) / h), 512, bytes>>>(
+                (const __nv_bfloat16*)q.cudaData, (const __nv_bfloat16*)chunkKV.cudaData,
+                hasRing && !ringFp8 ? (const __nv_bfloat16*)ringKV->cudaData : nullptr,
+                hasCmp && !cmpFp8 ? (const __nv_bfloat16*)compressedKV->cudaData : nullptr,
+                ringFp8 ? (const uint8_t*)ringKV->cudaData : nullptr,
+                cmpFp8 ? (const uint8_t*)compressedKV->cudaData : nullptr,
+                hasCmp ? (const int32_t*)cmpIdx->cudaData : nullptr,
+                (const float*)attnSink.cudaData, seqlen, heads, windowSize, cap, topWidth, startPos,
+                softmaxScale, (__nv_bfloat16*)output.cudaData,
+                ringMode, ringRowBytes, cmpMode, cmpRowBytes, vecUnpack ? 1 : 0);
+            return true;
+        };
+        const bool initial = startPos == 0 && windowSize <= seqlen && windowSize % 64 == 0 &&
+            vecUnpack && cmpFp8 && hasCmp && cmpMode == 3 && cmpRowBytes == 288 &&
+            FastllmCudaRuntimeArch() == 120;
+        if ((heads % 64 == 0 && initial && launch(std::integral_constant<int, 64>{}, std::true_type{})) ||
+            (!FastllmCudaGetThreadError() && heads % 64 == 0 &&
+             launch(std::integral_constant<int, 64>{}, std::false_type{})) ||
+            (initial && heads % 32 == 0 && !FastllmCudaGetThreadError() &&
+             launch(std::integral_constant<int, 32>{}, std::true_type{})) ||
+            (!FastllmCudaGetThreadError() && launch(std::integral_constant<int, 32>{}, std::false_type{})))
+            return V41CheckLaunch("SparseAttentionPrefillSharedKV");
     }
     if (FastllmCudaGetThreadError()) return false;
 
@@ -7799,6 +7881,9 @@ struct V41FullDecodePlan {
     V41AttentionDescriptor *attention = nullptr;
     float *indexScores = nullptr, *blockScores = nullptr, *attentionScores = nullptr;
     uint8_t *topKMemory = nullptr;
+    bool clusterTopK = false;
+    int topKShards = 0;
+    uint8_t *fp4IndexQueries = nullptr;
     V41TopKWorkspace topKWorkspace;
     int *candidateBlocks = nullptr, *candidateCounts = nullptr;
     cudaEvent_t copied = nullptr;
@@ -7816,7 +7901,8 @@ struct V41FullDecodePlan {
         for (void *p : {static_cast<void *>(transforms),
                        static_cast<void *>(index), static_cast<void *>(attention),
                        static_cast<void *>(indexScores), static_cast<void *>(blockScores),
-                       static_cast<void *>(attentionScores), static_cast<void *>(topKMemory)}) if (p) cudaFree(p);
+                       static_cast<void *>(attentionScores), static_cast<void *>(topKMemory),
+                        static_cast<void *>(fp4IndexQueries)}) if (p) cudaFree(p);
         if (candidateBlocks && !buffers.candidateBlocks) cudaFree(candidateBlocks);
         if (candidateCounts && !buffers.candidateCounts) cudaFree(candidateCounts);
         cudaSetDevice(old);
@@ -8335,13 +8421,75 @@ void *FastllmCudaV41CreateFullDecode(const FastllmV41FullDecodeConfig &c,
         using T = typename std::remove_pointer<typename std::remove_reference<decltype(*ptr)>::type>::type;
         return cudaMalloc(reinterpret_cast<void **>(ptr), count * sizeof(T)) == cudaSuccess;
     };
+    // Optional graph scratch: OOM selects the original path. Do not hide
+    // unrelated CUDA failures or publish a half-initialized fast path.
+    auto optionalScratch = [](auto **ptr, size_t bytes) {
+        const auto status = cudaMalloc(reinterpret_cast<void **>(ptr), bytes);
+        if (status == cudaSuccess) return true;
+        if (status != cudaErrorMemoryAllocation) {
+            FastllmCudaSetThreadError();
+            return false;
+        }
+        cudaGetLastError();
+        *ptr = nullptr;
+        return true;
+    };
+    const bool smallVerifyBatch = c.verifying && c.batch <= 64;
+    const bool smallSm120Decode = !c.verifying && c.batch <= 8;
+#ifdef FASTLLM_ENABLE_DSV41_FLASHINFER_SM120
+    // Packed keys and Q already lie on the same group-32 E2M1 grid.
+    // Score visible tiles, skipping unselected blocks on wide sparse rows.
+    const bool packedIndex = c.indexMode == 2 && c.batch <= 8 && c.maxKeys <= v41_tile_topk::MaxShards * v41_tile_topk::WideShard &&
+        c.blockSize > 0 && 16 % c.blockSize == 0 && c.ringMode && !V41EnvOn("FASTLLM_DSV41_REFERENCE_MATH");
+    if ((smallVerifyBatch || smallSm120Decode) && packedIndex &&
+        c.indexSource && !p->scalarIndex &&
+        c.indexHeads == 32 && c.maxKeys >= 6144 && V41IsSm<12, 0>() &&
+        (!c.writeCandidates || (p->fuseIndexBlocks && c.blockSize <= 16))) {
+        if (!optionalScratch(&p->fp4IndexQueries, size_t(c.batch) * 32 * 80)) return nullptr;
+    }
+#endif
+    const size_t tileHeads = size_t(c.batch) * c.heads * p->tiles;
     p->requests = static_cast<FastllmV41FullDecodeRequest *>(b.requests);
     bool ok = (p->requests || alloc(&p->requests, c.batch)) &&
         alloc(&p->transforms, (size_t)c.batch * kFullDecodeTransforms) &&
-        alloc(&p->attention, c.batch) && alloc(&p->attentionScores, (size_t)c.batch * c.heads * p->tiles * kMmaNC);
+        alloc(&p->attention, c.batch) && alloc(&p->attentionScores, tileHeads * kMmaNC);
     if (c.indexSource) ok = ok && alloc(&p->index, c.batch) &&
         alloc(&p->indexScores, (size_t)c.batch * c.maxKeys) && alloc(&p->blockScores, (size_t)c.batch * blocks);
-    if (c.indexSource && c.maxKeys > kTopKParallelMinKeys && c.topK <= 512 &&
+    // The live prefix selects the algorithm per row. Wide plans need
+    // both tile lists and radix scratch in the same capture-owned allocation.
+    if (c.indexSource && (smallVerifyBatch || smallSm120Decode) && c.topK == v41_tile_topk::Width &&
+        c.maxKeys >= 6144 && V41IsSm<12, 0>()) {
+        using namespace v41_tile_topk;
+        const bool wide = c.maxKeys > MaxShards * Tile;
+        int shards = 0;
+        if (!wide) {
+#ifdef FASTLLM_ENABLE_DSV41_FLASHINFER_SM120
+            p->clusterTopK = c.batch >= 8 && fastllm_v41_indexer::CanClusterTopK(c.batch);
+#endif
+            if (!p->clusterTopK) shards = (c.maxKeys + Tile - 1) / Tile;
+        }
+#ifdef FASTLLM_ENABLE_DSV41_FLASHINFER_SM120
+        else if (c.batch <= 8 && c.maxKeys <= MaxShards * WideShard &&
+                 c.blockSize > 0 && WideShard % c.blockSize == 0 &&
+                 V41MmaKernelReady<SortShards<WideThreads>, WideThreads, WideList * sizeof(int)>() &&
+                 V41MmaKernelReady<MergeShards<true>, MergeThreads>()) {
+            shards = MaxShards;
+        }
+#endif
+        if (shards) {
+            const auto layout = [&](void *memory) {
+                return V41TopKLayout(memory, c.batch, c.maxKeys, Width, c.blockSize, false, false, WideShard);
+            };
+            const size_t lists = size_t(c.batch) * shards * Width * sizeof(Packed);
+            const size_t bytes = lists + (wide ? layout(nullptr).Bytes(c.batch) : 0);
+            if (!optionalScratch(&p->topKMemory, bytes)) return nullptr;
+            if (p->topKMemory) {
+                p->topKShards = shards;
+                if (wide) p->topKWorkspace = layout(p->topKMemory + lists);
+            }
+        }
+    }
+    if (!p->clusterTopK && !p->topKShards && c.indexSource && c.maxKeys > kTopKParallelMinKeys && c.topK <= 512 &&
         c.blockSize <= kTopKShardKeys) {
         const bool globalTopK = !c.useCandidates && c.topK == 512 && c.maxKeys >= 65536 &&
             c.maxKeys <= 1024 * kTopKShardKeys && c.batch <= 8 &&
@@ -8817,6 +8965,16 @@ __global__ void V41VerifyIndexQWeights(const V41DecodeTransformDescriptor *items
 }
 #endif
 
+#ifdef FASTLLM_ENABLE_DSV41_FLASHINFER_SM120
+__global__ void V41IndexTransformPack(const V41DecodeTransformDescriptor *items, V41RopeTable rope,
+        int ropeDim, int window, uint8_t *packed) {
+    const auto &item = items[blockIdx.y * kFullDecodeTransforms];
+    const int head = blockIdx.x * 4 + threadIdx.x / 128;
+    V41DecodeTransformRow<false, true>(item, head, threadIdx.x % 128, rope, ropeDim, window,
+                                       packed, nullptr, blockIdx.y);
+}
+#endif
+
 template<int COMBINED = 1>
 void V41FullDecodeTransforms(const V41FullDecodePlan &p, int slot, int columns) {
     V41FullDecodeRowTiles(p.config.batch, p.gridY / COMBINED, [&](int begin, int rows) {
@@ -9038,10 +9196,24 @@ static bool V41FinishDecode(void *handle, bool allIndices, bool publish = false)
         else if (!p->shortPages)
             V41DecodeAllIndices<<<c.batch, 128, 0, cudaStreamPerThread>>>(static_cast<int *>(b.topk), c.topK);
     } else if (c.indexSource) {
+#ifdef FASTLLM_ENABLE_DSV41_FLASHINFER_SM120
+        if (p->fp4IndexQueries) {
+            V41IndexTransformPack<<<dim3(8, c.batch), 512, 0, cudaStreamPerThread>>>(
+                p->transforms + 4, p->rope, c.ropeDim, c.window, p->fp4IndexQueries);
+        } else
+#endif
         V41FullDecodeTransforms(*p, 4, (c.indexHeads + 3) / 4);
         V41FullDecodeRowTiles(c.batch, p->gridY, [&](int begin, int rows) {
             auto *index = p->index + begin;
             const auto topKWorkspace = V41FullDecodeTopKSlice(p->topKWorkspace, begin);
+#ifdef FASTLLM_ENABLE_DSV41_FLASHINFER_SM120
+            if (p->fp4IndexQueries) {
+                if (p->candidateBlocks && !b.reuseCandidates)
+                    V41CompactIndexCandidates<<<rows, 256, 0, cudaStreamPerThread>>>(index, c.blockSize, c.ratio);
+                fastllm_v41_indexer::Fp4Verify(index, p->fp4IndexQueries + size_t(begin) * 32 * 80,
+                    rows, c.maxKeys, c.ratio, p->fuseIndexBlocks, c.indexMode == 2);
+            } else
+#endif
             if (p->scalarIndex) {
                 if (V41IsSm75() && c.batch <= 8 && c.indexHeads == 32) {
                     V41IndexerScoreSmallBatch<__nv_bfloat16, __nv_bfloat16, true><<<
@@ -9087,7 +9259,33 @@ static bool V41FinishDecode(void *handle, bool allIndices, bool publish = false)
                     V41CandidateSelectKernel<true><<<rows, kSelThreads, 0, cudaStreamPerThread>>>(nullptr, 0, c.candidateTopK, nullptr, index);
                 }
             }
-            if (topKWorkspace.global) {
+#ifdef FASTLLM_ENABLE_DSV41_FLASHINFER_SM120
+            if (p->clusterTopK) {
+                fastllm_v41_indexer::ClusterTopK(index,rows,c.ratio,c.blockSize);
+            } else
+#endif
+            if (p->topKShards) {
+                auto *lists = reinterpret_cast<v41_tile_topk::Packed *>(p->topKMemory) +
+                    size_t(begin) * p->topKShards * v41_tile_topk::Width;
+                using namespace v41_tile_topk;
+#ifdef FASTLLM_ENABLE_DSV41_FLASHINFER_SM120
+                if (topKWorkspace.parts) {
+                    const int cap = std::min(p->listCap, WideList);
+                    SortShards<WideThreads><<<dim3(p->topKShards, rows), WideThreads, size_t(cap) * sizeof(int),
+                                               cudaStreamPerThread>>>(index, c.ratio, c.blockSize, lists,
+                                                                      p->blockShift, cap, topKWorkspace);
+                    MergeShards<true><<<rows, MergeThreads, 0, cudaStreamPerThread>>>(
+                        index, c.ratio, p->topKShards, lists, topKWorkspace);
+                } else
+#endif
+                {
+                    SortShards<><<<dim3(p->topKShards, rows), Threads,
+                        size_t(p->listCap) * sizeof(int), cudaStreamPerThread>>>(
+                        index, c.ratio, c.blockSize, lists, p->blockShift, p->listCap, topKWorkspace);
+                    MergeShards<><<<rows, MergeThreads, 0, cudaStreamPerThread>>>(
+                        index, c.ratio, p->topKShards, lists, topKWorkspace);
+                }
+            } else if (topKWorkspace.global) {
                 V41TopKGlobalArgs a{nullptr, nullptr, 1, 0, 0, c.blockSize, p->blockShift,
                     0, c.ratio, 0, p->listCap, nullptr, index};
                 V41LaunchGlobalTopK<true>(a, topKWorkspace, rows);

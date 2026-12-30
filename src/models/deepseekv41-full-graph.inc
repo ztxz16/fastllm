@@ -197,6 +197,11 @@ struct V41FullGraph {
     // Private warmup requests supply independent KV for padding. They never
     // enter the scheduler or prefix cache and never alias a serving request.
     std::vector<DeepSeekV41Segment> padding;
+    std::mutex paddingMutex;
+    void RetainPadding(const std::vector<DeepSeekV41Segment> &segments) {
+        padding = segments;
+        for (auto &s : padding) s.spec = nullptr;
+    }
     std::vector<void *> moeHandles;
     std::vector<std::vector<void *>> rankMoeHandles;
     std::vector<void *> rankUntimedExecs;
@@ -924,7 +929,7 @@ void DeepSeekV41Model::BuildFullDecodeGraph(
         g->rowTransfer.reset(new parallel::CudaRowTransfer(runtime, rows));
         g->rowTransfer->Reserve(transferWidth);
         if (!verifying) {
-            g->padding = segments;
+            g->RetainPadding(segments);
             // Retained scratch must not count as live KV load when placing
             // subsequent warmup batches or real requests on attention groups.
             auto &requests = parallel.requests;
@@ -2172,6 +2177,13 @@ void DeepSeekV41Model::BuildFullDecodeGraph(
             fprintf(stderr, "[Fastllm] owner-local EP8 full %s batch=%d layers=%d\n",
                     verifying ? "verify" : "decode", batch, endLayer-firstLayer);
 #endif
+        // Only retain synthetic requests, never a user's KV from lazy capture.
+        // Segmented verification reads each chunk's offset and length at replay.
+        if (v41CudaGraphWarmingUp && hybrid && !pipeline && !g->tensorParallel &&
+            g->devices.size() == 1) {
+            if (verifying) state->retainedVerification = true;
+            if (segments.size() > 1) g->RetainPadding(segments);
+        }
         state->fullDecode = g;
         if (!attentionOnly) fprintf(stderr,
                 "[Fastllm] DeepSeek-V4.1 full %s graph ready: %s=%d, ranks=%zu, one graph "
@@ -2202,46 +2214,96 @@ bool DeepSeekV41Model::TryPaddedDecode(const std::vector<DeepSeekV41Segment> &se
         const std::vector<GenerationConfig> &configs, const LastTokensManager &last,
         std::vector<std::vector<float>*> *logits, std::vector<std::pair<Data*, Data*>> &past,
         std::vector<int> &result) {
-    if (executionMode != ExecutionMode::Gpu || v41AttentionDP <= 1 || v41CudaGraphWarmingUp ||
-        !GetFastllmEnv().cudaGraph || segments.size() <= 8) return false;
-    // Small batches use a separate arithmetic regime also shared by DSpark.
-    // Keep their existing path rather than padding across that boundary.
-    std::vector<int> counts(v41AttentionDP, 0);
-    for (const auto &s : segments) {
-        if (!s.state || s.spec || s.seqlen != 1 || s.startPos < 1 ||
-            s.state->attentionGroup < 0 || s.state->attentionGroup >= v41AttentionDP) return false;
-        ++counts[s.state->attentionGroup];
+    if (segments.size() < 2 || configs.size() != segments.size() || v41CudaGraphWarmingUp || !GetFastllmEnv().cudaGraph) return false;
+    const bool local = executionMode == ExecutionMode::Hybrid && v41AttentionDP == 1 &&
+        v41DsparkTpDevices.empty() && deviceMap.size() == 1;
+    if (!local && (executionMode != ExecutionMode::Gpu || v41AttentionDP <= 1)) return false;
+    const bool verify = segments.front().spec && segments.front().spec->wantAllTokens;
+    const int width = verify ? v41DsparkTokens + 1 : 1;
+    if (ids.dataType != FLOAT32 || (verify && (width < 2 || ids.dataDevice != CPU))) return false;
+    if (local) {
+        if (segments.size() > size_t(maxBatch) ||
+            (RetainDsparkBatch(segments.size()) && ids.Count(0) == segments.size() * width)) return false;
+    } else if (verify || segments.size() <= 8) {
+        // Distributed verification uses a separate per-owner graph layout.
+        return false;
     }
+    int liveRows = 0;
+    std::vector<int> counts(local ? 0 : v41AttentionDP);
+    for (const auto &s : segments) {
+        if (!s.state || s.startPos < 1 || s.offset != liveRows || s.seqlen < 1 ||
+            s.seqlen > width || (!local && s.seqlen != width)) return false;
+        liveRows += s.seqlen;
+        if (verify ? (!s.spec || !s.spec->deferWindow || !s.spec->wantAllTokens || s.spec->resolveDraftIds)
+                   : s.spec != nullptr) return false;
+        if (!local) {
+            const int group = s.state->attentionGroup;
+            if (group < 0 || group >= v41AttentionDP) return false;
+            ++counts[group];
+        }
+    }
+    if (ids.Count(0) != size_t(liveRows)) return false;
+    std::unique_lock<std::mutex> slots(v41CudaGraphMutex, std::try_to_lock);
+    if (!slots.owns_lock()) return false;
     std::shared_ptr<V41FullGraph> graph;
     for (auto &slot : v41CudaGraphSlots) {
-        if (slot.first < int(segments.size())) continue;
+        if (!slot.second || (verify ? slot.first >= 0 : slot.first < liveRows)) continue;
         auto state = V41GetCudaGraphState(slot.second);
         if (!state->captured || state->disabled || !state->fullDecode) continue;
         auto g = std::static_pointer_cast<V41FullGraph>(state->fullDecode);
-        if (!g->attentionRuntime || g->verifying || g->padding.size() != size_t(g->batch)) continue;
-        bool fits = true;
-        for (int group = 0; group < v41AttentionDP; ++group) {
-            const auto &local = g->attentionGraphs[group * g->attentionRuntime->Layout().attentionTP];
-            fits &= counts[group] <= (local ? local->batch : 0);
+        if ((local ? !g->hybrid : !g->attentionRuntime) || g->verifying != verify ||
+            g->batch < liveRows || (graph && graph->batch <= g->batch) || g->padding.empty()) continue;
+        // Never cross the small-row linear kernel's quantization boundary.
+        if (liveRows <= 8 && g->batch > 8) continue;
+#ifdef FASTLLM_ENABLE_MXFP8_LINEAR_SM103
+        if (verify && !g->inputPackets.empty()) continue;
+#endif
+        if (verify && (!g->replays || !g->ownerInputIds.empty() ||
+            FastllmV41VerificationGraphKey(g->batch, true) != slot.first)) continue;
+        if (!local) {
+            if (g->padding.size() != size_t(g->batch)) continue;
+            bool fits = true;
+            for (int group = 0; group < v41AttentionDP; ++group) {
+                const auto &owner = g->attentionGraphs[group * g->attentionRuntime->Layout().attentionTP];
+                fits &= counts[group] * width <= (owner ? owner->batch : 0);
+            }
+            if (!fits) continue;
         }
-        if (!fits) continue;
-        // An exact layout already takes the ordinary full-graph path.
-        if (g->batch == int(segments.size())) return false;
+        if (g->batch == liveRows) return false;
         graph = std::move(g);
-        break;
     }
     if (!graph) return false;
+    // Forward reacquires the slot lock. Protect the graph's private KV until
+    // Rewind completes, without holding the model lock across a forward.
+    std::unique_lock<std::mutex> padding(graph->paddingMutex, std::try_to_lock);
+    if (!padding.owns_lock()) return false;
+    slots.unlock();
     auto padded = segments;
-    std::vector<int> used(v41AttentionDP, 0);
+    std::vector<DeepSeekV41SpecScratch> scratch;
+    if (verify) scratch.reserve(graph->padding.size());
+    int offset = liveRows;
     for (const auto &s : graph->padding) {
-        const int group = s.state->attentionGroup;
-        if (used[group]++ < counts[group]) continue;
+        if (offset == graph->batch) break;
+        if (!local) {
+            const int group = s.state->attentionGroup;
+            if (counts[group] > 0) { --counts[group]; continue; }
+        }
         auto dummy = s;
         dummy.startPos = dummy.state->totalLen;
-        dummy.offset = padded.size(); dummy.seqlen = 1; dummy.spec = nullptr;
+        dummy.offset = offset;
+        dummy.seqlen = std::min(s.seqlen, graph->batch - offset);
+        offset += dummy.seqlen;
+        dummy.spec = nullptr;
+        if (verify) {
+            auto &spec = scratch.emplace_back();
+            spec.verifyPadding = spec.deferWindow = spec.wantAllTokens = true;
+            spec.prevRawTail.resize(block_cnt);
+            spec.prevBlocks.resize(block_cnt);
+            dummy.spec = &spec;
+        }
         padded.push_back(std::move(dummy));
     }
-    if (padded.size() != size_t(graph->batch)) return false;
+    if (offset != graph->batch) return false;
     // Rewind only private scratch metadata. Kernels may overwrite its next KV
     // position; no real request ever reads these values. Bound scratch context
     // and allocation across arbitrarily many replays, including eager fallback.
@@ -2272,11 +2334,12 @@ bool DeepSeekV41Model::TryPaddedDecode(const std::vector<DeepSeekV41Segment> &se
         }
     } rewind;
     for (size_t i = segments.size(); i < padded.size(); ++i) rewind.Save(*padded[i].state);
-    Data host; host.CopyFrom(ids); host.ToDevice(CPU);
-    const auto *values = reinterpret_cast<const float *>(host.cpuData);
-    std::vector<float> tokens(values, values + ids.Count(0));
-    tokens.resize(padded.size(), 1.f);
-    Data paddedIds(FLOAT32, {1, int(tokens.size())}, tokens);
+    Data host;
+    if (ids.dataDevice != CPU) { host.CopyFrom(ids); host.ToDevice(CPU); }
+    const auto *values = reinterpret_cast<const float *>(ids.dataDevice == CPU ? ids.cpuData : host.cpuData);
+    std::vector<float> tokens(graph->batch, 1.f);
+    std::copy_n(values, liveRows, tokens.begin());
+    Data paddedIds(FLOAT32, {1, graph->batch}, tokens);
     auto paddedConfigs = configs;
     paddedConfigs.resize(padded.size());
     for (size_t i = configs.size(); i < padded.size(); ++i) {
@@ -2284,13 +2347,14 @@ bool DeepSeekV41Model::TryPaddedDecode(const std::vector<DeepSeekV41Segment> &se
     }
     auto paddedLast = last;
     paddedLast.units.resize(padded.size());
-    auto paddedLogits = logits ? *logits : std::vector<std::vector<float>*>();
-    paddedLogits.resize(padded.size(), nullptr);
+    std::vector<std::vector<float>*> paddedLogits;
+    if (logits) { paddedLogits = *logits; paddedLogits.resize(padded.size(), nullptr); }
     std::vector<Data> storage((padded.size() - segments.size()) * block_cnt * 2);
     auto paddedPast = past;
     for (size_t i = 0; i < storage.size(); i += 2) paddedPast.emplace_back(&storage[i], &storage[i+1]);
-    result = ForwardGpu(padded, paddedIds, nullptr, nullptr, paddedConfigs, paddedLast,
-        logits ? &paddedLogits : nullptr, paddedPast);
+    auto forward = local ? &DeepSeekV41Model::ForwardHybrid : &DeepSeekV41Model::ForwardGpu;
+    result = (this->*forward)(padded, paddedIds, nullptr, nullptr, paddedConfigs, paddedLast,
+                              logits ? &paddedLogits : nullptr, paddedPast);
     result.resize(segments.size());
     return true;
 }

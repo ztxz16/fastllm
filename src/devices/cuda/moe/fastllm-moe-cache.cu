@@ -4778,6 +4778,18 @@ static bool ComputeBatchExperts(const fastllm::Data &input, fastllm::Data &activ
     using namespace fastllm::cuda::dsv41_cache;
     if (grouped && view.routeMap && layout.hidden % 32 == 0 && layout.inter % 32 == 0 &&
             Mxfp4BatchMmaSupported()) {
+        // Planar block32 records can load eight adjacent scale/payload blocks
+        // with cp.async. A CTA handles the whole group, including singletons.
+        if (layout.planarMxfp4 && !(layout.recordStride % 16) && !(layout.downOffset % 16)) {
+            GatePlanarBatch<<<dim3(layout.inter / 32, view.routeCount), 512, 0, cudaStreamPerThread>>>(
+                (const __nv_bfloat16 *)input.cudaData, view.routeSlots, view.records, scores,
+                (__nv_bfloat16 *)activation.cudaData, layout.hidden, layout.inter, layout.recordStride,
+                layout.swigluLimit, topk, view.routeMap, view.routeCount, FastllmCudaBFloat16SiluTable());
+            DownPlanarBatch<<<dim3(layout.hidden / 16, view.routeCount), 256, 0, cudaStreamPerThread>>>(
+                (const __nv_bfloat16 *)activation.cudaData, view.routeSlots, view.records, perExpert,
+                layout.hidden, layout.inter, layout.recordStride, layout.downOffset, view.routeMap, view.routeCount);
+            return cudaGetLastError() == cudaSuccess;
+        }
         // Select by actual expert reuse on device. One/two-route groups retain
         // the existing SIMT geometry; larger groups share decoded MMA fragments.
         const int tiles = (view.routeCount + batch_mma::Tokens - 1) / batch_mma::Tokens;
@@ -4876,22 +4888,29 @@ static bool RunCompleteNativeCache(OffloadGroup &group, DeviceCache &cache, int 
     Data quantized, gate, partial, slots, routeMap, order, sorting;
     allocate(quantized, BFLOAT16, {rows, hidden}); allocate(gate, BFLOAT16, {routes, layout.inter});
     allocate(partial, FLOAT32, {routes, hidden}); allocate(slots, INT32, {routes});
-    allocate(routeMap, INT32, {routes}); allocate(order, INT32, {routes});
-    InitCompleteNativeRouteOrder<<<(routes + 255) / 256, 256, 0, cudaStreamPerThread>>>(
-        static_cast<int32_t *>(order.cudaData), routes);
-    size_t sortBytes = 0;
-    auto sort = [&](void *workspace) {
-        return cub::DeviceRadixSort::SortPairs(workspace, sortBytes,
-            static_cast<const int32_t *>(index.cudaData), static_cast<int32_t *>(slots.cudaData),
-            static_cast<const int32_t *>(order.cudaData), static_cast<int32_t *>(routeMap.cudaData),
-            routes, 0, 32, cudaStreamPerThread);
-    };
-    checkCudaErrors("Complete MoE route sort workspace", sort(nullptr));
-    if (sortBytes > INT_MAX) return false;
-    allocate(sorting, INT8, {int(sortBytes)});
-    checkCudaErrors("Complete MoE route sort", sort(sorting.cudaData));
-    BindCompleteNativeRouteSlots<<<(routes + 255) / 256, 256, 0, cudaStreamPerThread>>>(
-        static_cast<int32_t *>(slots.cudaData), cache.keyToSlot, table * layout.experts, layout.experts, routes);
+    allocate(routeMap, INT32, {routes});
+    if (routes <= 64) {
+        fastllm::cuda::dsv41_cache::SortBindCompleteNativeRoutes<64><<<1, 64, 0, cudaStreamPerThread>>>(
+            static_cast<const int32_t *>(index.cudaData), cache.keyToSlot, table * layout.experts,
+            layout.experts, routes, static_cast<int32_t *>(slots.cudaData), static_cast<int32_t *>(routeMap.cudaData));
+    } else {
+        allocate(order, INT32, {routes});
+        InitCompleteNativeRouteOrder<<<(routes + 255) / 256, 256, 0, cudaStreamPerThread>>>(
+            static_cast<int32_t *>(order.cudaData), routes);
+        size_t sortBytes = 0;
+        auto sort = [&](void *workspace) {
+            return cub::DeviceRadixSort::SortPairs(workspace, sortBytes,
+                static_cast<const int32_t *>(index.cudaData), static_cast<int32_t *>(slots.cudaData),
+                static_cast<const int32_t *>(order.cudaData), static_cast<int32_t *>(routeMap.cudaData),
+                routes, 0, 32, cudaStreamPerThread);
+        };
+        checkCudaErrors("Complete MoE route sort workspace", sort(nullptr));
+        if (sortBytes > INT_MAX) return false;
+        allocate(sorting, INT8, {int(sortBytes)});
+        checkCudaErrors("Complete MoE route sort", sort(sorting.cudaData));
+        BindCompleteNativeRouteSlots<<<(routes + 255) / 256, 256, 0, cudaStreamPerThread>>>(
+            static_cast<int32_t *>(slots.cudaData), cache.keyToSlot, table * layout.experts, layout.experts, routes);
+    }
     checkCudaErrors("Complete MoE partial reset", cudaMemsetAsync(partial.cudaData, 0,
         size_t(routes) * hidden * sizeof(float), cudaStreamPerThread));
     if (!FastllmCudaDeepSeekV41QuantizeActivation(input, quantized)) return false;
