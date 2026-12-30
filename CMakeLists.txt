@@ -1932,6 +1932,16 @@ if (UNIT_TEST)
         fastllm_add_checked_test(gguf_direct_merge gguf_direct_merge_test
             "PASS: generic GGUF direct merge" 60)
 
+        add_executable(muse_gguf_test test/basic/test_muse_gguf.cpp)
+        target_link_libraries(muse_gguf_test PRIVATE fastllm)
+        fastllm_add_checked_test(muse_gguf muse_gguf_test "PASS Muse GGUF" 60)
+        if (USE_CUDA AND NOT USE_ROCM)
+            target_include_directories(muse_gguf_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+            fastllm_add_checked_test(muse_gguf_cuda muse_gguf_test
+                "Muse DFlash2. rounds=[1-9][0-9]*.*PASS Muse DFlash2 verification" 120 --cuda)
+            set_tests_properties(muse_gguf_cuda PROPERTIES LABELS cuda RUN_SERIAL TRUE)
+        endif()
+
         add_executable(qwen4_gguf_test test/basic/test_qwen4_gguf.cpp)
         target_link_libraries(qwen4_gguf_test PRIVATE fastllm)
         fastllm_add_checked_test(qwen4_gguf qwen4_gguf_test "PASS: Qwen4 three-shard GGUF" 60)

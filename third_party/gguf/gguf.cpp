@@ -1276,7 +1276,7 @@ namespace fastllm {
         uint64_t baseOffset = ftell(ggufBuffer.f);
         uint64_t curPos = baseOffset;
 
-        if (arch == "hy_v4_flash" || arch == "inkling2_loop") {
+        if (arch == "hy_v4_flash" || arch == "inkling2_loop" || arch == "muse_glimmer_mmproj") {
             const auto end = std::ifstream(fileName, std::ios::binary | std::ios::ate).tellg();
             AssertInFastLLM(end >= 0, "Cannot read GGUF shard size: " + fileName);
             const uint64_t size = static_cast<uint64_t>(end);

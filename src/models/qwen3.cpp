@@ -46,27 +46,37 @@ namespace fastllm {
         static std::atomic<int> qwen3ThreadTpNextPagedCacheBase(2000000);
 
         static bool TryMergeMuseQkvGateShard(Data &mergeW, Data &gateW, int headDim, int device) {
+            // The fractional layout consists of complete 16-row tiles. Packed
+            // NVFP4 stores its scales in each row. Neither needs a second
+            // scale tensor or a change of layout to append the gate rows.
+            const bool compact = mergeW.dataType == FRACTIONAL_Q4 || mergeW.dataType == INT8_PERCHANNEL ||
+                                 mergeW.dataType == NVFP4_BLOCK_16_E4M3_PACKED;
             if (headDim <= 0 || mergeW.dims.size() != 2 || gateW.dims.size() != 2 ||
-                mergeW.dataType != DataType::FP8_E4M3 || gateW.dataType != DataType::FP8_E4M3 ||
+                mergeW.dataType != gateW.dataType || (!compact && mergeW.dataType != FP8_E4M3) ||
                 mergeW.IsRepacked || gateW.IsRepacked || mergeW.isFake || gateW.isFake ||
                 mergeW.isGGUFData || gateW.isGGUFData ||
                 mergeW.multiDeviceData || gateW.multiDeviceData ||
                 !mergeW.extraCudaData.empty() || !gateW.extraCudaData.empty() ||
                 mergeW.dims[1] != gateW.dims[1] ||
-                mergeW.blockM != 128 || mergeW.blockK != 128 ||
-                gateW.blockM != 128 || gateW.blockK != 128 ||
+                mergeW.dims[1] <= 0 || gateW.dims[0] <= 0 || mergeW.dims[0] > INT_MAX - gateW.dims[0] ||
                 (mergeW.dims[0] % 128) != 0 || (gateW.dims[0] % 128) != 0 ||
                 (gateW.dims[0] % headDim) != 0 ||
                 mergeW.dims[0] <= gateW.dims[0] ||
                 ((mergeW.dims[0] - gateW.dims[0]) % (2 * headDim)) != 0) {
                 return false;
             }
-            const size_t mergeScales = size_t((mergeW.dims[0] - 1) / mergeW.blockK + 1) *
-                                       ((mergeW.dims[1] - 1) / mergeW.blockM + 1);
-            const size_t gateScales = size_t((gateW.dims[0] - 1) / gateW.blockK + 1) *
-                                      ((gateW.dims[1] - 1) / gateW.blockM + 1);
-            if (mergeW.scales.size() != mergeScales || gateW.scales.size() != gateScales) {
-                return false;
+            if (compact) {
+                if (mergeW.dims[1] % 256) return false;
+                // Compact NVFP4 stores its authoritative multiplier in each row.
+                // The loader may also retain one scale per source projection.
+                if (mergeW.dataType != NVFP4_BLOCK_16_E4M3_PACKED &&
+                    (!mergeW.scales.empty() || !gateW.scales.empty())) return false;
+            } else {
+                if (mergeW.blockM != 128 || mergeW.blockK != 128 ||
+                    gateW.blockM != 128 || gateW.blockK != 128) return false;
+                const size_t blocks = (mergeW.dims[1] - 1) / 128 + 1;
+                if (mergeW.scales.size() != mergeW.dims[0] / 128 * blocks ||
+                    gateW.scales.size() != gateW.dims[0] / 128 * blocks) return false;
             }
             const int localQHeads = mergeW.tpQHeads > 0 ? mergeW.tpQHeads : gateW.dims[0] / headDim;
             const int localKVHeads = mergeW.tpKVHeads > 0 ? mergeW.tpKVHeads : (mergeW.dims[0] - gateW.dims[0]) / (2 * headDim);
@@ -83,14 +93,17 @@ namespace fastllm {
             const bool bothCpu =
                 mergeW.dataDevice == DataDevice::CPU && mergeW.cpuData != nullptr && mergeW.cudaData == nullptr &&
                 gateW.dataDevice == DataDevice::CPU && gateW.cpuData != nullptr && gateW.cudaData == nullptr;
-            if (bothCpu) {
-                merged.dataType = DataType::FP8_E4M3;
+            if (bothCpu || compact) {
+                merged.dataType = mergeW.dataType;
                 merged.UpdateUnitSize();
                 merged.Resize({mergeW.dims[0] + gateW.dims[0], mergeW.dims[1]});
                 merged.blockM = mergeW.blockM;
                 merged.blockK = mergeW.blockK;
                 merged.scales = mergeW.scales;
                 merged.scales.insert(merged.scales.end(), gateW.scales.begin(), gateW.scales.end());
+                if (merged.GetBytes() != mergeW.GetBytes() + gateW.GetBytes()) return false;
+            }
+            if (bothCpu) {
                 merged.dataDevice = DataDevice::CPU;
                 merged.Allocate(false);
                 memcpy(merged.cpuData, mergeW.cpuData, mergeW.GetBytes());
@@ -105,7 +118,17 @@ namespace fastllm {
                     gateW.dataDeviceIds != std::vector<int>{device}) {
                     gateW.ToDevice(DataDevice::CUDA, {device}, true);
                 }
-                if (!FastllmCudaConcatFp8Rows(mergeW, gateW, merged)) {
+                if (compact) {
+                    merged.dataDevice = DataDevice::CUDA;
+                    merged.dataDeviceIds = {device};
+                    merged.Allocate(false);
+                    if (!FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(
+                            merged.cudaData, mergeW.cudaData, mergeW.GetBytes()) ||
+                        !FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(
+                            (uint8_t *)merged.cudaData + mergeW.GetBytes(), gateW.cudaData, gateW.GetBytes())) {
+                        throw std::runtime_error("Packed QKV/gate concatenation failed.");
+                    }
+                } else if (!FastllmCudaConcatFp8Rows(mergeW, gateW, merged)) {
                     return false;
                 }
                 FastllmCudaSyncDevice(device);
@@ -327,6 +350,7 @@ namespace fastllm {
         static void PrepareQwen3EmbeddingWeightType(Data &embedWeight,
                                                     DataType outputType,
                                                     bool requireCpu) {
+            if (embedWeight.dataType == FRACTIONAL_Q4 || embedWeight.dataType == NVFP4_BLOCK_16_E4M3_PACKED) return;
             if (requireCpu || embedWeight.dataType != outputType) {
                 if (embedWeight.multiDeviceData) {
                     embedWeight.ResetMultiDeviceState();
@@ -354,6 +378,7 @@ namespace fastllm {
 
         static void PrepareQwen3CudaEmbeddingWeightType(Data &embedWeight,
                                                         DataType outputType) {
+            if (embedWeight.dataType == FRACTIONAL_Q4 || embedWeight.dataType == NVFP4_BLOCK_16_E4M3_PACKED) return;
             if (embedWeight.dataType != outputType) {
                 embedWeight.ResetMultiDeviceState();
                 if (embedWeight.dataDevice != DataDevice::CPU) {
@@ -1095,6 +1120,21 @@ namespace fastllm {
             auto &gateUpWeight = local(p + "mlp.gateup_proj.weight");
             auto &downWeight = local(p + "mlp.down_proj.weight");
             bool fusedMlp = false;
+#ifndef USE_ROCM
+            if (gateUpWeight.dataType == FRACTIONAL_Q4 && normalized.dataType == BFLOAT16 &&
+                normalized.Count(0) / normalized.dims.back() > 64 && FastllmCudaRuntimeArch() >= 75) {
+                auto dims = normalized.dims;
+                dims.back() = gateUpWeight.dims[0] / 2;
+                Qwen3CudaPrepareLocalOutput(activated, gpuId);
+                activated.dataType = BFLOAT16;
+                activated.Resize(dims);
+                activated.Allocate(false);
+                if (FastllmCudaFractionalQ4Linear(normalized, gateUpWeight, activated, true)) {
+                    Qwen3CudaLinear(runner, activated, downWeight, *GetEmptyData(), projected);
+                    fusedMlp = true;
+                }
+            }
+#endif
             if (normalized.dataType == BFLOAT16 && gateUpWeight.dataType == FP8_E4M3 &&
                 downWeight.dataType == FP8_E4M3 && !normalized.dims.empty() &&
                 normalized.dims.back() == 6656 && gateUpWeight.dims.size() == 2 &&
@@ -1526,22 +1566,81 @@ namespace fastllm {
             };
 
             const bool useKvMem = (bool)(*batchPastKeys)[0]->kvMemConfig;
+            const bool fractional = gateWeight && mergedQkv && mergeQkvWeight->dataType == FRACTIONAL_Q4;
+            const bool fractionalKV = fractional && rotaryDim == 0 && windowLeft < 0;
+            if (fractionalKV) {
+                AssertInFastLLM(headDim == 128 && qkv->dataType == BFLOAT16 && doQKNorm,
+                                "Muse fractional KV requires BF16 attention.");
+                if (!isPrefill && (bsz != 1 || seqlen != batch ||
+                    (*batchPastKeys)[0]->dataType != BFLOAT16 || (*batchPastValues)[0]->dataType != BFLOAT16))
+                    isPrefill = true;
+            }
             Data kvMemRawQ, kvMemRawK;
             if (useKvMem) isPrefill = true;
             if (!isPrefill && (*batchPastKeys)[0]->pagedKVCacheData == nullptr) {
                 isPrefill = true;
             }
 
+            // Keep the reduction and rotary rounding identical between a prompt,
+            // ordinary decode and a block of DFlash verification queries.
+            const bool fusedMuseQkv = gateWeight && bsz == 1 && doQKNorm && !useKvMem && !ropeConfig &&
+                headDim == 128 && (rotaryDim == 128 || rotaryDim == 0) && qkv->dataType == BFLOAT16 &&
+                qNormWeight->dataType == FLOAT32 && kNormWeight->dataType == FLOAT32 &&
+                allPositionIds->dataType == FLOAT32 && allPositionIds->Count(0) == seqlen;
+            auto gatedAttention = [&](Data &kCaches, Data &vCaches, const int32_t *queryOffsets) {
+                const int rows = bsz * seqlen;
+                const int curPageLen = kCaches.pageLen;
+                bool used = false;
+                if (mergedQkvGate && !kvCacheInCPU &&
+                    kCaches.dataType == BFLOAT16 && vCaches.dataType == BFLOAT16 &&
+                    qkv->dataType == BFLOAT16 && headDim == 128 &&
+                    numAttentionHeads == numKeyValueHeads * 16 &&
+                    curPageLen == 128 && rows > 0 && rows <= 32 &&
+                    (queryOffsets != nullptr || rows == batch) &&
+                    FastllmCudaRuntimeArch() == 120) {
+                    const int gateOff = (numAttentionHeads + 2 * numKeyValueHeads) * headDim;
+                    const int qDim = numAttentionHeads * headDim;
+                    const float attnScale = 1.0f / sqrtf(float(headDim));
+                    auto attend = [&](void *bf16, void *packed, float *scales) {
+                        return FastllmCudaMusePagedAttentionGated(buffers.attentionScratch,
+                            q->cudaData, seqlen, queryOffsets, batch,
+                            qkv->cudaData, kCaches.pagedKVCacheData->cudaData, vCaches.pagedKVCacheData->cudaData,
+                            (const int32_t *)pageSizes->cudaData, (const int32_t *)pageIndexs->cudaData,
+                            (const int32_t *)lastPageLens->cudaData, bf16, packed, scales, rows,
+                            numKeyValueHeads, qkv->dims.back(), gateOff, curPageLen, windowLeft,
+                            attnScale, packed != nullptr);
+                    };
+                    void *packed = nullptr;
+                    float *scales = nullptr;
+                    if (rows >= 8 && oWeight && oWeight->dataType == FP8_E4M3 &&
+                        hiddenStates->dataType == BFLOAT16 && hiddenStates->dims.back() == 6656 &&
+                        FastllmCudaCutlassCanLinearFP8E4M3Block128(*oWeight, BFLOAT16, rows, qDim, oWeight->dims[0]) &&
+                        FastllmCudaCutlassAcquireFp8InputScratch(rows, qDim, &packed, &scales) &&
+                        attend(nullptr, packed, scales)) {
+                        PrepareBf16Projection(*attenLastOutput, *hiddenStates, runner.DeviceId());
+                        used = FastllmCudaCutlassLinearFP8E4M3Block128FromPreQuant(
+                            packed, scales, *oWeight, *attenLastOutput, rows, qDim, oWeight->dims[0]);
+                        if (used) buffers.attention = GatedProjectionBuffers::Projected;
+                    }
+                    if (!used) {
+                        // The quantized path never writes the BF16 attention output.
+                        attenOutput->dataType = BFLOAT16;
+                        Qwen3CudaPrepareLocalOutput(*attenOutput, runner.DeviceId());
+                        attenOutput->Resize({bsz, seqlen, qDim});
+                        attenOutput->Allocate(false);
+                        used = attend(attenOutput->cudaData, nullptr, nullptr);
+                        if (used) buffers.attention = GatedProjectionBuffers::Gated;
+                    }
+                }
+                return used;
+            };
             if (isPrefill) {
                 Data k, v;
                 bool appended = false;
 
                 int per = numKeyValueHeads * headDim;
                 int qdim = numAttentionHeads * headDim;
-                if (gateWeight && bsz == 1 && doQKNorm && !useKvMem && !ropeConfig &&
-                    headDim == 128 && (rotaryDim == 128 || rotaryDim == 0) && qkv->dataType == BFLOAT16 &&
-                    qNormWeight->dataType == FLOAT32 && kNormWeight->dataType == FLOAT32 &&
-                    allPositionIds->dataType == FLOAT32 && allPositionIds->Count(0) == seqlen) {
+                if (fusedMuseQkv) {
                     auto prepare = [&](Data &dst, int heads) {
                         Qwen3CudaPrepareLocalOutput(dst, runner.DeviceId());
                         dst.dataType = BFLOAT16;
@@ -1563,7 +1662,7 @@ namespace fastllm {
                         appended ? (*batchPastValues)[0]->pagedKVCacheData->cudaData : v.cudaData,
                         seqlen, numAttentionHeads, numKeyValueHeads, rotaryDim, rmsNormEps, curRopeTheta, ropeScale,
                         appended ? &pages : nullptr, qkv->dims.back(),
-                        externalDecodeMeta ? static_cast<const int *>(insertIndexs->cudaData) : nullptr);
+                        externalDecodeMeta ? static_cast<const int *>(insertIndexs->cudaData) : nullptr, fractionalKV);
                 } else {
                     AssertInFastLLM(!externalDecodeMeta, "Missing fused QKV for packed verification.");
                     Qwen3CudaSplit(runner, *qkv, -1, 0, qdim, *q);
@@ -1579,6 +1678,8 @@ namespace fastllm {
                         Qwen3CudaRMSNorm(runner, *q, *qNormWeight, rmsNormEps, *q);
                         Qwen3CudaRMSNorm(runner, k, *kNormWeight, rmsNormEps, k);
                     }
+                    if (fractionalKV)
+                        FastllmCudaMuseFractionalKV(k.cudaData, v.cudaData, bsz * seqlen * numKeyValueHeads);
                     if (useKvMem) {
                         kvMemRawQ.CopyFrom(*q);
                         kvMemRawK.CopyFrom(k);
@@ -1660,6 +1761,12 @@ namespace fastllm {
                         Qwen3CudaGeneratePagedBatchParams(runner, qForAttention, *batchPastKeys, batch,
                             *qSizes, *pageSizes, *pageIndexs, *lastPageLens, seqLens);
                     }
+                    // The short INT4 verifier uses the same BF16 reduction as
+                    // decode. Keep the regular prefill plan for other formats.
+                    if (fractional && appended && bsz == 1 && seqlen > 1 && qSizes->cudaData &&
+                        gatedAttention(kCaches, vCaches, static_cast<const int32_t *>(qSizes->cudaData))) {
+                        return;
+                    }
                     Qwen3CudaAttentionPagedBatch(runner, qForAttention,
                         kCaches, vCaches,
                         *qSizes, *pageSizes, *pageIndexs, *lastPageLens,
@@ -1685,21 +1792,35 @@ namespace fastllm {
                 q->Resize({bsz * numAttentionHeads, seqlen, headDim});
                 Qwen3CudaPrepareLocalOutput(*q, runner.DeviceId());
                 int curPageLen = kCaches.pageLen;
-                bool fillLastPageLensOnDevice = qkv->dataDevice == DataDevice::CUDA &&
+                const bool directMuse = fractionalKV || (fusedMuseQkv && seqlen == batch &&
+                    kCaches.dataType == BFLOAT16 && vCaches.dataType == BFLOAT16);
+                // The Muse kernel only writes Q/K/V. The first layer per page
+                // table includes lengths in the metadata upload.
+                bool fillLastPageLensOnDevice = !directMuse && qkv->dataDevice == DataDevice::CUDA &&
                                                  !qkv->multiDeviceData &&
                                                  !externalDecodeMeta &&
                                                  !(*generatedDecodeParams);
-                Qwen3CudaQKVRMSNormRopeSplitAppendPagedCache(runner, *qkv,
-                    *qNormWeight, *kNormWeight,
-                    *allPositionIds,
-                    *q,
-                    *(Data*)pagedCacheKManager, *(Data*)pagedCacheVManager,
-                    *insertIndexs, *insertPositions,
-                    numAttentionHeads, numKeyValueHeads, headDim,
-                    rotaryDim, rmsNormEps, curRopeTheta, ropeScale,
-                    curPageLen, batch, doQKNorm,
-                    fillLastPageLensOnDevice ? lastPageLens : nullptr, ropeConfig);
-
+                if (directMuse) {
+                    q->Allocate(false);
+                    FastllmCudaMusePrefillQkv(qkv->cudaData, allPositionIds->cudaData,
+                        qNormWeight->cudaData, kNormWeight->cudaData, q->cudaData,
+                        pagedCacheKManager->cudaData, pagedCacheVManager->cudaData,
+                        seqlen, numAttentionHeads, numKeyValueHeads, rotaryDim, rmsNormEps, curRopeTheta,
+                        ropeScale, nullptr, qkv->dims.back(), static_cast<const int *>(insertIndexs->cudaData),
+                        fractionalKV, {static_cast<const int *>(insertPositions->cudaData), curPageLen,
+                               pagedCacheKManager->dims[0]});
+                } else {
+                    Qwen3CudaQKVRMSNormRopeSplitAppendPagedCache(runner, *qkv,
+                        *qNormWeight, *kNormWeight,
+                        *allPositionIds,
+                        *q,
+                        *(Data*)pagedCacheKManager, *(Data*)pagedCacheVManager,
+                        *insertIndexs, *insertPositions,
+                        numAttentionHeads, numKeyValueHeads, headDim,
+                        rotaryDim, rmsNormEps, curRopeTheta, ropeScale,
+                        curPageLen, batch, doQKNorm,
+                        fillLastPageLensOnDevice ? lastPageLens : nullptr, ropeConfig);
+                }
                 if (!externalDecodeMeta) {
                     for (int b = 0; b < batch; b++) {
                         auto updatePageMeta = [](Data *cache, PagedCacheManager *mgr) {
@@ -1723,47 +1844,7 @@ namespace fastllm {
                         fillLastPageLensOnDevice);
                     *generatedDecodeParams = true;
                 }
-                bool usedFastDecodeAttn = false;
-                if (mergedQkvGate && !kvCacheInCPU &&
-                    kCaches.dataType == BFLOAT16 && vCaches.dataType == BFLOAT16 &&
-                    qkv->dataType == BFLOAT16 && headDim == 128 &&
-                    numAttentionHeads == numKeyValueHeads * 16 &&
-                    curPageLen == 128 && bsz * seqlen == batch && batch > 0 && batch <= 32 &&
-                    FastllmCudaRuntimeArch() == 120) {
-                    const int gateOff = (numAttentionHeads + 2 * numKeyValueHeads) * headDim;
-                    const int qDim = numAttentionHeads * headDim;
-                    const float attnScale = 1.0f / sqrtf(float(headDim));
-                    auto decode = [&](void *bf16, void *packed, float *scales) {
-                        return FastllmCudaMusePagedDecodeAttentionGated(buffers.attentionScratch,
-                            qkv->cudaData, pagedCacheKManager->cudaData, pagedCacheVManager->cudaData,
-                            (const int32_t *)pageSizes->cudaData, (const int32_t *)pageIndexs->cudaData,
-                            (const int32_t *)lastPageLens->cudaData, bf16, packed, scales, batch,
-                            numKeyValueHeads, qkv->dims.back(), gateOff, curPageLen, windowLeft,
-                            attnScale, packed != nullptr);
-                    };
-                    void *packed = nullptr;
-                    float *scales = nullptr;
-                    if (batch >= 8 && oWeight && oWeight->dataType == FP8_E4M3 &&
-                        hiddenStates->dataType == BFLOAT16 && hiddenStates->dims.back() == 6656 &&
-                        FastllmCudaCutlassCanLinearFP8E4M3Block128(*oWeight, BFLOAT16, batch, qDim, oWeight->dims[0]) &&
-                        FastllmCudaCutlassAcquireFp8InputScratch(batch, qDim, &packed, &scales) &&
-                        decode(nullptr, packed, scales)) {
-                        PrepareBf16Projection(*attenLastOutput, *hiddenStates, runner.DeviceId());
-                        usedFastDecodeAttn = FastllmCudaCutlassLinearFP8E4M3Block128FromPreQuant(
-                            packed, scales, *oWeight, *attenLastOutput, batch, qDim, oWeight->dims[0]);
-                        if (usedFastDecodeAttn) buffers.attention = GatedProjectionBuffers::Projected;
-                    }
-                    if (!usedFastDecodeAttn) {
-                        // The quantized path never writes the BF16 attention output.
-                        attenOutput->dataType = BFLOAT16;
-                        Qwen3CudaPrepareLocalOutput(*attenOutput, runner.DeviceId());
-                        attenOutput->Resize({bsz, seqlen, qDim});
-                        attenOutput->Allocate(false);
-                        usedFastDecodeAttn = decode(attenOutput->cudaData, nullptr, nullptr);
-                        if (usedFastDecodeAttn) buffers.attention = GatedProjectionBuffers::Gated;
-                    }
-                }
-                if (!usedFastDecodeAttn) {
+                if (!gatedAttention(kCaches, vCaches, nullptr)) {
                     Data qForAttentionHolder;
                     Data &qForAttention = preparePagedAttentionQ(*q, kCaches.dataType, qForAttentionHolder);
                     Qwen3CudaAttentionPagedBatch(runner, qForAttention,
@@ -1785,10 +1866,9 @@ namespace fastllm {
                 const std::vector<GenerationConfig> &generationConfigs,
                 std::vector<std::vector<float>*> *retLogits,
                 int batch,
-                bool &allSimple,
-                int &maxTopK) {
+                bool topKFirst,
+                bool &allSimple) {
             allSimple = true;
-            maxTopK = 1;
             for (int b = 0; b < batch; b++) {
                 const GenerationConfig &config = generationConfigs[b];
                 allSimple &= config.IsSimpleGreedy();
@@ -1796,14 +1876,14 @@ namespace fastllm {
                     b < (int)retLogits->size() && (*retLogits)[b] != nullptr) {
                     return false;
                 }
-                if (Qwen3NeedRepeatPenalty(config)) {
+                if (Qwen3NeedRepeatPenalty(config) || config.tool_call_token_mask ||
+                    !config.tool_call_allowed_token_ids.empty()) {
                     return false;
                 }
                 int curTopK = config.IsSimpleGreedy() ? 1 : config.top_k;
-                if (curTopK <= 0 || curTopK > 50) {
+                if (curTopK <= 0 || (!topKFirst && curTopK > 50)) {
                     return false;
                 }
-                maxTopK = std::max(maxTopK, curTopK);
             }
             return true;
         }
@@ -1877,7 +1957,7 @@ namespace fastllm {
                 int rootDevice,
                 Data &fullLogits,
                 int batch,
-                int maxTopK,
+                bool topKFirst,
                 bool allSimple,
                 const std::vector<GenerationConfig> &generationConfigs) {
             FastllmCudaSetDevice(rootDevice);
@@ -1892,14 +1972,16 @@ namespace fastllm {
                 topPs.resize(batch);
                 for (int b = 0; b < batch; b++) {
                     temperatures[b] = std::max(generationConfigs[b].temperature, 1.0e-6f);
-                    topKs[b] = generationConfigs[b].top_k;
+                    topKs[b] = generationConfigs[b].IsSimpleGreedy() ? 1 :
+                        std::min(generationConfigs[b].top_k, fullLogits.dims.back());
                     topPs[b] = generationConfigs[b].top_p;
                 }
                 lastRet.resize(batch);
                 int vocabSize = fullLogits.dims.back();
-                FastllmCudaTopKTopPSampling((float*)fullLogits.cudaData,
-                                            temperatures.data(), topKs.data(), topPs.data(),
-                                            lastRet.data(), batch, vocabSize);
+                auto sample = topKFirst ? FastllmCudaTopKFirstSampling : FastllmCudaTopKTopPSampling;
+                AssertInFastLLM(sample((float*)fullLogits.cudaData, temperatures.data(), topKs.data(),
+                                       topPs.data(), lastRet.data(), batch, vocabSize),
+                                "Qwen3 CUDA sampling failed.");
                 return lastRet;
             }
 
@@ -2511,7 +2593,9 @@ namespace fastllm {
 
             Data *embedWeight = requireLocal(weight["model.embed_tokens.weight"], "model.embed_tokens.weight");
             const DataType computeType = ResolveQwen3ThreadTpComputeType(this->dataType);
-            if (embedWeight->dataType == computeType) {
+            if (embedWeight->dataType == computeType ||
+                    ((embedWeight->dataType == FRACTIONAL_Q4 || embedWeight->dataType == NVFP4_BLOCK_16_E4M3_PACKED) &&
+                     computeType == BFLOAT16)) {
                 Qwen3CudaEmbeddingDirect(cudaRunner, state.inputIds, *embedWeight, buf.hiddenStates);
             } else {
                 Qwen3CudaEmbeddingDirect(cudaRunner, state.inputIds, *embedWeight, buf.embedOutput);
@@ -3634,9 +3718,11 @@ namespace fastllm {
         }
         int vocabSize = lmHead.dims[0];
         bool allSimpleCudaSampling = true;
-        int cudaSamplingTopK = 1;
+        // Muse uses sequential filtering in both its CPU sampler and DFlash
+        // verifier. Keep the same order for Top-K 64 and full-vocabulary rows.
+        const bool topKFirst = model_type == "muse_glimmer";
         if (Qwen3CanUseCudaFullLogitsSampling(generationConfigs, retLogits, batch,
-                                              allSimpleCudaSampling, cudaSamplingTopK)) {
+                                              topKFirst, allSimpleCudaSampling)) {
             Data *rootCudaLogits = nullptr;
             if (devices.size() == 1) {
                 rootCudaLogits = &localLogits[0];
@@ -3656,7 +3742,7 @@ namespace fastllm {
             }
             ResetLogitsOfEOS(batch, rootCudaLogits, pastKeyValues, generationConfigs);
             std::vector<int> lastRet = Qwen3SampleFromRootCudaLogits(devices[0], *rootCudaLogits, batch,
-                                                                      cudaSamplingTopK, allSimpleCudaSampling,
+                                                                      topKFirst, allSimpleCudaSampling,
                                                                       generationConfigs);
             return lastRet;
         }

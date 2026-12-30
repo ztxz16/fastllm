@@ -37,6 +37,8 @@
 #include "qwen2.h"
 #include "qwen3.h"
 #include "muse_glimmer.h"
+#include "models/muse_gguf.h"
+#include "models/muse_gguf_vision.h"
 #include "qwen3_moe.h"
 #include "hy_v3.h"
 #include "hy4_flash.h"
@@ -413,9 +415,6 @@ namespace fastllm {
                deviceName[deviceType.size()] == ':';
     }
 
-#ifdef USE_CUDA
-    static std::mutex multiCudaTpLoadSplitLock;
-
     static std::string TrimAndLower(const std::string &s) {
         int l = 0, r = (int)s.size();
         while (l < r && std::isspace((unsigned char)s[l])) {
@@ -429,6 +428,9 @@ namespace fastllm {
                        [](unsigned char c) { return (char)std::tolower(c); });
         return ret;
     }
+
+#ifdef USE_CUDA
+    static std::mutex multiCudaTpLoadSplitLock;
 
     static bool IsDisabledTpSpec(const std::string &spec) {
         return spec.empty() || spec == "false" || spec == "off" ||
@@ -3433,6 +3435,7 @@ namespace fastllm {
             {"inkling2_loop", "inkling2_loop"},
             {"qwen2", "qwen2"}, // llama
             {"qwen3moe", "qwen3_moe"}, {"qwen3_moe", "qwen3_moe"}, // qwen3_moe
+            {"muse-glimmer", "muse_glimmer"},
             {"qwen35", "qwen3_5"}, {"qwen3_5", "qwen3_5"}, // qwen3.5
             {"qwen35moe", "qwen3_5_moe"}, {"qwen3_5_moe", "qwen3_5_moe"},
             {"qwen4exp", "qwen4_exp"}, {"hy_v4_flash", "hy_v4_flash"},
@@ -3571,6 +3574,26 @@ namespace fastllm {
         const int nextnLayers = GetGGUFArchParam(params, arch, "nextn_predict_layers").int_value();
         const int mainLayerCount = nextnLayers > 0 && nextnLayers < blockCount
             ? blockCount - nextnLayers : blockCount;
+        if (model->model_struct == "muse_glimmer") {
+            const auto &pattern = params["muse-glimmer.attention.sliding_window_pattern"].array_items();
+            const double base = params["muse-glimmer.rope.freq_base"].number_value();
+            AssertInFastLLM(blockCount > 0 && int(pattern.size()) == blockCount && base > 0 &&
+                params["muse-glimmer.attention.key_length"] == params["muse-glimmer.attention.value_length"],
+                "Muse GGUF requires an attention pattern and matching K/V widths.");
+            json11::Json::array types, theta;
+            for (const auto &value : pattern) {
+                AssertInFastLLM(value.is_bool() || value == 0 || value == 1, "Invalid Muse GGUF attention mode.");
+                const bool sliding = value.bool_value() || value.int_value() != 0;
+                types.emplace_back(sliding ? "sliding_attention" : "full_attention");
+                theta.emplace_back(sliding ? base : 0.);
+            }
+            AddGGUFDictIfMissing(model, "layer_types", json11::Json(types).dump());
+            AddGGUFDictIfMissing(model, "layer_rope_theta", json11::Json(theta).dump());
+            AddGGUFDictIfMissing(model, "post_norm_eps", "1e-8");
+            AddGGUFDictIfMissing(model, "qk_scale_factor", "3.87");
+            addAlias("output_multiplier", "logit_scale");
+            addAlias("sliding_window", "attention.sliding_window");
+        }
         if (model->model_struct == "qwen4_exp") {
             for (const auto &alias : std::vector<std::pair<std::string, std::string>>{
                      {"hc_count", "hyper_connection.count"}, {"hc_lowrank", "hyper_connection.low_rank"},
@@ -4447,22 +4470,30 @@ namespace fastllm {
         }
 
         std::string dflashPath;
-        const char *dflashPathEnv = std::getenv("FASTLLM_DFLASH_MODEL_PATH");
-        if (dflashPathEnv != nullptr && dflashPathEnv[0] != '\0') {
-            dflashPath = dflashPathEnv;
-            if (dflashPath.back() != '/' && dflashPath.back() != '\\') {
-                dflashPath += "/";
-            }
-        }
-        if (!dflashPath.empty()) {
+        std::vector<std::string> museDraftFiles;
+        json11::Json museDraftConfig;
+        if (const char *env = std::getenv("FASTLLM_DFLASH_MODEL_PATH")) dflashPath = env;
+        if (StringEndWith(TrimAndLower(dflashPath), ".gguf")) {
+            AssertInFastLLM(model->model_struct == "muse_glimmer" && !externalMtpSafeTensors,
+                            "GGUF DFlash2 requires a Muse GGUF target without MTP.");
+            museDraftFiles = GenerateGGUFFileList(dflashPath);
+            AssertInFastLLM(!museDraftFiles.empty(), "No Muse DFlash2 GGUF shards.");
+            json11::Json draft;
+            ReadGGUFMetaData(museDraftFiles.front(), draft);
+            museDraftConfig = muse::DraftConfig(draft["params"], std::stoi(model->weight.dicts.at("vocab_size")),
+                                                std::stoi(model->weight.dicts.at("num_hidden_layers")));
+            AddDictRecursion(model, "dflash.", museDraftConfig);
+            model->weight.AddDict("dflash.model_path", dflashPath);
+        } else if (!dflashPath.empty()) {
+            if (dflashPath.back() != '/' && dflashPath.back() != '\\') dflashPath += "/";
             AssertInFastLLM(externalMtpSafeTensors == nullptr,
                             "MTP and DFlash cannot be enabled together.");
             AssertInFastLLM(
-                model->model_struct == "qwen3_5" ||
+                model->model_struct == "muse_glimmer" || model->model_struct == "qwen3_5" ||
                     model->model_struct == "qwen4_exp" ||
                     ConvertGGUFTypeToFastllmType(arch) == "qwen3_5" ||
                     ConvertGGUFTypeToFastllmType(arch) == "qwen4_exp",
-                "DFlash requires a supported Qwen target.");
+                "DFlash requires a supported Qwen or Muse target.");
 
             std::string dflashConfigError;
             auto dflashConfig = json11::Json::parse(
@@ -4511,9 +4542,9 @@ namespace fastllm {
         if (arch == "deepseek_v41") {
             model->weight.AddDict("model_directory", ParentDirectoryWithSlash(ggufFileNames[0]));
         }
-        // Preserve the source-format marker with --ori too: GLM's GGUF
-        // decay and split MLA projections still need layout restoration.
-        if (arch == "glm5_next") {
+        // Keep the GGUF marker even with --ori. GLM projections and Muse
+        // normalization use the checkpoint format to restore native layouts.
+        if (arch == "glm5_next" || arch == "muse_glimmer") {
             model->weight.AddDict("gguf_architecture", params["general.architecture"].string_value());
         }
         int ggufMainLayerCount = GetGGUFMainLayerCount(params, arch, model);
@@ -4542,6 +4573,10 @@ namespace fastllm {
         if (!mmprojPath.empty() && arch == "deepseek_v41") {
             AppendDeepSeekV41GGUFAux(model, params, mmprojPath, true, readGGUFTasks);
         }
+        int museVisionHead = 0;
+        if (!mmprojPath.empty() && arch == "muse_glimmer") {
+            museVisionHead = muse::AppendVision(model->weight, params, GenerateGGUFFileList(mmprojPath), readGGUFTasks);
+        }
         if (!mmprojPath.empty() && arch == "qwen4_exp")
             ConfigureQwen4GGUFVision(*model, mmprojPath, params["qwen4exp.embedding_length"].int_value());
         // 3.0 更新模型信息
@@ -4561,6 +4596,7 @@ namespace fastllm {
         if (!isBasalt) {
             for (const auto &s : ggufFileNames) AppendGGUFTasks(arch, s, readGGUFTasks);
         }
+        if (!museDraftFiles.empty()) muse::AppendDraft(museDraftConfig, museDraftFiles, readGGUFTasks);
         if (arch == "qwen4_exp") {
             // Remap before the main-layer filter. An explicit draft always takes precedence.
             if (!isBasalt && externalMtpPath.empty() && dflashPath.empty() &&
@@ -4610,7 +4646,7 @@ namespace fastllm {
         }
         if (arch == "deepseek_v41")
             PrepareDeepSeekV41UpstreamGGUFTasks(model, params, readGGUFTasks);
-        if (!mmprojPath.empty() && arch != "deepseek_v41") {
+        if (!mmprojPath.empty() && arch != "deepseek_v41" && arch != "muse_glimmer") {
             AssertInFastLLM(
                 model->model_struct == "qwen3_5" || model->model_struct == "qwen4_exp",
                 "Expected a Qwen GGUF target for this vision projector.");
@@ -4958,6 +4994,28 @@ namespace fastllm {
                 jobs.push_back(std::move(job));
             }
             const int workers = std::min(threadNum, (int)jobs.size());
+            const auto needsMuseRows = [&](const ReadGGUFTask &task) {
+                if (museVisionHead && StringStartWith(task.name, "model.vision_tower.layers."))
+                    return StringEndWith(task.name, ".attn.q_proj.weight") || StringEndWith(task.name, ".attn.k_proj.weight") ||
+                           StringEndWith(task.name, ".attn.q_proj.bias") || StringEndWith(task.name, ".attn.k_proj.bias");
+                return arch == "muse_glimmer" && StringStartWith(task.name, "model.layers.") &&
+                       (StringEndWith(task.name, ".self_attn.q_proj.weight") ||
+                        StringEndWith(task.name, ".self_attn.k_proj.weight"));
+            };
+            const auto prepareMuseRows = [&](const ReadGGUFTask &task, uint8_t *merged, size_t bytes) {
+                if (!needsMuseRows(task)) return;
+                if (museVisionHead && StringStartWith(task.name, "model.vision_tower.layers.")) {
+                    muse::SplitRotaryRows(merged ? merged : task.weight->cpuData,
+                                           merged ? bytes : task.weight->GetBytes(), task.tensor.dims[0], museVisionHead);
+                    return;
+                }
+                AssertInFastLLM(task.tensor.dims.size() == 2, "Invalid Muse GGUF attention matrix.");
+                if (merged) {
+                    muse::SplitRotaryRows(merged, bytes, task.tensor.dims[0], model->head_dim);
+                } else {
+                    muse::SplitRotaryWeight(*task.weight, model->head_dim);
+                }
+            };
             std::atomic<size_t> nextJob{0};
             std::atomic<bool> cancelled{false};
             std::exception_ptr loadError;
@@ -4977,13 +5035,15 @@ namespace fastllm {
                                 const uint64_t bytes = ggml_nbytes(&input->tensor);
                                 ReadGGUFTensorBytes(input->fileName, input->offset,
                                                    mergedBuffer.get() + tensorBytes, bytes);
+                                prepareMuseRows(*input, mergedBuffer.get() + tensorBytes, bytes);
                                 tensorBytes += bytes;
                             }
                         } else if (readGGUFTaskDict.find(weightName) != readGGUFTaskDict.end()) {
                             auto *task = readGGUFTaskDict[weightName];
                             tensorBytes = ggml_nbytes(&task->tensor);
                             const WeightType diskType = GetDiskLazyWeightType(model, weightName, tensorBytes, mergeIndex);
-                            if (diskType != WeightType::NONE && task->tensor.type != GGML_TYPE_MXFP4 &&
+                            if (diskType != WeightType::NONE && !needsMuseRows(*task) &&
+                                task->tensor.type != GGML_TYPE_MXFP4 &&
                                 task->tensor.type != GGML_TYPE_NVFP4 &&
                                 task->replaceType == GGUFWeightReplaceRule::GGUFWeightReplaceDirect) {
                                 SetDiskGGUFWeightMeta(*task->weight, task->tensor, task->fileName, task->offset);
@@ -4992,6 +5052,7 @@ namespace fastllm {
                                 const auto scale = nvfp4Scales.find(task->tensor.name);
                                 WeightImportGGUFTensor(task->weight, &task->tensor, task->fileName, task->offset,
                                                        task->replaceType, scale == nvfp4Scales.end() ? 1.f : scale->second);
+                                prepareMuseRows(*task, nullptr, 0);
 #ifdef FASTLLM_ENABLE_BASALT_I8_SM120
                                 const bool denseQ6 = task->tensor.type == GGML_TYPE_Q6_K &&
                                     task->replaceType == GGUFWeightReplaceRule::GGUFWeightReplaceDirect;
@@ -5681,6 +5742,8 @@ namespace fastllm {
                 safeTensors.itmeDict[item.first] = item.second;
         }
         NormalizeSafeTensorSources(config["quantization_config"]["quant_method"].string_value(), safeTensors.itmeDict);
+        if (model->model_struct == "muse_glimmer")
+            NormalizeInt8PerChannelSources(config["quantization_config"], safeTensors.itmeDict);
         if (auto *inkling = dynamic_cast<Inkling2Model *>(model)) {
             if (inkling->draftEnabled()) {
                 const std::string draftFile = path + "mtp.safetensors";
@@ -5815,6 +5878,12 @@ namespace fastllm {
 
         auto defaultLinearType = [&](DataType mapped, const std::string &name) {
             DataType source;
+            // Native Muse matrices, including the shared vocabulary and DFlash,
+            // retain the original E4M3 groups and the per-tensor FP32 multiplier.
+            if (model->model_struct == "muse_glimmer" && name.rfind("model.vision_", 0) != 0 &&
+                TryGetPackedFP4DataType(safeTensors, name, source) && source == NVFP4_BLOCK_16) {
+                return NVFP4_BLOCK_16_E4M3_PACKED;
+            }
             if (model->model_type == "sensenova_loop" && mapped == DATA_AUTO_LINEAR &&
                 name.rfind("model.language_model.layers.", 0) == 0 &&
                 TryGetPackedFP4DataType(safeTensors, name, source) && source == NVFP4_BLOCK_16) {

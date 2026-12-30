@@ -86,11 +86,10 @@ namespace {
         out.Reshape({1, n, width});
     }
 
-    // Learned positions use the transposed spatial grid, bilinear sampling
-    // with half-pixel centers, and zero padding outside the source table.
-    void Interpolate(const float *table, int side, int width, int index, int h, int w, float *out) {
-        const float y = (index / h + 0.5f) * side / w - 0.5f;
-        const float x = (index % h + 0.5f) * side / h - 0.5f;
+    // Bilinear interpolation with half-pixel centers and zero padding.
+    void Interpolate(const float *table, int side, int width, int index, int rows, int cols, float *out) {
+        const float y = (index / cols + 0.5f) * side / rows - 0.5f;
+        const float x = (index % cols + 0.5f) * side / cols - 0.5f;
         const int top = (int)std::floor(y), left = (int)std::floor(x);
         std::fill(out, out + width, 0.0f);
         for (int r = top; r <= top + 1; ++r) {
@@ -152,10 +151,14 @@ void MuseGlimmerModel::EncodeVision(const std::vector<Data *> &frames, int devic
     features.dataType = FLOAT32;
     features.Resize({count, embed_dim});
     features.Allocate();
+    auto &patchWeight = W(tower + "patch_embedder.patch_embedding.weight");
+    const int columns = patchWeight.dims.back();
+    const bool mergedPatch = columns * 2 == patchWidth;
+    AssertInFastLLM(columns == patchWidth || mergedPatch, "Invalid Muse temporal embedding width.");
     int offset = 0;
     for (Data *frame : frames) {
         const int h = frame->dims[0], w = frame->dims[1], n = h * w;
-        Data patches(FLOAT32, {1, n, patchWidth}), positions(FLOAT32, {1, n, width});
+        Data patches(FLOAT32, {1, n, columns}), positions(FLOAT32, {1, n, width});
         patches.Allocate();
         positions.Allocate();
         std::vector<float> x(n), y(n);
@@ -171,10 +174,15 @@ void MuseGlimmerModel::EncodeVision(const std::vector<Data *> &frames, int devic
                         order[index] = row;
                         x[row] = c + 1;
                         y[row] = r + 1;
-                        auto *dst = (float *)patches.cpuData + row * patchWidth;
+                        auto *dst = (float *)patches.cpuData + row * columns;
                         auto *src = frame->cpuData + index * patchWidth;
-                        for (int j = 0; j < patchWidth; ++j) dst[j] = src[j] * (2.f / 255.f) - 1.f;
-                        Interpolate((float *)table.cpuData, visionSide, width, index, h, w,
+                        AssertInFastLLM(!mergedPatch || !std::memcmp(src, src + columns, columns),
+                                        "Image-only Muse projector cannot encode distinct video frames.");
+                        for (int j = 0; j < columns; ++j) dst[j] = src[j] * (2.f / 255.f) - 1.f;
+                        // Muse 1.5 uses row-major IJ positions. Earlier
+                        // checkpoints interpolate over the transposed grid.
+                        Interpolate((float *)table.cpuData, visionSide, width, index,
+                                    ijPositions ? h : w, ijPositions ? w : h,
                                     (float *)positions.cpuData + row * width);
                     }
                 }
@@ -187,7 +195,7 @@ void MuseGlimmerModel::EncodeVision(const std::vector<Data *> &frames, int devic
             ToDataType(positions, FLOAT16);
         }
         Data projected, hidden;
-        Linear(patches, W(tower + "patch_embedder.patch_embedding.weight"), *GetEmptyData(), projected);
+        Linear(patches, patchWeight, *GetEmptyData(), projected);
         AddTo(projected, positions);
         norm(projected, tower + "ln_pre", hidden);
         patches.FreeSpace();

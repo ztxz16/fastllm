@@ -30804,11 +30804,14 @@ namespace fastllm {
         Data projected;
         for (int i = 0; i < layers; ++i) {
             auto &qkv = weights.weight.at("dflash.layers." + std::to_string(i) + ".self_attn.mergeqkv.weight");
-            AssertInFastLLM(qkv.dataType == BFLOAT16 && qkv.dims.size() == 2 &&
+            AssertInFastLLM((qkv.dataType == BFLOAT16 || qkv.dataType == FRACTIONAL_Q4_BF16 ||
+                             qkv.dataType == NVFP4_BLOCK_16 || qkv.dataType == NVFP4_BLOCK_16_E4M3_PACKED) &&
+                            qkv.dims.size() == 2 &&
                             qkv.dims[0] > columns && qkv.dims[1] == hidden && qkv.cudaData,
-                            "Invalid native Muse draft QKV projection.");
+                            "Invalid native Muse draft QKV projection at layer " + std::to_string(i) +
+                            " (" + GetDataTypeName(qkv.dataType) + ").");
             Data kv;
-            kv.FakeFrom(qkv, size_t(qkv.dims[0] - columns) * hidden * sizeof(uint16_t));
+            kv.FakeFrom(qkv, GetDataBytes(qkv.dataType, qkv.dims[0] - columns, hidden));
             kv.Resize({columns, hidden});
             Linear(input, kv, *GetEmptyData(), projected);
             AssertInFastLLM(projected.dataType == BFLOAT16 &&

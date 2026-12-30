@@ -538,6 +538,8 @@ namespace fastllm {
             visionWidth = dim("hidden_size");
             visionHeads = dim("num_attention_heads");
             visionSide = dim("pos_emb_height");
+            const auto ij = d.find("vision_config.use_ij_pos_encoding");
+            ijPositions = ij != d.end() && ij->second == "true";
             visionEps = std::stof(d.at("vision_config.layer_norm_eps"));
             patchWidth = 3 * dim("patch_temporal") * dim("patch_size") * dim("patch_size");
             auto layout = json11::Json::parse(d.at("vision_config.layer_types"), err);
@@ -561,6 +563,16 @@ namespace fastllm {
             }
         }
         embed_dim = std::stoi(d.at("hidden_size"));
+        if (d.count("quantization_config.quant_method") && d.at("quantization_config.quant_method") == "fractional_q4") {
+            AssertInFastLLM(d["quantization_config.group_size"] == "256" &&
+                            d["quantization_config.bits"] == "4",
+                            "Muse fractional_q4 requires 4-bit groups of 256 weights.");
+            if (d.count("dflash.model_path")) {
+                AssertInFastLLM(d["dflash.quantization_config.quant_method"] == "fractional_q4" &&
+                                d["dflash.quantization_config.group_size"] == "256",
+                                "Use the matching Muse INT4 assistant.");
+            }
+        }
         if (d.count("dflash.model_path")) {
             AssertInFastLLM(std::stoi(d.at("dflash.num_target_layers")) == block_cnt &&
                             std::stoi(d.at("dflash.dflash_config.mask_token_id")) < std::stoi(d.at("vocab_size")),
@@ -608,13 +620,17 @@ namespace fastllm {
         AssertInFastLLM(weight.weight.count("lm_head.weight"), "Muse Glimmer requires an untied lm_head.\n");
         if (draft) {
             AssertInFastLLM(CanUseGPUForward() && !IsThreadTensorParallelEnabled() &&
-                            weight["lm_head.weight"].dataType == BFLOAT16,
-                            "Muse DFlash2 requires single CUDA with the native BF16 vocabulary head.");
+                            (weight["lm_head.weight"].dataType == BFLOAT16 ||
+                             weight["lm_head.weight"].dataType == DATA_GGUF_FORMAT ||
+                             weight["lm_head.weight"].dataType == NVFP4_BLOCK_16_E4M3_PACKED ||
+                             weight["lm_head.weight"].dataType == FRACTIONAL_Q4),
+                            "Muse DFlash2 requires single CUDA with the native vocabulary head.");
         }
         auto scale = [&](const std::string &name, int size, float value) {
             weight[name].CopyFrom(Data(DataType::FLOAT32, {size}, std::vector<float>(size, value)));
         };
         scale("model.embed_norm.weight", embed_dim, 1.0f);
+        const bool folded = weight.dicts.count("gguf_architecture") != 0;
         for (int i = 0; i < block_cnt; ++i) {
             const std::string p = "model.layers." + std::to_string(i) + ".";
             // The final model.norm is an ordinary RMSNorm. Only layer norms store offsets.
@@ -623,12 +639,27 @@ namespace fastllm {
                 w.ToDevice(DataDevice::CPU);
                 ToDataTypeForceCPU(w, DataType::FLOAT32);
                 AssertInFastLLM(w.Count(0) == embed_dim, "Invalid Muse Glimmer norm width.\n");
-                for (int j = 0; j < embed_dim; ++j) ((float *)w.cpuData)[j] += 1.0f;
+                if (!folded)
+                    for (int j = 0; j < embed_dim; ++j) ((float *)w.cpuData)[j] += 1.0f;
+            }
+            if (folded) {
+                for (const char *name : {"self_attn.q_norm.weight", "self_attn.k_norm.weight"})
+                    AssertInFastLLM(weight.weight.at(p + name).Count(0) == head_dim, "Invalid Muse GGUF Q/K scale.");
+                continue;
             }
             scale(p + "self_attn.q_norm.weight", head_dim, queryScale);
             scale(p + "self_attn.k_norm.weight", head_dim, 1.0f);
         }
         prepared = true;
+    }
+
+    static void EnsureMuseCache(std::vector<std::pair<Data, Data>> &pastKeyValues, size_t count, DataType kvCacheDataType) {
+        pastKeyValues.reserve(count);
+        while (pastKeyValues.size() < count) {
+            pastKeyValues.emplace_back(Data(kvCacheDataType), Data(kvCacheDataType));
+            pastKeyValues.back().first.SetKVCache();
+            pastKeyValues.back().second.SetKVCache();
+        }
     }
 
     std::vector<int> MuseGlimmerModel::ForwardBatch(
@@ -658,12 +689,7 @@ namespace fastllm {
             rows[i].CopyFrom(Data(FLOAT32, {1, n}, std::vector<float>(pos + end - n, pos + end)));
             positions[i] = &rows[i];
         }
-        pastKeyValues.reserve(batch * block_cnt);
-        while (pastKeyValues.size() < (size_t)batch * block_cnt) {
-            pastKeyValues.emplace_back(Data(kvCacheDataType), Data(kvCacheDataType));
-            pastKeyValues.back().first.SetKVCache();
-            pastKeyValues.back().second.SetKVCache();
-        }
+        EnsureMuseCache(pastKeyValues, size_t(batch) * block_cnt, kvCacheDataType);
         std::vector<std::pair<Data *, Data *>> cache;
         for (auto &kv : pastKeyValues) cache.emplace_back(&kv.first, &kv.second);
         return ForwardBatch(batch, Data(FLOAT32, {1, (int)packed.size()}, packed), masks, positions, lengths,
@@ -686,6 +712,7 @@ namespace fastllm {
             std::vector<std::pair<Data, Data>> &pastKeyValues,
             const std::map<std::string, std::vector<Data *>> &inputs, const GenerationConfig &config,
             const LastTokensManager &history, std::vector<std::vector<float> *> *logits) {
+        EnsureMuseCache(pastKeyValues, block_cnt, kvCacheDataType);
         auto next = [&](const Data &data) {
             auto *out = logits && !logits->empty() ? logits->front() : nullptr;
             return std::vector<int>{Forward(data, attentionMask, positionIds, pastKeyValues, config, history, out)};

@@ -291,6 +291,8 @@ namespace fastllm {
             }
         } else {
             require(meta["general.architecture"].string_value() == "dflash", "expected DSpark dflash architecture");
+            if (!target["general.version"].is_null() && !meta["general.version"].is_null())
+                require(meta["general.version"] == target["general.version"], "draft and target versions differ");
             for (const std::string &key : {"embedding_length", "attention.head_count", "attention.key_length",
                      "rope.dimension_count", "attention.q_lora_rank", "attention.output_lora_rank",
                      "attention.output_group_count", "hyper_connection.count", "expert_feed_forward_length"})
@@ -560,6 +562,63 @@ namespace fastllm {
         }
     }
 
+    static std::vector<GGUFWeightReplaceRule> MuseGGUFWeightRules() {
+        using Rule = GGUFWeightReplaceRule;
+        std::vector<Rule> rules;
+        auto add = [&](const std::string &name, const std::string &target,
+                       Rule::GGUFWeightReplaceType type = Rule::GGUFWeightReplaceDirect) {
+            rules.emplace_back(std::regex("^" + name + R"(\.weight$)"), target + ".weight", type);
+        };
+        add("token_embd", "model.embed_tokens", Rule::GGUFWeightReplaceForceBF16);
+        add("output_norm", "model.norm", Rule::GGUFWeightReplaceForceFP32);
+        add("output", "lm_head");
+        const std::string layer = R"(blk\.(\d+)\.)";
+        const std::string base = "model.layers.$1.";
+        for (const auto &item : std::vector<std::pair<std::string, std::string>>{
+                {"attn_norm", "input_layernorm"}, {"post_attention_norm", "post_attention_layernorm"},
+                {"ffn_norm", "pre_feedforward_layernorm"}, {"post_ffw_norm", "post_feedforward_layernorm"},
+                {"attn_q_norm", "self_attn.q_norm"}, {"attn_k_norm", "self_attn.k_norm"}})
+            add(layer + item.first, base + item.second, Rule::GGUFWeightReplaceForceFP32);
+        for (const auto &item : std::vector<std::pair<std::string, std::string>>{
+                {"attn_q", "self_attn.q_proj"}, {"attn_k", "self_attn.k_proj"},
+                {"attn_v", "self_attn.v_proj"}, {"attn_gate", "self_attn.gate_proj"},
+                {"attn_output", "self_attn.o_proj"}, {"ffn_gate", "mlp.gate_proj"},
+                {"ffn_up", "mlp.up_proj"}, {"ffn_down", "mlp.down_proj"}})
+            add(layer + item.first, base + item.second);
+        return rules;
+    }
+
+    static std::vector<GGUFWeightReplaceRule> MuseDraftGGUFWeightRules() {
+        using R = GGUFWeightReplaceRule;
+        std::vector<R> rules;
+        auto add = [&](const std::string &source, const std::string &target,
+                       R::GGUFWeightReplaceType type = R::GGUFWeightReplaceDirect) {
+            rules.emplace_back(std::regex("^" + source + "$"), "dflash." + target, type);
+        };
+        add(R"(fc\.weight)", "fc.weight");
+        add(R"(output_norm\.weight)", "norm.weight", R::GGUFWeightReplaceForceFP32);
+        add(R"(enc\.output_norm\.weight)", "hidden_norm.weight", R::GGUFWeightReplaceForceFP32);
+        add(R"(selector_hidden\.weight)", "candidate_selector.hidden_projection.weight");
+        add(R"(selector_(predecessor|successor)\.weight)", "candidate_selector.$1_codebook",
+            R::GGUFWeightReplaceForceBF16);
+        const std::string p = R"(blk\.(\d+)\.)", dst = "layers.$1.";
+        add(p + R"(attn_norm\.weight)", dst + "input_layernorm.weight", R::GGUFWeightReplaceForceFP32);
+        add(p + R"(ffn_norm\.weight)", dst + "post_attention_layernorm.weight", R::GGUFWeightReplaceForceFP32);
+        add(p + R"(attn_(q|k)_norm\.weight)", dst + "self_attn.$2_norm.weight", R::GGUFWeightReplaceForceFP32);
+        // The native draft reuses its K/V slice for accepted target features.
+        // Keep one BF16 QKV even for files with a mix of Q/K/V block types.
+        add(p + R"(attn_(q|k|v)\.weight)", dst + "self_attn.$2_proj.weight", R::GGUFWeightReplaceForceBF16);
+        add(p + R"(attn_output\.weight)", dst + "self_attn.o_proj.weight");
+        add(p + R"(ffn_(gate|up|down)\.weight)", dst + "mlp.$2_proj.weight");
+        for (bool attn : {true, false}) {
+            const auto base = p + (attn ? "attn_conv_" : "ffn_conv_");
+            const auto out = dst + (attn ? "attention_conv." : "mlp_conv.");
+            add(base + "base", out + "base_kernel", R::GGUFWeightReplaceForceBF16);
+            add(base + R"(proj\.weight)", out + "kernel_projection.weight");
+        }
+        return rules;
+    }
+
     static std::vector<GGUFWeightReplaceRule> Qwen4GGUFWeightRules() {
         using Rule = GGUFWeightReplaceRule;
         const std::string base = "model.language_model.";
@@ -635,6 +694,8 @@ namespace fastllm {
             {"deepseek_v41_dspark", DeepSeekV41GGUFWeightRules(true)},
             {"deepseek_v41_mmproj", DeepSeekV41VisionGGUFWeightRules()},
             {"glm5_next", Glm5NextGGUFWeightRules()},
+            {"muse_glimmer", MuseGGUFWeightRules()},
+            {"muse_glimmer_dflash", MuseDraftGGUFWeightRules()},
             {"qwen4_exp", Qwen4GGUFWeightRules()},
             {
                 "default", 

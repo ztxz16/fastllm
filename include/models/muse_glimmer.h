@@ -30,7 +30,9 @@ namespace fastllm {
         void ConfigureKvMem(const KvMemConfig &config) override;
         void OnAutoWarmupFinished() override;
         int GetKVCacheRetainedTokens(int layer) const override;
-        bool SupportsKvMemVision() const override { return !draft; }
+        // Media requests skip the text-only draft session and use the target's
+        // native window eviction, just like media on a server without a draft.
+        bool SupportsKvMemVision() const override { return true; }
         std::vector<int> ForwardBatch(
             int batch, const Data &inputIds, const Data &attentionMask, const Data &positionIds,
             std::vector<std::pair<Data, Data>> &pastKeyValues, const GenerationConfig &config,
@@ -68,6 +70,7 @@ namespace fastllm {
         std::shared_ptr<MuseDraftRequest> DraftRequest(Data *key);
         void EncodeVision(const std::vector<Data *> &frames, int device, Data &features);
         std::vector<bool> windowedVision;
+        bool ijPositions = false;
         int visionDevice = -2;
         int visionWidth = 0, visionHeads = 0, visionSide = 0, patchWidth = 0;
         float visionEps = 1e-5f;

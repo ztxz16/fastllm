@@ -1,6 +1,10 @@
 #include "baseblock.h"
 #include "basellm.h"
 #include "fastllm.h"
+#include "../devices/cpu/fractional_q4.h"
+#ifdef USE_CUDA
+#include "devices/cuda/fastllm-cuda-norm.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -144,6 +148,9 @@ namespace fastllm {
             return casted;
         };
 
+        const bool fractionalKV = mergedQkv && mergeQkvWeight->dataType == FRACTIONAL_Q4 &&
+                                  rotary_dim == 0 && windowLeft < 0;
+        if (fractionalKV) isPrefill = true;
         if (!isPrefill && (*batchPastKeys)[0]->pagedKVCacheData == nullptr) {
             isPrefill = true;
         }
@@ -169,6 +176,20 @@ namespace fastllm {
             if (doQKNorm) {
                 RMSNorm(*q, *qNormWeight, rms_norm_eps, *q);
                 RMSNorm(k, *kNormWeight, rms_norm_eps, k);
+            }
+            if (fractionalKV) {
+#ifdef USE_CUDA
+                if (k.dataDevice == DataDevice::CUDA && v.dataDevice == DataDevice::CUDA &&
+                    k.dataType == BFLOAT16 && v.dataType == BFLOAT16 && head_dim == 128) {
+                    FastllmCudaMuseFractionalKV(k.cudaData, v.cudaData, k.Count(0) / head_dim);
+                } else
+#endif
+                {
+                    k.ToDevice(DataDevice::CPU);
+                    v.ToDevice(DataDevice::CPU);
+                    fractional::roundCache(k);
+                    fractional::roundCache(v);
+                }
             }
             if (rotary_dim > 0) {
                 if (ropeConfig) ApplyYarnRope(*q, *allPositionIds, *ropeConfig);

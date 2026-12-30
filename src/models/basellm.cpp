@@ -2558,6 +2558,12 @@ namespace fastllm {
             50000 : 0;
         int idlePrefillBatchQuietUs = idlePrefillBatchWaitUs > 0 ? 20000 : 0;
         if (useGPUForward && maxBatch > 1) {
+            // Coalesce a burst of Muse requests before the first projection.
+            // The deadline applies only to an idle queue, never to live decode.
+            if (model->model_type == "muse_glimmer") {
+                idlePrefillBatchWaitUs = 1000;
+                idlePrefillBatchQuietUs = 200;
+            }
             const char *waitEnv = std::getenv("FASTLLM_IDLE_PREFILL_BATCH_WAIT_US");
             if (waitEnv != nullptr) {
                 idlePrefillBatchWaitUs = std::max(0, std::atoi(waitEnv));
@@ -5889,6 +5895,11 @@ namespace fastllm {
         int pageLen = fastllm::GetPageLen();
         int len = this->GetChunkedPrefillSize();
         int cacheSizingLen = len;
+        // Muse's CPU projections evaluate one token at a time. One forward
+        // initializes every weight and KV shape. Retain the requested chunk
+        // for cache sizing and real prompts, including multimodal requests.
+        if (model_struct == "muse_glimmer" && deviceMap.size() == 1 && deviceMap.count("cpu"))
+            len = 1;
         auto usesDiskDevice = [](const std::map<std::string, int> &deviceMap) {
             for (const auto &it : deviceMap) {
                 if (it.second > 0 &&
