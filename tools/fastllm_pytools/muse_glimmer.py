@@ -20,9 +20,20 @@ def _raise_template_error(message):
 
 @lru_cache(maxsize=4)
 def _template(source):
+    from jinja2.ext import Extension
     from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+    class Generation(Extension):
+        # The 1.5 template annotates assistant spans for training. Inference
+        # needs the rendered body, including whitespace and nested control flow.
+        tags = {"generation"}
+
+        def parse(self, parser):
+            next(parser.stream)
+            return parser.parse_statements(("name:endgeneration",), drop_needle=True)
+
     env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
-                                       extensions=["jinja2.ext.loopcontrols"])
+                                       extensions=["jinja2.ext.loopcontrols", Generation])
     env.globals.update(raise_exception=_raise_template_error, strftime_now=time.strftime)
     env.filters["tojson"] = lambda value, **kw: json.dumps(value, **{"ensure_ascii": False, **kw})
     return env.from_string(source)
@@ -33,11 +44,30 @@ class MuseTokenizer:
     def __init__(self, directory):
         from tokenizers import Tokenizer
         path = Path(directory)
-        self.name_or_path = str(path)
-        self.backend_tokenizer = Tokenizer.from_file(str(path / "tokenizer.json"))
-        self.chat_template = (path / "chat_template.jinja").read_text(encoding="utf-8")
         config = json.loads((path / "tokenizer_config.json").read_bytes())
-        self.bos_token, self.eos_token = config["bos_token"], config["eos_token"]
+        self._setup(path, Tokenizer.from_file(str(path / "tokenizer.json")),
+                    (path / "chat_template.jinja").read_text(encoding="utf-8"),
+                    config["bos_token"], config["eos_token"])
+
+    @classmethod
+    def from_gguf(cls, path, backend, template, bos, eos, add_bos):
+        if not template:
+            template = Path(path).with_name("chat_template.jinja").read_text(encoding="utf-8")
+        if not bos or not eos:
+            raise ValueError("Muse GGUF is missing BOS or EOS metadata")
+        if add_bos:
+            from tokenizers.processors import TemplateProcessing
+            backend.post_processor = TemplateProcessing(
+                single=[bos, "$A"], special_tokens=[(bos, backend.token_to_id(bos))])
+        obj = cls.__new__(cls)
+        obj._setup(path, backend, template, bos, eos)
+        return obj
+
+    def _setup(self, path, backend, template, bos, eos):
+        self.name_or_path = str(path)
+        self.backend_tokenizer = backend
+        self.chat_template = template
+        self.bos_token, self.eos_token = bos, eos
         self.bos_token_id = self.convert_tokens_to_ids(self.bos_token)
         self.eos_token_id = self.convert_tokens_to_ids(self.eos_token)
         self._fastllm_avoid_duplicate_bos = True
@@ -61,6 +91,12 @@ class MuseTokenizer:
         return self.backend_tokenizer.decode(ids, skip_special_tokens=skip_special_tokens)
 
     def apply_chat_template(self, conversation, tokenize=True, **kwargs):
+        if "reasoning_effort_map" in self.chat_template:
+            # Muse 1.5 accepts four effort levels. The caller implements
+            # direct answers via an explicit ATEM recipient after rendering.
+            effort = kwargs.get("reasoning_effort") or kwargs.get("reasoning_strength")
+            if effort:
+                kwargs["reasoning_effort"] = "low" if effort in ("none", "off") else effort
         prompt = _template(self.chat_template).render(messages=conversation, bos_token=self.bos_token,
                                                        eos_token=self.eos_token, **kwargs)
         return self.encode(prompt, add_special_tokens=False) if tokenize else prompt
@@ -152,12 +188,22 @@ def _pack(frames, rows, cols, patch):
 
 
 class MuseVision:
-    def __init__(self, directory, tokenizer):
+    def __init__(self, directory, tokenizer, *, projector=None):
+        # None means the visual tower is part of a safetensors checkpoint.
+        self.projector = projector
         self.config_path = Path(directory) / "processor_config.json"
         self.tokenizer = tokenizer
         self.device = "auto"
 
     def prepare(self, prompt, images, videos, count_only=False):
+        if self.projector == "":
+            raise ValueError("Muse GGUF media input requires --mmproj")
+        if videos and self.projector and not re.search(r"-\d{5}-of-\d{5}\.gguf$", str(self.projector)):
+            from .gguf_metadata import read_gguf_tensor_names
+            if "v.patch_embd.weight.1" not in read_gguf_tensor_names(self.projector):
+                raise ValueError("Image-only Muse projector. For video, provide both temporal patch weights.")
+        if not self.config_path.is_file():
+            raise ValueError("Missing Muse processor_config.json. For GGUF, pass the original model directory with --ori.")
         config = json.loads(self.config_path.read_bytes())
         payload = bytearray()
         tensors = []

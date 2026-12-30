@@ -24,6 +24,7 @@ class MuseGlimmerTest(unittest.TestCase):
         request = {"tools": [{"type": "function", "function": {"name": "lookup", "parameters": schema}}]}
         raw = (" to=self<|message|>check 3 < 4<|eom|>"
                "<|start|>assistant to=user<|message|>Example " + block + "<|eom|>" +
+               "<|start|>assistant to=commentary<|message|>Checking.<|eom|>" +
                ("<|start|>assistant to=lookup<|message|>" + block + "<|eom|>") * 2)
         for step in (1, 3, 13, len(raw)):
             state, wire, content, thoughts, calls = {}, [], [], [], []
@@ -39,7 +40,7 @@ class MuseGlimmerTest(unittest.TestCase):
                     calls.extend(delta.tool_calls or [])
             self.assertEqual(state["buffer"], "")
             self.assertEqual("".join(thoughts), "check 3 < 4")
-            self.assertEqual("".join(content), "Example " + block)
+            self.assertEqual("".join(content), "Example " + block + "Checking.")
             self.assertEqual([x.index for x in calls], [0, 1])
             self.assertNotEqual(calls[0].id, calls[1].id)
             full = parser.extract_tool_calls("".join(wire), request)
@@ -49,6 +50,19 @@ class MuseGlimmerTest(unittest.TestCase):
                 self.assertEqual(call.function.name, "lookup")
                 self.assertEqual(json.loads(call.function.arguments),
                                  dict(text=" a < b ", count=2, valid=False, tags=["雪", 3]))
+
+    def test_commentary_before_tool_call(self):
+        raw = (' to=commentary<|message|>Checking Paris.<|eom|>'
+               '<|start|>assistant to=get_weather<|message|><atem:function_calls>'
+               '<atem:invoke name="get_weather"><atem:parameter name="city">Paris</atem:parameter>'
+               '</atem:invoke></atem:function_calls>')
+        request = {"tools": [{"function": {"name": "get_weather"}}]}
+        parser = ToolParserManager.get_tool_parser_auto("muse_glimmer", "")(None)
+        full = parser.extract_tool_calls("".join(s for _, s in consume(raw, {})), request)
+        self.assertEqual(full.content, "Checking Paris.")
+        self.assertEqual(len(full.tool_calls), 1)
+        self.assertEqual(full.tool_calls[0].function.name, "get_weather")
+        self.assertEqual(json.loads(full.tool_calls[0].function.arguments), {"city": "Paris"})
 
     def test_invalid_or_incomplete_tool(self):
         parser = ToolParserManager.get_tool_parser_auto("muse_glimmer", "")(None)
@@ -69,6 +83,22 @@ class MuseGlimmerTest(unittest.TestCase):
         fn["arguments"] = "[]"
         with self.assertRaises(ValueError):
             normalize_conversation("muse_glimmer", history)
+
+    def test_muse_15_generation_spans_and_effort(self):
+        tokenizer = MuseTokenizer.__new__(MuseTokenizer)
+        tokenizer.bos_token = tokenizer.eos_token = ""
+        tokenizer._fastllm_muse = True
+        tokenizer.chat_template = (
+            "{% set reasoning_effort_map = {'low': 8, 'xhigh': 512} %}"
+            "{{ reasoning_effort_map[reasoning_effort | default('xhigh')] }}"
+            "{% for m in messages %}{% generation %}{% if m.content %}{{ m.content }}{% endif %}"
+            "{% endgeneration %}{% endfor %}<|start|>assistant")
+        history = [{"content": " answer "}]
+        expected = "8 answer <|start|>assistant"
+        self.assertEqual(apply_hf_chat_template(tokenizer, history, thinking_effort="low"), expected)
+        self.assertEqual(apply_hf_chat_template(tokenizer, history, thinking_effort="none"),
+                         expected + " to=user<|message|>")
+        self.assertEqual(apply_hf_chat_template(tokenizer, history), "512 answer <|start|>assistant")
 
     def test_direct_answer_does_not_force_tool_recipient_or_duplicate_bos(self):
         tokenizer = Mock(_fastllm_muse=True)
@@ -117,6 +147,33 @@ class MuseMediaTest(unittest.TestCase):
         self.assertEqual(local.apply_chat_template(chat), [1, 3, 2])
         self.assertEqual(local.encode("hello"), [1, 3])
         self.assertEqual(local.decode(3), "hello")
+
+    def test_muse_gguf_matches_inkling_split_direct_bpe_and_bos(self):
+        from unittest.mock import patch
+        from tools.fastllm_pytools import gguf_metadata
+        tokens = ["1", "2", "3", "4", "123", "1234", "<|begin|>", "<|end|>", "<|patch|>"]
+        meta = {"general.architecture": "muse-glimmer", "tokenizer.ggml.model": "gpt2",
+                "tokenizer.ggml.tokens": tokens, "tokenizer.ggml.token_type": [1] * 6 + [3] * 3,
+                "tokenizer.ggml.bos_token_id": 6, "tokenizer.ggml.eos_token_id": 7,
+                "tokenizer.chat_template": "{{ bos_token }}{{ messages[0].content }}{{ eos_token }}"}
+        for preset in ("llama4", "inkling2"):
+            meta["tokenizer.ggml.pre"] = preset
+            with patch.object(gguf_metadata, "read_gguf_metadata", return_value=meta):
+                tokenizer = gguf_metadata.try_load_gguf_tokenizer("muse.gguf")
+            self.assertIsInstance(tokenizer, MuseTokenizer)
+            self.assertEqual(tokenizer.encode("1234<|patch|>"), [6, 4, 3, 8])
+            self.assertEqual(tokenizer.apply_chat_template([dict(content="1234")]), [6, 4, 3, 7])
+
+    def test_gguf_requires_a_compatible_projector_before_decoding_media(self):
+        from unittest.mock import patch
+        from tools.fastllm_pytools import gguf_metadata
+        text_only = MuseVision(self.path, self.tokenizer, projector="")
+        with self.assertRaisesRegex(ValueError, "--mmproj"):
+            text_only.prepare("<|patch|>", [object()], [])
+        image_only = MuseVision(self.path, self.tokenizer, projector="mmproj.gguf")
+        with patch.object(gguf_metadata, "read_gguf_tensor_names", return_value={"v.patch_embd.weight"}):
+            with self.assertRaisesRegex(ValueError, "Image-only"):
+                image_only.prepare("<|video|>", [], [object()])
 
     def test_video_then_image_packing_and_count(self):
         import numpy as np

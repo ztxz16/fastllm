@@ -1,13 +1,38 @@
-"""Deterministic single-GPU Muse FP8 timing and Nsight capture, with generated token IDs."""
+"""Deterministic Muse single-GPU or TP2 timing and Nsight capture, with generated token IDs."""
 import argparse
 import ctypes
 import json
+import os
 import random
 import statistics
 import time
 from pathlib import Path
 
 from ftllm import llm
+
+
+def add_model_args(parser):
+    parser.add_argument("model")
+    parser.add_argument("--dtype", default="fp8_e4m3", help="Linear dtype for weights without a native encoding")
+    parser.add_argument("--tp", type=int, choices=(1, 2), default=1, help="Use one or two visible CUDA devices")
+
+
+def create_model(args, *, batch, tokens, chunk, graph=True):
+    os.environ.pop("FASTLLM_QWEN3_THREAD_TP", None)
+    if args.tp == 2:
+        os.environ["FASTLLM_TP"] = "cuda:0,1"
+    else:
+        os.environ.pop("FASTLLM_TP", None)
+    llm.set_device_map("cuda:0" if args.tp == 2 else "cuda")
+    llm.set_cuda_graph(graph)
+    llm.set_cuda_embedding(True)
+    llm.set_max_tokens(tokens)
+    llm.set_cpu_threads(8)
+    model = llm.model(args.model, dtype=args.dtype, kv_cache_dtype="bfloat16")
+    model.set_atype("bfloat16")
+    model.set_max_batch(batch)
+    model.set_chunked_prefill_size(chunk)
+    return model
 
 
 def measure(model, batch, length, steps, seed, profiler=None):
@@ -75,7 +100,7 @@ def check_tokens(run, reference):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("model")
+    add_model_args(parser)
     parser.add_argument("--batches", nargs="+", type=int, default=[1, 4, 16])
     parser.add_argument("--length", type=int, default=1024)
     parser.add_argument("--steps", type=int, default=40)
@@ -92,15 +117,9 @@ def main():
         parser.error("Reference and output must be different files")
     reference = read_reference(args.reference) if args.reference else None
     profiler = ctypes.CDLL("libcudart.so") if args.profile else None
-    llm.set_device_map("cuda")
-    llm.set_cuda_graph(True)
-    llm.set_cuda_embedding(True)
-    llm.set_max_tokens(max(32768, (args.length + args.steps + 128) * max(args.batches)))
-    llm.set_cpu_threads(8)
-    model = llm.model(args.model, dtype="fp8_e4m3", kv_cache_dtype="bfloat16")
-    model.set_atype("bfloat16")
-    model.set_max_batch(max(args.batches))
-    model.set_chunked_prefill_size(4096)
+    batch = max(args.batches)
+    tokens = max(32768, (args.length + args.steps + 128) * batch)
+    model = create_model(args, batch=batch, tokens=tokens, chunk=4096)
     model.warmup()
     with args.output.open("w", encoding="utf-8") as output:
         for batch in args.batches:
@@ -114,6 +133,7 @@ def main():
                 runs = [measure(model, batch, args.length, args.steps, seed_base + 3 + i)
                         for i in range(args.repeat)]
             for run in runs:
+                run["tp"] = args.tp
                 print(json.dumps(run), file=output, flush=True)
                 if reference is not None:
                     check_tokens(run, reference)

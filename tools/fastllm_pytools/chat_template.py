@@ -54,7 +54,7 @@ def apply_hf_chat_template(tokenizer, conversation, add_generation_prompt = True
         kwargs.update(chat_template_kwargs)
     prefill_recipient = False
     if getattr(tokenizer, "_fastllm_muse", False) is True:
-        strength = kwargs.get("reasoning_strength") or thinking_effort
+        strength = kwargs.get("reasoning_effort") or kwargs.get("reasoning_strength") or thinking_effort
         if enable_thinking is False or strength in ("off", "none"):
             # The ATEM template always leaves the recipient open. Force a
             # direct answer only when there is no other recipient to choose.

@@ -392,8 +392,8 @@ def geometry(metadata, kv_dtype, mtp, dspark=0):
             kv_dtype = "fp4"
     elif family in ("glm5next", "glm5-next", "glm5_next", "glm5_next_text"):
         family = "glm5"
-    elif family in ("qwen3", "muse_glimmer", "muse_glimmer_text"):
-        if family == "muse_glimmer_text":
+    elif family in ("qwen3", "muse_glimmer", "muse_glimmer_text", "muse-glimmer"):
+        if family in ("muse_glimmer_text", "muse-glimmer"):
             family = "muse_glimmer"
         if mtp:
             raise ValueError(f"Auto: {family} does not have embedded MTP")
@@ -753,7 +753,7 @@ def _validate_cached_expert(kind, dtype, family, shared_host):
         raise ValueError("Hybrid auto: floating CUDA expert cache requires native FP16 or BF16 weights and a shared host backend")
 
 
-def _packed_fp4_sizes(tensors, args, compact_savings=None):
+def _packed_fp4_sizes(tensors, args, compact_savings=None, *, muse=False):
     """Packed payload plus runtime scales/padding, without reading weight data.
 
     Follow the loader's scale-name priority and recognize only validated native
@@ -763,12 +763,37 @@ def _packed_fp4_sizes(tensors, args, compact_savings=None):
     by_name = {t.name: t for t in tensors}
     sizes = {}
     for weight in tensors:
+        if (muse and weight.kind == "I8" and weight.name.endswith("_proj.weight") and
+                weight.name.startswith(("model.layers.", "model.language_model.layers.")) and len(weight.shape) == 2):
+            rows, cols = weight.shape
+            scale = by_name.get(weight.name + "_scale")
+            if (rows > 0 and 0 < cols <= 65536 and cols % 16 == 0 and weight.bytes == rows * cols and
+                    scale and scale.kind == "BF16" and tuple(scale.shape) == (rows, 1) and scale.bytes == rows * 2):
+                sizes[weight.name] = rows * (cols + 8)
+                sizes[scale.name] = 0
+            continue
+        if (muse and weight.kind == "U8" and weight.name.endswith(".weight_packed") and
+                len(weight.shape) == 2 and not weight.name.startswith("model.vision_")):
+            # See FractionalQ4Source. A 256-value group keeps its 128 bytes
+            # of codes, FP16 scale and FP16 offset, including in the assistant.
+            rows, packed = weight.shape
+            key = weight.name.removesuffix("_packed")
+            fields = [by_name.get(key + suffix) for suffix in ("_scale", "_offset")]
+            if (min(rows, packed) > 0 and rows % 16 == 0 and packed % 128 == 0 and
+                    weight.bytes == rows * packed and key not in by_name and
+                    all(t and t.kind == "F16" and tuple(t.shape) == (rows, packed // 128) and
+                        t.bytes == rows * packed // 64 for t in fields)):
+                sizes[weight.name] = rows * (packed // 128) * 132
+                for field in fields:
+                    sizes[field.name] = 0
+            continue
         if weight.kind not in ("U8", "I8") or not weight.name.endswith(".weight") or len(weight.shape) < 2:
             continue
         expert = _is_routed_expert(weight.name)
         shared = "_shexp." in weight.name or ".shared_experts." in weight.name
         dtype = (args.moe_dtype or args.dtype) if expert or shared else args.dtype
-        if dtype not in ("auto", "nvfp4"):
+        native_muse = muse and not weight.name.startswith("model.vision_")
+        if not native_muse and dtype not in ("auto", "nvfp4"):
             continue
         prefix = weight.name[:-len(".weight")]
         candidates = (weight.name + "_scale_inv", weight.name + "_scale",
@@ -790,6 +815,8 @@ def _packed_fp4_sizes(tensors, args, compact_savings=None):
         if scale.kind == "U8" and not (len(weight.shape) == len(scale.shape) == 2 and
                                        block_rows == 1 and block_columns == 32):
             continue
+        if native_muse and (scale.kind != "F8_E4M3" or block_rows != 1 or block_columns != 16):
+            continue
         blocks16 = (columns + 15) // 16
         if scale.kind == "F8_E4M3":
             if block_columns != 16:
@@ -798,7 +825,7 @@ def _packed_fp4_sizes(tensors, args, compact_savings=None):
             # multiplier, or 4-byte block scales on CPU/older CUDA devices.
             # The same costs feed both host and GPU placement: cover both.
             compact_row = (4 + blocks16 * 9 + 3) // 4 * 4
-            row_bytes = max(compact_row, blocks16 * 12)
+            row_bytes = compact_row if native_muse else max(compact_row, blocks16 * 12)
             if compact_savings is not None and expert and block_rows == 1:
                 compact_savings[weight.name] = rows * (row_bytes - compact_row)
         else:
@@ -1020,7 +1047,7 @@ def weight_costs(tensors, model, args):
                   if t.name.endswith(".ple_embedding.ngram_embedding.weight_scale") and
                   t.kind == "F32" and t.bytes == 4} if qwen_tp_weights else set()
     compact_savings = {} if qwen_tp_weights else None
-    packed_sizes = _packed_fp4_sizes(tensors, args, compact_savings)
+    packed_sizes = _packed_fp4_sizes(tensors, args, compact_savings, muse=model.family == "muse_glimmer")
     q8_sizes = _qwen_q8_weight_sizes(tensors, model, args)
     native_sizes = (_deepseek_v41_weight_sizes(tensors, args) if model.family == "deepseek_v41" else
                     _dense_fp8_weight_sizes(tensors, args) if model.family in ("qwen35", "muse_glimmer") else {})
@@ -1029,8 +1056,10 @@ def weight_costs(tensors, model, args):
     for tensor in tensors:
         name = tensor.name
         if model.family == "muse_glimmer" and name.startswith("model.vision_"):
-            # Vision weights start on the host and move on demand if the GPU has room.
-            host += tensor.bytes
+            # Vision weights start on the host and move on demand. Native
+            # 32-column INT4/INT8 vision groups expand to FP16 during loading.
+            expand = 4 if tensor.kind == "U8" else 2 if tensor.kind == "I8" else 1
+            host += tensor.bytes * expand
             continue
         match = re.search(r"(?:^blk\.|(?:^|\.)layers\.)(\d+)\.", name)
         layer = int(match[1]) if match else None
@@ -1115,13 +1144,15 @@ def weight_costs(tensors, model, args):
                 raise ValueError("Hybrid auto: unsupported HF storage " + tensor.kind)
         is_table = is_lookup_table(name)
         is_embedding = name in ("token_embd.weight", "embed.weight") or name.endswith("embed_tokens.weight")
+        if model.family == "muse_glimmer" and name in packed_sizes and name.endswith("embed_tokens.weight_packed"):
+            is_embedding = True
         if is_table:
             if args.ngram_device != "disk":
                 host += size
         elif is_embedding:
             # Match ResolveGGUFImportRule: native F32/F16/BF16 and supported
             # Qwen4 packed rows stay in their source format on both devices.
-            if model.family in ("qwen4", "qwen3") and tensor.kind.startswith("gguf:"):
+            if model.family in ("qwen4", "qwen3", "muse_glimmer") and tensor.kind.startswith("gguf:"):
                 native = tensor.kind in ("gguf:0", "gguf:1", "gguf:30")
                 packed = model.family == "qwen4" and tensor.kind in (
                     "gguf:2", "gguf:3", "gguf:6", "gguf:8", "gguf:10", "gguf:11",
@@ -1134,7 +1165,7 @@ def weight_costs(tensors, model, args):
                 # Cover implicit CUDA embedding and Prepare()'s output-head
                 # copy for tied checkpoints, including the 0.6B model.
                 common += size
-                if not any(t.name in ("lm_head.weight", "output.weight") for t in tensors):
+                if not any(t.name in ("lm_head.weight", "lm_head.weight_packed", "output.weight") for t in tensors):
                     common += size
             elif args.cuda_embedding and not args.low_gpu_mem:
                 common += size
@@ -2287,6 +2318,48 @@ def validate_options(args, model=None, *, explicit_kvmem=False):
         raise ValueError("Hybrid auto cannot combine with per-device cache environment overrides; use explicit cache parameters")
 
 
+def _muse_gguf_draft_sizes(tensors):
+    """Mirror MuseDraftGGUFWeightRules and AppendDraft, including mixed gate/up pairs."""
+    kinds = {t.name: t.kind for t in tensors}
+    sizes = {}
+    for t in tensors:
+        count = math.prod(t.shape)
+        if len(t.shape) == 1:
+            sizes[t.name] = count * 4  # RMSNorm
+            continue
+        expand = (t.name in ("selector_predecessor.weight", "selector_successor.weight") or
+                  t.name.endswith(("_conv_base", ".attn_q.weight", ".attn_k.weight", ".attn_v.weight")))
+        if t.name.endswith((".ffn_gate.weight", ".ffn_up.weight")):
+            other = "up" if t.name.endswith(".ffn_gate.weight") else "gate"
+            expand |= kinds.get(t.name.rsplit("_", 1)[0] + "_" + other + ".weight") != t.kind
+        if expand or t.kind in ("gguf:0", "gguf:1", "gguf:30"):
+            sizes[t.name] = count * 2
+        elif t.kind == "gguf:40":
+            sizes[t.name] = t.bytes + 4 * t.shape[0]  # packed NVFP4 row multiplier
+        else:
+            sizes[t.name] = t.bytes
+    return sizes
+
+
+def _muse_gguf_draft(meta, tensors):
+    # HF feature ids denote layer outputs. GGUF stores the next layer's input.
+    shape = {t.name: t.shape for t in tensors}
+    codebook = shape.get("selector_predecessor.weight", ())
+    if (len(codebook) != 2 or shape.get("selector_successor.weight") != codebook or
+            codebook[1] != meta.get("dflash.selector_rank") or meta.get("dflash.conv_kernel_size") != 2):
+        raise ValueError("Invalid Muse DFlash2 GGUF selector or convolution")
+    return {
+        "architectures": ["DFlash2DraftModel"], "vocab_size": codebook[0],
+        "hidden_size": meta.get("dflash.embedding_length"),
+        "num_hidden_layers": meta.get("dflash.block_count", 0),
+        "num_key_value_heads": meta.get("dflash.attention.head_count_kv", 0),
+        "head_dim": meta.get("dflash.attention.key_length", 0),
+        "sliding_window": meta.get("dflash.attention.sliding_window", 0),
+        "dflash_config": {"block_size": meta.get("dflash.block_size", 0),
+                          "target_layer_ids": [i - 1 for i in meta.get("dflash.target_layers", [])]},
+    }
+
+
 def model_inputs(args):
     metadata, tensors = inventory(args.path)
     if metadata.get("general.architecture") == "deepseek41":
@@ -2314,6 +2387,13 @@ def model_inputs(args):
             tensors = [t for t in tensors if not t.name.startswith("blk.%d." % model.layers)]
         draft_meta, draft_tensors = inventory(draft)
         if getattr(args, "speculative_algorithm", "") == "dflash":
+            target_vocab = metadata.get("text_config", metadata).get("vocab_size")
+            muse_gguf = metadata.get("general.architecture") in ("muse_glimmer", "muse-glimmer")
+            muse_draft_gguf = muse_gguf and draft_meta.get("general.architecture") == "dflash"
+            if muse_gguf:
+                target_vocab = next((t.shape[0] for t in tensors if t.name == "token_embd.weight"), None)
+            if muse_draft_gguf:
+                draft_meta = _muse_gguf_draft(draft_meta, draft_tensors)
             if model.family not in ("qwen4", "muse_glimmer") or "DFlash2DraftModel" not in draft_meta.get("architectures", []):
                 raise ValueError("--auto external DFlash2 requires a Qwen4 or Muse Glimmer target and DFlash2DraftModel draft")
             spec = draft_meta.get("dflash_config", {})
@@ -2329,11 +2409,16 @@ def model_inputs(args):
                     captures[0] < 0 or captures[-1] + 1 >= model.layers or
                     min(layers, kv_width, window, vocab) <= 0 or
                     draft_meta.get("hidden_size") != model.hidden or
-                    vocab != metadata.get("text_config", metadata).get("vocab_size") or not draft_tensors):
+                    vocab != target_vocab or not draft_tensors):
                 raise ValueError("--auto: incompatible DFlash2 dimensions, capture layers or verification block")
             # BF16/FP16 execution can expand smaller weights. The target's
             # shared embedding and vocabulary head are already in its inventory.
-            weights = sum(max(t.bytes, 2 * math.prod(t.shape)) for t in draft_tensors)
+            packed = {}
+            if muse_draft_gguf:
+                packed = _muse_gguf_draft_sizes(draft_tensors)
+            elif model.family == "muse_glimmer":
+                packed = _packed_fp4_sizes(draft_tensors, args, muse=True)
+            weights = sum(packed.get(t.name, max(t.bytes, 2 * math.prod(t.shape))) for t in draft_tensors)
             model.dflash = DFlashBudget(weights, block, verify, layers, len(captures), kv_width, window, vocab)
         else:
             if model.family == "qwen4" and draft_meta.get("general.architecture") == "qwen4exp":
@@ -2348,6 +2433,14 @@ def model_inputs(args):
         metadata.update(vision_config(mmproj, metadata))
         _, vision_tensors = inventory(mmproj)
         tensors += [Tensor("vision." + t.name, t.shape, t.bytes, t.kind) for t in vision_tensors]
+    elif mmproj and model.family == "muse_glimmer":
+        # Match AppendVision. Encoded matrices become FP16, vectors and the
+        # position table stay FP32. The first media request moves the tower.
+        _, vision_tensors = inventory(mmproj)
+        for t in vision_tensors:
+            item_bytes = 4 if len(t.shape) == 1 or t.name == "v.position_embd.weight" else 2
+            tensors.append(Tensor("model.vision_tower." + t.name, t.shape,
+                                  math.prod(t.shape) * item_bytes, "F32" if item_bytes == 4 else "F16"))
     elif mmproj and model.family == "qwen4":
         _, vision_tensors = inventory(mmproj)
         tensors += [Tensor("model.visual." + t.name, t.shape, t.bytes, t.kind) for t in vision_tensors]

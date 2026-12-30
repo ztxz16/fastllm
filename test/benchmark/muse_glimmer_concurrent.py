@@ -12,6 +12,11 @@ import time
 from ftllm import llm
 from ftllm.muse_glimmer import MuseTokenizer
 
+if __package__:
+    from .muse_glimmer import add_model_args, create_model
+else:
+    from muse_glimmer import add_model_args, create_model
+
 
 SAMPLING = {"sample": (0.9, 64, 0.7), "high_temp": (1.0, 128, 2.0)}
 
@@ -69,7 +74,7 @@ def run(model, prompts, counts, *, stagger=False, sampling=None, scores=None, st
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("model")
+    add_model_args(parser)
     parser.add_argument("--draft", type=Path)
     parser.add_argument("--draft-tokens", type=int, default=3)
     parser.add_argument("--adaptive", action="store_true", help="enable adaptive DFlash2 width")
@@ -88,6 +93,8 @@ def main():
                         help="delay remaining submissions after the first to reproduce prefill grouping")
     parser.add_argument("--no-graph", action="store_true")
     args = parser.parse_args()
+    if args.tp > 1 and (args.kvmem or args.draft):
+        parser.error("Muse DFlash2 and KVMem require single-device CUDA")
     if args.repeat < 1:
         parser.error("repeat must be positive")
     if args.steps < 8 or args.batch < 1 or ("churn" in args.cases and args.batch < 2):
@@ -107,15 +114,7 @@ def main():
     else:
         os.environ.pop("FASTLLM_DFLASH_MODEL_PATH", None)
         os.environ.pop("FASTLLM_DFLASH_BLOCK_SIZE", None)
-    llm.set_device_map("cuda")
-    llm.set_cuda_graph(not args.no_graph)
-    llm.set_cuda_embedding(True)
-    llm.set_max_tokens(args.tokens)
-    llm.set_cpu_threads(8)
-    model = llm.model(args.model, dtype="fp8_e4m3", kv_cache_dtype="bfloat16")
-    model.set_atype("bfloat16")
-    model.set_max_batch(args.batch)
-    model.set_chunked_prefill_size(args.chunk)
+    model = create_model(args, batch=args.batch, tokens=args.tokens, chunk=args.chunk, graph=not args.no_graph)
     if args.kvmem:
         model.set_kvmem(max_tokens=min(args.tokens, 131072), resident_tokens=args.kvmem,
                         prefill_tokens=args.chunk, host_mib="auto")
@@ -163,6 +162,7 @@ def main():
                     with (args.logits / f"{stem}.{i}.f32").open("wb") as frozen:
                         frozen.writelines(frames)
             row["case"] = case
+            row["tp"] = args.tp
             row["rep"] = rep
             row["adaptive"] = args.adaptive
             if row["cancelled"] is None and len(set(limits)) == 1:

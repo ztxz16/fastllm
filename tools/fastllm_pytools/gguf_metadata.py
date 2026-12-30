@@ -189,6 +189,8 @@ _ARCHITECTURE_CONFIGS = {
     "qwen35moe": ("qwen3_5_moe", "Qwen3_5MoeForConditionalGeneration"),
     "qwen3_5_moe": ("qwen3_5_moe", "Qwen3_5MoeForConditionalGeneration"),
     "qwen4exp": ("qwen4_exp", "Qwen4ExpForCausalLM"),
+    "muse-glimmer": ("muse_glimmer", "MuseGlimmerForConditionalGeneration"),
+    "muse_glimmer": ("muse_glimmer", "MuseGlimmerForConditionalGeneration"),
     "deepseek41": ("deepseek_v41", "DeepseekV41ForCausalLM"),
     "deepseek2": ("deepseek_v2", "DeepseekV2ForCausalLM"),
     "deepseek_v2": ("deepseek_v2", "DeepseekV2ForCausalLM"),
@@ -401,11 +403,12 @@ def try_load_gguf_tokenizer(path):
     try:
         from tokenizers import AddedToken, Regex, Tokenizer
         from tokenizers import decoders, models, normalizers, pre_tokenizers
-        from transformers import PreTrainedTokenizerFast
     except Exception:
         return None
 
     keys = {
+        "general.architecture",
+        "tokenizer.ggml.add_bos_token",
         "tokenizer.ggml.model",
         "tokenizer.ggml.pre",
         "tokenizer.ggml.tokens",
@@ -425,6 +428,7 @@ def try_load_gguf_tokenizer(path):
             return None
         tokenizer_model = metadata.get("tokenizer.ggml.model", "")
         tokenizer_pre = metadata.get("tokenizer.ggml.pre", "")
+        muse = metadata.get("general.architecture") in ("muse-glimmer", "muse_glimmer")
         vocab = {token: index for index, token in enumerate(tokens)}
 
         if tokenizer_model == "gpt2":
@@ -433,10 +437,12 @@ def try_load_gguf_tokenizer(path):
                 pair = _gguf_merge_pair(value)
                 if pair is not None:
                     merges.append(pair)
-            # Qwen4 uses the Qwen3.5 split regex with tiktoken-style direct vocabulary matches.
-            options = {"ignore_merges": True} if tokenizer_pre == "qwen4" else {}
+            # Qwen4 and Muse use tiktoken-style direct vocabulary matches.
+            options = {"ignore_merges": True} if muse or tokenizer_pre == "qwen4" else {}
             backend = Tokenizer(models.BPE(vocab=vocab, merges=merges, **options))
             preset = "qwen35" if tokenizer_pre == "qwen4" else tokenizer_pre
+            if muse and tokenizer_pre in ("llama4", "inkling2"):
+                preset = "inkling2"
             patterns = _GPT2_PRETOKENIZER_PATTERNS.get(preset, ())
             if patterns:
                 backend.pre_tokenizer = pre_tokenizers.Sequence([
@@ -495,6 +501,16 @@ def try_load_gguf_tokenizer(path):
                 return tokens[token_id]
             return None
 
+        if muse:
+            from .muse_glimmer import MuseTokenizer
+            return MuseTokenizer.from_gguf(
+                path, backend, metadata.get("tokenizer.chat_template"),
+                token_for_id("tokenizer.ggml.bos_token_id"), token_for_id("tokenizer.ggml.eos_token_id"),
+                metadata.get("tokenizer.ggml.add_bos_token", True))
+        try:
+            from transformers import PreTrainedTokenizerFast
+        except ImportError:
+            return None
         wrapper = PreTrainedTokenizerFast(
             tokenizer_object=backend,
             bos_token=token_for_id("tokenizer.ggml.bos_token_id"),

@@ -14,6 +14,24 @@ from pathlib import Path
 from . import hybrid_auto as memory
 
 
+def muse_weight_dtype(quant):
+    """Select the fallback dtype. Packed Muse layers retain their native format."""
+    if quant.get("quant_method") == "fractional_q4" or quant.get("format") == "int-quantized":
+        return "bfloat16"
+    if quant.get("quant_method") == "modelopt":
+        layers = (quant.get("quantized_layers") or {}).values()
+        if ("NVFP4" in str(quant.get("quant_algo", "")) or
+                any("NVFP4" in str(layer.get("quant_algo", "")) for layer in layers if isinstance(layer, dict))):
+            return "bfloat16"
+    weights = [group.get("weights") or {} for group in (quant.get("config_groups") or {}).values()]
+    if any(w.get("type") == "float" and w.get("num_bits") == 4 for w in weights):
+        return "bfloat16"
+    if any(w.get("type") == "float" and w.get("num_bits") == 8 and
+           w.get("block_structure") == [128, 128] for w in weights):
+        return "fp8_e4m3"
+    return "auto"
+
+
 def apply_model_defaults(args, metadata):
     """Apply model-specific auto defaults before speculative setup/budgeting."""
     if metadata.get("general.architecture") == "deepseek41":
@@ -26,7 +44,8 @@ def apply_model_defaults(args, metadata):
     speculation = {"mtp", "dspark", "speculative_algorithm", "speculative_draft_model_path",
                    "draft_tokens", "speculative_num_draft_tokens", "speculative_dspark_block_size"}
     loop_model = metadata.get("model_type") == "sensenova_loop"
-    muse = family in ("muse_glimmer", "muse_glimmer_text")
+    muse = family in ("muse_glimmer", "muse_glimmer_text") or metadata.get("general.architecture") in (
+        "muse-glimmer", "muse_glimmer")
     if muse or loop_model or family in ("qwen3_5", "qwen3_5_text"):
         if "max_batch" not in explicit and args.max_batch <= 0:
             args.max_batch = 1 if loop_model else 4

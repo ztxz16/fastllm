@@ -1247,7 +1247,7 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     parser.add_argument("--mtp", type = int, default = 0, help = "支持MTP的模型每步生成的draft token数，0表示关闭（默认），当前最大8")
     parser.add_argument("--draft_min_p", "--draft-min-p", "--mtp_min_p", "--mtp-min-p",
                         dest = "mtp_min_p", type = _draft_probability, default = None,
-                        help = "草稿置信度阈值，默认 0 关闭。Muse 和 Qwen4 DFlash2、Nano MTP 的贪婪解码与采样，以及 Qwen4 MTP 非贪婪采样可设 auto 自适应调整草稿长度。"
+                        help = "草稿置信度阈值，默认 0 关闭。Muse 和 Qwen4 DFlash2、Nano MTP、Qwen4 MTP 采样及单路长输入（≥8192）贪婪解码可设 auto 自适应调整草稿长度。"
                                "数字阈值下至少验证一个草稿，"
                                "后续位置的最高提议概率低于阈值时截短，全批使用共同宽度。也支持 Qwen4 / GLM-5.3 贪婪 MTP。")
     parser.add_argument("--mtp_fp8_draft_head", "--mtp-fp8-draft-head",
@@ -1266,7 +1266,7 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     parser.add_argument("--speculative_draft_model_path", "--speculative-draft-model-path",
                         "--draft", "--draft_model_path", "--dspark_model",
                         dest = "speculative_draft_model_path", type = str, default = "",
-                        help = "MTP/DSpark/DFlash draft 模型目录；MTP 也可指定 mtp.safetensors 或 Qwen4 MTP GGUF")
+                        help = "MTP/DSpark/DFlash 草稿模型目录、mtp.safetensors 或配套 GGUF 草稿")
     parser.add_argument("--draft_tokens", type = _positive_int, default = -1,
                         help = "每轮最多使用的 draft token 数；未指定时读取 draft 配置；外置 DSpark 的候选数小于训练 block 时取其前缀")
     parser.add_argument("--draft_gpu_resident", "--draft-gpu-resident", type=int, choices=(0, 1), default=None,
@@ -1475,6 +1475,7 @@ def make_normal_llm_model(args, startup_progress = None):
     draft_has_mtp_weights = False
     draft_is_mtp_gguf = False
     draft_is_dspark_gguf = False
+    draft_is_muse_gguf = False
     draft_is_inkling_gguf = False
     if speculative_draft_path:
         speculative_draft_path = os.path.abspath(
@@ -1484,12 +1485,23 @@ def make_normal_llm_model(args, startup_progress = None):
         if draft_is_mtp_gguf:
             metadata = read_gguf_metadata(speculative_draft_path, {"general.architecture", "dflash.block_size",
                                                                   "qwen4exp.nextn_predict_layers", "qwen4exp.block_count"})
-            draft_is_dspark_gguf = metadata.get("general.architecture") == "dflash"
-            if draft_is_dspark_gguf:
+            # DSpark and Muse DFlash2 both declare the GGUF architecture "dflash".
+            if metadata.get("general.architecture") == "dflash":
+                names = read_gguf_tensor_names(speculative_draft_path)
+                draft_is_muse_gguf = "selector_hidden.weight" in names and "fc.weight" in names
+                draft_is_dspark_gguf = not draft_is_muse_gguf
+            if draft_is_muse_gguf:
+                if speculative_algorithm and speculative_algorithm != "dflash":
+                    raise ValueError("Muse DFlash2 GGUF requires the dflash algorithm")
+                speculative_algorithm = "dflash"
+                draft_is_mtp_gguf = False
+                draft_architectures = ["DFlash2DraftModel"]
+                draft_config = {"dflash_config": {"block_size": metadata.get("dflash.block_size", 0)}}
+            elif draft_is_dspark_gguf:
                 gguf_draft_block = int(metadata.get("dflash.block_size", 0))
                 if gguf_draft_block < 1:
                     raise ValueError("DSpark GGUF requires a positive block size")
-                draft_is_inkling_gguf = "joint_proj.weight" in read_gguf_tensor_names(speculative_draft_path)
+                draft_is_inkling_gguf = "joint_proj.weight" in names
                 if draft_is_inkling_gguf:
                     if gguf_draft_block < 2:
                         raise ValueError("Inkling DSpark GGUF requires an anchor and at least one proposal")
@@ -1518,7 +1530,7 @@ def make_normal_llm_model(args, startup_progress = None):
             draft_text_config = {"model_type": "qwen4_exp", "mtp_num_hidden_layers": 1}
             if speculative_algorithm and speculative_algorithm != "mtp":
                 raise ValueError("Qwen4 MTP GGUF requires the mtp speculative algorithm")
-        elif not draft_is_dspark_gguf:
+        elif not (draft_is_dspark_gguf or draft_is_muse_gguf):
             draft_config_dir = (os.path.dirname(speculative_draft_path)
                                 if draft_is_file else speculative_draft_path)
             draft_config_path = os.path.join(draft_config_dir, "config.json")
@@ -1600,9 +1612,9 @@ def make_normal_llm_model(args, startup_progress = None):
         if not speculative_draft_path:
             raise ValueError(
                 "DFlash requires --speculative_draft_model_path")
-        if not os.path.isdir(speculative_draft_path):
+        if not draft_is_muse_gguf and not os.path.isdir(speculative_draft_path):
             raise ValueError(
-                "DFlash draft checkpoint must be a directory: %s" %
+                "DFlash draft checkpoint must be a directory or a Muse DFlash2 GGUF file: %s" %
                 speculative_draft_path)
         if mtp > 0:
             raise ValueError("DFlash and --mtp cannot be enabled together")
@@ -1753,9 +1765,11 @@ def make_normal_llm_model(args, startup_progress = None):
     if os.path.isfile(args.path) and args.path.lower().endswith((".gguf", ".basalt")):
         # --ori may describe HF DSpark weights that are absent from the GGUF.
         # V4.1 startup defaults must follow the actual backbone metadata.
-        if (draft_is_dspark_gguf or not os.path.exists(config_path) or
+        if (draft_is_dspark_gguf or draft_is_muse_gguf or not os.path.exists(config_path) or
                 read_gguf_metadata(args.path, {"general.architecture"}).get("general.architecture") == "deepseek41"):
             gguf_config = get_gguf_model_config(args.path)
+    if draft_is_muse_gguf and (gguf_config or {}).get("model_type") != "muse_glimmer":
+        raise ValueError("Muse DFlash2 GGUF requires a Muse Glimmer GGUF target")
     if draft_is_dspark_gguf:
         if gguf_config is None:
             raise ValueError("DSpark GGUF requires a GGUF target")
@@ -1812,12 +1826,9 @@ def make_normal_llm_model(args, startup_progress = None):
             if model_type in ("muse_glimmer", "muse_glimmer_text"):
                 quant = config.get("quantization_config") or {}
                 muse_cuda_extensions = speculative_algorithm == "dflash" or getattr(args, "kvmem", None) is not None
-                groups = quant.get("config_groups") or {}
-                if args.dtype == "auto" and any(
-                        g.get("weights", {}).get("type") == "float" and
-                        g["weights"].get("num_bits") == 8 and
-                        g["weights"].get("block_structure") == [128, 128] for g in groups.values()):
-                    args.dtype = "fp8_e4m3"
+                if args.dtype == "auto":
+                    from .auto_config import muse_weight_dtype
+                    args.dtype = muse_weight_dtype(quant)
                 if args.atype == "auto":
                     args.atype = "bfloat16"
             is_loop_model = model_type == "sensenova_loop"

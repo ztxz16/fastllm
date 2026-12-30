@@ -54,12 +54,14 @@ try:
     from .qwen35_multimodal_native import (
         build_qwen35_multimodal_payload,
         build_qwen35_prompt,
+        normalize_qwen35_conversation,
         prepare_qwen35_multimodal_inputs,
     )
 except ImportError:
     from qwen35_multimodal_native import (
         build_qwen35_multimodal_payload,
         build_qwen35_prompt,
+        normalize_qwen35_conversation,
         prepare_qwen35_multimodal_inputs,
     )
 
@@ -1821,7 +1823,8 @@ class model:
             from .muse_glimmer import MuseVision
             if self.hf_tokenizer is None:
                 raise ValueError("Muse Glimmer requires tokenizer.json and chat_template.jinja")
-            self._muse_vision = MuseVision(path, self.hf_tokenizer)
+            self._muse_vision = MuseVision(config_base_path or path, self.hf_tokenizer,
+                                           projector=self.mmproj_path if is_gguf_container else None)
             self.hf_tokenizer._fastllm_muse = not self.force_chat_template
         if self.is_step3p5 and self.hf_tokenizer is not None:
             try:

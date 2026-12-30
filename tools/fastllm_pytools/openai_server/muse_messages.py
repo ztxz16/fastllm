@@ -24,7 +24,8 @@ def consume(delta, state):
                 state["phase"] = "content"
                 continue
             recipient = header.strip().removeprefix(START).strip().removeprefix("to=")
-            if recipient in ("", "user"):
+            # Muse 1.5 may send a visible progress update before a tool call.
+            if recipient in ("", "user", "commentary"):
                 state["phase"] = "content"
             elif recipient == "self":
                 state["phase"] = "reasoning"

@@ -728,6 +728,55 @@ class AutoConfigTest(unittest.TestCase):
         self.assertEqual(p['resident_layers'], self.g.layers)
         self.assertEqual((p['moe_device_layers'], p['moe_cuda_cache']), (0, 0))
 
+    def test_muse_15_packed_weight_costs(self):
+        args = self.args("--tokens", "8192")
+        args.dtype = auto.muse_weight_dtype({"quant_method": "fractional_q4"})
+        self.assertEqual(args.dtype, "bfloat16")
+        text = dict(model_type="muse_glimmer_text", num_hidden_layers=52, hidden_size=6656,
+                    num_attention_heads=32, num_key_value_heads=2, head_dim=128,
+                    intermediate_size=19968, max_position_embeddings=1048576)
+        g = memory.geometry(text, "bfloat16", 0)
+        key = "model.language_model.layers.0.mlp.down_proj.weight"
+        self.assertEqual(auto.muse_weight_dtype({"format": "int-quantized"}), "bfloat16")
+        w8 = [memory.Tensor(key, (32, 512), 16384, "I8"),
+              memory.Tensor(key + "_scale", (32, 1), 64, "BF16")]
+        self.assertEqual(sum(memory.weight_costs(w8, g, args)[1]), 32 * 520)
+        self.assertGreater(sum(memory.weight_costs(w8[:1], g, args)[1]), 32 * 520)
+        q = [memory.Tensor(key + "_packed", (32, 256), 8192, "U8"),
+             memory.Tensor(key + "_scale", (32, 2), 128, "F16"),
+             memory.Tensor(key + "_offset", (32, 2), 128, "F16")]
+        self.assertEqual(sum(memory.weight_costs(q, g, args)[1]), 64 * 132)
+        self.assertGreater(sum(memory.weight_costs(q[:2], g, args)[1]), 64 * 132)
+        # Other families and malformed layouts retain conservative conversion budgets.
+        self.assertNotIn(q[0].name, memory._packed_fp4_sizes(q, args))
+        quant = dict(quant_method="modelopt", quant_algo="MIXED_PRECISION",
+                     quantized_layers={"layer": {"quant_algo": "NVFP4", "group_size": 16}})
+        self.assertEqual(auto.muse_weight_dtype(quant), "bfloat16")
+        nv = [memory.Tensor(key, (32, 256), 8192, "U8"),
+              memory.Tensor(key + "_scale", (32, 32), 1024, "F8_E4M3"),
+              memory.Tensor(key + "_scale_2", (1,), 4, "F32")]
+        self.assertEqual(sum(memory.weight_costs(nv, g, args)[1]), 32 * (32 * 9 + 4) + 4)
+        block = dict(type="float", num_bits=8, block_structure=[128, 128])
+        self.assertEqual(auto.muse_weight_dtype(dict(config_groups={"block": {"weights": block}})), "fp8_e4m3")
+        self.assertEqual(auto.muse_weight_dtype({}), "auto")
+
+    def test_muse_gguf_architecture_uses_native_gqa_geometry(self):
+        meta = {"general.architecture": "muse-glimmer", "muse-glimmer.block_count": 52,
+                "muse-glimmer.embedding_length": 6656, "muse-glimmer.context_length": 1048576,
+                "muse-glimmer.attention.head_count": 32, "muse-glimmer.attention.head_count_kv": 2,
+                "muse-glimmer.attention.key_length": 128, "muse-glimmer.feed_forward_length": 19968}
+        g = memory.geometry(meta, "bfloat16", 0)
+        self.assertEqual((g.family, g.tp_kv_heads, sum(g.kv)), ("muse_glimmer", 2, 52 * 1024))
+        args = self.args()
+        auto.apply_model_defaults(args, meta)
+        self.assertEqual(args.max_batch, 4)
+        args.mmproj = "mmproj.gguf"
+        vision = [memory.Tensor("v.position_embd.weight", (1024, 128), 262144, "gguf:1"),
+                  memory.Tensor("mm.0.weight", (128, 512), 69632, "gguf:8")]
+        with patch.object(memory, "inventory", side_effect=[(meta, []), ({}, vision)]):
+            _, tensors, _ = memory.model_inputs(args)
+        self.assertEqual([t.bytes for t in tensors], [1024 * 128 * 4, 128 * 512 * 2])
+
     def test_muse_glimmer_dflash2_and_native_kvmem_use_single_cuda(self):
         text = dict(model_type="muse_glimmer_text", num_hidden_layers=52, hidden_size=6656,
                     num_attention_heads=32, num_key_value_heads=2, head_dim=128,
@@ -1200,6 +1249,62 @@ class AutoConfigTest(unittest.TestCase):
                         patch.dict(sys.modules, {'ftllm': types.SimpleNamespace(llm=runtime)}), \
                         patch.dict(os.environ, {}, clear=True), redirect_stdout(io.StringIO()):
                     self.assertIs(make_normal_llm_model(a), model)
+
+    def test_muse_gguf_draft_has_distinct_dispatch_and_capture_boundaries(self):
+        class Planned(Exception):
+            pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory, 'muse.gguf')
+            draft = Path(directory, 'dflash.gguf')
+            target.touch()
+            draft.touch()
+            args = make_normal_parser("test").parse_args(
+                [str(target), "--auto", "--draft", str(draft), "--draft_tokens", "7"])
+            draft_meta = {'general.architecture': 'dflash', 'dflash.block_size': 16,
+                          'dflash.conv_kernel_size': 2, 'dflash.selector_rank': 32,
+                          'dflash.embedding_length': 256, 'dflash.block_count': 1,
+                          'dflash.attention.head_count_kv': 1, 'dflash.attention.key_length': 128,
+                          'dflash.attention.sliding_window': 64, 'dflash.target_layers': [1]}
+            config = {'model_type': 'muse_glimmer', 'gguf_architecture': 'muse-glimmer',
+                      'architectures': ['MuseGlimmerForConditionalGeneration']}
+
+            def resolve(opts, query):
+                self.assertEqual(opts.speculative_algorithm, "dflash")
+                self.assertEqual(os.environ['FASTLLM_DFLASH_MODEL_PATH'], str(draft))
+                self.assertEqual(os.environ['FASTLLM_DFLASH_BLOCK_SIZE'], '8')
+                self.assertNotIn('FASTLLM_DSPARK_TOKENS', os.environ)
+                raise Planned
+
+            with patch('fastllm_pytools.util.read_gguf_metadata', return_value=draft_meta), \
+                    patch('fastllm_pytools.util.read_gguf_tensor_names', return_value={'fc.weight', 'selector_hidden.weight'}), \
+                    patch('fastllm_pytools.util.get_gguf_model_config', return_value=config), \
+                    patch.object(auto, 'resolve', side_effect=resolve), \
+                    patch.dict(sys.modules, {'ftllm': types.SimpleNamespace(llm=MagicMock())}), \
+                    patch.dict(os.environ, {}, clear=True), redirect_stdout(io.StringIO()):
+                with self.assertRaises(Planned):
+                    make_normal_llm_model(args)
+            tables = [memory.Tensor(name + ".weight", (256, 32), 8192, "gguf:8")
+                      for name in ('selector_predecessor', 'selector_successor')]
+            adapted = memory._muse_gguf_draft(draft_meta, tables)
+            self.assertEqual(adapted["dflash_config"]["target_layer_ids"], [0])
+            with self.assertRaises(ValueError):
+                memory._muse_gguf_draft(draft_meta, tables[:1])
+        weights = list(tables)
+        for name, kind in (("ffn_up", 8), ("ffn_gate", 8), ("ffn_down", 8), ("attn_q", 8),
+                           ("attn_output", 40), ("attn_norm", 1)):
+            shape = (256,) if name == "attn_norm" else (256, 256)
+            weights.append(memory.Tensor("blk.0.%s.weight" % name, shape, 32768, "gguf:%d" % kind))
+        sizes = memory._muse_gguf_draft_sizes(weights)
+        self.assertEqual(sizes["selector_predecessor.weight"], 16384)
+        self.assertEqual(sizes["blk.0.ffn_up.weight"], 32768)
+        self.assertEqual(sizes["blk.0.attn_q.weight"], 131072)
+        self.assertEqual(sizes["blk.0.attn_output.weight"], 32768 + 4 * 256)
+        self.assertEqual(sizes["blk.0.attn_norm.weight"], 1024)
+        weights[2] = memory.Tensor("blk.0.ffn_up.weight", (256, 256), 40000, "gguf:12")
+        sizes = memory._muse_gguf_draft_sizes(weights)
+        self.assertEqual(sizes["blk.0.ffn_up.weight"], 131072)
+        self.assertEqual(sizes["blk.0.ffn_gate.weight"], 131072)
 
     def test_deepseek_gguf_auto_threshold_reaches_external_draft_runtime(self):
         class Planned(Exception):
