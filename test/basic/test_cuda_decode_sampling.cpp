@@ -39,9 +39,11 @@ static void Check(bool ok, const char *why) { if (!ok) throw std::runtime_error(
 
 static void SoftmaxWorkspaceChecks() {
     Check(FastllmCudaSamplingSoftmaxWorkspaceSize(0, 152576) == 0 &&
-          FastllmCudaSamplingSoftmaxWorkspaceSize(65, 152576) == 0 &&
+          FastllmCudaSamplingSoftmaxWorkspaceSize(65, 152576) > 0 &&
+          FastllmCudaSamplingSoftmaxWorkspaceSize(256, 152576) > 0 &&
+          FastllmCudaSamplingSoftmaxWorkspaceSize(257, 152576) == 0 &&
           FastllmCudaSamplingSoftmaxWorkspaceSize(1, 4096) == 0, "softmax fallback admission");
-    for (int rows : {1,3,8,65}) for (int vocab : {4096,65536,152577}) {
+    for (int rows : {1,3,8,65,257}) for (int vocab : {4096,65536,152577}) {
         struct Buffers {
             std::vector<void *> pointers;
             void *Make(size_t bytes) { void *p=nullptr; Check(cudaMalloc(&p,bytes)==cudaSuccess,"test allocation"); pointers.push_back(p); return p; }

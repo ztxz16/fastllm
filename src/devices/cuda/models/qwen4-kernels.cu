@@ -4288,8 +4288,61 @@ namespace {
         }
     }
 
+    // Aligned FP16 decode and the standalone multi-warp epilogue must
+    // reduce the same pairs and round only after the sigmoid product.
+    template <typename OutT>
+    __device__ __forceinline__ void Qwen4GdnAlignedGate(
+            float4 f, const float *weight, const OutT *gateRow, OutT *outRow, float eps) {
+        const int lane = threadIdx.x & 31;
+        float2 v0, v1;
+        if constexpr (std::is_same<OutT, __nv_bfloat16>::value) {
+            v0 = __bfloat1622float2(__floats2bfloat162_rn(f.x, f.y));
+            v1 = __bfloat1622float2(__floats2bfloat162_rn(f.z, f.w));
+        } else {
+            v0 = __half22float2(__floats2half2_rn(f.x, f.y));
+            v1 = __half22float2(__floats2half2_rn(f.z, f.w));
+        }
+        float sum = v0.x * v0.x + v0.y * v0.y + v1.x * v1.x + v1.y * v1.y;
+#pragma unroll
+        for (int s = 16; s > 0; s >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, s);
+        const float scale = rsqrtf(sum * (1.0f / 128.0f) + eps);
+
+        const float4 w = __ldg(reinterpret_cast<const float4 *>(weight) + lane);
+        const uint2 graw = *reinterpret_cast<const uint2 *>(gateRow + lane * 4);
+        float2 g0, g1;
+        if constexpr (std::is_same<OutT, __nv_bfloat16>::value) {
+            g0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&graw.x));
+            g1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&graw.y));
+        } else {
+            g0 = __half22float2(*reinterpret_cast<const half2 *>(&graw.x));
+            g1 = __half22float2(*reinterpret_cast<const half2 *>(&graw.y));
+        }
+        const float sig0 = 1.0f / (1.0f + __expf(-g0.x));
+        const float sig1 = 1.0f / (1.0f + __expf(-g0.y));
+        const float sig2 = 1.0f / (1.0f + __expf(-g1.x));
+        const float sig3 = 1.0f / (1.0f + __expf(-g1.y));
+        if constexpr (std::is_same<OutT, __nv_bfloat16>::value) {
+            const __nv_bfloat162 o0 = __floats2bfloat162_rn(v0.x * scale * w.x * sig0, v0.y * scale * w.y * sig1);
+            const __nv_bfloat162 o1 = __floats2bfloat162_rn(v1.x * scale * w.z * sig2, v1.y * scale * w.w * sig3);
+            *reinterpret_cast<uint2 *>(outRow + lane * 4) = make_uint2(
+                *reinterpret_cast<const uint32_t *>(&o0), *reinterpret_cast<const uint32_t *>(&o1));
+        } else {
+            const half2 o0 = __floats2half2_rn(v0.x * scale * w.x * sig0, v0.y * scale * w.y * sig1);
+            const half2 o1 = __floats2half2_rn(v1.x * scale * w.z * sig2, v1.y * scale * w.w * sig3);
+            *reinterpret_cast<uint2 *>(outRow + lane * 4) = make_uint2(
+                *reinterpret_cast<const uint32_t *>(&o0), *reinterpret_cast<const uint32_t *>(&o1));
+        }
+    }
+
     __device__ __forceinline__ void Qwen4GdnOutputGateExactDevice(
             const float *input, const float *weight, const half *gate, half *output, float eps) {
+#if __CUDA_ARCH__ >= 800
+        if (!((uintptr_t)weight & 15) && !(((uintptr_t)gate | (uintptr_t)output) & 7)) {
+            const float *p = input + (threadIdx.x & 31) * 4;
+            Qwen4GdnAlignedGate(make_float4(p[0], p[1], p[2], p[3]), weight, gate, output, eps);
+            return;
+        }
+#endif
         Qwen4GdnNormGate(input, weight, gate, output, eps);
     }
 
@@ -4383,44 +4436,7 @@ namespace {
         OutT *outRow = output + (uint64_t)destRow * 128;
 
         const float4 f = *reinterpret_cast<const float4 *>(inRow + lane * 4);
-        float2 v0, v1;
-        if constexpr (std::is_same<OutT, __nv_bfloat16>::value) {
-            v0 = __bfloat1622float2(__floats2bfloat162_rn(f.x, f.y));
-            v1 = __bfloat1622float2(__floats2bfloat162_rn(f.z, f.w));
-        } else {
-            v0 = __half22float2(__floats2half2_rn(f.x, f.y));
-            v1 = __half22float2(__floats2half2_rn(f.z, f.w));
-        }
-        float sum = v0.x * v0.x + v0.y * v0.y + v1.x * v1.x + v1.y * v1.y;
-#pragma unroll
-        for (int s = 16; s > 0; s >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, s);
-        const float scale = rsqrtf(sum * (1.0f / 128.0f) + eps);
-
-        const float4 w = __ldg(reinterpret_cast<const float4 *>(weight) + lane);
-        const uint2 graw = *reinterpret_cast<const uint2 *>(gateRow + lane * 4);
-        float2 g0, g1;
-        if constexpr (std::is_same<OutT, __nv_bfloat16>::value) {
-            g0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&graw.x));
-            g1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&graw.y));
-        } else {
-            g0 = __half22float2(*reinterpret_cast<const half2 *>(&graw.x));
-            g1 = __half22float2(*reinterpret_cast<const half2 *>(&graw.y));
-        }
-        const float sig0 = 1.0f / (1.0f + __expf(-g0.x));
-        const float sig1 = 1.0f / (1.0f + __expf(-g0.y));
-        const float sig2 = 1.0f / (1.0f + __expf(-g1.x));
-        const float sig3 = 1.0f / (1.0f + __expf(-g1.y));
-        if constexpr (std::is_same<OutT, __nv_bfloat16>::value) {
-            const __nv_bfloat162 o0 = __floats2bfloat162_rn(v0.x * scale * w.x * sig0, v0.y * scale * w.y * sig1);
-            const __nv_bfloat162 o1 = __floats2bfloat162_rn(v1.x * scale * w.z * sig2, v1.y * scale * w.w * sig3);
-            *reinterpret_cast<uint2 *>(outRow + lane * 4) = make_uint2(
-                *reinterpret_cast<const uint32_t *>(&o0), *reinterpret_cast<const uint32_t *>(&o1));
-        } else {
-            const half2 o0 = __floats2half2_rn(v0.x * scale * w.x * sig0, v0.y * scale * w.y * sig1);
-            const half2 o1 = __floats2half2_rn(v1.x * scale * w.z * sig2, v1.y * scale * w.w * sig3);
-            *reinterpret_cast<uint2 *>(outRow + lane * 4) = make_uint2(
-                *reinterpret_cast<const uint32_t *>(&o0), *reinterpret_cast<const uint32_t *>(&o1));
-        }
+        Qwen4GdnAlignedGate(f, weight, gateRow, outRow, eps);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12000
         if constexpr (PDL) cudaTriggerProgrammaticLaunchCompletion();
 #endif
@@ -7586,11 +7602,20 @@ namespace {
             const float2 x1 = __half22float2(hIn[1]);
             const float2 x2 = __half22float2(hIn[2]);
             const float2 x3 = __half22float2(hIn[3]);
-            float sum = fmaf(x0.x, x0.x, fmaf(x0.y, x0.y, fmaf(x1.x, x1.x, fmaf(x1.y, x1.y,
-                        fmaf(x2.x, x2.x, fmaf(x2.y, x2.y, fmaf(x3.x, x3.x, x3.y * x3.y)))))));
+            // Match FastllmRMSNormKernelInner1<64> without giving up the
+            // vector loads. Each lane owns four half2 pairs. Fold the two
+            // 128-channel halves, then the two logical warps of 32 pairs.
+            float pairs[4] = {x0.x * x0.x + x0.y * x0.y, x1.x * x1.x + x1.y * x1.y,
+                              x2.x * x2.x + x2.y * x2.y, x3.x * x3.x + x3.y * x3.y};
 #pragma unroll
-            for (int offset = 16; offset > 0; offset >>= 1)
-                sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+            for (int part = 0; part < 4; ++part) {
+                pairs[part] += __shfl_xor_sync(0xffffffffu, pairs[part], 16);
+#pragma unroll
+                for (int s = 4; s; s >>= 1)
+                    pairs[part] += __shfl_xor_sync(0xffffffffu, pairs[part], s);
+            }
+            float sum = (pairs[0] + pairs[2]) + (pairs[1] + pairs[3]);
+            sum += __shfl_xor_sync(0xffffffffu, sum, 8);
             const float scale = rsqrtf(sum * (1.0f / 256.0f) + eps);
             const float4 w0 = isQuery ? qw0 : kw0;
             const float4 w1 = isQuery ? qw1 : kw1;
@@ -11421,11 +11446,12 @@ struct GdnDecodeCase {
     float recurrentEps, normEps;
     bool tiledOutput;
 };
-const fastllm::kernels::Family gdnDecodeFamily{12,"gdn.decode.fp16","2",{
+const fastllm::kernels::Family gdnDecodeFamily{12,"gdn.decode.fp16","3",{
     {"cuda.gdn.reference",json11::Json::object{{"backend","cuda"},{"arithmetic","original serial FP32 recurrence"}}},
     {"cuda.gdn.register.rg1",json11::Json::object{{"backend","cuda"},{"source","Strata MIT, 9f7d977d"},{"state","FP32, head x 128 x 128"},{"activation","FP16"},{"row_groups",1},{"requests","arbitrary"},{"architecture","portable CUDA, no tensor cores"}}},
     {"cuda.gdn.register.rg2",json11::Json::object{{"backend","cuda"},{"source","Strata MIT, 9f7d977d"},{"state","FP32, head x 128 x 128"},{"activation","FP16"},{"row_groups",2},{"requests","arbitrary"},{"architecture","portable CUDA, no tensor cores"}}},
-    {"cuda.gdn.register.rg4",json11::Json::object{{"backend","cuda"},{"source","Strata MIT, 9f7d977d"},{"state","FP32, head x 128 x 128"},{"activation","FP16"},{"row_groups",4},{"requests","arbitrary"},{"architecture","portable CUDA, no tensor cores"}}}
+    {"cuda.gdn.register.rg4",json11::Json::object{{"backend","cuda"},{"source","Strata MIT, 9f7d977d"},{"state","FP32, head x 128 x 128"},{"activation","FP16"},{"row_groups",4},{"requests","arbitrary"},{"architecture","portable CUDA, no tensor cores"}}},
+    {"cuda.gdn.tiled.sm120",json11::Json::object{{"backend","cuda"},{"source","Strata MIT, 9f7d977d"},{"state","FP32, head x 128 x 128"},{"activation","FP16"},{"row_groups",8},{"requests",8},{"architecture","SM120"}}}
 }};
 const bool gdnDecodeRegistered=[] {fastllm::kernels::Register(&gdnDecodeFamily);return true;}();
 bool RunGdnDecode(void *opaque,int implementation) {
@@ -11455,9 +11481,10 @@ bool RunGdnDecode(void *opaque,int implementation) {
         } else {
             fastllm_strata_gdn::Requests tile{};
             for (int i = 0; i < count; ++i) tile.items[i] = c.requests[first + i];
-            if (fastllm::kernels::Enabled() || (implementation != 1 && implementation != 2) ||
-                !TryTiledGdn(tile, count, c.aLog, c.dtBias, c.normWeight, c.keyHeads, c.valueHeads,
-                             c.recurrentEps, c.normEps, 1.f / std::sqrt(128.f), c.tiledOutput)) {
+            if (implementation == 4) {
+                if (!TryTiledGdn(tile, count, c.aLog, c.dtBias, c.normWeight, c.keyHeads, c.valueHeads,
+                                 c.recurrentEps, c.normEps, 1.f / std::sqrt(128.f), c.tiledOutput)) return false;
+            } else {
                 auto launch=[&](auto groups) {
                     constexpr int rg=decltype(groups)::value;
                     fastllm_strata_gdn::step_norm_kernel<rg, false><<<
@@ -11495,7 +11522,9 @@ double MeasureGdnDecode(void *opaque,int implementation,int repeats) {
 }
 void SelectAndRunGdnDecode(GdnDecodeCase &operation) {
     using namespace fastllm;
-    int selected = FastllmCudaRuntimeArch() >= 80 ? 2 : 0;
+    // Without tuning, match the separate FP32 recurrence bit for bit.
+    // Register and tiled variants require validation against that baseline.
+    int selected = 0;
     if(kernels::Enabled()) {
         uint32_t re,ne;
         std::memcpy(&re,&operation.recurrentEps,4);
@@ -11509,7 +11538,13 @@ void SelectAndRunGdnDecode(GdnDecodeCase &operation) {
         GdnDecodeCase trial=operation;
         Data stateScratch(FLOAT32),outputScratch(FLOAT16);
         kernels::CudaOutputsCase benchmark{{&trial,RunGdnDecode,
-            [](void*,int){return std::string{};},nullptr,0,false},{}};
+            [](void *opaque, int candidate) {
+                const auto &op = *static_cast<GdnDecodeCase *>(opaque);
+                if (candidate == 4 && (FastllmCudaRuntimeArch() != 120 ||
+                    op.requests.size() > 8 || op.valueHeads > 64))
+                    return std::string("SM120, at most eight requests and 64 heads");
+                return std::string{};
+            },nullptr,0,false},{}};
         if(!FastllmCudaGraphIsCapturing() && !FastllmCudaGraphMemoryPoolActive() &&
                 kernels::NeedsPreparation(signature)) {
             const int count=int(operation.requests.size());

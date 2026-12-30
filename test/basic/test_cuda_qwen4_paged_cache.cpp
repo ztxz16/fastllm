@@ -1047,7 +1047,11 @@ struct Qwen4PrefixCacheTestAccess {
             idx.reset();
             SetGpuMemRatio(0.f);
         }
-        Check(model.RestorePrefixSnapshot(target, GenerationConfig(), snapshot, 32769),
+        if (image) {
+            Check(!model.RestorePrefixSnapshot(target, GenerationConfig(), snapshot, 32769, false, false),
+                  "text request restored an image prefix");
+        }
+        Check(model.RestorePrefixSnapshot(target, GenerationConfig(), snapshot, 32769, false, image),
               "failed to restore tiered prefix across index growth");
         SetGpuMemRatio(savedRatio);
         auto *copy = Qwen4GetKvMem(target.front().first);
@@ -1085,7 +1089,7 @@ struct Qwen4PrefixCacheTestAccess {
             std::weak_ptr<Data> mapped = restored.indexerBlockKeyTensors.at(0);
             model.requestStates.erase(&target.front().first);
             std::vector<std::pair<Data, Data>> hotTurn(1);
-            Check(model.RestorePrefixSnapshot(hotTurn, GenerationConfig(), snapshot, 32769),
+            Check(model.RestorePrefixSnapshot(hotTurn, GenerationConfig(), snapshot, 32769, false, image),
                   "failed to restore after mapped growth");
             auto &promoted = *model.requestStates.at(&hotTurn.front().first).indexerBlockKeyTensors.at(0);
             Check(mapped.expired() && !Qwen4KvMem::HostIndex(promoted), "same-capacity index did not return to GPU");
@@ -1146,7 +1150,7 @@ struct Qwen4PrefixCacheTestAccess {
         } else if (batch > 1) {
             std::memset(copy->hostValue, 0, bytes);
             std::vector<std::pair<Data, Data>> other(1);
-            Check(model.RestorePrefixSnapshot(other, GenerationConfig(), snapshot, rows),
+            Check(model.RestorePrefixSnapshot(other, GenerationConfig(), snapshot, rows, false, image),
                   "failed to fork a second request");
             auto *fork = Qwen4GetKvMem(other.front().first);
             Check(fork && fork != copy && filled(fork->hostValue, bytes, 43),
