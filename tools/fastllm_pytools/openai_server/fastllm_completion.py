@@ -2443,6 +2443,7 @@ class FastLLmCompletion:
           stream = request.stream,
           tools = self._convert_responses_tools(request.tools),
           tool_choice = self._convert_responses_tool_choice(request.tool_choice),
+          parallel_tool_calls = request.parallel_tool_calls,
           reasoning_effort = reasoning_effort,
           response_format = responses_response_format(request.text),
       )
