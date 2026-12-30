@@ -1,4 +1,5 @@
 #include "models/qwen4_exp.h"
+#include "../../src/weights/qwen4_experts.h"
 #include "devices/cuda/fastllm-cuda.cuh"
 
 #include <cstdlib>
@@ -213,8 +214,56 @@ static void TestNativeTpStreaming() {
     unsetenv("FASTLLM_TP");
 }
 
+static void TestBf16ExpertViews() {
+    struct Item {
+        std::string tensorName, fileName, dtype;
+        std::vector<uint64_t> shape, data_offsets;
+        std::vector<int> intShape;
+        uint64_t bytes = 0, len = 0;
+        bool source = false;
+    };
+    const std::string prefix = "model.language_model.layers.0.mlp.experts.";
+    const auto gate = prefix + "gate_up_proj", down = prefix + "down_proj";
+    std::map<std::string, Item> src;
+    std::set<std::string> experts;
+    for (const auto &name : {gate, down}) {
+        auto &t = src[name];
+        t.tensorName = name;
+        t.fileName = "model.safetensors";
+        t.dtype = "BF16";
+        t.intShape = name == gate ? std::vector<int>{3, 128, 256} : std::vector<int>{3, 256, 64};
+        t.bytes = name == gate ? 196608 : 98304;
+        t.data_offsets = {100, 100 + t.bytes};
+    }
+    auto items = src;
+    qwen4::SplitBf16Stacks(items, experts, 1, 3, 256, 64);
+    Check(items.size() == 6 && experts.size() == 6, "BF16 expert range count");
+    for (int i = 0; i < 3; ++i) {
+        for (bool up : {false, true}) {
+            auto name = prefix + std::to_string(i) + (up ? ".gateup_proj.weight" : ".down_proj.weight");
+            const auto &t = items.at(name);
+            const size_t size = up ? 65536 : 32768;
+            const auto shape = up ? std::vector<int>{128, 256} : std::vector<int>{256, 64};
+            Check(t.intShape == shape && t.bytes == size && t.len * 2 == size &&
+                  t.fileName == "model.safetensors" && t.dtype == "BF16" && experts.count(name) &&
+                  t.data_offsets == std::vector<uint64_t>{100 + i * size, 100 + (i + 1) * size},
+                  "BF16 expert file range");
+        }
+    }
+    src[gate].dtype = "F8_E4M3";
+    qwen4::SplitBf16Stacks(src, experts, 1, 3, 256, 64);
+    Check(src.size() == 2, "mixed expert layout must stay intact");
+    src[gate].dtype = "BF16";
+    --src[gate].data_offsets.back();
+    bool rejected = false;
+    try { qwen4::SplitBf16Stacks(src, experts, 1, 3, 256, 64); }
+    catch (const std::invalid_argument &) { rejected = true; }
+    Check(rejected, "truncated BF16 expert stack accepted");
+}
+
 int main() {
     try {
+        TestBf16ExpertViews();
         if (FastllmCudaGetDeviceCount() == 0) {
             std::cout << "SKIP: CUDA device required\n";
             return 77;

@@ -350,7 +350,8 @@ static Sm70W2Scratch *GetSm70W2Scratch(int device) {
     cudaGetDevice(&prev);
     if (prev != device && cudaSetDevice(device) != cudaSuccess) return nullptr;
     Sm70W2Scratch *ws = nullptr;
-    const size_t bytes = NeedsOrderedWorkspace() ? sizeof(Sm70W2ScratchOrdered) : sizeof(Sm70W2Scratch);
+    const bool ordered = NeedsOrderedWorkspace() || FastllmCudaRuntimeArch() == 120;
+    const size_t bytes = ordered ? sizeof(Sm70W2ScratchOrdered) : sizeof(Sm70W2Scratch);
     if (cudaMalloc(&ws, bytes) != cudaSuccess ||
         cudaMemset(ws, 0, bytes) != cudaSuccess ||
         cudaDeviceSynchronize() != cudaSuccess) {
@@ -2670,7 +2671,7 @@ void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
         Sm70HyperMixPeerBuffers sent,
         int rows, float *const *blockScales = nullptr,
         fp8_fused::FloatProjectionWeight sharedW = {}, bool sharedMarlin = false) {
-    static_assert((!Fp8 && !std::is_same_v<Table, HalfExpertTable>) || (kInter == 512 && !Ordered && !ArDirectPush));
+    static_assert((!Fp8 && !std::is_same_v<Table, HalfExpertTable>) || (kInter == 512 && (!Ordered || Fp8) && !ArDirectPush));
 #if QWEN4_LOCAL_FUSION_IMAGE
     constexpr int kHidden = 2048;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
@@ -2717,7 +2718,7 @@ void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
                 if (match) {
                     const int dst = used + __popc(mask & ((1u << lane) - 1u));
                     sDownPtrs[dst] = downTable[id];
-                    if constexpr (BlockFp8) sScales[dst] = blockScales[id];
+                    if constexpr (Fp8 || BlockFp8) sScales[dst] = blockScales[id];
                     sUniqueOffsets[dst] = meta->uniqueOffsets[idx];
                     orderedEnds[dst] = meta->uniqueOffsets[idx + 1];
                 }
@@ -4079,6 +4080,17 @@ bool TryFusedDecodeMoe(
         return false;
     }
 
+    // Acquire only the reduction buffer used by this route, before launching the router.
+    Sm120SharedReduction *sharedReduction = nullptr;
+    Sm70W2Scratch *w2Ws = nullptr;
+    if (sm120SharedFp8) {
+        sharedReduction = VerifyTiles<Sm120SharedReduction>(device, tiles);
+    } else if (fastInterOk) {
+        w2Ws = tiles > 1 ? VerifyTiles<Sm70W2Scratch>(device, tiles) : GetSm70W2Scratch(device);
+    }
+    const bool fuseSharedInRouter = sharedReduction || w2Ws;
+    if ((inputIsHalf || grouped || blockFp8) && !fuseSharedInRouter) return false;
+
     int *reservedCounter = FastllmCudaSplitKGraphCounters::Scope::Take(tiles);
     const size_t dataBytes = sizeof(Sm70MoeRouteMeta) * tiles;
     const size_t metaBytes = dataBytes + (reservedCounter ? 0 : tiles * sizeof(int));
@@ -4095,10 +4107,6 @@ bool TryFusedDecodeMoe(
     auto *routedAct = static_cast<half *>(activationWorkspace.cudaData);
     auto *sharedAct = routedAct + size_t(rows * topK) * inter;
     auto *sharedTiles = blockFp8 && sm75SharedFp8 ? reinterpret_cast<fp8_fused::FloatTile *>(sharedAct + 2 * rows * inter) : nullptr;
-    Sm70W2Scratch *w2Ws = tiles > 1 ? VerifyTiles<Sm70W2Scratch>(device, tiles) :
-                                 fastInterOk ? GetSm70W2Scratch(device) : nullptr;
-    const bool fuseSharedInRouter = (fastInterOk && w2Ws != nullptr);
-    if ((inputIsHalf || grouped || blockFp8) && !fuseSharedInRouter) return false;
 
     // Kernel 1: (64 + inter/8)-CTA Router + Top8 + Parallel SharedExpert W13+SwiGLU + SharedGate + Grouping!
     if (sm120SharedFp8) {
@@ -4237,7 +4245,7 @@ bool TryFusedDecodeMoe(
     }
 
     // Grouped down with weighted reduction and gated shared expert output.
-    if (w2Ws) {
+    if (fuseSharedInRouter) {
         const dim3 w2Grid(64, 5, 1);
         if (grouped) {
             const half *sdOrig = static_cast<const half *>(sharedDownWeight.cudaData);
@@ -4283,12 +4291,15 @@ bool TryFusedDecodeMoe(
                 auto launch = [&](auto *dst) {
                     Qwen4GroupedDownSharedFp8<<<grid, 128, 0, stream>>>(
                         routedAct, sharedAct, downWeights, static_cast<const uint8_t *>(sharedDownWeight.cudaData),
-                        sm120Down, meta, w2Ws, dst, rows);
+                        sm120Down, meta, sharedReduction, dst, rows);
                 };
                 if (fp16Output) launch(static_cast<half *>(output.cudaData));
                 else launch(static_cast<float *>(output.cudaData));
             } else if (dense) {
                 launchW2E4M3(std::integral_constant<int, 512>{}, std::false_type{}, std::false_type{}, downHalf);
+            } else if (fp8 && arch == 120 && tiles == 1) {
+                // One tile uses the extended scratch layout. Multi-tile buffers have the base stride.
+                launchW2E4M3(std::integral_constant<int, 512>{}, std::true_type{}, std::true_type{}, downWeights);
             } else if (fp8) {
                 launchW2E4M3(std::integral_constant<int, 512>{}, std::false_type{}, std::true_type{}, downWeights);
             } else {
@@ -7972,23 +7983,25 @@ bool TryFusedDecodeHyperMix(
     } else if (localReady) {
         if (local) {
             const int groups = (rows + 31) / 32;
-            auto *pool = VerifyTiles<HcBatch>(deviceId, groups);
-            if (!pool) return false;
-            auto launch = [&](auto tile, const auto &scaleTable, auto adaEight) {
+            auto launch = [&](auto tile, const auto &scaleTable, auto adaEight, auto precision) {
+                using Acc = decltype(precision);
+                auto *pool = VerifyTiles<HcBatch<Acc>>(deviceId, groups);
+                if (!pool) return false;
                 using ScaleTable = std::decay_t<decltype(scaleTable)>;
                 constexpr bool pdl = std::is_same_v<ScaleTable, HcVerifyScales>;
                 return LaunchVerifyKernel<pdl>(
-                    Qwen4VerifyHyperMix<decltype(tile)::value, true, ScaleTable, decltype(adaEight)::value>,
+                    Qwen4VerifyHyperMix<decltype(tile)::value, true, ScaleTable, decltype(adaEight)::value, Acc>,
                     dim3(64, groups), dim3(512), stream,
                     hIn, bIn, opP, pInj, nW, wdP, wuP, iW, rOut, mixedOut.cudaData,
                     iOut, pool, rows, outProjK, eps, mixedType == FLOAT16, floatBlock,
                     sharedBlock ? static_cast<const float *>(sharedBlock->cudaData) : nullptr, scaleTable);
             };
-            if (!fp8 && rows == 8 && FastllmCudaRuntimeArch() == 89)
-                return launch(std::integral_constant<int, 16>{}, NoBlockScales{}, std::true_type{});
+            if (!fp8 && rows == 8 && arch == 89)
+                return launch(std::integral_constant<int, 16>{}, NoBlockScales{}, std::true_type{}, 0.f);
             auto dispatch = [&](auto tile) {
-                if (fp8) return launch(tile, scales, std::false_type{});
-                return launch(tile, NoBlockScales{}, std::false_type{});
+                if (fp8) return launch(tile, scales, std::false_type{}, 0.);
+                if (arch == 120) return launch(tile, NoBlockScales{}, std::false_type{}, 0.);
+                return launch(tile, NoBlockScales{}, std::false_type{}, 0.f);
             };
             if (rows <= 16) return dispatch(std::integral_constant<int, 16>{});
             return dispatch(std::integral_constant<int, 32>{});
@@ -10355,7 +10368,8 @@ bool TryFusedPleTail(
     if (normalizedCapture && !PrepareOutput(*normalizedCapture, FLOAT32, key.dims, deviceId)) return false;
     if (pleOut && !PrepareOutput(*pleOut, FLOAT32, key.dims, deviceId)) return false;
 
-    auto kernel = FastllmCudaRuntimeArch() == 75 && Sm75ReductionScope::Ordered()
+    const int arch = FastllmCudaRuntimeArch();
+    auto kernel = arch == 120 || (arch == 75 && Sm75ReductionScope::Ordered())
         ? Qwen4Sm70PleTailFusedKernel<true> : Qwen4Sm70PleTailFusedKernel<false>;
     kernel<<<dim3(64, requests), 256, 0, cudaStreamPerThread>>>(
         static_cast<const float *>(key.cudaData),

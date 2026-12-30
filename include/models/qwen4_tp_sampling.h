@@ -9,6 +9,16 @@
 namespace fastllm {
 namespace qwen4_tp {
 
+// Only two consecutive *complete* greedy rounds can bypass the confidence
+// reduction. Verification and its rollback always run, including on a miss.
+struct FullDraftStreak {
+    int matches = 0;
+    bool Active() const { return matches >= 2; }
+    void Observe(int limit, int proposed, int accepted) {
+        matches = limit > 1 && proposed == limit && accepted == limit ? std::min(matches + 1, 2) : 0;
+    }
+};
+
 // TopK(..., 1) scans vocabulary rows with 256 lanes. Keeping shard starts
 // aligned preserves that scan's lane assignment, including equal logits.
 inline std::pair<int, int> VocabRange(int vocabulary, int ranks, int rank) {

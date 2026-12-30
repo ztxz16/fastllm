@@ -12,6 +12,16 @@ static double TopProbability(const std::vector<float> &logits) {
 }
 
 int main() {
+    fastllm::qwen4_tp::FullDraftStreak streak;
+    streak.Observe(3, 3, 3);
+    if (streak.Active()) throw std::runtime_error("premature confidence bypass");
+    streak.Observe(3, 3, 3);
+    if (!streak.Active()) throw std::runtime_error("missing full-draft bypass");
+    streak.Observe(3, 2, 2);
+    if (streak.Active()) throw std::runtime_error("truncated round counted as full");
+    streak.Observe(3, 3, 3);
+    streak.Observe(3, 3, 2);
+    if (streak.Active()) throw std::runtime_error("miss did not reset confidence");
     std::mt19937 random(726);
     std::uniform_real_distribution<float> distribution(-12, 12);
     int checks = 0;

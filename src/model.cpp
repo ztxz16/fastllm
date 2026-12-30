@@ -8,6 +8,7 @@
 #include "weights/projection_quantization.h"
 #include "weights/hy4_flash_experts.h"
 #include "weights/row_concat.h"
+#include "weights/qwen4_experts.h"
 #include "executor.h"
 #ifdef USE_NUMAS
 #include "devices/numas/numasdevice.h"
@@ -5786,6 +5787,19 @@ namespace fastllm {
                 hy->AddSource(entry.first, t.fileName, t.dtype, t.intShape, t.data_offsets.at(0), t.bytes);
             }
             if (hy->UsesHostExperts()) SplitHy4FlashExperts(safeTensors.itmeDict, config["text_config"]);
+        }
+        if (model->model_struct == "qwen4_exp" &&
+#ifdef USE_CUDA
+            !IsThreadTensorParallelLoadEnabled() &&
+#endif
+            loraPath.empty() && dtypeConfigString.empty() && !weightOnly) {
+            const auto dtype = useMoeDataType ? moeDataType : linearDataType;
+            if (dtype == BFLOAT16 || dtype == FLOAT16 || dtype == FLOAT32) {
+                const auto &text = config["text_config"].is_object() ? config["text_config"] : config;
+                qwen4::SplitBf16Stacks(safeTensors.itmeDict, model->moeLinears,
+                    text["num_hidden_layers"].int_value(), text["num_experts"].int_value(),
+                    text["hidden_size"].int_value(), text["moe_intermediate_size"].int_value());
+            }
         }
         auto tensors = safeTensors.GetSortedItemNames();
         

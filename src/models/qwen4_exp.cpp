@@ -11188,7 +11188,7 @@ namespace fastllm {
             AdaptiveDraftWindow *window) {
         const int draftCount = Qwen4MtpDraftsPerStep();
         const float minProbability = DraftMinProbability();
-        const bool checkGreedyProbability = minProbability > 0.f && generationConfig.IsSimpleGreedy();
+        const bool checkGreedyProbability = (minProbability > 0.f || window) && generationConfig.IsSimpleGreedy();
 
         auto resizeMtpCache = [](Data &cache, int length) {
             if (cache.dims.size() < 2) {
@@ -11254,7 +11254,7 @@ namespace fastllm {
                 using Action = AdaptiveDraftWindow::Action;
                 Action choice = Action::Finish;
                 if (threadTpRank <= 0) {
-                    const float peak = mtp.LastProposalPeak();
+                    const float peak = checkGreedyProbability ? probability : mtp.LastProposalPeak();
                     choice = window->Step(int(mtp.draftPeaks.size()), &peak, Qwen4DraftClock());
                     if (choice != Action::Discard) mtp.draftPeaks.push_back(peak);
                 }
@@ -11761,6 +11761,8 @@ namespace fastllm {
                 RecordMtpBoundary(pastKeyValues, *requestState, generationConfig,
                                   pairedHidden, mtpTokens, mtpPositions, false);
             }
+            mtp.greedyStreak = {};
+            mtp.draftPeaks.clear();
             GenerateMtpProposals(mtp, generationConfig, pairedHidden, mtpTokens, mtpPositions);
             if (!save) {
                 MaybeRecordPrefixSnapshot(
@@ -11795,9 +11797,11 @@ namespace fastllm {
         const int firstPosition = dataToInts(positionIds).front();
         bool adaptive;
         const float minP = DraftMinProbability(&adaptive);
-        auto *window = adaptive && !generationConfig.IsSimpleGreedy() ? DraftWindow(1) : nullptr;
-        const double verifyStart = window && threadTpRank <= 0 ? Qwen4DraftClock() : 0;
         const bool blockDraft = HasDFlashDraft();
+        const bool longGreedy = adaptive && !blockDraft && generationConfig.IsSimpleGreedy() &&
+            maxBatch == 1 && generationConfig.input_token_length >= 8192 && Qwen4MtpDraftsPerStep() > 1;
+        auto *window = adaptive && (!generationConfig.IsSimpleGreedy() || longGreedy) ? DraftWindow(1) : nullptr;
+        const double verifyStart = window && threadTpRank <= 0 ? Qwen4DraftClock() : 0;
         auto *greedyWindow = adaptive && blockDraft && generationConfig.IsSimpleGreedy() ? DraftWindow(1) : nullptr;
         if (minP > 0.f || (window && blockDraft) || greedyWindow) {
             int width = int(mtp.proposals.size());
@@ -11924,6 +11928,11 @@ namespace fastllm {
         const bool outputEnd = FinishVerifiedOutput(generationConfig, mtp, targetTokens,
             verificationAccepted, verifiedOutputs, threadTpRank <= 0 ? (greedyWindow ? greedyWindow : window) : nullptr);
         const int committedInputs = int(verifiedOutputs.size());
+        if (longGreedy) {
+            mtp.greedyStreak.Observe(Qwen4MtpDraftsPerStep(), verifiedWidth, committedInputs - 1);
+            if (mtp.greedyStreak.Active()) window = nullptr;
+            mtp.draftPeaks.clear();
+        }
         auto finishDFlash = [&] {
             MaybeRecordPrefixSnapshot(pastKeyValues, *requestState, generationConfig.input_token_length, outputEnd);
             mtp.pendingOutputTokens.assign(verifiedOutputs.begin() + 1, verifiedOutputs.end());

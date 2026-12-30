@@ -5,6 +5,7 @@
 #ifndef FASTLLM_QWEN4_EXP_H
 #define FASTLLM_QWEN4_EXP_H
 
+#include "qwen4_tp_sampling.h"
 #include "qwen3_next.h"
 #include "parallel/model.h"
 #include "parallel/prefill_combine.h"
@@ -634,6 +635,7 @@ namespace fastllm {
             float LastProposalPeak() const;
             bool MatchesSampledPrefix(const std::vector<int> &inputTokens, int drafts, int vocab) const;
 #endif
+            qwen4_tp::FullDraftStreak greedyStreak;
             std::vector<float> draftPeaks;
         };
 

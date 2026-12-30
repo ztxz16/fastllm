@@ -1,10 +1,11 @@
 #pragma once
 // SM89 and SM120: 64 resident blocks own 32 hidden columns each. All row fragments
 // in a cohort share one fetch of the projection and hyper-connection weights.
+template<class Acc>
 struct alignas(128) HcBatch {
     unsigned admission;
     int generation, rmsReady[2], downReady[2], projected[2];
-    float squares[2][32][4], injection[2][32][4], down[2][32][264];
+    Acc squares[2][32][4], injection[2][32][4], down[2][32][264];
     alignas(16) half activated[2][32][256];
 };
 
@@ -43,6 +44,21 @@ __device__ __forceinline__ void HcAtomicAddPair(float *dst, float x, float y) {
 #endif
 }
 
+// SM120 uses wider accumulators for the 64 CTA contributions. Keep
+// FP32 operands and round only when the completed tile is consumed.
+__device__ __forceinline__ void HcAtomicAddPair(double *dst, float x, float y) {
+    atomicAdd(dst, double(x));
+    atomicAdd(dst + 1, double(y));
+}
+__device__ __forceinline__ float HcLoad(const float *p) { return LoadGlobalCgF32Early(p); }
+__device__ __forceinline__ float HcLoad(const double *p) { return float(__ldcg(p)); }
+__device__ __forceinline__ float4 HcLoad4(const float *p) {
+    return __ldcg(reinterpret_cast<const float4 *>(p));
+}
+__device__ __forceinline__ float4 HcLoad4(const double *p) {
+    return make_float4(HcLoad(p), HcLoad(p+1), HcLoad(p+2), HcLoad(p+3));
+}
+
 __device__ __forceinline__ uint4 LoadFp8Fragment(const void *base, int offset) {
     using fp8_fused::DecodeE4m3LowPairU32;
     using fp8_fused::DecodeE4m3HighPairU32;
@@ -52,13 +68,13 @@ __device__ __forceinline__ uint4 LoadFp8Fragment(const void *base, int offset) {
 }
 #endif
 
-template<int Rows, bool RowMajor, class Scales, bool AdaEight = false>
+template<int Rows, bool RowMajor, class Scales, bool AdaEight, class Acc>
 __global__ __launch_bounds__(512, 1)
 void Qwen4VerifyHyperMix(const float *__restrict__ hyper, const half *__restrict__ block,
         const uint4 *__restrict__ op, const float *__restrict__ inject, const float *__restrict__ norm,
         const uint4 *__restrict__ wd, const uint4 *__restrict__ wu, const half *__restrict__ wi,
         float *__restrict__ residual, void *__restrict__ out, float *__restrict__ gates,
-        HcBatch *pool, int count, int k, float eps, bool fp16, bool floatBlock, const float *__restrict__ sharedBlock,
+        HcBatch<Acc> *pool, int count, int k, float eps, bool fp16, bool floatBlock, const float *__restrict__ sharedBlock,
         const Q4_GRID_CONSTANT Scales scales) {
 #if QWEN4_VERIFY_MMA
     constexpr bool Fp8 = std::is_same_v<Scales, HcVerifyScales>;
@@ -74,7 +90,7 @@ void Qwen4VerifyHyperMix(const float *__restrict__ hyper, const half *__restrict
     }
     const unsigned ticket = VerifyCohort(&pool->admission);
     const int bid = ticket & 63, group = ticket >> 6;
-    HcBatch &ws = pool[group];
+    auto &ws = pool[group];
     const int first = group * Rows;
     static_assert(!AdaEight || (Rows == 16 && RowMajor && !Fp8));
     const int rows = AdaEight ? 8 : min(Rows, count - first);
@@ -279,7 +295,7 @@ void Qwen4VerifyHyperMix(const float *__restrict__ hyper, const half *__restrict
     HcAwait(&ws.rmsReady[cur],64);
     if (tid<Rows*4) {
         const int row=tid>>2, g=tid&3;
-        const float m=rsqrtf(LoadGlobalCgF32Early(&ws.squares[cur][row][g])*(1.f/2048)+eps);
+        const float m=rsqrtf(HcLoad(&ws.squares[cur][row][g])*(1.f/2048)+eps);
         inv[row][g]=m;
         factor[row][g] = row < rows ? factor[row][g] * m : 0.f;
     }
@@ -361,12 +377,12 @@ void Qwen4VerifyHyperMix(const float *__restrict__ hyper, const half *__restrict
         if (bid<rows) {
             HcAwait(&ws.downReady[cur],64);
             if (tid<256) {
-                const float v=LoadGlobalCgF32Early(&ws.down[cur][bid][tid]);
+                const float v=HcLoad(&ws.down[cur][bid][tid]);
                 const float x=(wi ? __half2float(__float2half_rn(v)) : v)*0.25f;
                 const float z=x/(1.f+__expf(-x));
                 ws.activated[cur][bid][tid]=wi ? __float2half_rz(z) : __float2half_rn(z);
             } else if (wi && tid<260) {
-                const float v=LoadGlobalCgF32Early(&ws.injection[cur][bid][tid-256]);
+                const float v=HcLoad(&ws.injection[cur][bid][tid-256]);
                 gates[(first+bid)*4+tid-256]=2.f/(1.f+__expf(-0.25f*__half2float(__float2half_rn(v))));
             }
             HcSignal(&ws.projected[cur]);
@@ -383,13 +399,13 @@ void Qwen4VerifyHyperMix(const float *__restrict__ hyper, const half *__restrict
         if constexpr (Fp8) cudaTriggerProgrammaticLaunchCompletion();
 #endif
         if (wi && bid<rows && tid<4) {
-            const float v=LoadGlobalCgF32Early(&ws.injection[cur][bid][tid]);
+            const float v=HcLoad(&ws.injection[cur][bid][tid]);
             gates[(first+bid)*4+tid]=2.f/(1.f+__expf(-0.25f*__half2float(__float2half_rn(v))));
         }
 #pragma unroll
         for (int i=tid;i<Rows*64;i+=512) {
             const int row=i/64, col=(i%64)*4;
-            float4 v = row<rows ? __ldcg(reinterpret_cast<const float4 *>(&ws.down[cur][row][col])) : make_float4(0,0,0,0);
+            float4 v = row<rows ? HcLoad4(&ws.down[cur][row][col]) : make_float4(0,0,0,0);
             auto calc = [=](float d) {
                 float x = (wi ? __half2float(__float2half_rn(d)) : d)*0.25f;
                 float z=x/(1.f+__expf(-x));
