@@ -116,6 +116,17 @@ def main():
         shutil.copy2(build_info, package / 'build_info.json')
         features = json.loads(build_info.read_text())
         merged = features.get('merged_media', False)
+        magi_files = set()
+        if features.get('magi2', False):
+            for name in ('magi2_server', 'magi2_generate'):
+                shutil.copy2(build / 'cuda/src/models/magi2' / name, package / name)
+                magi_files.add('ftllm/' + name)
+            if not merged:
+                shutil.copy2(build / 'cuda/libfastllm_magi2.so', package / 'libfastllm_magi2.so')
+                magi_files.add('ftllm/libfastllm_magi2.so')
+            licenses = package / 'licenses/magi2'
+            shutil.copytree(source / 'third_party/magi2', licenses)
+            magi_files.update('ftllm/licenses/magi2/' + p.name for p in licenses.iterdir() if p.is_file())
         kernel_files = set()
         if features.get('packed_ep_cubins', False):
             kernel_files = pack_ep_cubins(package)
@@ -138,6 +149,12 @@ def main():
                 shutil.copy2(build / 'cuda' / name, package / name)
         demo_files = stage_demo_assets(source, package)
         license_files = stage_low_latency_licenses(source, package)
+        for engine in ('fastmuse', 'fastnano', 'fastdsv41', 'fastq4'):
+            for notice in (source / 'third_party' / engine).glob('NOTICE*'):
+                target_notice = package / 'licenses' / engine / notice.name
+                target_notice.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(notice, target_notice)
+                license_files.add(target_notice.relative_to(package.parent).as_posix())
         numa = Path(output(args.cxx, '-print-file-name=libnuma.so').strip())
         if not numa.is_file():
             raise RuntimeError('libnuma.so not found; install libnuma-dev in the build environment')
@@ -175,7 +192,7 @@ def main():
                 expected.add('ftllm/duo_live')
             else:
                 expected.update(('ftllm/libfastllm_minimax_h3.so', 'ftllm/libfastllm_qwen_image.so'))
-            missing = (expected | demo_files | license_files | kernel_files) - set(archive.namelist())
+            missing = (expected | demo_files | license_files | kernel_files | magi_files) - set(archive.namelist())
             if missing:
                 raise RuntimeError('Wheel is missing: ' + ', '.join(sorted(missing)))
         target = dest / wheel.name

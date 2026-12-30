@@ -20,6 +20,7 @@ compatibility. This script does not install toolchains or change the host OS.
   --cuda-arch LIST          Semicolon-separated CMake architecture list
   --compression MODE        size, speed, balance, default, none, legacy (default: size)
   --max-glibc VERSION       Reject newer glibc dependencies (default: 2.31)
+  --magi2                   Include native MAGI-2 video generation and server.
   --all-backends            Merge all native media backends into the CUDA core.
                             Set DUO_QWEN_ASR_SOURCE to the native ASR checkout
                             and provide cuFFT and static x264/FFmpeg development libraries.
@@ -52,12 +53,14 @@ COMPRESSION=size
 MAX_GLIBC=2.31
 DO_STRIP=1
 MERGE_MEDIA=OFF
+MAGI2=OFF
 LLM_CUDA_PTX=OFF
 while (($#)); do
     case "$1" in
         --nightly) NIGHTLY=1; shift ;;
         --no-strip) DO_STRIP=0; shift ;;
-        --all-backends) MERGE_MEDIA=ON; shift ;;
+        --magi2) MAGI2=ON; shift ;;
+        --all-backends) MERGE_MEDIA=ON; MAGI2=ON; shift ;;
         --keep-ptx) LLM_CUDA_PTX=ON; shift ;;
         -h|--help) usage; exit 0 ;;
         --build-dir|--output-dir|--cpu-jobs|--cuda-jobs|--nvcc-threads|--split-compile|--cuda-root|--cuda-arch|--compression|--max-glibc)
@@ -112,8 +115,11 @@ trap 'echo "Build failed at line $LINENO (exit $?). See $BUILD_DIR/build.log" >&
 export FASTLLM_NIGHTLY=$NIGHTLY
 export CUDA_HOME=$CUDA_ROOT
 export PATH="$CUDA_ROOT/bin:$PATH"
-media_options=(-DFASTLLM_MERGE_MEDIA="$MERGE_MEDIA")
+media_options=(-DFASTLLM_MERGE_MEDIA="$MERGE_MEDIA" -DBUILD_MAGI2="$MAGI2")
 media_targets=()
+if [[ $MAGI2 == ON ]]; then
+    media_targets+=(magi2_server magi2_generate)
+fi
 if [[ $MERGE_MEDIA == ON ]]; then
     [[ -n ${DUO_QWEN_ASR_SOURCE:-} && -f $DUO_QWEN_ASR_SOURCE/qwen_asr_cuda.cu ]] ||
         die 'Set DUO_QWEN_ASR_SOURCE to the native qwen-asr checkout.'
