@@ -73,6 +73,9 @@ def has_pika_adapter(root):
 
 
 def _bundle(root):
+    if ((root / "base/model.safetensors.index.json").is_file() and
+            all((root / name).is_dir() for name in ("ear_vae", "turbo_vae", "text_encoder", "vae"))):
+        return ModelService("magi2")
     if (root / "h3_quantization.json").is_file():
         return H3
     if _json(root / "release.json").get("schema") == "duo-release-v1" or (
@@ -109,7 +112,7 @@ def identify_model(model):
         return CHAT  # Remote LLM identifiers keep the normal download path.
     if path.name == "h3_quantization.json" and path.is_file():
         return H3
-    components = {"realization", "intent", "intent_adapter", "codec", "speech", "DiT", "VAE",
+    components = {"base", "ear_vae", "turbo_vae", "realization", "intent", "intent_adapter", "codec", "speech", "DiT", "VAE",
                   "transformers", "transformer", "transformer_ref", "text_encoder", "vae", "fl2va", "ref2va"}
     for component in (path, path.parent, path.parent.parent):
         if component.name in components:

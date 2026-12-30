@@ -262,6 +262,62 @@ class H3Backend:
                              "num_inference_steps": 6 if state["modelName"] == "pika-h3-flex" else 50}}
 
 
+class Magi2Backend:
+    id = "magi2"
+    kind = "video"
+    label = "视频 · MAGI-2 NVFP4"
+    capabilities = ("video.generate", "video.animate")
+    health_path = "/health"
+    media_path = staticmethod(H3Backend.media_path)
+
+    def model_name(self, config):
+        return "MAGI-2-NVFP4"
+
+    @staticmethod
+    def executable(tool="server"):
+        return _native_executable(Path(f"src/models/magi2/magi2_{tool}"), ("build", "build-cuda"))
+
+    def argv(self, config):
+        devices = logical_devices(config)
+        output = config.output_dir.strip() or str(Path.home() / ".local/share/fastllm/videos" / config.port)
+        command = [self.executable(), "--model", os.path.expanduser(config.model.strip()),
+                   "--host", config.host.strip(), "--port", config.port.strip(),
+                   "--device", "0", "--expert-gpus", str(len(devices)),
+                   "--output-dir", os.path.expanduser(output)]
+        if len(devices) == 1:
+            command.extend(("--cpu-heads", "auto"))
+        if config.api_key.strip():
+            command.extend(("--api-key", config.api_key.strip()))
+        return command
+
+    def validate(self, config):
+        errors = []
+        def add(message, *fields):
+            errors.append({"message": message, "fields": list(fields)})
+        if config.command != "server":
+            add("MAGI-2 需要使用 API Server 启动方式。", "command")
+        if not shutil.which(self.executable()):
+            add("缺少 magi2_server，请启用 BUILD_MAGI2 并构建视频服务。", "model")
+        if len(logical_devices(config)) not in (1, 2, 4, 8, 16):
+            add("MAGI-2 的 GPU 数需要整除 16。", "visible_gpus")
+        if not config.host.strip():
+            add("监听地址不能为空。", "host")
+        elif config.host.strip() not in ("127.0.0.1", "::1") and not config.api_key.strip():
+            add("非回环监听需要 API 密钥。", "host", "api_key")
+        if not config.port.isdecimal() or not 1 <= int(config.port) <= 65535:
+            add("端口必须在 1 到 65535 之间。", "port")
+        return errors
+
+    def api_contract(self, state):
+        base = state["endpoint"].rstrip("/") + "/v1/videos"
+        return {"kind": self.kind, "capabilities": list(self.capabilities), "endpoint": base,
+                "create": "POST " + base, "status": "GET " + base + "/{id}",
+                "content": "GET " + base + "/{id}/content", "cancel": "POST " + base + "/{id}/cancel",
+                "modes": ["t2va", "first_frame"],
+                "keyframes": {"format": "multipart/form-data", "fields": ["first_frame"],
+                              "first_frame_alias": "input_reference"}}
+
+
 class H3ImageBackend:
     id = "minimax_h3_image"
     kind = "image"
@@ -601,7 +657,7 @@ class QwenImageBackend:
         return "/" + route if pattern and re.fullmatch(pattern, route) else None
 
 
-BACKENDS = {backend.id: backend for backend in (ChatBackend(), H3Backend(), H3ImageBackend(), QwenImageBackend(),
+BACKENDS = {backend.id: backend for backend in (ChatBackend(), H3Backend(), Magi2Backend(), H3ImageBackend(), QwenImageBackend(),
                                                  NomasBackend(), LingBotBackend(), DuoBackend())}
 
 

@@ -48,6 +48,7 @@ def args_parser():
 
     subparsers.add_parser('ops', help='List registered kernel families, capabilities and parameters')
     subparsers.add_parser('qwen-image', help='Native Qwen-Image-2.1 generation and HTTP service')
+    subparsers.add_parser("magi2", help="MAGI-2 文生视频和首帧图生视频")
     subparsers.add_parser('mistral5', help='Mistral 5 Nano 推理')
 
     # 创建共享的解析器
@@ -153,6 +154,13 @@ def main(argv=None):
     if raw_argv and raw_argv[0] == 'qwen-image':
         from .qwen_image import main as qwen_image_main
         return qwen_image_main(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "magi2":
+        from .service_backends import Magi2Backend
+        binary = Magi2Backend.executable("generate")
+        try:
+            os.execvp(binary, [binary, *raw_argv[1:]])
+        except FileNotFoundError:
+            raise SystemExit("缺少 magi2_generate，请启用 BUILD_MAGI2 并构建视频生成程序。")
     if raw_argv and raw_argv[0] == 'mistral5':
         from .mistral5 import main as mistral5_main
         return mistral5_main(raw_argv[1:])

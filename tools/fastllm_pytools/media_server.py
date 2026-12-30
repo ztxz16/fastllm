@@ -68,7 +68,7 @@ def dispatch(args, parser):
     for field in fields:
         if getattr(args, field, None) is not None:
             setattr(config, field, getattr(args, field))
-    if backend.kind == "interactive" and "host" not in supplied:
+    if (backend.kind == "interactive" or backend.id == "magi2") and "host" not in supplied:
         config.host = "127.0.0.1"
     if backend.id == "duo" and config.host not in {"127.0.0.1", "localhost"}:
         parser.error(f"{backend.label} listens on 127.0.0.1")

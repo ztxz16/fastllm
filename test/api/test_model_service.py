@@ -23,6 +23,32 @@ class ModelServiceTest(unittest.TestCase):
         self.model = self.root / "renamed"
         self.model.mkdir()
 
+    def test_magi2_dispatch_and_device_selection(self):
+        for name in ("base", "ear_vae", "turbo_vae", "text_encoder", "vae"):
+            (self.model / name).mkdir()
+        self.assertEqual(identify_model(str(self.model)).backend, "llm")
+        (self.model / "base/model.safetensors.index.json").write_text("{}")
+        self.assertEqual(identify_model(str(self.model)).backend, "magi2")
+        backend = service_backends.Magi2Backend()
+        with patch.object(backend, "executable", return_value=sys.executable):
+            config = config_from_dict({"command": "server", "model": str(self.model),
+                                       "visible_gpus": "2", "host": "127.0.0.1", "port": "8765"})
+            self.assertFalse(backend.validate(config))
+            argv = backend.argv(config)
+            self.assertEqual(argv[argv.index("--device") + 1], "0")
+            self.assertEqual(argv[argv.index("--cpu-heads") + 1], "auto")
+            config.visible_gpus = "1,2,3,4"
+            argv = backend.argv(config)
+            self.assertEqual(argv[argv.index("--expert-gpus") + 1], "4")
+            self.assertNotIn("--cpu-heads", argv)
+            config.visible_gpus = "0,1,2"
+            self.assertTrue(backend.validate(config))
+            config.visible_gpus = "0"
+            config.host = "0.0.0.0"
+            self.assertTrue(backend.validate(config))
+            config.api_key = "test"
+            self.assertFalse(backend.validate(config))
+
     def test_detect_after_edit_and_reload(self):
         config = config_from_dict({"model": str(self.model), "backend": "duo"})
         self.assertEqual(config.backend, "llm")
