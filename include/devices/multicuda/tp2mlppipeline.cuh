@@ -90,6 +90,29 @@ static __global__ void TP2MlpSwiGluKernel(const half *gateup, half *output,
     }
 }
 
+// Vectorized 16-byte (8xFP16) SwiGLU without integer div/mod for intermediate % 8 == 0,
+// preserving exact FP16 rounding equivalence with TP2MlpSwiGluKernel.
+static __global__ void TP2MlpSwiGluVec8Kernel(const half * __restrict__ gateup,
+                                              half * __restrict__ output,
+                                              int interVec8) {
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= interVec8) return;
+    const int row = blockIdx.y;
+    const uint4 *g4 = reinterpret_cast<const uint4 *>(gateup) + (size_t)row * 2 * interVec8;
+    const uint4 gx = g4[col];
+    const uint4 gy = g4[col + interVec8];
+    const half *hx = reinterpret_cast<const half *>(&gx);
+    const half *hy = reinterpret_cast<const half *>(&gy);
+    uint4 out4;
+    half *ho = reinterpret_cast<half *>(&out4);
+    const half one = __float2half(1.0f);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        ho[j] = __hmul(__hdiv(hx[j], __hadd(one, hexp(-hx[j]))), hy[j]);
+    }
+    reinterpret_cast<uint4 *>(output)[(size_t)row * interVec8 + col] = out4;
+}
+
 // One caller per GPU, matching TP2WHT6AllReduce. The caller dequantizes ONLY
 // this layer's weights into GateUpWeight()/DownWeight() on the compute stream.
 // They remain live through every token chunk; no shared dequant scratch aliases.
@@ -172,9 +195,16 @@ public:
         for (int offset = 0; offset < n; offset += TokenChunk) {
             TP2_MLP_CHECK(gemm(2 * k, TokenChunk, h, wgateup,
                                input + (size_t)offset * h, gateup));
-            int count = TokenChunk * k;
-            TP2MlpSwiGluKernel<<<(count + 255) / 256, 256, 0, compute>>>(
-                gateup, swiglu, count, k);
+            if ((k & 7) == 0 && (reinterpret_cast<uintptr_t>(gateup) & 15) == 0 &&
+                (reinterpret_cast<uintptr_t>(swiglu) & 15) == 0) {
+                const int interVec8 = k >> 3;
+                TP2MlpSwiGluVec8Kernel<<<dim3((interVec8 + 255) / 256, TokenChunk), 256, 0, compute>>>(
+                    gateup, swiglu, interVec8);
+            } else {
+                int count = TokenChunk * k;
+                TP2MlpSwiGluKernel<<<(count + 255) / 256, 256, 0, compute>>>(
+                    gateup, swiglu, count, k);
+            }
             TP2_MLP_CHECK(cudaGetLastError());
             TP2_MLP_CHECK(gemm(h, TokenChunk, k, wdown, swiglu,
                                partial + (size_t)offset * h));
