@@ -95,7 +95,9 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 | 模型 | 部署文档 |
 | --- | --- |
 | Qwen4-Exp / Qwen3.8-Flash-Next | [Flash-Next 用户手册](docs/qwen3.8-flash-next/README.md) |
-| Muse Glimmer 30B FP8 | [部署与验证](docs/muse_glimmer.md) |
+| Muse Glimmer 30B / 1.5 30B | [部署与验证](docs/muse_glimmer.md) |
+| Mistral 5 Nano | [文本、图片与合批服务](docs/mistral5-nano.md) |
+| MAGI-2 NVFP4 | [视频生成与服务](docs/magi2.md) |
 | Qwen3.5 / Qwen3.6 / Qwen3.8 | [Qwen 指南](docs/qwen3.md) |
 | DeepSeek-V4 / V4-Flash | [DeepSeek-V4 指南](docs/deepseek.md) |
 | DeepSeek-V4.1-Flash 1017（原版 / Unsloth / GSQ-RCO / EXL3） | [格式支持、自动部署与 DSpark](docs/deepseek_v41.md) |

@@ -1,6 +1,27 @@
-# Muse Glimmer 30B FP8 部署
+# Muse Glimmer 30B 和 1.5 30B 部署
 
-本页适用于 [RedHatAI/Muse-Glimmer-30B-FP8-block](https://huggingface.co/RedHatAI/Muse-Glimmer-30B-FP8-block) 的 Hugging Face 目录。保留两个权重分片、索引、配置、分词器、聊天模板和媒体处理器文件。原模型说明见 [Meta Muse Glimmer 30B](https://huggingface.co/meta-models/Muse-Glimmer-30B)。
+以下 FP8 示例使用 [RedHatAI/Muse-Glimmer-30B-FP8-block](https://huggingface.co/RedHatAI/Muse-Glimmer-30B-FP8-block) 的 Hugging Face 目录。保留两个权重分片、索引、配置、分词器、聊天模板和媒体处理器文件。原模型说明见 [Meta Muse Glimmer 30B](https://huggingface.co/meta-models/Muse-Glimmer-30B)。
+
+## 1.5 版量化模型
+
+FastLLM 的 `ftllm server` 支持官方 INT4 W4A8、NVFP4 和分块 FP8。三种格式均已在 Linux 双卡 SM120 上验证双图和 MP4 混合输入。保留下载目录的索引、量化元数据、分词器和视觉配置，INT4 目录需保留 `packed_quant_config.json`。下例使用单卡 CUDA。按实际路径替换 `MODEL`，首次验证建议先运行普通解码。
+
+```bash
+MODEL=/data/models/Muse-Glimmer-1.5-30B-INT4
+ftllm server "$MODEL" --device cuda --atype bfloat16 --kv_cache_dtype bfloat16 \
+  --max_batch 4 --max_context_length 8192 --tokens 32768 \
+  --chunked_prefill_size 1024 --host 127.0.0.1 --port 8000 --model_name muse
+```
+
+将 `MODEL` 指向 1.5 NVFP4 或分块 FP8 目录可用同一命令验证视觉输入。双卡时用 `--tp 2` 替换 `--device cuda`。FastLLM 按请求处理视觉输入，不需要独立版 FastMuse 的 `--media` 参数。用下方接口测试的 `--vision --video` 检查图片和视频是否按消息顺序被识别。
+
+- INT4 文本投影按 256 列分组，加载时整理为矩阵乘所需布局。视觉塔另用 32 列一组的 INT4 或 INT8，按检查点元数据解包。无需先转换整套模型。全局 NoPE 层按 `qat_quantization_spec.json` 对归一化后的 K 和投影后的 V 做每 32 个元素一组的 INT4 量化还原，滑窗层不执行该操作。两者都使用 BF16 缓存，容量按 BF16 计算。
+- 对于 compressed-tensors 的 `int-quantized` 检查点，W8A8 支持逐输出通道对称 INT8 权重、BF16 缩放和逐 token 动态对称 INT8 输入。使用 BF16 激活。CPU 回退和 CUDA 共享 `INT8_PERCHANNEL` 行布局，SM75 及以上的多行路径使用 INT8 Tensor Core。目前只用小型合成权重验证，尚未测过完整 W8A8 模型。
+- NVFP4 文本权重保留压缩块和张量缩放。SM120 的 BF16 路径把符合条件的投影原地重排成 16 个通道一组，保留每行的缩放系数。预填充按面板临时展开为 BF16，使用 FP32 累加。回到 CPU 时恢复原始字节。草稿层的 KV 行切片保持原布局。使用匹配精度与版本的 assistant 目录启用 DFlash2。例如在上面的命令后增加 `--speculative_algorithm dflash --draft "$MODEL-assistant" --draft_tokens 15 --draft_min_p auto --kvmem 4096`。请根据实际目录名调整 `--draft`。
+- 1.5 版模板使用 `reasoning_effort`，可设为 `low`、`medium`、`high` 或 `xhigh`。传入 `none` 或 `off` 时按 `low` 渲染模板。
+- GGUF 文本入口复用 FastLLM 的 GGUF 后端，按 Muse 布局整理 Q/K 投影行。GGUF 主模型可以指定配套的 `--draft /path/to/dflash.gguf`。草稿的 QKV 和候选码表各保留一份 BF16 数据，同类型门控和上投影可直接保留量化块。请用匹配的分词器、词表和目标层。小型 Q8_0 测试覆盖预填充、解码、配套草稿加载和双路 CUDA 验证。尚未使用完整 GGUF 主模型验证。
+- GGUF 图像输入需指定 `--mmproj /path/to/mmproj.gguf --ori /path/to/original`。原始模型目录需包含匹配的分词器、聊天模板和 `processor_config.json`。投影支持 `muse-glimmer` 和 `muse-glimmer-1.5`，单张图像兼容合并后的时间维权重，视频需要独立的两组 patch 权重。小型 CPU 用例验证了两种布局的视觉前向计算，尚未实测完整视觉 GGUF。
+- 核对不同解码路径时固定提示 token、批量和预填充分块。权重精度相同也可能因归约顺序影响临界 token。使用 `test/benchmark/muse_glimmer_concurrent.py` 的 `--logits` 保存每步分数，检查首次分叉前的误差。
 
 ## 运行服务
 
@@ -22,7 +43,7 @@ ftllm server /data/models/Muse-Glimmer-30B-FP8-block \
 | 关闭默认思考 | `--enable_thinking false` |
 | 使用 FP8 KV 缓存 | `--kv_cache_dtype fp8_e4m3`，会改变数值，解码走非图路径 |
 
-权重分片合计约 34.4 GB。显存不足时可以在内存充足的机器上显式使用 CPU。运行下列命令时按实际物理核心数调整线程数。
+权重分片合计约 34.4 GB。显存不足时可以在内存充足的机器上显式使用 CPU。纯 CPU 的 Muse 模型用单 token 预热，真实请求的分块大小和 KV 容量预算保持原设置。运行下列命令时按实际物理核心数调整线程数。
 
 ```bash
 ftllm server /data/models/Muse-Glimmer-30B-FP8-block \
@@ -40,7 +61,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 - 支持普通和流式响应。内置聊天模板使用 ATEM，服务端将思考、答案和工具调用分别放进 `reasoning_content`、`content` 和 `tool_calls`。多轮工具调用可直接传回 OpenAI 格式的 JSON 字符串参数。
 - 默认开启思考。无工具时，`reasoning_effort: "none"` 会在输入末尾指定直接面向用户回答。有工具时保留接收方选择，模型可能继续产生思考内容。请给思考和工具参数留出足够的生成长度。
-- 图片和视频使用 OpenAI 消息中的 `image_url`、`video_url`。处理 MP4 等视频文件时需将 `ffmpeg` 和 `ffprobe` 加入 PATH。视觉权重随模型载入内存，首次媒体请求时按需转入显存。自动选择视觉设备时，GPU 空闲显存不足会使用 CPU。
+- 图片和视频使用 OpenAI 消息中的 `image_url`、`video_url`，同一条消息可以混排多张图片、视频和文本。模型以文本作答，不处理视频音轨。处理 MP4 等视频文件时需将 `ffmpeg` 和 `ffprobe` 加入 PATH。视觉权重随模型载入内存，首次媒体请求时按需转入显存。自动选择视觉设备时，GPU 空闲显存不足会使用 CPU。
 - 文本解码由 FastLLM 执行。该权重没有内置 MTP。外部 DFlash2 支持文本推测解码。上下文上限仍为原生长度。
 
 ## 并发 DFlash2 与原生窗口 KVMem
@@ -57,7 +78,7 @@ ftllm server /data/models/Muse-Glimmer-30B-FP8-block \
 ```
 
 - 仅使用 DFlash2 时去掉 `--kvmem 4096`。仅使用 KVMem 时去掉 `--speculative_algorithm`、`--draft` 和 `--draft_tokens` 及其参数。启用任一功能后关闭跨请求的前缀复用。
-- 草稿权重保持 BF16，与目标模型共享词嵌入和输出头。每个请求有独立的草稿状态。调度器合批产生候选并验证，按请求回退未接受的 KV，支持不同生成长度、中途取消和新请求加入。`--draft_tokens` 是候选数上限，范围为 1 到 15，验证时还包含一个锚点。当前批次不超过 8 路时可用满 15 个候选。超过 8 路时，草稿词表投影和目标验证最多使用 7 个候选。每条请求按自己的输出上限截断，未提交的 KV 在本轮结束时回退。
+- 草稿与目标模型共享词嵌入和输出头。原始 BF16 草稿保留 BF16，1.5 量化草稿按对应检查点读取。每个请求有独立的草稿状态。调度器合批产生候选并验证，按请求回退未接受的 KV，支持不同生成长度、中途取消和新请求加入。`--draft_tokens` 是候选数上限，范围为 1 到 15，验证时还包含一个锚点。当前批次不超过 8 路时可用满 15 个候选。超过 8 路时，草稿词表投影和目标验证最多使用 7 个候选。每条请求按自己的输出上限截断，未提交的 KV 在本轮结束时回退。
 - 加 `--draft_min_p auto` 可在贪心和采样下自动调整草稿数。省略或设为 `0` 保留固定上限策略。自动模式在本轮抽样前根据各请求已验证的前缀选取全批共同长度，采样还参考同并发的实测耗时。接受率很低时，会比较普通解码和推测解码的每个已提交 token 耗时，普通解码期间继续维护草稿 KV。
 - 当 `--draft_tokens 15` 时，1 至 8 路可选 15、7、4、2、1 个候选，超过 8 路可选 7、3、2、1 个。调低上限会裁剪并去重这些档位。KV 不足时先尝试更短的档位。每种验证宽度分别缓存 CUDA Graph 并计入显存预算。模型权重仍共享，草稿主干保持检查点的注意力块大小。
 - 在 `--device cuda` 下启用 Muse DFlash2 时，命令行默认开启 CUDA Graph。可用 `FASTLLM_CUDA_GRAPH=0` 显式关闭。自动设备规划使用其选定的图设置。
@@ -71,7 +92,7 @@ ftllm server /data/models/Muse-Glimmer-30B-FP8-block \
 
 ```bash
 python -m pytest -q test/api/test_muse_glimmer.py test/api/test_auto_config.py
-python test/api/muse_glimmer_probe.py --url http://127.0.0.1:8000/v1 --model muse --vision
+python test/api/muse_glimmer_probe.py --url http://127.0.0.1:8000/v1 --model muse --vision --video
 ```
 
 ### 原生并发与逐位对照
@@ -112,7 +133,7 @@ done
 
 ### CUDA 性能复测
 
-`test/benchmark/muse_glimmer.py` 直接调用 FastLLM 的批量生成接口，在单卡上使用 CUDA Graph、原始 FP8 权重、BF16 激活及 KV 缓存。输入是固定种子生成的 token ID，适合逐个比较两次运行的输出 ID。每个并发档先预热，首 token 延迟从首个请求提交前计到整批收到首个 token，持续解码吞吐从第 4 个 token 之后计到最后一个 token。结果文件包含各轮耗时和完整输出序列。请为不同构建使用不同的文件名。
+`test/benchmark/muse_glimmer.py` 直接调用 FastLLM 的批量生成接口，支持单卡和双卡 TP，使用 CUDA Graph、BF16 激活和 BF16 KV 缓存。输入是固定种子生成的 token ID，适合逐个比较两次运行的输出 ID。每个并发档先预热，首 token 延迟从首个请求提交前计到整批收到首个 token，持续解码吞吐从第 4 个 token 之后计到最后一个 token。结果文件包含各轮耗时和完整输出序列。请为不同构建使用不同的文件名。
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 python test/benchmark/muse_glimmer.py /data/models/Muse-Glimmer-30B-FP8-block \
@@ -122,6 +143,21 @@ CUDA_VISIBLE_DEVICES=0 python test/benchmark/muse_glimmer.py /data/models/Muse-G
 CUDA_VISIBLE_DEVICES=0 python test/benchmark/muse_glimmer.py /data/models/Muse-Glimmer-30B-FP8-block \
   --batches 1 2 4 8 16 --length 1024 --steps 128 --repeat 3 --output after.jsonl --reference before.jsonl
 ```
+
+对比 1.5 NVFP4 的单卡和双卡时，先指定同一模型路径，再用 `--tp` 选择可见卡中的前一张或前两张。脚本按检查点保留 NVFP4，`--dtype bfloat16` 用于未指定量化的张量。并发脚本也支持 `--tp 2`，DFlash2 和 KVMem 仍限单卡。
+
+```bash
+export CUDA_VISIBLE_DEVICES=0,1
+for tp in 1 2; do
+  python test/benchmark/muse_glimmer.py "$MODEL" --tp "$tp" --dtype bfloat16 \
+    --batches 1 4 --length 256 --steps 24 --repeat 3 --output "nvfp4-tp$tp.jsonl"
+  python test/benchmark/muse_glimmer_concurrent.py "$MODEL" --tp "$tp" --dtype bfloat16 \
+    --batch 2 --steps 16 --cases text ragged window long \
+    --logits "scores-tp$tp" --output "mixed-tp$tp.jsonl"
+done
+```
+
+多请求模式下，空闲队列最多等待 1 毫秒以合并到达的提示，最后一次请求数变化后等待 200 微秒。进行中的解码不等待。测量独立请求的延迟时，可设置 `FASTLLM_IDLE_PREFILL_BATCH_WAIT_US=0` 关闭等待。
 
 `--reference` 按并发数、输入长度、输出长度和随机种子匹配基线，计时结束后逐步检查各请求的输出 token。缺少匹配记录或出现差异会以非零状态退出。此项检查适用于相同配置下的回归测试。随机输入的 token 一致性无法衡量任务准确率。
 

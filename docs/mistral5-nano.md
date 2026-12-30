@@ -6,7 +6,7 @@
 
 ## 使用
 
-Linux CUDA 构建，工具包 12.0 及以上，运行时要求 SM75 及以上。双 RTX 2080 Ti 混推使用 CUDA 12.8 和 `-DCUDA_ARCH=75`。原有 SM120 测试使用 Ubuntu 24.04 和 CUDA 13.5。SM80 只做了编译检查。以下示例面向 RTX PRO 5000 72GB，其他架构相应调整 `CUDA_ARCH`。模型目录需要 `params.json`、`consolidated-00001-of-00004.safetensors` 到 `consolidated-00004-of-00004.safetensors`。文本输入还需要 `tekken.json` 和支持该模板的 `mistral-common`，实测版本为 `2.0.0rc1`。
+Linux CUDA 构建，工具包 12.0 及以上，SM70 和 SM75 用 CUDA 12 分别指定单一目标架构构建，SM80 及以上走 BF16 路径。双 RTX 2080 Ti 混推使用 CUDA 12.8 和 `-DCUDA_ARCH=75`。原有 SM120 测试使用 Ubuntu 24.04 和 CUDA 13.5。SM80 只做了编译检查。以下示例面向 RTX PRO 5000 72GB，其他架构相应调整 `CUDA_ARCH`。模型目录需要 `params.json`、`consolidated-00001-of-00004.safetensors` 到 `consolidated-00004-of-00004.safetensors`。文本输入还需要 `tekken.json` 和支持该模板的 `mistral-common`，实测版本为 `2.0.0rc1`。
 
 ```bash
 cmake -S . -B build -DUSE_CUDA=ON -DCUDA_ARCH=120 -DUNIT_TEST=ON -DCMAKE_BUILD_TYPE=Release
@@ -63,17 +63,17 @@ python -m ftllm.cli server "$MODEL" --model_name nano --host 127.0.0.1 --port 80
     --device cuda:0 --max_batch 4 --max-context-length 8192 --kvmem 1024 --mtp 0
 ```
 
-使用项目原有的服务依赖和支持该检查点的 `mistral-common`。图像另需支持 CUDA BF16 的 PyTorch、safetensors 和 Pillow。通过 `params.json` 和 `tekken.json` 自动识别。服务默认推理强度为 `low`，每个请求生成一个候选。单卡默认一个槽，多副本默认每卡一个槽。
+使用项目原有的服务依赖和支持该检查点的 `mistral-common`。图像请求还需要 Mistral Common 的 OpenCV 依赖，可安装 `mistral-common[opencv]`，无桌面环境也可在现有版本上补装 `opencv-python-headless`。图像预处理使用 NumPy 和 Pillow，Pixtral 视觉塔使用原生 CUDA，不依赖 PyTorch。通过 `params.json` 和 `tekken.json` 自动识别。服务默认推理强度为 `low`，每个请求生成一个候选。单卡默认一个槽，多副本默认每卡一个槽。
 
 | 功能 | 使用方式和限制 |
 |---|---|
 | 请求协议 | 支持 `/v1/models`、`/v1/chat/completions` 和 `/v1/responses`，包括 SSE。支持贪心及 temperature、top-k、top-p 采样。采样支持 GPU 拒绝采样、动态 MTP 与合批。未实现约束式 JSON Schema 解码、重复惩罚、Anthropic、嵌入和重排。 |
 | 工具 | 使用 Tekken 模板和控制 ID。支持 auto、none、required、指定函数、调用 ID 和结果回传。流式输出在参数形成完整 JSON 对象后发送工具项。校验函数名及参数对象，不验证所有 schema 字段。工具由客户端执行。 |
-| 图像 | 在 user 内容列表中放入 `image_url`，URL 使用 `data:image/png;base64,...` 等内联数据。按需加载 BF16 Pixtral 视觉塔，图像请求关闭前缀缓存。PyTorch 额外显存未计入原生规划预算。 |
+| 图像 | 在 user 内容列表中放入 `image_url`，URL 使用 `data:image/png;base64,...` 等内联数据。按需加载 BF16 Pixtral 视觉塔，图像请求关闭前缀缓存。需在文本规划预算以外给视觉塔和图像工作区留出显存。 |
 | KVMem | 共用 `--kvmem`、`set_kvmem` 和 `KvMemConfig` 配置。可传正整数或 `'{"max_tokens":8192,"resident_tokens":1024,"host_mib":"auto","prefill_tokens":512}'`。独立预留每个请求的冷热 KV，主存预算覆盖所有副本的冷行。KVMem 默认分块上限为 4,096，`prefill_tokens` 范围为 64 至 4,096，步长为 64。Nano 使用独立运行时管理逐位置稀疏索引和分层搬运，不走 Qwen4 的 QSA 换页实现。通用 sink、recent 和 retrieval 参数不改变原生 Top-2048。 |
 | 容量 | 推荐显式指定 `--max-context-length`。单独启用 KVMem 时最大长度可达 1,048,576，每个槽的索引和主存成本按上限分配。`--tokens` 限制总容量，Nano 将它平均分给各请求槽，槽间不能动态借用。`--auto_gpu_memory_limit 32g` 指定每 GPU 规划上限。多个槽的 KV 按时间位置交错存储。可借空间由所有槽中占用最深的位置决定，写入前会计入本轮的全部验证行。 |
 | 前缀 | 服务默认每副本最多 8 条主存快照、512 MiB，分别由 `--prefix_cache_snapshot_max_records` 和 `--prefix_cache_l2_bytes` 设置。任一设为 0 仅保留槽内快照。`--prefix_cache false` 关闭全部。负载相同时优先把重复输入路由到对应槽，实际复用量见 `usage.prompt_tokens_details.cached_tokens`。不同副本不互传状态。 |
-| 批处理 | `--max_batch` 控制所有副本的总请求槽数。每个副本共享权重、专家和临时工作区。贪心和随机采样请求可以混在同一批，每轮合并最多四路，MTP 合并草稿和目标验证，两者均按槽组合与验证宽度复用 CUDA 图。显存较紧时，按基础专家槽数限制合批数及草稿上限。Prefill 在每个副本内串行。 |
+| 批处理 | `--max_batch` 控制所有副本的总请求槽数。每个副本共享权重、专家和临时工作区。预填充队列按到达顺序一次取最多 4 条请求。解码时按运行时返回的 `Nano.decode_width` 合批，符合条件的单卡可达 64 路。MTP、显存预算、分层和硬件会影响可用宽度。预填充与解码各自调度，取消请求后等待在途计算完成再复用槽位。 |
 | 多卡 | `--device cuda:0,1` 每卡加载一个完整副本。显存不足时可用 `--device cudapp=0,1` 把同一模型按 20 + 20 块切开，传递残差及待写回更新，支持批量 Decode。分层路径按顺序执行两段。`--tp 2` 或 `--tp 0,1` 启用下述张量并行。 |
 | MTP | `--mtp 1` 至 `--mtp 3` 复用原生单层草稿，默认 0。目标模型一次验证多行，拒绝时恢复 GDP 和卷积状态、截断 KV，按已接受的目标隐状态重建草稿。支持混推、副本和张量并行，不支持与双卡分层叠加。草稿 KV 全量驻留显存。 |
 
@@ -87,7 +87,7 @@ python -m ftllm.cli server "$MODEL" --model_name nano --host 127.0.0.1 --port 80
     --mtp 3 --draft_min_p auto
 ```
 
-- [张量并行](../src/models/mistral5/tensor_parallel.cuh) 仅支持两卡。`--tp-backend auto` 默认优先使用双向 CUDA P2P，硬件未报告双向访问时切换到 NCCL。可用 `--tp-backend nccl` 强制使用 NCCL 或 `--tp-backend p2p` 强制直连。显式选择失败时会报错。不可与分层同开。目标模型的路由专家 W1、W2 和词表头按输出行分片。两卡在 W1 后交换 BF16 激活，W2 后在主卡拼接输出，保留每行 FP32 归约顺序。Prefill 时两卡共享路由排列，按偏移量读取各自的本地激活。独立命令用 `ftllm mistral5 "$MODEL" "你好" --device 0 --tensor-device 1 --mtp 3 --draft-min-p auto`。
+- [张量并行](../src/models/mistral5/tensor_parallel.cuh) 仅支持两卡。`--tp-backend auto` 默认优先使用双向 CUDA P2P，硬件未报告双向访问时切换到 NCCL。若硬件报告支持双向访问但驱动拒绝启用，自动模式改用锁页主存中转。可用 `--tp-backend nccl` 强制使用 NCCL 或 `--tp-backend p2p` 强制直连。显式选择失败时会报错。不可与分层同开。目标模型的路由专家 W1、W2 和词表头按输出行分片。两卡在 W1 后交换 BF16 激活，W2 后在主卡拼接输出，保留每行 FP32 归约顺序。Prefill 时两卡共享路由排列，按偏移量读取各自的本地激活。独立命令用 `ftllm mistral5 "$MODEL" "你好" --device 0 --tensor-device 1 --mtp 3 --draft-min-p auto`。
 - 双 SM75 直连且副卡显存充足时，副卡还承担 GDP 的 K 投影、部分共享和稠密 FFN 计算，以及长文预填充的部分索引计算。主卡保存 KV 和草稿块。目标与草稿共享词表头。SM75 上的词表分片按 256 个权重一组无损打包，超出编码范围的组保留原始 BF16。如果连同行索引不能节省显存，整个分片仍用 BF16。
 - `--draft_min_p 0` 按固定步数起草，正数按草稿最高概率截短，全批取共同宽度，至少保留一步。`auto` 复用 [AdaptiveDraftWindow](../include/utils/adaptive_draft.h)，分别统计每种并发数的耗时和接受情况。单路也会比较普通解码和 MTP 每个已提交 token 的耗时。预热后，普通解码占优时每 5 轮重试 MTP，MTP 占优时每 64 轮重测普通解码。两至四路仍每 32 轮重测另一条路径。普通解码期间继续补写草稿 KV，随后可以恢复推测。每路独立提交、回滚和退出。
 - 同一主卡分配中，目标 KV 和专家从两端相向增长。TP 在 28 层各增加一个专家共需要主卡 44.625 MiB，副卡为对应分片预留空间。服务在请求结束或取消且 GPU 工作完成后归还未用的 KV。已有主存快照时可以回收整个槽，没有主存备份的设备前缀会继续保留。若驻留 KV 太小或专家已满，借页不会启动。
@@ -105,7 +105,7 @@ with Nano("/data/NemoChonk-Nano", device=0, tensor_device=1, tp_backend="nccl",
     print(model.accepted, model.drafted, model.mtp_batches)
 ```
 
-- `ftllm mistral5` 支持 `--temperature 0.8 --top-k 20 --top-p 0.95`。HTTP 在请求体传 `temperature`、`top_k`、`top_p`。默认温度 0，正温度开启采样，`top_k=0` 使用全词表。`do_sample=false` 强制贪心。Python 手动合批时，`speculate_batch(lanes, sampling=[...])` 和 `decode_batch(lanes, sampling=[...])` 按传入的槽顺序接收每路的 `(temperature, top_k, top_p)`。
+- `ftllm mistral5` 支持 `--temperature 0.8 --top-k 20 --top-p 0.95`。HTTP 在请求体传 `temperature`、`top_k`、`top_p`。默认温度 0，正温度开启采样，`top_k=0` 使用全词表。`do_sample=false` 强制贪心。惩罚参数只接受中性值，即 `repetition_penalty=1`、`frequency_penalty=0` 和 `presence_penalty=0`。Python 手动合批时，`speculate_batch(lanes, sampling=[...])` 和 `decode_batch(lanes, sampling=[...])` 按传入的槽顺序接收每路的 `(temperature, top_k, top_p)`。
 - [Nano 采样](../src/models/mistral5/mtp_sampling.cuh) 复用 [Qwen4 CUDA 草稿采样与拒绝验证内核](../src/devices/cuda/fastllm-cuda-mtp.cu)。草稿从温度缩放后的全词表分布 q 采样并保存 logits、归一化常数和实际 token。目标分布 p 按 Nano 的普通采样顺序先 top-k 再 top-p。提议 x 以 `min(1, p(x) / q(x))` 接受。首次拒绝时从归一化的 `max(p - q, 0)` 补采一个 token，全接受时从下一行目标分布抽取一个额外 token。自动模式按草稿分布的峰值决定宽度，贪心和采样分别记录耗时。
 - 两卡在词表投影后合并 FP32 logits，采样和验证在主卡执行。NCCL 模式使用分组收发传递路由、激活和词表分片。借页时同步换入计划，两张卡分别读取主存中的权重分片。NCCL 自行选择物理传输通道。无需新增环境变量。
 - 草稿分布缓存按最大合批数和草稿步数计入规划。验证临时空间按需分配，最多 16 行的两个 FP32 词表缓冲区合计 32 MiB，各宽度复用。NCCL、采样库和 CUDA 图的额外开销未逐项计入 `gpu_bytes`。调整底层接口后需一起更新 Python 包和 `fastllm_tools`。
@@ -117,7 +117,7 @@ with Nano("/data/NemoChonk-Nano", device=0, tensor_device=1, tp_backend="nccl",
 | `830ed1d`、`8f6e97c`、`490e391` 的专家分组、固定归约及共享分支融合 | [按专家分组](../src/models/mistral5/grouped.cuh)，每组最多 32 行共享一次 MXFP4 读取和解包，尾组按实际行数计算。先处理驻留专家。W1 和 W2 共用排列，按原 Top-10 顺序写回。共享 FFN 的激活和分组舍入合并。完整 Prefill 分块预热后复用 CUDA 图，小于 64 槽的混推缓存及尾块直接执行。 |
 | `d2460d2`、`c105be1`、`6605dd9` 的专家回放、全驻留切换与弹性规划 | [缓存](../src/models/mistral5/cache.cuh) 复用公共 GPU LRU 和主存映射。专家的两组矩阵、缩放共用一个记录。28 层各加一个专家占 89.25 MiB，等于 11,424 个位置的 KV。专家池和常驻 KV 在同一分配中相向增长。按本次输入结束位置先回收再写 KV，回到全驻留时恢复专家 ID 与槽号一一对应。全驻留图跳过 LRU 及搬运。 |
 | `5640965`、`c119133`、`6498dcc`、`6efcac6` 的索引、分块取数、前缀与主存复用 | [稀疏注意力](../src/models/mistral5/attention.cuh) 保留 Nano 的逐位置 Top-2048。限制长图打分网格，按实际位置循环。首个请求槽的 8 个稀疏层合并分配主存，冷行按 8 个查询一组取回，16 个头共享 16 MiB 暂存区。 |
-| `3d6c4a6` 的预算优先级 | [会话规划](../src/models/mistral5/nano.cu) 在显式预算或专家槽上限低于 512 时保留 64 行分块，再计算槽位。未设预算且全驻留时，默认最多合并 4,096 行。 |
+| 分块与预算 | [会话规划](../src/models/mistral5/nano.cu) 根据上下文容量、专家槽数和分层方式选择分块，默认上限 4,096 行。`gpu_budget_mib` 约束显存规划，单卡指定预算仍允许较大分块。需固定 64 行时可在 Python 中传 `prefill_tokens=64`。 |
 
 现有 SM120 仿 MegaMoE 的 [MXFP4 EP 路径](../src/devices/cuda/moe/fastllm-mxfp4-ep-generic.cu) 要求 MXFP8 激活和门控双投影。Nano 使用 512 个专家、Top-10、768 → 4096 → 768 单上投影及 ClampedReLU²。这里复用按专家分组及排列的思路，保留原始 E2M1 和每 32 列 E8M0 缩放。Prefill 的 Tensor Core 路径在寄存器中展开权重，每组最多 32 行共享，尾组不超过 16 行时使用更小的块，BF16 乘法、FP32 累加，没有添加激活量化。它改变了归约顺序，不保证逐项一致。
 
@@ -142,7 +142,7 @@ with Nano("/data/NemoChonk-Nano", device=0, tensor_device=1, tp_backend="nccl",
 
 - [分块和首词投影](../src/models/mistral5/nano.cu) 按上下文容量和 KVMem 配置限制块大小。未分层、无需写入中间快照且剩余输入能放入一块时，主模型合并最后一行，只对该行做词表投影。MTP 只为已有后继 token 的输入写入草稿 KV。
 - [GDP 和稠密投影](../src/models/mistral5/prefill.cuh) 在准备输入时并行完成卷积。递推内核预取后续输入，保持状态更新顺序，满足全驻留和工作区条件时让 GDP 与路由专家在不同流上重叠执行。
-- 在计算能力 12.x 的设备上，CUDA 12.8 及以上构建可为注意力输出、稠密和共享 FFN 建立 MXFP8 副本。运行时要求专家全驻留、未指定显存预算、分块至少为 128 行，且分配副本和工作区后预计仍有 1 GiB 空闲。投影至少 64 行时，按 32 列一组把已舍入的输入打包给 cuBLASLt。没有适用的计划时回退到 BF16。专家继续使用原始 MXFP4，支持的 SM120 构建使用 [PTX 缩放转换](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#data-movement-and-conversion-instructions-cvt) 解包。
+- [权重布局](../src/models/mistral5/weights.cu) 对适用的 MXFP8 投影逐元素校验可逆性，校验通过后释放原始矩阵。无法无损打包的权重保留原精度。支持的 SM120 构建可用 cuBLASLt 加速大矩阵，图捕获前准备相应计划。专家从原始 MXFP4 读取。
 - [稀疏注意力](../src/models/mistral5/attention.cuh) 每 64 行复用打分和归约工作区，16 个查询头共享 KV。softmax 的分母与输出使用 FP32 累加，权重拆成 BF16 主值和残差两次乘 V。读取主存冷行时分批搬运。
 
 ## NCCL 和拒绝采样实测（历史版本）
@@ -220,9 +220,9 @@ for tool in memcheck synccheck racecheck; do
 done
 compute-sanitizer --tool memcheck --error-exitcode 7 build/mistral5_nano_sampling_test
 PYTHONPATH=build/tools python -m unittest discover -s test/basic -p test_mistral5_nano.py
-PYTHONPATH=build/tools python test/basic/test_mistral5_nano.py "$MODEL" --chat --hybrid --elastic --runtime
+PYTHONPATH=build/tools python test/basic/test_mistral5_nano.py "$MODEL" --chat --hybrid --elastic --runtime --wide 16
 # 双卡时加 --peer 1。启动上文的 server 后，另开终端执行
-python test/basic/test_mistral5_nano_server.py --url http://127.0.0.1:8000/v1 --model nano --images
+python test/basic/test_mistral5_nano_server.py --url http://127.0.0.1:8000/v1 --model nano --images --concurrency 16
 ```
 
 [采样测试](../test/basic/test_mistral5_nano_sampling.cu) 用四路合成分布各跑 2,048 次，检查接受率、残差分布、全接受奖励、不同温度、过滤顺序和跨槽隔离。[无权重测试](../test/basic/test_mistral5_nano.cu) 对照 CPU 检查 Top-K 并列顺序、路由偏置与归一化、索引缓存、MXFP4 打包、分组专家及 GDP 状态。另检查 MXFP8 打包后能逐项还原已舍入的测试输入，并对照稀疏注意力参考结果（本次相对 L2 误差为 3.38×10⁻⁶）。两项无权重测试均通过 memcheck，基础内核另通过 synccheck 和 racecheck。[权重测试](../test/basic/test_mistral5_nano.py) 对照直接执行与图回放，覆盖命中 64 个 token 的前缀后扩展至 2,048、64 和 512 行分块边界、2,048 到 2,049 切换、长短请求重置、非法输入及可选的模板问答。`--hybrid` 对照分层 KV、前缀失效和专家换入。`--runtime` 对照混合长度和乱序合批。`--peer 1` 同时测试双卡分层与张量并行，配合 `--elastic` 还会强制使用 NCCL 跑动态 MTP、采样和借页组合回归。`--elastic` 分别使用 56,442 和 59,000 MiB 规划预算及 13,312 的容量，验证单槽、四槽 MTP、512 与 511 槽切换、释放及主存快照恢复，需要足够的空闲显存和主存。
