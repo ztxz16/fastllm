@@ -10814,11 +10814,8 @@ namespace fastllm {
             // admission of the next request into this same bounded pool.
             {
                 std::lock_guard<std::mutex> stateGuard(stateMutex);
-                // Hybrid segments may be only partly captured
-                // when a short generation ends. Preserve their storage and
-                // let later requests finish capture instead of freezing that
-                // partial topology forever. Other serving strategies retain
-                // their existing first-request capture policy.
+                // Short generations may not reach every capture shape.
+                // Single-device and full hybrid graphs can finish on reuse.
                 const bool freezeGraphs = slot->devices.size() != 1 && !UseFullHybridGraph();
                 ResetDecodeServingState(requestStates[&slot->cache.front().first], freezeGraphs);
             }

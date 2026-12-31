@@ -442,6 +442,13 @@ struct Qwen4ExpModel::BatchGraph {
 #endif
         if (Qwen4ResidentExperts::Get(&m) ||
             !FastllmCudaNativeMoeGraphOwner(plan.weights->data(), plan.weights->size(), layer.input.dims[1])) {
+            // Host routing needs synchronous readback. Only capture the
+            // whole expert when RunMoE actually executes it on the GPU.
+            if (!m.UsesGpuMoE(plan)) {
+                ready = false;
+                runWholeExpert();
+                return;
+            }
             Dense(key, runWholeExpert);
             return;
         }

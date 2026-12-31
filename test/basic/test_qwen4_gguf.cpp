@@ -1201,8 +1201,10 @@ struct Qwen4GGUFTestAccess {
                     Check(key == slotKey && key != rootKey,
                           "prefill, decode and repeated requests changed slot ownership");
                     auto &state = model.requestStates[key];
-                    const bool expectedFrozen = request > 0 &&
-                        (!hybrid || (secondDevice != 0 && !model.UseFullHybridGraph()));
+                    // A short first request cannot seal the single-device
+                    // capture set, even with all experts resident on the GPU.
+                    const bool expectedFrozen = request > 0 && secondDevice != 0 &&
+                        !(hybrid && model.UseFullHybridGraph());
                     Check(state.decodeGraphsFrozen == expectedFrozen,
                           "reused hybrid slot cannot finish capture after a short request");
                     if (state.mtpState)
