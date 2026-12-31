@@ -350,7 +350,7 @@ static Sm70W2Scratch *GetSm70W2Scratch(int device) {
     cudaGetDevice(&prev);
     if (prev != device && cudaSetDevice(device) != cudaSuccess) return nullptr;
     Sm70W2Scratch *ws = nullptr;
-    const bool ordered = NeedsOrderedWorkspace() || FastllmCudaRuntimeArch() == 120;
+    const bool ordered = NeedsOrderedWorkspace() || FastllmCudaRuntimeArch() >= 80;
     const size_t bytes = ordered ? sizeof(Sm70W2ScratchOrdered) : sizeof(Sm70W2Scratch);
     if (cudaMalloc(&ws, bytes) != cudaSuccess ||
         cudaMemset(ws, 0, bytes) != cudaSuccess ||
@@ -2680,7 +2680,10 @@ void Qwen4Sm70SkinnyW2Reduce5SliceE4M3Kernel(
     const int kSlices = Ordered ? 5 : int(gridDim.z);
     const int group = blockIdx.y;
     meta += group;
-    w2Ws += group;
+    if constexpr (Ordered)
+        w2Ws = static_cast<Sm70W2ScratchOrdered *>(w2Ws) + group;
+    else
+        w2Ws += group;
     routedAct += group * 64 * kInter;
     sharedAct += group * 8 * kInter;
     output += group * 8 * kHidden;
@@ -4080,13 +4083,18 @@ bool TryFusedDecodeMoe(
         return false;
     }
 
+    // Atomic W2 sums can change later routing decisions for identical
+    // verifier rows. Keep a fixed expert-to-slice mapping and fold order.
+    const bool orderedNvfp4 = isE4M3 && !fp8 && (arch >= 80 || UseOrderedReduction());
     // Acquire only the reduction buffer used by this route, before launching the router.
     Sm120SharedReduction *sharedReduction = nullptr;
     Sm70W2Scratch *w2Ws = nullptr;
     if (sm120SharedFp8) {
         sharedReduction = VerifyTiles<Sm120SharedReduction>(device, tiles);
     } else if (fastInterOk) {
-        w2Ws = tiles > 1 ? VerifyTiles<Sm70W2Scratch>(device, tiles) : GetSm70W2Scratch(device);
+        if (tiles == 1) w2Ws = GetSm70W2Scratch(device);
+        else if (orderedNvfp4) w2Ws = VerifyTiles<Sm70W2ScratchOrdered>(device, tiles);
+        else w2Ws = VerifyTiles<Sm70W2Scratch>(device, tiles);
     }
     const bool fuseSharedInRouter = sharedReduction || w2Ws;
     if ((inputIsHalf || grouped || blockFp8) && !fuseSharedInRouter) return false;
@@ -4254,10 +4262,9 @@ bool TryFusedDecodeMoe(
             Sm70HyperMixPeerBuffers sentPeers{};
             auto launchW2E4M3 = [&](auto interTag, auto policy, auto fp8Tag, const auto &table) {
                 // Adjacent request tiles read the same expert intervals while they are hot in L2.
-                const bool spread = arch == 89 && !decltype(policy)::value && rows == 8 && inter == 512;
-                const dim3 groupedGrid(64, tiles, (tiles > 1 || spread) ? 8 : 5);
                 constexpr bool Fp8 = decltype(fp8Tag)::value;
                 constexpr bool Ordered = decltype(policy)::value;
+                const dim3 groupedGrid(64, tiles, !Ordered && tiles > 1 ? 8 : 5);
                 constexpr int kI = decltype(interTag)::value;
                 if (fp16Output) {
                     if (!dense && !Fp8 && wantDirectPush && (reinterpret_cast<uintptr_t>(output.cudaData) & 15) == 0 &&
@@ -4307,7 +4314,7 @@ bool TryFusedDecodeMoe(
                     if (inter == 128) launchW2E4M3(std::integral_constant<int, 128>{}, policy, std::false_type{}, downWeights);
                     else if (inter == 256) launchW2E4M3(std::integral_constant<int, 256>{}, policy, std::false_type{}, downWeights);
                     else launchW2E4M3(std::integral_constant<int, 512>{}, policy, std::false_type{}, downWeights);
-                });
+                }, orderedNvfp4);
             }
         } else {
             const bool downSafe = IsSm70TableSafeScale14(
