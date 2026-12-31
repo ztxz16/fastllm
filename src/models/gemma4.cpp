@@ -266,6 +266,26 @@ namespace fastllm {
         expertGateupWeights.clear();
         expertDownWeights.clear();
 
+        // 注册 MoE 专家线性层名称，使 model.cpp 的 --moe_dtype 覆盖逻辑能作用于 Gemma4 专家权重。
+        // 权重命名有两种前缀（多模态 model.language_model.layers. 与纯文本 model.layers.）和
+        // 两种布局（fused experts.gate_up_proj / 逐专家 experts.N.gateup_proj.weight），全部注册，
+        // 不存在的名字不会匹配任何 tensor。
+        if (enable_moe_block && num_experts > 0) {
+            static const char *layerPrefixes[] = {"model.language_model.layers.", "model.layers."};
+            for (int i = 0; i < block_cnt; i++) {
+                for (const char *base : layerPrefixes) {
+                    std::string layerPrefix = std::string(base) + std::to_string(i) + ".";
+                    this->moeLinears.insert(layerPrefix + "experts.gate_up_proj");
+                    this->moeLinears.insert(layerPrefix + "experts.down_proj");
+                    for (int expert = 0; expert < num_experts; expert++) {
+                        const std::string expertPrefix = layerPrefix + "experts." + std::to_string(expert) + ".";
+                        this->moeLinears.insert(expertPrefix + "gateup_proj.weight");
+                        this->moeLinears.insert(expertPrefix + "down_proj.weight");
+                    }
+                }
+            }
+        }
+
         val = GetDictValue(d, "text_config.final_logit_softcapping", "final_logit_softcapping", "30.0");
         if (val != "None" && val != "null" && !val.empty())
             final_logit_softcapping = atof(val.c_str());
