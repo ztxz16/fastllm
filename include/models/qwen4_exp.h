@@ -484,6 +484,10 @@ namespace fastllm {
         }
         bool UsesNativeMtpServingGraphs() const;
         ServingCache *RequestAdmissionCache() const;
+        // A continuation can hold four FP32 HyperConnection planes at once.
+        int64_t HcPrefillScratchBytes(int64_t rows) const {
+            return rows * hcCount * embed_dim * 4 * sizeof(float);
+        }
         int KvMemLookahead() const;
 #ifdef USE_CUDA
         int KvMemPrefixCapacity(int tokens) const;

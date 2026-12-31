@@ -14795,9 +14795,12 @@ namespace fastllm {
             });
         const bool elasticNvfp4 = cacheNvfp4 && !tieredKv;
         const bool reserveGpuGraphs = executionMode == ExecutionMode::Gpu || cacheNvfp4;
+        const bool continuation = chunkRows > 0 && std::min<long long>(capacity, max_positions) > chunkRows &&
+                                  !GetKVCacheInCPU();
+        const bool reserveHcPrefill = continuation && !tieredKv && !cacheNvfp4 &&
+            (executionMode == ExecutionMode::Gpu || executionMode == ExecutionMode::Hybrid);
         int fixedPrefixRecords = 0;
-        if (reserveGpuGraphs && !GetKVCacheInCPU() && PrefixCacheEnabled() &&
-            chunkRows > 0 && std::min<long long>(capacity, max_positions) > chunkRows) {
+        if (continuation && (reserveGpuGraphs || reserveHcPrefill) && PrefixCacheEnabled()) {
             // The first warm chunk has no retained prefix checkpoints. Later
             // chunks coexist with recurrent snapshots and the next draft's inputs.
             // Guarantee a prompt per lane plus the incoming copy. When KV
@@ -14818,6 +14821,13 @@ namespace fastllm {
                 auto &budget = budgets[shapes.front().front().first.device];
                 budget.continuedPrefill += root.dflash->PrefillFeatureBytes(chunkRows, dataType);
             }
+        }
+        if (reserveHcPrefill) {
+            // Continuations overlap live FP32 residuals with decode storage,
+            // even with prefix caching off. Put this allowance in the actual
+            // prefill arena before growing KV or any elastic expert cache.
+            for (auto &entry : budgets)
+                entry.second.continuedPrefill += HcPrefillScratchBytes(chunkRows);
         }
         // Pipeline stages on different devices do not share a whole target graph.
         const bool wholeRank = std::all_of(shapes.begin(), shapes.end(), [](const auto &layers) {
@@ -14984,10 +14994,9 @@ namespace fastllm {
                     // records wait for previous rollback readers before reuse.
                     graphBytes -= (retainedRows - verifyRows) * budget.linearRecordRow;
                 }
-                // HC prefill keeps wide FP32 residuals. Short-chunk graph warmup
-                // and continuation requests can use different allocator blocks.
-                graphBytes += std::min<long long>(max_positions, std::max(0, chunkRows)) *
-                              hcCount * embed_dim * 4 * sizeof(float);
+                // Other backends retain their own HC allowance in graph headroom.
+                if (!reserveHcPrefill)
+                    graphBytes += HcPrefillScratchBytes(std::clamp<long long>(chunkRows, 0, max_positions));
             }
             if (servingDraft && device == shapes.front().front().first.device && (!tieredKv || reserveVerify))
                 graphBytes += servingDraft->DFlashWindowReserveBytes(linearSlots, chunkRows);
@@ -15583,7 +15592,8 @@ namespace fastllm {
         const bool singleKv = kvMemConfig.enabled && maxBatch == 1 && !GetKVCacheInCPU() &&
                               (gpu || executionMode == ExecutionMode::Hybrid);
         const auto *admission = RequestAdmissionCache();
-        const bool reuseIdle = gpu || BatchGraph::StagedDecode(*this) ||
+        const bool reuseIdle = gpu || (executionMode == ExecutionMode::Hybrid && !kvMemConfig.enabled) ||
+                               BatchGraph::StagedDecode(*this) ||
                                (admission && admission->residentPlan != ResidentPlan::None);
         auto forEachRank = [&](auto &&prepare) {
             if (tp) {
@@ -15622,7 +15632,7 @@ namespace fastllm {
                     const int copies = int(cache.kvMemStorage.count(rank.block_cnt)) +
                         (rank.PrefixCacheEnabled() ? std::min(kInplaceKvMemRecords, RecurrentPrefixMaxRecords(1)) + 1 : 0);
                     const int64_t rows = std::clamp(rank.GetChunkedPrefillSize(), 0, rank.kvMemConfig.maxTokens);
-                    const int64_t scratch = rows * rank.hcCount * rank.embed_dim * 4 * sizeof(float);
+                    const int64_t scratch = rank.HcPrefillScratchBytes(rows);
                     continuation = std::min(stateBytes * copies + scratch,
                         std::max<int64_t>(0, Qwen4KvAvailableBytes(device)));
                 }
