@@ -6157,10 +6157,30 @@ ops += (long long)lines * inputDim * interDim * 2;
         int inner = input.strides[axis];
 
         const double eps = floatParams.count("eps") ? floatParams.at("eps") : (inner == 1 ? 1e-10 : 1e-5);
+        uint64_t inputLen = input.Count(0);
         float *inputData = (float *) input.cpuData;
         float *outputData = (float *) output.cpuData;
         float *gammaData = (float *) gamma.cpuData;
         float *betaData = (float *) beta.cpuData;
+
+        // FP16/BF16 输入时先转成 float32 计算，结束后再写回原 dtype，避免按 float 读写 2 字节数据
+        std::vector <float> tempInputData, tempOutputData;
+        if (input.dataType == DataType::FLOAT16 || input.dataType == DataType::BFLOAT16) {
+            uint16_t *inputUintData = (uint16_t *) input.cpuData;
+            tempInputData.resize(inputLen);
+            for (uint64_t i = 0; i < inputLen; i++) {
+                tempInputData[i] = (input.dataType == DataType::FLOAT16) ? fp16tofp32.dict[inputUintData[i]]
+                                                                          : bf16tofp32.dict[inputUintData[i]];
+            }
+            inputData = tempInputData.data();
+        } else if (input.dataType != DataType::FLOAT32) {
+            ErrorInFastLLM("LayerNorm error: unsupport input dataType.\n");
+        }
+        if (output.dataType == DataType::FLOAT16 || output.dataType == DataType::BFLOAT16) {
+            tempOutputData.resize(inputLen);
+            outputData = tempOutputData.data();
+        }
+        float *outputBase = outputData;
 
         if (inner == 1) {
             for (int i = 0; i < outer; i++) {
@@ -6226,7 +6246,6 @@ ops += (long long)lines * inputDim * interDim * 2;
                 inputData += channels;
                 outputData += channels;
             }
-            return;
         } else {
             float *mean = new float[inner], *var = new float[inner];
             for (int i = 0; i < outer; i++) {
@@ -6266,6 +6285,20 @@ ops += (long long)lines * inputDim * interDim * 2;
             }
             delete[] mean;
             delete[] var;
+        }
+
+        if (output.dataType == DataType::FLOAT16) {
+            uint16_t *outputUintData = (uint16_t *) output.cpuData;
+            for (uint64_t i = 0; i < inputLen; i++) {
+                outputUintData[i] = float_to_half(outputBase[i]);
+            }
+        } else if (output.dataType == DataType::BFLOAT16) {
+            uint16_t *outputUintData = (uint16_t *) output.cpuData;
+            for (uint64_t i = 0; i < inputLen; i++) {
+                uint32_t tmp;
+                memcpy(&tmp, &outputBase[i], sizeof(tmp));
+                outputUintData[i] = (uint16_t)(tmp >> 16);
+            }
         }
     }
 
