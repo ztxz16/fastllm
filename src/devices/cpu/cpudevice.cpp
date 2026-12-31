@@ -5695,9 +5695,24 @@ ops += (long long)lines * inputDim * interDim * 2;
             return sum;
         };
 
-        auto dotF16 = [](const uint16_t* a, const uint16_t* b, int n) {
+        // 16-bit 数据须按真实 dtype 解码：BFLOAT16 不能当成 FLOAT16 解析
+        const bool qIsBf16 = (qNope.dataType == DataType::BFLOAT16);
+        const bool ckvIsBf16 = (peCachePaged.dataType == DataType::BFLOAT16);
+        const bool kpeIsBf16 = (kvCachePaged.dataType == DataType::BFLOAT16);
+        auto uint16ToFloat = [](uint16_t v, bool isBf16) -> float {
+            if (isBf16) {
+                uint32_t bits = (uint32_t) v << 16;
+                float f;
+                memcpy(&f, &bits, sizeof(f));
+                return f;
+            }
+            return half_to_float(v);
+        };
+        auto dotU16 = [&](const uint16_t *a, bool aBf16, const uint16_t *b, bool bBf16, int n) {
             float sum = 0.f;
-            for (int i = 0; i < n; i++) sum += half_to_float(a[i]) * half_to_float(b[i]);
+            for (int i = 0; i < n; i++) {
+                sum += uint16ToFloat(a[i], aBf16) * uint16ToFloat(b[i], bBf16);
+            }
             return sum;
         };
 
@@ -5757,10 +5772,12 @@ ops += (long long)lines * inputDim * interDim * 2;
                 }
             }
         } else {
+            AssertInFastLLM(qNope.dataType == DataType::FLOAT16 || qNope.dataType == DataType::BFLOAT16,
+                            "CpuMergeMLAPaged: qNope dataType should be float32, float16 or bfloat16.\n");
             uint16_t *qNopePtr = (uint16_t*)qNope.cpuData;
             uint16_t *qPePtr = (uint16_t*)qPe.cpuData;
             uint16_t *outPtr = (uint16_t*)output.cpuData;
-            std::fill(outPtr, outPtr + output.Count(0), float_to_half(0.f));
+            std::fill(outPtr, outPtr + output.Count(0), 0);
 
             std::vector<float> fqn(c), fqp(r), fo(c);
             for (int bi = 0; bi < b; bi++) {
@@ -5769,8 +5786,13 @@ ops += (long long)lines * inputDim * interDim * 2;
                         int ni = bi * s + ti;
                         int qFlat = hi * (b * s) + ni;
                         int qPeOff = qPeLayoutBhs ? (bi * h * s + hi * s + ti) * r : (ni * h + hi) * r;
-                        Float16ToFloat32(qNopePtr + qFlat * c, fqn.data(), c);
-                        Float16ToFloat32(qPePtr + qPeOff, fqp.data(), r);
+                        if (qIsBf16) {
+                            BFloat16ToFloat32(qNopePtr + qFlat * c, fqn.data(), c);
+                            BFloat16ToFloat32(qPePtr + qPeOff, fqp.data(), r);
+                        } else {
+                            Float16ToFloat32(qNopePtr + qFlat * c, fqn.data(), c);
+                            Float16ToFloat32(qPePtr + qPeOff, fqp.data(), r);
+                        }
 
                         int sMin = 0, sMax = kvLen - 1;
                         if (causal && base >= 0) {
@@ -5785,8 +5807,8 @@ ops += (long long)lines * inputDim * interDim * 2;
                             const uint8_t *ckvJ = getCkvAt(j);
                             const uint8_t *kpeJ = getKpeAt(j);
                             if (!ckvJ || !kpeJ) continue;
-                            float accNope = (unitSizeCkv == 2) ? dotF16(qNopePtr + qFlat * c, (const uint16_t*)ckvJ, c) : dotF32(fqn.data(), (const float*)ckvJ, c);
-                            float accPe = (unitSizeKpe == 2) ? dotF16(qPePtr + qPeOff, (const uint16_t*)kpeJ, r) : dotF32(fqp.data(), (const float*)kpeJ, r);
+                            float accNope = (unitSizeCkv == 2) ? dotU16(qNopePtr + qFlat * c, qIsBf16, (const uint16_t*)ckvJ, ckvIsBf16, c) : dotF32(fqn.data(), (const float*)ckvJ, c);
+                            float accPe = (unitSizeKpe == 2) ? dotU16(qPePtr + qPeOff, qIsBf16, (const uint16_t*)kpeJ, kpeIsBf16, r) : dotF32(fqp.data(), (const float*)kpeJ, r);
                             float acc = accNope + accPe;
                             logits[j] = acc * softmaxScale;
                             m = std::max(m, logits[j]);
@@ -5807,13 +5829,17 @@ ops += (long long)lines * inputDim * interDim * 2;
                             float p = logits[j];
                             if (unitSizeCkv == 2) {
                                 const uint16_t *vj = (const uint16_t*)ckvJ;
-                                for (int d = 0; d < c; d++) fo[d] += p * half_to_float(vj[d]);
+                                for (int d = 0; d < c; d++) fo[d] += p * uint16ToFloat(vj[d], ckvIsBf16);
                             } else {
                                 const float *vj = (const float*)ckvJ;
                                 for (int d = 0; d < c; d++) fo[d] += p * vj[d];
                             }
                         }
-                        Float32ToFloat16(fo.data(), outPtr + qFlat * c, c);
+                        if (qIsBf16) {
+                            Float32ToBFloat16(fo.data(), outPtr + qFlat * c, c);
+                        } else {
+                            Float32ToFloat16(fo.data(), outPtr + qFlat * c, c);
+                        }
                     }
                 }
             }
