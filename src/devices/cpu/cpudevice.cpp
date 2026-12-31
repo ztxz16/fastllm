@@ -10225,7 +10225,17 @@ ops += (long long)lines * inputDim * interDim * 2;
             }
         } else {
             for (int o = 0; o < outer; o++) {
-                std::set <std::pair <float, int> > ans;
+                // 与 topk==1 路径和 GPU 稳定序保持一致：分数相同时优先小 index。
+                // 集合按 (分数升序, index 降序) 排列，配合下面的倒序写出，输出即为 (分数降序, index 升序)。
+                struct TopKPairCmp {
+                    bool operator()(const std::pair <float, int> &a, const std::pair <float, int> &b) const {
+                        if (a.first != b.first) {
+                            return a.first < b.first;
+                        }
+                        return a.second > b.second;
+                    }
+                };
+                std::set <std::pair <float, int>, TopKPairCmp> ans;
                 for (int j = 0; j < channels; j++) {
                     if (ans.size() == topk) {
                         if (ans.begin()->first < inputData[j]) {
