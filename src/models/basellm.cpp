@@ -2178,6 +2178,7 @@ namespace fastllm {
     static PagedCacheManager *RestoreResidentPrefix(basellm *model, ResponseContext *ctx) {
 #ifdef USE_CUDA
         try {
+            CudaRequestWorkspaceScope recovery(model->CanRecoverCudaWorkspace());
 #endif
             return RestoreResidentPrefixImpl(model, ctx);
 #ifdef USE_CUDA
@@ -2187,7 +2188,8 @@ namespace fastllm {
             // no other request or rank may consume it in a forward.
             fprintf(stderr, "[Fastllm] Prefix restore failed: %s\n", error.what());
             ctx->isEnding = true;
-            ctx->error = ResponseContextErrorPromptTooLong;
+            ctx->error = dynamic_cast<const CudaRequestWorkspaceExhausted *>(&error)
+                ? ResponseContextErrorRuntime : ResponseContextErrorPromptTooLong;
             model->NotifyResponseReady();
             return nullptr;
         }
@@ -4605,6 +4607,9 @@ namespace fastllm {
                             auto prefillStartTime = std::chrono::steady_clock::now();
                             if (trace) trace->Mark("pre_forward_ms");
                             try {
+#ifdef USE_CUDA
+                            CudaRequestWorkspaceScope recovery(model->CanRecoverCudaWorkspace());
+#endif
                             std::vector<bool> mediaForward;
                             for (size_t row = 0; row < selectedContexts.size(); ++row) {
                                 auto &ctx = *selectedContexts[row];
@@ -4723,11 +4728,12 @@ namespace fastllm {
                             }
                             if (trace) trace->Mark("legacy_forward_log_ms");
                             } catch (const std::exception &error) {
-                                const bool diskReadFailed = dynamic_cast<const DiskEmbeddingReadError *>(&error);
+                                bool runtimeFailure = dynamic_cast<const DiskEmbeddingReadError *>(&error);
 #ifdef USE_CUDA
-                                if (!diskReadFailed && !dynamic_cast<const CudaWorkspaceExhausted *>(&error)) throw;
+                                if (!runtimeFailure && !dynamic_cast<const CudaWorkspaceExhausted *>(&error)) throw;
+                                runtimeFailure = runtimeFailure || dynamic_cast<const CudaRequestWorkspaceExhausted *>(&error);
 #else
-                                if (!diskReadFailed) throw;
+                                if (!runtimeFailure) throw;
 #endif
                                 if (trace) trace->failed = true;
                                 forwardLocker.unlock();
@@ -4755,7 +4761,7 @@ namespace fastllm {
                                             continue;
                                         }
                                         context->isEnding = true;
-                                        context->error = diskReadFailed ? ResponseContextErrorRuntime :
+                                        context->error = runtimeFailure ? ResponseContextErrorRuntime :
                                                                           ResponseContextErrorPromptTooLong;
                                     }
                                 }

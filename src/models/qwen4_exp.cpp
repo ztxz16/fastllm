@@ -1700,6 +1700,18 @@ namespace fastllm {
         return Qwen3NextModel::SelectSpecialWeightDevice(weightName, layerId);
     }
 
+    bool Qwen4ExpModel::CanRecoverCudaWorkspace() const {
+        // A failed rank must not leave a peer blocked in a collective.
+#if defined(USE_CUDA) && !defined(USE_ROCM)
+        if (hybridOwnedPp) return false;
+#endif
+        return servingCache && !threadTpState && !threadTpOwner && threadTpRank < 0 &&
+               attentionDpRank < 0 && !attentionDpExpertGroup && hybridEpWorld <= 1 &&
+               deviceMap.size() == 1 && Qwen4CudaOnlyDeviceMap(deviceMap) &&
+               (moeDeviceMap.empty() || Qwen4HostOnlyDeviceMap(moeDeviceMap) ||
+                (moeDeviceMap.size() == 1 && moeDeviceMap.begin()->first == deviceMap.begin()->first));
+    }
+
     bool Qwen4ExpModel::RetainCudaWorkspace() const {
         // Keep the warmed prefill chunk in the bounded eager pool between requests.
         if (threadTpState || threadTpRank >= 0) return true;

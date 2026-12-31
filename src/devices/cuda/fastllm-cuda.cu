@@ -6663,6 +6663,17 @@ retryPoolAllocation:
         }
         size_t freeMem = 0, totalMem = 0;
         cudaMemGetInfo(&freeMem, &totalMem);
+        // Raw allocation and idle-cache recovery have both failed. Only
+        // unwind a capacity miss when the caller can retire the request.
+        if (state == cudaErrorMemoryAllocation && !FastllmCudaGetThreadError() &&
+            !graphRequest && fastllm::CudaRequestWorkspaceScope::Enabled()) {
+            cudaGetLastError();
+            throw fastllm::CudaRequestWorkspaceExhausted(
+                "CUDA workspace exhausted on device " + std::to_string(id) +
+                ": request=" + std::to_string(size) + " bytes, driver free=" +
+                std::to_string(freeMem >> 20) + " MiB, allocator=" +
+                (frozen ? "frozen" : fastllm::HasCudaReservation(id) ? "reserved" : "driver"));
+        }
         fprintf(stderr, "Error: CUDA error when allocating %zu bytes on device %d! "
                "gpuFree: %zu MB / %zu MB.\n",
                size, id, freeMem >> 20, totalMem >> 20);

@@ -13,6 +13,24 @@ class CudaWorkspaceExhausted : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
 };
+class CudaRequestWorkspaceExhausted : public CudaWorkspaceExhausted {
+public:
+    using CudaWorkspaceExhausted::CudaWorkspaceExhausted;
+};
+
+// The scheduler installs this only inside a request cleanup handler.
+// Never propagate that permission to GPU worker threads.
+class CudaRequestWorkspaceScope {
+    inline static thread_local bool active = false;
+    bool previous;
+public:
+    explicit CudaRequestWorkspaceScope(bool enabled) : previous(active) { active = enabled; }
+    ~CudaRequestWorkspaceScope() { active = previous; }
+    static bool Enabled() { return active; }
+    CudaRequestWorkspaceScope(const CudaRequestWorkspaceScope &) = delete;
+    CudaRequestWorkspaceScope &operator=(const CudaRequestWorkspaceScope &) = delete;
+};
+
 class PagedKVExhausted : public CudaWorkspaceExhausted {
 public:
     using CudaWorkspaceExhausted::CudaWorkspaceExhausted;

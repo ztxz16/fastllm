@@ -664,6 +664,9 @@ namespace fastllm {
 
         // Preserve the default cleanup unless a model opts into bounded reuse.
         virtual bool RetainCudaWorkspace() const { return false; }
+        // Only models that can discard partially written request state may
+        // unwind an eager allocation failure on the scheduler thread.
+        virtual bool CanRecoverCudaWorkspace() const { return false; }
 
         // Materialize model-specific serving scratch before the final automatic
         // KV-cache calibration so its actual pool footprint is observable.

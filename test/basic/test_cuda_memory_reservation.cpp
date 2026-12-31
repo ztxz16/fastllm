@@ -81,6 +81,27 @@ int main() {
         void *overflow = nullptr;
         Check(FastllmCudaTryDirectMalloc(&overflow, MiB) == FASTLLM_CUDA_TRY_MALLOC_CAPACITY_FAILURE &&
               !overflow && !FastllmCudaGetThreadError(), "capacity failure escaped/poisoned reserve");
+        // The scheduler may reject this request without poisoning the next
+        // one. Worker threads and capture paths must not inherit permission.
+        {
+            CudaRequestWorkspaceScope request(true);
+            bool workerEnabled = true;
+            std::thread worker([&] { workerEnabled = CudaRequestWorkspaceScope::Enabled(); });
+            worker.join();
+            Check(!workerEnabled, "request recovery leaked to worker");
+            {
+                CudaRequestWorkspaceScope nested(false);
+                Check(!CudaRequestWorkspaceScope::Enabled(), "could not suspend recovery");
+            }
+            bool rejected = false;
+            try {
+                FastllmCudaMalloc(MiB);
+            } catch (const CudaRequestWorkspaceExhausted &) {
+                rejected = true;
+            }
+            Check(rejected && !FastllmCudaGetThreadError(), "pool exhaustion poisoned request thread");
+        }
+        Check(!CudaRequestWorkspaceScope::Enabled(), "request recovery leaked after scope");
         FastllmCudaDirectFree(b); FastllmCudaDirectFree(a);
         a = FastllmCudaDirectMalloc(32 * MiB);
         Check(a && IsCudaReservationPointer(a), "adjacent ranges did not coalesce");

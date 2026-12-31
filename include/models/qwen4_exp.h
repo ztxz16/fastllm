@@ -62,6 +62,7 @@ namespace fastllm {
             int patchSize, int temporalPatchSize, bool fp32, int ranks, bool primaryRank);
         bool DeferDenseWeight(const std::string &name) const override;
         bool RetainCudaWorkspace() const override;
+        bool CanRecoverCudaWorkspace() const override;
         ExecutionMode GetExecutionMode() const { return executionMode; }
         void ConfigureKvMem(const KvMemConfig &config) override;
         bool SupportsKvMemBatch() const override { return SupportsKvMem() && maxBatch > 1; }
