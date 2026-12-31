@@ -62,22 +62,6 @@ namespace {
         return !weights.empty() && weights.front().size() > 2 && IsMoeExchangeWeight(weights.front()[2]);
     }
 #endif
-
-    std::vector<int> Qwen4HostInts(const Data &input) {
-        Data converted;
-        const Data *host = &input;
-        if (input.dataDevice != CPU || input.dataType != FLOAT32 || !input.cpuData ||
-            input.multiDeviceData || input.strides.empty() || input.strides.back() != 1 ||
-            input.Count(0) != uint64_t(input.dims.back())) {
-            ToDataType(input, converted, FLOAT32);
-            converted.ToDevice(CPU);
-            host = &converted;
-        }
-        std::vector<int> values(host->Count(0));
-        for (size_t i = 0; i < values.size(); ++i)
-            values[i] = int(reinterpret_cast<const float*>(host->cpuData)[i] + .01f);
-        return values;
-    }
 }
 
 #include "qwen4_exp_batch_graph.inc"

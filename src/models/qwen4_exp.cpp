@@ -11461,6 +11461,23 @@ namespace fastllm {
 #endif
     }
 
+    // Read scheduler-owned CPU IDs directly in both scalar and batched MTP.
+    static std::vector<int> Qwen4HostInts(const Data &input) {
+        Data converted;
+        const Data *host = &input;
+        if (input.dataDevice != CPU || input.dataType != FLOAT32 || !input.cpuData ||
+            input.multiDeviceData || input.strides.empty() || input.strides.back() != 1 ||
+            input.Count(0) != uint64_t(input.dims.back())) {
+            ToDataType(input, converted, FLOAT32);
+            converted.ToDevice(CPU);
+            host = &converted;
+        }
+        std::vector<int> values(host->Count(0));
+        for (size_t i = 0; i < values.size(); ++i)
+            values[i] = int(reinterpret_cast<const float*>(host->cpuData)[i] + .01f);
+        return values;
+    }
+
     std::vector<int> Qwen4ExpModel::ForwardBatchInternal(
             int batch,
             const Data &inputIds,
@@ -11598,19 +11615,6 @@ namespace fastllm {
         if (dflash && !mtp.dflashSession) {
             mtp.dflashSession = std::make_shared<QwenDFlashSession>();
         }
-        auto dataToInts = [](const Data &source) {
-            Data cpu;
-            ToDataType(source, cpu, DataType::FLOAT32);
-            cpu.ToDevice(DataDevice::CPU);
-            const float *values =
-                reinterpret_cast<const float *>(cpu.cpuData);
-            std::vector<int> result(cpu.Count(0));
-            for (size_t i = 0; i < result.size(); i++) {
-                result[i] = (int)(values[i] + 0.01f);
-            }
-            return result;
-        };
-
         auto prefixSnapshotDue = [&](bool outputEnd) {
             int cachedLen = 0;
             bool due = ShouldRecordPrefixSnapshot(
@@ -11683,9 +11687,9 @@ namespace fastllm {
                 &targetHidden, nullptr, nullptr, nullptr,
                 false, prefill == nullptr && !requestState->UsesMediaPositions(), false, nullptr, false, precomputedEmbedding, prefill);
 
-            const std::vector<int> ids = dataToInts(inputIds);
+            const std::vector<int> ids = Qwen4HostInts(inputIds);
             const std::vector<int> currentPositions =
-                dataToInts(positionIds);
+                Qwen4HostInts(positionIds);
             const int sequence = inputIds.dims[1];
             const int axes = requestState->UsesMediaPositions() ? 3 : 1;
             AssertInFastLLM(currentPositions.size() == size_t(sequence) ||
@@ -11802,8 +11806,8 @@ namespace fastllm {
                 true, !requestState->UsesMediaPositions(), false, nullptr, false, precomputedEmbedding);
         }
 
-        const int anchor = dataToInts(inputIds).front();
-        const int firstPosition = dataToInts(positionIds).front();
+        const int anchor = Qwen4HostInts(inputIds).front();
+        const int firstPosition = Qwen4HostInts(positionIds).front();
         bool adaptive;
         const float minP = DraftMinProbability(&adaptive);
         const bool blockDraft = HasDFlashDraft();
@@ -12287,24 +12291,23 @@ namespace fastllm {
                 }
                 Data &cached = cudaPositionIds[device];
                 if (cached.dims.empty()) {
-                    ToDataType(positionIds, cached,
-                               DataType::FLOAT32);
-                    if (cached.dataDevice == DataDevice::CPU && cached.cpuData && cached.GetBytes() > 0) {
-                        const auto bytes = cached.GetBytes();
-                        std::vector<uint8_t> hostCopy(cached.cpuData, cached.cpuData + bytes);
-                        cached.FreeSpace();
-                        cached.dataDevice = DataDevice::CUDA;
-                        cached.dataDeviceIds = {device};
-                        cached.Allocate(false);
+                    // The scheduler reuses CPU scalar views across decode steps.
+                    // A conversion op may move its input to CUDA, leaving the
+                    // next step reading the previous position from that device.
+                    if (positionIds.dataDevice == CPU && positionIds.dataType == FLOAT32) {
                         CudaDeviceScope guard({device});
+                        cached.dataDevice = CUDA;
+                        cached.dataDeviceIds = {device};
+                        cached.Resize(positionIds.dims);
+                        cached.Allocate(false);
+                        const auto bytes = cached.GetBytes();
                         if (FastllmCudaGraphIsCapturingFast() ||
-                            !FastllmCudaUploadHostSnapshot(cached.cudaData, hostCopy.data(), bytes)) {
-                            FastllmCudaCopyFromHostToDevice(cached.cudaData, hostCopy.data(), bytes);
+                            !FastllmCudaUploadHostSnapshot(cached.cudaData, positionIds.cpuData, bytes)) {
+                            FastllmCudaCopyFromHostToDevice(cached.cudaData, positionIds.cpuData, bytes);
                         }
                     } else {
-                        cached.ToDevice(
-                            DataDevice::CUDA,
-                            std::vector<int>({device}));
+                        ToDataType(positionIds, cached, FLOAT32);
+                        cached.ToDevice(CUDA, std::vector<int>{device});
                     }
                 }
                 return cached;
