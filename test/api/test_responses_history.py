@@ -85,6 +85,17 @@ class ResponsesHistoryTest(unittest.TestCase):
                                    instructions=instructions)
         return completion._build_chat_request_from_responses(request).messages
 
+    def test_parallel_tool_calls_is_forwarded_to_chat(self):
+        completion = FastLLmCompletion("test-model", None, think=False, hide_input=False)
+        for parallel in (False, True):
+            with self.subTest(parallel=parallel):
+                request = ResponsesRequest(
+                    model='test-model', input='Check the weather.',
+                    tools=[{'type': 'function', 'name': 'get_weather'}],
+                    parallel_tool_calls=parallel)
+                chat = completion._build_chat_request_from_responses(request)
+                self.assertIs(chat.parallel_tool_calls, parallel)
+
     def test_v41_new_turn_instructions_preserve_cached_prefix(self):
         history = [message('developer', 'Use the project tools.'),
                    message('user', 'First question.')]
