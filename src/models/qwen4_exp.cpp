@@ -1315,8 +1315,6 @@ namespace fastllm {
         return attentionDpRank < 0 && !SupportsPrefillBatching() && Qwen4EnvFlagEnabled("FASTLLM_PREFIX_CACHE", true);
     }
 
-    constexpr int Qwen4MaxMtpDrafts = 8;
-
     int Qwen4MtpDraftsPerStep() {
         return std::max(0, std::min(Qwen4MaxMtpDrafts, Qwen4EnvInt("FASTLLM_QWEN4_ENABLE_MTP", 0)));
     }

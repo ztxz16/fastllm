@@ -149,8 +149,6 @@ namespace fastllm {
 #endif
 
     namespace {
-        constexpr int kQwen4SparsePrefillMinContext = 2048;
-
 #ifdef USE_CUDA
         // QSA stores hot and host-backed FP16/E4M3 rows in token-major order.
         // Present those rows to the same paged prefill kernels as device KV.
@@ -906,9 +904,8 @@ namespace fastllm {
                 const int sparsePrefillMinContext = std::max(
                     this->indexerBudget,
                     kQwen4SparsePrefillMinContext);
-                const bool useSparseAttention = sequence == 1 ||
-                    (sequence > 1 &&
-                     keyLength > sparsePrefillMinContext);
+                const bool useSparseAttention = sequence == 1 || keyLength > sparsePrefillMinContext ||
+                    (!directIndex && previousLength >= indexerBudget && Qwen4CompactQsaSuffix(indexerBudget, sequence));
                 const int qsaQueryStart = (fixedCausalWidth || sequence > 1)
                     ? previousLength : -1;
                 bool shardedSelected = false;

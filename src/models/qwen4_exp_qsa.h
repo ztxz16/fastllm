@@ -1,6 +1,16 @@
 #pragma once
 #include "qwen4_exp.h"
 namespace fastllm {
+    constexpr int Qwen4MaxMtpDrafts = 8;
+    constexpr int kQwen4SparsePrefillMinContext = 2048;
+
+    // A short suffix over a compact flat index can use the same sparse
+    // reduction in eager and captured verification. Expanding to a dense
+    // mask changes both the reduction order and the FP16 rounding points.
+    inline bool Qwen4CompactQsaSuffix(int budget, int rows) {
+        return budget < kQwen4SparsePrefillMinContext && rows > 1 && rows <= Qwen4MaxMtpDrafts + 1;
+    }
+
     // One outstanding layer per forward. The copy never touches shared
     // FlashInfer scratch while the preceding layers are still computing.
     struct Qwen4KvPrefetch {

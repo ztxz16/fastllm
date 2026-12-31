@@ -254,7 +254,9 @@ namespace fastllm {
             const FullAttentionProjections *projections, Data *outputProjectionInput) {
         // The same operator handles one request, concurrent target verification
         // and the draft. Unsupported storage/geometry keeps the original path.
-        if (!wholeDenseGraph && threadTpRank < 0) {
+        const bool flatSuffix = Qwen4CompactQsaSuffix(indexerBudget, input.dims[1]) &&
+            !Qwen4IsPagedKV(pastKey) && !Qwen4GetKvMem(pastKey);
+        if (!wholeDenseGraph && !flatSuffix && threadTpRank < 0) {
             Data q, k, v, localContext;
             Data &context = outputProjectionInput ? *outputProjectionInput : localContext;
             FullAttentionProjections prepared{&q,&k,&v};
